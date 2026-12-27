@@ -1,0 +1,89 @@
+## raft_core.src -- REAL Raft leader election + log replication safety (depth-hardening docs/45 P2.2,
+## domain 6 Omega_Mesh_Raft: M -> R). The sovereign model (net.src mesh_raft_quorum_ok = 2*votes>cluster,
+## mesh_raft_backtrack_index = conflict_idx-1) was two isolated predicates with no state machine. This module runs the
+## actual Raft core: (1) leader election where each voter grants at most one vote per term (so distinct candidates get
+## disjoint votes), (2) AppendEntries with nextIndex backtracking until the follower's log is made consistent with the
+## leader's, and (3) commit advancement to the highest index replicated on a majority.
+##
+## Oracle (self-verifiable, no constant table): Raft's own safety invariants. Election Safety -- at most one leader per
+## term (a split vote elects none). Log Matching -- if two logs share the same term at an index they share the whole
+## prefix; replication drives a divergent follower to equal the leader. Leader Completeness of commit -- the commit
+## index is the largest replicated on a cluster majority. A stub (the two predicates) cannot satisfy these.
+
+fn vat(a, i) = match a
+    Nil        => 0
+    Cons(x, xs) => if i == 0 then x else vat(xs, i - 1)
+fn take(xs, n) = if n <= 0 then Nil else match xs
+    Nil        => Nil
+    Cons(x, t) => Cons(x, take(t, n - 1))
+fn drop(xs, n) = if n <= 0 then xs else match xs
+    Nil        => Nil
+    Cons(x, t) => drop(t, n - 1)
+fn append(a, b) = match a
+    Nil        => b
+    Cons(x, t) => Cons(x, append(t, b))
+fn majority(g, cluster) = if 2 * g > cluster then 1 else 0
+
+## --- 1. leader election: one vote per term -------------------------------------------------------------------------
+## voter state {term, voted_for}; a candidate id is >= 0, voted_for = -1 means "not yet voted this term"
+fn init_voters(n) = if n <= 0 then Nil else Cons({term: 0, voted_for: 0 - 1}, init_voters(n - 1))
+## one voter processes RequestVote(cand, cterm): adopt a newer term (resetting the vote), then grant iff free this term
+fn voter_vote(st, cand, cterm) =
+    let st2 = if cterm > st.term then {term: cterm, voted_for: 0 - 1} else st in
+    if cterm < st2.term then {st: st2, g: 0}
+    else if st2.voted_for >= 0 and st2.voted_for != cand then {st: st2, g: 0}
+    else {st: {term: st2.term, voted_for: cand}, g: 1}
+## broadcast a RequestVote to a set of voters; return updated voters and the granted count
+fn bcast(voters, cand, cterm) = match voters
+    Nil        => {voters: Nil, g: 0}
+    Cons(v, t) => let r = voter_vote(v, cand, cterm) in let rest = bcast(t, cand, cterm) in {voters: Cons(r.st, rest.voters), g: r.g + rest.g}
+
+## --- 2. AppendEntries with nextIndex backtracking ------------------------------------------------------------------
+## a log is a list of entry terms (index = position). Replicate leader llog onto follower flog: decrement the match
+## point until the previous entry agrees, then adopt the leader's suffix. Returns {log, bt} (bt = backtrack steps).
+fn ae_try(llog, flog, nidx, bt) =
+    let prev = nidx - 1 in
+    if prev < 0 then {log: llog, bt: bt}
+    else if prev < count(flog) and vat(flog, prev) == vat(llog, prev) then {log: append(take(flog, prev + 1), drop(llog, prev + 1)), bt: bt}
+    else ae_try(llog, flog, nidx - 1, bt + 1)
+fn replicate(llog, flog) = ae_try(llog, flog, count(llog), 0)
+
+## --- 3. Log Matching Property and commit advancement ---------------------------------------------------------------
+## prefix equality of a and b over their first `upto` entries
+fn lmp_prefix_equal(a, b, upto) = if upto <= 0 then 1 else if vat(a, upto - 1) == vat(b, upto - 1) then lmp_prefix_equal(a, b, upto - 1) else 0
+## Log Matching: wherever a and b carry the same term at an index, their whole prefix up to there must be equal
+fn lmp_check(a, b, i, n) =
+    if i >= n then 1
+    else if vat(a, i) == vat(b, i) then (if lmp_prefix_equal(a, b, i) == 1 then lmp_check(a, b, i + 1, n) else 0)
+    else lmp_check(a, b, i + 1, n)
+## commit index = highest N replicated on a cluster majority (matchIndex >= N on more than half the nodes)
+fn count_ge(xs, n) = match xs
+    Nil        => 0
+    Cons(x, t) => (if x >= n then 1 else 0) + count_ge(t, n)
+fn commit_index(match_idx, cluster, n) = if n <= 0 then 0 else if 2 * count_ge(match_idx, n) > cluster then n else commit_index(match_idx, cluster, n - 1)
+
+## --- oracle checks: Raft safety invariants -------------------------------------------------------------------------
+## two candidates in the same term: the first wins a majority, the second is refused by every voter -> exactly one leader
+fn test_election_one_leader() =
+    let r1 = bcast(init_voters(5), 1, 1) in
+    let r2 = bcast(r1.voters, 2, 1) in
+    r1.g == 5 and r2.g == 0 and majority(r1.g, 5) + majority(r2.g, 5) == 1
+## a partitioned split vote (2 vs 2 in a cluster of 4) elects no leader
+fn test_election_split_no_leader() =
+    let v = init_voters(4) in
+    let r1 = bcast(take(v, 2), 1, 1) in
+    let r2 = bcast(drop(v, 2), 2, 1) in
+    r1.g == 2 and r2.g == 2 and majority(r1.g, 4) + majority(r2.g, 4) == 0
+## an identical follower converges with no backtracking (nextIndex already at the matching tail)
+fn test_replicate_identical_no_backtrack() = let l = [1, 1, 2, 3] in let r = replicate(l, [1, 1, 2, 3]) in r.log == l and r.bt == 0
+## a shorter consistent follower is extended to equal the leader, backtracking once past its end
+fn test_replicate_extends_shorter() = let l = [1, 1, 2, 3] in let r = replicate(l, [1, 1, 2]) in r.log == l and r.bt == 1
+## a divergent follower is repaired by backtracking until the logs agree, ending equal to the leader
+fn test_replicate_backtracks() = let l = [1, 2, 3, 3] in let r = replicate(l, [1, 2, 9, 9]) in r.log == l and r.bt >= 1
+## Log Matching holds for agreeing logs and is detected to fail for a same-term/different-prefix pair
+fn test_log_matching_holds() = lmp_check([1, 1, 2, 3], [1, 1, 2, 9], 0, 4) == 1
+fn test_log_matching_detects_violation() = lmp_check([1, 2], [3, 2], 0, 2) == 0
+## commit advances to the highest index held by a majority (3 of 5 have matchIndex >= 3)
+fn test_commit_majority() = commit_index([5, 4, 3, 2, 1], 5, 5) == 3
+
+print "raft_core ready"

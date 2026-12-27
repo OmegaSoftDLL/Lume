@@ -1,0 +1,250 @@
+## owner_rounds_ok.src -- the rule of one owner of a buffer over functions that call each other with a state record that holds several buffers
+## (the shape of the `iz_*` functions of std/deflate: a chooser, `rs_go`, and steps that call it again with the record changed). What such a
+## circle does with its buffers is worked out in rounds; the accesses of the chooser are more than twelve places in one round and twelve in the
+## next, and a summary that was told in short in one round and in full in the next never settled: this file was refused with "was not worked
+## out in 200 rounds". The same circle given one buffer under two names is refused before it runs:
+## tests/conformance/stage1/ownership/buf_state_circle_two_fields.src and buf_state_circle_kept_name.src.
+## Run: `lume test tests/runtime/owner_rounds_ok.src`
+
+## the state of the reader: {kind, ph, bp, n, p, o, final, left, lt, dt, fl, fd, tab, crc, tot, err, keep}
+##   ph: 0 the head, 1 the head of a block, 2 a stored block (`left` bytes to copy), 3 the symbols of a block, 4 the sum at the end, 5 the end, 6 broken
+##   bp: the input not used yet (n bytes), p: the byte where the reading is; o: the output of a step
+##   lt, dt: the two tables of the block being read, each {fast, cnt, sym}; fl, fd: the fixed ones; tab: the table of the sum
+fn rs_tfill(f, i, add) = if i >= 256 then 0 else let z = buf_set(f, i, (i + add) % 256) in rs_tfill(f, i + 1, add)
+fn rs_table(add) =
+    let f = buf_new(256) in
+    let c = buf_new(4) in
+    let s = buf_new(4) in
+    let z = rs_tfill(f, 0, add) in
+    let y = buf_set(c, 0, add % 256) in
+    let x = buf_set(s, 0, 1) in
+    {fast: f, cnt: c, sym: s}
+fn rs_tab() = let t = buf_new(256) in let z = rs_tfill(t, 0, 3) in t
+fn rs_new(kind) =
+    let fl = rs_table(1) in
+    let fd = rs_table(2) in
+    {kind: kind, ph: 0, bp: buf_new(16), n: 0, p: 0, o: buf_new(64), final: 0, left: 0, lt: fl, dt: fd, fl: fl, fd: fd, tab: rs_tab(), crc: 0, tot: 0, err: "", keep: buf_new(8)}
+fn rs_min(a, b) = if a < b then a else b
+fn rs_bad(z, err) = {z with ph: 6, err: err}
+fn rs_in(z, data) =
+    if data == "" then
+        z
+    else
+        let rest = z.n - z.p in
+        let nb = buf_new(rest + count(data) + 16) in
+        let a = (if rest > 0 then buf_copy(nb, 0, z.bp, z.p, rest) else 0) in
+        let b = buf_copy(nb, rest, data, 0, count(data)) in
+        {z with bp: nb, n: rest + count(data), p: 0}
+fn rs_room(z, max_out) = if max_out + 8 <= buf_len(z.o) then z else {z with o: buf_new(max_out + 8)}
+fn rs_crc(tab, o, i, n, acc) = if i >= n then acc else rs_crc(tab, o, i + 1, n, (acc * 31 + buf_get(tab, buf_get(o, i))) % 65521)
+fn rs_sum(z, on) = if on == 0 then z else {z with crc: rs_crc(z.tab, z.o, 0, on, z.crc), tot: z.tot + on}
+fn rs_r(z, on, k) = {z: z, n: on, k: k}
+fn rs_go(z, on, lim) =
+    if z.ph == 0 then
+        rs_head(z, on, lim)
+    else if z.ph == 1 then
+        rs_block(z, on, lim)
+    else if z.ph == 2 then
+        rs_stored(z, on, lim)
+    else if z.ph == 3 then
+        rs_syms(z, on, lim)
+    else if z.ph == 4 then
+        rs_tail(z, on, lim)
+    else if z.ph == 5 then
+        rs_r(z, on, "end")
+    else
+        rs_r(z, on, "error")
+fn rs_head(z, on, lim) =
+    let have = z.n - z.p in
+    if have < 2 then
+        rs_r(z, on, "need")
+    else
+        let a = buf_get(z.bp, z.p) in
+        let b = buf_get(z.bp, z.p + 1) in
+        if a != 76 then
+            rs_r(rs_bad(z, "not a stream"), on, "error")
+        else if b == 1 then
+            rs_go({z with kind: "sum", ph: 1, p: z.p + 2, final: 0, crc: 1, tot: 0}, on, lim)
+        else if b == 0 then
+            rs_go({z with kind: "raw", ph: 1, p: z.p + 2, final: 0}, on, lim)
+        else
+            rs_r(rs_bad(z, "unknown kind"), on, "error")
+fn rs_d(k, p, lt, dt, err) = {k: k, p: p, lt: lt, dt: dt, err: err}
+## the two tables a block brings: k 0 broken, 1 read, 2 the input ends before them
+fn rs_dyn(bp, p, end, no) =
+    if p + 2 > end then
+        rs_d(2, p, no, no, "")
+    else if buf_get(bp, p) == 255 then
+        rs_d(0, p, no, no, "a table of 255")
+    else
+        rs_d(1, p + 2, rs_table(buf_get(bp, p)), rs_table(buf_get(bp, p + 1)), "")
+fn rs_block(z, on, lim) =
+    let p = z.p in
+    if z.final == 1 then
+        rs_go({z with ph: 4}, on, lim)
+    else if p + 1 > z.n then
+        rs_r(z, on, "need")
+    else
+        let b = buf_get(z.bp, p) in
+        let final = b % 2 in
+        let typ = b / 2 in
+        if typ == 0 then
+            (if p + 2 > z.n then rs_r(z, on, "need") else rs_go({z with ph: 2, p: p + 2, left: buf_get(z.bp, p + 1), final: final}, on, lim))
+        else if typ == 1 then
+            rs_go({z with ph: 3, p: p + 1, lt: z.fl, dt: z.fd, final: final}, on, lim)
+        else if typ == 2 then
+            let d = rs_dyn(z.bp, p + 1, z.n, z.fd) in
+            if d.k == 0 then
+                rs_r(rs_bad(z, d.err), on, "error")
+            else if d.k == 2 then
+                rs_r(z, on, "need")
+            else
+                rs_go({z with ph: 3, p: d.p, lt: d.lt, dt: d.dt, final: final}, on, lim)
+        else
+            rs_r(rs_bad(z, "unknown block"), on, "error")
+fn rs_stored(z, on, lim) =
+    let k = rs_min(z.left, rs_min(z.n - z.p, lim - on)) in
+    let c = (if k > 0 then buf_copy(z.o, on, z.bp, z.p, k) else 0) in
+    let z2 = {z with p: z.p + k, left: z.left - k} in
+    if z2.left == 0 then
+        rs_go({z2 with ph: 1}, on + k, lim)
+    else
+        rs_r(z2, on + k, if on + k >= lim then "more" else "need")
+fn rs_h(k, p, on, err) = {k: k, p: p, n: on, err: err}
+## the symbols: k 0 broken, 1 the block ended, 2 the output is full, 3 the input ended
+fn rs_huff(bp, p, c, on, lt, dt) =
+    if p >= c.end then
+        rs_h(3, p, on, "")
+    else if on >= c.lim then
+        rs_h(2, p, on, "")
+    else
+        let b = buf_get(bp, p) in
+        if b == 0 then
+            rs_h(1, p + 1, on, "")
+        else if b == 255 then
+            rs_h(0, p, on, "a symbol of 255")
+        else
+            let v = buf_get(lt.fast, b) + buf_get(dt.fast, b) + buf_get(lt.cnt, 0) + buf_get(dt.cnt, 0) + buf_get(lt.sym, 0) + buf_get(dt.sym, 0) in
+            let w = buf_set(c.o, on, v % 256) in
+            rs_huff(bp, p + 1, c, on + 1, lt, dt)
+fn rs_syms(z, on, lim) =
+    let r = rs_huff(z.bp, z.p, {end: z.n, lim: lim, o: z.o}, on, z.lt, z.dt) in
+    if r.k == 0 then
+        rs_r(rs_bad({z with p: r.p}, r.err), r.n, "error")
+    else if r.k == 1 then
+        rs_go({z with ph: 1, p: r.p}, r.n, lim)
+    else
+        rs_r({z with p: r.p}, r.n, if r.k == 2 then "more" else "need")
+fn rs_tail(z, on, lim) =
+    if z.kind == "sum" then
+        (if z.p + 2 > z.n then
+            rs_r(z, on, "need")
+        else
+            let crc = rs_crc(z.tab, z.o, 0, on, z.crc) in
+            if buf_get(z.bp, z.p) * 256 + buf_get(z.bp, z.p + 1) != crc then
+                rs_r(rs_bad(z, "the sum is another"), on, "error")
+            else
+                rs_r({z with ph: 5, p: z.p + 2}, on, "end"))
+    else
+        rs_r({z with ph: 5}, on, "end")
+## one step: data is added to the input and at most max_out bytes are written -> {z, out, k, err}
+fn rs_step(z0, data, max_out) =
+    if z0.ph == 6 then
+        {z: z0, out: "", k: "error", err: z0.err}
+    else if z0.ph == 5 then
+        {z: z0, out: "", k: "end", err: ""}
+    else
+        let lim = (if max_out < 1 then 1 else max_out) in
+        let z1 = rs_room(rs_in(z0, data), lim) in
+        let r = rs_go(z1, 0, lim) in
+        let out = (if r.n > 0 then buf_to_str(z1.o, 0, r.n) else "") in
+        let z2 = rs_sum(r.z, r.n) in
+        {z: z2, out: out, k: r.k, err: z2.err}
+
+## --- the tests ---
+fn has(s, w, i) = if i + count(w) > count(s) then 0 else if slice(s, i, i + count(w)) == w then 1 else has(s, w, i + 1)
+fn bytes_go(xs, b, i) = match xs
+    Nil        => i
+    Cons(h, t) => let z = buf_set(b, i, h) in bytes_go(t, b, i + 1)
+fn bytes(xs) = let b = buf_new(256) in let n = bytes_go(xs, b, 0) in buf_to_str(b, 0, n)
+## the sum of a text, worked out without the reader
+fn ref_sum(s, i, acc) = if i >= count(s) then acc else ref_sum(s, i + 1, (acc * 31 + (ord_at(s, i) + 3) % 256) % 65521)
+## a stored block "abc", a block of the fixed tables (a symbol s gives 2 s + 8) and a last block that brings its tables, 3 and 4 (2 s + 16)
+fn body() = bytes([0, 3, 97, 98, 99, 2, 48, 49, 0, 5, 3, 4, 53, 41, 0])
+fn plain() = "abchjzb"
+fn raw_stream() = bytes([76, 0]) + body()
+fn sum_stream(d) = let c = ref_sum(plain(), 0, 1) + d in bytes([76, 1]) + body() + bytes([c / 256, c % 256])
+## the whole stream, `piece` bytes at a time, at most max_out bytes a step
+fn feed(z, data, i, piece, max_out, acc) =
+    let k = rs_min(piece, count(data) - i) in
+    let r = rs_step(z, slice(data, i, i + k), max_out) in
+    drain(r, data, i + k, piece, max_out, acc + r.out)
+fn drain(r, data, i, piece, max_out, acc) =
+    if r.k == "more" then
+        (let r2 = rs_step(r.z, "", max_out) in drain(r2, data, i, piece, max_out, acc + r2.out))
+    else if r.k == "need" then
+        (if i >= count(data) then acc + "<need>" else feed(r.z, data, i, piece, max_out, acc))
+    else if r.k == "end" then
+        acc
+    else
+        acc + "<" + r.err + ">"
+fn test_the_stream_in_one_piece() = feed(rs_new(""), raw_stream(), 0, 64, 64, "") == plain()
+fn test_the_stream_byte_by_byte() = feed(rs_new(""), raw_stream(), 0, 1, 64, "") == plain()
+fn test_one_byte_of_output_a_step() = feed(rs_new(""), raw_stream(), 0, 64, 1, "") == plain() and feed(rs_new(""), raw_stream(), 0, 3, 2, "") == plain()
+fn test_the_sum_is_checked_over_all_the_steps() =
+    feed(rs_new(""), sum_stream(0), 0, 64, 64, "") == plain() and feed(rs_new(""), sum_stream(0), 0, 2, 3, "") == plain()
+fn test_another_sum_is_an_error() = feed(rs_new(""), sum_stream(1), 0, 4, 2, "") == plain() + "<the sum is another>"
+fn test_a_stream_cut_short_asks_for_more() = feed(rs_new(""), slice(raw_stream(), 0, 8), 0, 64, 64, "") == "abc<need>"
+fn test_what_is_broken_stays_broken() =
+    let r = rs_step(rs_new(""), bytes([76, 0, 2, 48, 255]), 8) in
+    let r2 = rs_step(r.z, bytes([49, 0]), 8) in
+    r.k == "error" and r.out == "h" and r.err == "a symbol of 255" and r2.k == "error" and r2.out == "" and r2.err == "a symbol of 255"
+fn test_the_tables_of_a_block_are_not_the_fixed_ones() =
+    let r = rs_step(rs_new(""), bytes([76, 0, 4, 3, 4, 53, 0, 2, 53, 0]), 8) in
+    r.out == "zr" and buf_get(((r.z).fl).cnt, 0) == 1 and buf_get(((r.z).lt).cnt, 0) == 1
+fn test_two_readers_do_not_share_a_buffer() =
+    let a = rs_step(rs_new(""), bytes([76, 0, 0, 2, 120]), 8) in
+    let b = rs_step(rs_new(""), bytes([76, 0, 0, 2, 121, 122]), 8) in
+    let a2 = rs_step(a.z, bytes([119]), 8) in
+    a.out == "x" and b.out == "yz" and a2.out == "w"
+
+## the input of a state and a buffer that is changed come out of a list by numbers: two names that may be one buffer. The running program
+## looks where the second name is made, goes on when they are two and stops, before anything is changed, when they are one
+fn rs_of(i, o) =
+    let fl = rs_table(1) in
+    let fd = rs_table(2) in
+    {kind: "", ph: 2, bp: i, n: 8, p: 0, o: o, final: 1, left: 4, lt: fl, dt: fd, fl: fl, fd: fd, tab: rs_tab(), crc: 0, tot: 0, err: "", keep: buf_new(8)}
+fn picked(xs, i, j) =
+    let a = xs[i] in
+    let b = xs[j] in
+    let o = buf_new(64) in
+    let w = buf_set(b, 0, 90) in
+    let r = rs_go(rs_of(a, o), 0, 8) in
+    r.n * 1000 + buf_get(o, 0)
+fn try_picked(xs, i, j) = if (unsafe __lume_try_begin()) == 0 then (let r = picked(xs, i, j) in let e = __lume_try_end() in str(r)) else __lume_try_msg()
+fn test_two_buffers_picked_by_numbers_go_on() =
+    let xs = [buf_from_str("abcdefgh"), buf_new(64)] in
+    try_picked(xs, 0, 1) == "4097" and buf_get(xs[1], 0) == 90
+fn test_one_buffer_picked_twice_stops() =
+    let xs = [buf_from_str("abcdefgh"), buf_new(64)] in
+    has(try_picked(xs, 0, 0), "are the same buffer", 0) == 1 and buf_to_str(xs[0], 0, 8) == "abcdefgh"
+
+## the input and the output of a state are two elements picked by numbers, and the state goes round the circle: the same look
+fn picked_state(xs, i, j) =
+    let a = xs[i] in
+    let b = xs[j] in
+    let z = rs_of(a, b) in
+    let r = rs_go(z, 0, 8) in
+    r.n * 1000 + buf_get(b, 3)
+fn try_state(xs, i, j) = if (unsafe __lume_try_begin()) == 0 then (let r = picked_state(xs, i, j) in let e = __lume_try_end() in str(r)) else __lume_try_msg()
+fn test_a_state_of_two_picked_buffers_goes_on() = try_state([buf_from_str("abcdefgh"), buf_new(64)], 0, 1) == "4100"
+fn test_a_state_of_one_buffer_picked_twice_stops() =
+    let xs = [buf_from_str("abcdefgh"), buf_new(64)] in
+    has(try_state(xs, 0, 0), "are the same buffer", 0) == 1 and buf_to_str(xs[0], 0, 8) == "abcdefgh"
+
+## a state kept at the top level with one buffer as its input and its output is refused before the program runs:
+## tests/conformance/stage1/ownership/buf_global_record_two_fields.src and buf_global_record_made_by_function.src. A state of the top level
+## with buffers of its own goes round the circle as any other
+let top_state = rs_new("")
+fn top_step(data) = (rs_step(top_state, data, 64)).out
+fn test_a_state_of_the_top_level() = top_step(raw_stream()) == plain() and top_step(raw_stream()) == plain()

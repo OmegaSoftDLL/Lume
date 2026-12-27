@@ -1,0 +1,661 @@
+## rt_xcrypto.src -- the crypto loops of the runtime with the vector registers and the cryptography instructions of x86-64 (AES-NI, PCLMULQDQ,
+## SHA), in the words x_ of `lumec --raw` (05_codegen: one word, one instruction). The portable forms in rt_aes.src and rt_crypto_blocks.src ask
+## __rt_xcpu() and call these; both give the same bytes. LUME_CPU=plain in the environment keeps the portable forms (the tests run both).
+## No branch and no address depends on a key or on data. xmm6 .. xmm15 are the caller's under Win64: they go to __rt_xs and come back.
+
+## what this processor has: 1 always, 2 AES, 4 the product without carries, 8 SHA-256, 16 the vector registers, 32 their orders of bytes (SSSE3); asked once, kept in __rt_xc
+fn __rt_xcpu() =
+    let c = load64(sym_addr("__rt_xc")) in
+    if c != 0 then c else __rt_xcpu_ask()
+fn __rt_xcpu_ask() =
+    let v = if __rt_xcpu_plain() != 0 or x_cpu(0, 0) < 1 or bit_and(x_cpu(1, 3), 67108864) == 0 then 1 else __rt_xcpu_bits(x_cpu(1, 2), if x_cpu(0, 0) >= 7 then x_cpu(7, 1) else 0) in
+    let k = __rt_xcpu_k(sym_addr("__rt_shk"), sym_addr(".Lrt_sha_k"), 0) in
+    let s = store64(sym_addr("__rt_xc"), v) in
+    v
+## c = ecx of leaf 1: bit 1 PCLMULQDQ, 9 SSSE3, 19 SSE4.1, 25 AES; b = ebx of leaf 7: bit 29 SHA
+fn __rt_xcpu_bits(c, b) =
+    if bit_and(c, 524800) != 524800 then
+        17
+    else
+        49 + bit_and(bit_shr(c, 25), 1) * 2 + bit_and(bit_shr(c, 1), 1) * 4 + bit_and(bit_shr(b, 29), 1) * 8
+## the constants of SHA-256 one after the other (.Lrt_sha_k has one in every 8 bytes)
+fn __rt_xcpu_k(t, k, i) =
+    if i >= 64 then
+        0
+    else
+        let w = store32(t + 4 * i, load32(k + 8 * i)) in
+        __rt_xcpu_k(t, k, i + 1)
+## LUME_CPU=plain in the environment (it follows the arguments; a library has none)
+fn __rt_xcpu_plain() =
+    let a = load64(sym_addr(".Lrt_os_argv")) in
+    if a == 0 then 0 else __rt_xcpu_env(a + (load64(sym_addr(".Lrt_os_argc")) + 1) * 8)
+fn __rt_xcpu_env(e) =
+    let s = load64(e) in
+    if s == 0 then 0 else if __rt_xcpu_same(s, "LUME_CPU=plain") != 0 then 1 else __rt_xcpu_env(e + 8)
+fn __rt_xcpu_same(s, w) =
+    if load8(s) != load8(w) then 0 else if load8(s) == 0 then 1 else __rt_xcpu_same(s + 1, w + 1)
+
+fn __rt_xs_keep() =
+    let s = sym_addr("__rt_xs") in
+    let a = x_store(s, 0, 6) in
+    let b = x_store(s, 16, 7) in
+    let c = x_store(s, 32, 8) in
+    let d = x_store(s, 48, 9) in
+    let e = x_store(s, 64, 10) in
+    let f = x_store(s, 80, 11) in
+    let g = x_store(s, 96, 12) in
+    let h = x_store(s, 112, 13) in
+    let i = x_store(s, 128, 14) in
+    x_store(s, 144, 15)
+## back as they were; the six others are wiped
+fn __rt_xs_back() =
+    let s = sym_addr("__rt_xs") in
+    let a = x_load(s, 0, 6) in
+    let b = x_load(s, 16, 7) in
+    let c = x_load(s, 32, 8) in
+    let d = x_load(s, 48, 9) in
+    let e = x_load(s, 64, 10) in
+    let f = x_load(s, 80, 11) in
+    let g = x_load(s, 96, 12) in
+    let h = x_load(s, 112, 13) in
+    let i = x_load(s, 128, 14) in
+    let j = x_load(s, 144, 15) in
+    let k = x_op("pxor", 0, 0) in
+    let l = x_op("pxor", 1, 1) in
+    let m = x_op("pxor", 2, 2) in
+    let n = x_op("pxor", 3, 3) in
+    let o = x_op("pxor", 4, 4) in
+    let p = x_op("pxor", 5, 5) in
+    __rt_ae_wipe(s, 0, 160)
+
+## ======================= SHA-256 =======================
+## xmm1 a b e f, xmm2 c d g h, xmm3 .. xmm6 the last sixteen words of the message, xmm0 words + constants, xmm7 aside
+## four rounds: the words in a, the constants at t + o
+fn __rt_xm_rnd(t, o, a) =
+    let z0 = x_load(t, o, 0) in
+    let z1 = x_op("paddd", a, 0) in
+    let z2 = x_op("sha256rnds2", 1, 2) in
+    let z3 = x_imm("pshufd", 14, 0, 0) in
+    x_op("sha256rnds2", 2, 1)
+## the same with words read from the message
+fn __rt_xm_rin(t, o, p, a) =
+    let y0 = x_load(p, o, a) in
+    let y1 = x_op("pshufb", 8, a) in
+    __rt_xm_rnd(t, o, a)
+## the same, and the words that come next: a these words, b the ones before, n those to be made
+fn __rt_xm_rgo(t, o, a, b, n) =
+    let y0 = __rt_xm_rnd(t, o, a) in
+    let y1 = x_op("movdqu", a, 7) in
+    let y2 = x_imm("palignr", 4, b, 7) in
+    let y3 = x_op("paddd", 7, n) in
+    let y4 = x_op("sha256msg2", a, n) in
+    x_op("sha256msg1", a, b)
+fn __rt_xsha(state, p, e) =
+    let t = sym_addr("__rt_shk") in
+    let k = __rt_xs_keep() in
+    let a0 = x_set(289644378169868803, 8) in
+    let a1 = x_set(868365760874482187, 9) in
+    let a2 = x_op("punpcklqdq", 9, 8) in
+    let a3 = x_load(state, 8, 1) in
+    let a4 = x_load(state, 24, 2) in
+    let a5 = x_imm("pshufd", 177, 1, 1) in
+    let a6 = x_imm("pshufd", 27, 2, 2) in
+    let a7 = x_op("movdqu", 1, 7) in
+    let a8 = x_imm("palignr", 8, 2, 1) in
+    let a9 = x_imm("pblendw", 240, 7, 2) in
+    let l = __rt_xsha_go(p, e, t) in
+    let b0 = x_imm("pshufd", 27, 1, 7) in
+    let b1 = x_imm("pshufd", 177, 2, 2) in
+    let b2 = x_op("movdqu", 7, 1) in
+    let b3 = x_imm("pblendw", 240, 2, 1) in
+    let b4 = x_imm("palignr", 8, 7, 2) in
+    let b5 = x_store(state, 8, 1) in
+    let b6 = x_store(state, 24, 2) in
+    __rt_xs_back()
+fn __rt_xsha_go(p, e, t) =
+    if p >= e then
+        0
+    else
+        let a0 = x_op("movdqu", 1, 9) in
+        let a1 = x_op("movdqu", 2, 10) in
+        let r0 = __rt_xm_rin(t, 0, p, 3) in
+        let r1 = __rt_xm_rin(t, 16, p, 4) in
+        let m1 = x_op("sha256msg1", 4, 3) in
+        let r2 = __rt_xm_rin(t, 32, p, 5) in
+        let m2 = x_op("sha256msg1", 5, 4) in
+        let i3 = x_load(p, 48, 6) in
+        let j3 = x_op("pshufb", 8, 6) in
+        let r3 = __rt_xm_rgo(t, 48, 6, 5, 3) in
+        let r4 = __rt_xm_rgo(t, 64, 3, 6, 4) in
+        let r5 = __rt_xm_rgo(t, 80, 4, 3, 5) in
+        let r6 = __rt_xm_rgo(t, 96, 5, 4, 6) in
+        let r7 = __rt_xm_rgo(t, 112, 6, 5, 3) in
+        let r8 = __rt_xm_rgo(t, 128, 3, 6, 4) in
+        let r9 = __rt_xm_rgo(t, 144, 4, 3, 5) in
+        let q0 = __rt_xm_rgo(t, 160, 5, 4, 6) in
+        let q1 = __rt_xm_rgo(t, 176, 6, 5, 3) in
+        let q2 = __rt_xm_rgo(t, 192, 3, 6, 4) in
+        let q3 = __rt_xm_rgo(t, 208, 4, 3, 5) in
+        let q4 = __rt_xm_rgo(t, 224, 5, 4, 6) in
+        let q5 = __rt_xm_rnd(t, 240, 6) in
+        let e0 = x_op("paddd", 9, 1) in
+        let e1 = x_op("paddd", 10, 2) in
+        __rt_xsha_go(p + 64, e, t)
+
+## without the instructions: the eight words at s (__rt_xs), the message and its 48 words more at __rt_sha_w; the names a .. h are offsets, which move
+## around by one word at each round, so no word is copied
+fn __rt_sha_loop(state, dp, cur, hi) =
+    if cur >= hi then
+        0
+    else
+        let b = __rt_sf_block(state, dp + cur, sym_addr("__rt_sha_w")) in
+        __rt_sha_loop(state, dp, cur + 64, hi)
+fn __rt_xm_s4(d, o, p, f) =
+    let z0 = store64(d + o, load64(p + f)) in
+    let z1 = store64(d + o + 8, load64(p + f + 8)) in
+    let z2 = store64(d + o + 16, load64(p + f + 16)) in
+    store64(d + o + 24, load64(p + f + 24))
+fn __rt_xm_s1(st, s, o) = store32(st + 8 + o, load32(st + 8 + o) + load32(s + o))
+fn __rt_sf_block(st, p, w) =
+    let l = __rt_sf_load(w, p, w + 64) in
+    let x = __rt_sf_more(w, w + 192) in
+    let s = sym_addr("__rt_xs") in
+    let c = __rt_xm_s4(s, 0, st, 8) in
+    let r = __rt_sf_rounds(s, sym_addr("__rt_shk"), w, w + 256) in
+    let a0 = __rt_xm_s1(st, s, 0) in
+    let a1 = __rt_xm_s1(st, s, 4) in
+    let a2 = __rt_xm_s1(st, s, 8) in
+    let a3 = __rt_xm_s1(st, s, 12) in
+    let a4 = __rt_xm_s1(st, s, 16) in
+    let a5 = __rt_xm_s1(st, s, 20) in
+    let a6 = __rt_xm_s1(st, s, 24) in
+    let a7 = __rt_xm_s1(st, s, 28) in
+    let z1 = __rt_ae_wipe(w, 0, 256) in
+    __rt_ae_wipe(s, 0, 32)
+fn __rt_sf_load(w, p, e) =
+    if w >= e then
+        0
+    else
+        let a = store32(w, bswap32(load32(p))) in
+        let b = store32(w + 4, bswap32(load32(p + 4))) in
+        let c = store32(w + 8, bswap32(load32(p + 8))) in
+        let d = store32(w + 12, bswap32(load32(p + 12))) in
+        __rt_sf_load(w + 16, p + 16, e)
+fn __rt_xm_sx(w, o) =
+    let a = load32(w + o + 4) in
+    let b = load32(w + o + 56) in
+    let c = bit_xor(bit_xor(rotr32(a, 7), rotr32(a, 18)), bit_shru(a, 3)) + load32(w + o) in
+    store32(w + o + 64, bit_xor(bit_xor(rotr32(b, 17), rotr32(b, 19)), bit_shru(b, 10)) + c + load32(w + o + 36))
+fn __rt_sf_more(w, e) =
+    if w >= e then
+        0
+    else
+        let a = __rt_xm_sx(w, 0) in
+        let b = __rt_xm_sx(w, 4) in
+        let c = __rt_xm_sx(w, 8) in
+        let d = __rt_xm_sx(w, 12) in
+        __rt_sf_more(w + 16, e)
+fn __rt_xm_sr(s, k, w, o, a, b, c, d, e, f, g, h) =
+    let x = load32(s + e) in
+    let t = bit_xor(bit_xor(rotr32(x, 6), rotr32(x, 11)), rotr32(x, 25)) + bit_xor(bit_and(bit_xor(load32(s + f), load32(s + g)), x), load32(s + g)) + load32(s + h) + load32(k + o) + load32(w + o) in
+    let q = store32(s + d, load32(s + d) + t) in
+    let y = load32(s + a) in
+    let v = load32(s + b) in
+    store32(s + h, bit_xor(bit_xor(rotr32(y, 2), rotr32(y, 13)), rotr32(y, 22)) + bit_or(bit_and(bit_or(y, v), load32(s + c)), bit_and(y, v)) + t)
+fn __rt_sf_rounds(s, k, w, e) =
+    if w >= e then
+        0
+    else
+        let r0 = __rt_xm_sr(s, k, w, 0, 0, 4, 8, 12, 16, 20, 24, 28) in
+        let r1 = __rt_xm_sr(s, k, w, 4, 28, 0, 4, 8, 12, 16, 20, 24) in
+        let r2 = __rt_xm_sr(s, k, w, 8, 24, 28, 0, 4, 8, 12, 16, 20) in
+        let r3 = __rt_xm_sr(s, k, w, 12, 20, 24, 28, 0, 4, 8, 12, 16) in
+        let r4 = __rt_xm_sr(s, k, w, 16, 16, 20, 24, 28, 0, 4, 8, 12) in
+        let r5 = __rt_xm_sr(s, k, w, 20, 12, 16, 20, 24, 28, 0, 4, 8) in
+        let r6 = __rt_xm_sr(s, k, w, 24, 8, 12, 16, 20, 24, 28, 0, 4) in
+        let r7 = __rt_xm_sr(s, k, w, 28, 4, 8, 12, 16, 20, 24, 28, 0) in
+        __rt_sf_rounds(s, k + 32, w + 32, e)
+
+## ======================= ChaCha20 =======================
+## four blocks at a time, one word of each in a register: xmm0 .. 3 the words a, 4 .. 7 b, 8 .. 11 c, 12 .. 15 d. Two of the four c are
+## in memory, so two registers are free. At s: 0 the state (64 bytes), 64 one piece of data shorter than 256, 320 the four c, 384 the numbers 0 1 2 3
+fn __rt_xm_rot(x, n, m, t) =
+    let z0 = x_op("movdqu", x, t) in
+    let z1 = x_sh("pslld", n, x) in
+    let z2 = x_sh("psrld", m, t) in
+    x_op("por", t, x)
+fn __rt_xm_qr(a, b, c, d, t) =
+    let y0 = x_op("paddd", b, a) in
+    let y1 = x_op("pxor", a, d) in
+    let y2 = x_imm("pshuflw", 177, d, d) in
+    let y3 = x_imm("pshufhw", 177, d, d) in
+    let y4 = x_op("paddd", d, c) in
+    let y5 = x_op("pxor", c, b) in
+    let y6 = __rt_xm_rot(b, 12, 20, t) in
+    let y7 = x_op("paddd", b, a) in
+    let y8 = x_op("pxor", a, d) in
+    let y9 = __rt_xm_rot(d, 8, 24, t) in
+    let x0 = x_op("paddd", d, c) in
+    let x1 = x_op("pxor", c, b) in
+    __rt_xm_rot(b, 7, 25, t)
+fn __rt_xcc_rounds(s, n) =
+    if n <= 0 then
+        0
+    else
+        let a0 = __rt_xm_qr(0, 4, 8, 12, 10) in
+        let a1 = __rt_xm_qr(1, 5, 9, 13, 11) in
+        let b0 = x_store(s, 320, 8) in
+        let b1 = x_store(s, 336, 9) in
+        let b2 = x_load(s, 352, 10) in
+        let b3 = x_load(s, 368, 11) in
+        let a2 = __rt_xm_qr(2, 6, 10, 14, 8) in
+        let a3 = __rt_xm_qr(3, 7, 11, 15, 9) in
+        let a4 = __rt_xm_qr(0, 5, 10, 15, 8) in
+        let a5 = __rt_xm_qr(1, 6, 11, 12, 9) in
+        let c0 = x_store(s, 352, 10) in
+        let c1 = x_store(s, 368, 11) in
+        let c2 = x_load(s, 320, 8) in
+        let c3 = x_load(s, 336, 9) in
+        let a6 = __rt_xm_qr(2, 7, 8, 13, 10) in
+        let a7 = __rt_xm_qr(3, 4, 9, 14, 11) in
+        __rt_xcc_rounds(s, n - 1)
+## the four words at s + o, each in all the places of one register
+fn __rt_xm_wide(s, o, a, b, c, d) =
+    let z0 = x_load(s, o, d) in
+    let z1 = x_imm("pshufd", 0, d, a) in
+    let z2 = x_imm("pshufd", 85, d, b) in
+    let z3 = x_imm("pshufd", 170, d, c) in
+    x_imm("pshufd", 255, d, d)
+fn __rt_xm_xor(d, o, f, x, t) =
+    let z0 = x_load(d, f, t) in
+    let z1 = x_op("pxor", t, x) in
+    x_store(o, f, x)
+## four words of the four blocks: the state at s + f added (its words come to e0 .. e3, e0 and e1 are used again), then from words to blocks, and
+## with the data at d to o
+fn __rt_xm_out(d, o, f, r0, r1, r2, r3, e0, e1) =
+    let y0 = x_op("movdqu", r0, e0) in
+    let y1 = x_op("punpckldq", r1, r0) in
+    let y2 = x_op("punpckhdq", r1, e0) in
+    let y3 = x_op("movdqu", r2, e1) in
+    let y4 = x_op("punpckldq", r3, r2) in
+    let y5 = x_op("punpckhdq", r3, e1) in
+    let y6 = x_op("movdqu", r0, r1) in
+    let y7 = x_op("punpcklqdq", r2, r0) in
+    let y8 = x_op("punpckhqdq", r2, r1) in
+    let y9 = x_op("movdqu", e0, r3) in
+    let x0 = x_op("punpcklqdq", e1, e0) in
+    let x1 = x_op("punpckhqdq", e1, r3) in
+    let x2 = __rt_xm_xor(d, o, f, r0, r2) in
+    let x3 = __rt_xm_xor(d, o, f + 64, r1, r2) in
+    let x4 = __rt_xm_xor(d, o, f + 128, e0, r2) in
+    __rt_xm_xor(d, o, f + 192, r3, r2)
+fn __rt_xm_add4(a, b, c, d, e, f, g, h) =
+    let z0 = x_op("paddd", e, a) in
+    let z1 = x_op("paddd", f, b) in
+    let z2 = x_op("paddd", g, c) in
+    x_op("paddd", h, d)
+## 256 bytes from d to o
+fn __rt_xcc_four(s, d, o) =
+    let a0 = __rt_xm_wide(s, 32, 8, 9, 10, 11) in
+    let a1 = x_store(s, 352, 10) in
+    let a2 = x_store(s, 368, 11) in
+    let a3 = __rt_xm_wide(s, 0, 0, 1, 2, 3) in
+    let a4 = __rt_xm_wide(s, 16, 4, 5, 6, 7) in
+    let a5 = __rt_xm_wide(s, 48, 12, 13, 14, 15) in
+    let a6 = x_load(s, 384, 10) in
+    let a7 = x_op("paddd", 10, 12) in
+    let r = __rt_xcc_rounds(s, 10) in
+    let b0 = x_store(s, 320, 8) in
+    let b1 = x_store(s, 336, 9) in
+    let c0 = __rt_xm_wide(s, 0, 8, 9, 10, 11) in
+    let c1 = __rt_xm_add4(0, 1, 2, 3, 8, 9, 10, 11) in
+    let c2 = __rt_xm_out(d, o, 0, 0, 1, 2, 3, 8, 9) in
+    let d0 = __rt_xm_wide(s, 16, 8, 9, 10, 11) in
+    let d1 = __rt_xm_add4(4, 5, 6, 7, 8, 9, 10, 11) in
+    let d2 = __rt_xm_out(d, o, 16, 4, 5, 6, 7, 8, 9) in
+    let e0 = __rt_xm_wide(s, 48, 8, 9, 10, 11) in
+    let e1 = __rt_xm_add4(12, 13, 14, 15, 8, 9, 10, 11) in
+    let e2 = x_load(s, 384, 0) in
+    let e3 = x_op("paddd", 0, 12) in
+    let e4 = __rt_xm_out(d, o, 48, 12, 13, 14, 15, 8, 9) in
+    let f0 = __rt_xm_wide(s, 32, 8, 9, 10, 11) in
+    let f1 = x_load(s, 320, 4) in
+    let f2 = x_load(s, 336, 5) in
+    let f3 = x_load(s, 352, 6) in
+    let f4 = x_load(s, 368, 7) in
+    let f5 = __rt_xm_add4(4, 5, 6, 7, 8, 9, 10, 11) in
+    let f6 = __rt_xm_out(d, o, 32, 4, 5, 6, 7, 8, 9) in
+    store32(s + 48, bit_and(load32(s + 48) + 4, 4294967295))
+fn __rt_xcc(out, dp, n) =
+    let s = sym_addr("__rt_cc") in
+    let k = __rt_xs_keep() in
+    let a = store64(s + 384, bit_shl(1, 32)) in
+    let b = store64(s + 392, bit_shl(3, 32) + 2) in
+    let g = __rt_xcc_go(s, dp, out, n) in
+    let w = __rt_ae_wipe(s, 0, 448) in
+    __rt_xs_back()
+fn __rt_xcc_go(s, d, o, n) =
+    if n <= 0 then
+        0
+    else if n >= 256 then
+        let a = __rt_xcc_four(s, d, o) in
+        __rt_xcc_go(s, d + 256, o + 256, n - 256)
+    else
+        let c = __rt_ae_copy(s + 64, d, 0, n) in
+        let a = __rt_xcc_four(s, s + 64, s + 64) in
+        __rt_ae_copy(o, s + 64, 0, n)
+
+## ======================= AES =======================
+## SubWord of the key schedule: the instruction answers it for the second word of its source
+fn __rt_xa_word(w) =
+    let a = x_set(bit_shl(w, 32), 0) in
+    let b = x_imm("aeskeygenassist", 0, 0, 1) in
+    bit_and(x_get(1), 4294967295)
+## the counter mode: the round keys at r (16 bytes each), nr rounds, the counter block at b; c 48 bytes aside. xmm8 the counter, its last word as a
+## number, xmm10 the order of the bytes, xmm11 one
+fn __rt_xa_ctr(r, nr, b, d, o, n) =
+    let c = sym_addr("__rt_ae") in
+    let k = __rt_xs_keep() in
+    let a0 = x_set(506097522914230528, 10) in
+    let a1 = x_set(868365760924879112, 9) in
+    let a2 = x_op("punpcklqdq", 9, 10) in
+    let a3 = x_set(bit_shl(1, 32), 9) in
+    let a4 = x_op("pxor", 11, 11) in
+    let a5 = x_op("punpcklqdq", 9, 11) in
+    let a6 = x_load(b, 0, 8) in
+    let a7 = x_op("pshufb", 10, 8) in
+    let g = __rt_xa_go(r, r + 16 * nr, d, o, n, c) in
+    __rt_xs_back()
+fn __rt_xm_ctr(x) =
+    let z0 = x_op("movdqu", 8, x) in
+    let z1 = x_op("pshufb", 10, x) in
+    let z2 = x_op("paddd", 11, 8) in
+    x_op("pxor", 9, x)
+fn __rt_xm_aes8(m) =
+    let z0 = x_op(m, 9, 0) in
+    let z1 = x_op(m, 9, 1) in
+    let z2 = x_op(m, 9, 2) in
+    let z3 = x_op(m, 9, 3) in
+    let z4 = x_op(m, 9, 4) in
+    let z5 = x_op(m, 9, 5) in
+    let z6 = x_op(m, 9, 6) in
+    x_op(m, 9, 7)
+fn __rt_xa_r8(p, e) =
+    if p >= e then
+        0
+    else
+        let a = x_load(p, 0, 9) in
+        let b = __rt_xm_aes8("aesenc") in
+        __rt_xa_r8(p + 16, e)
+fn __rt_xa_r1(p, e) =
+    if p >= e then
+        0
+    else
+        let a = x_load(p, 0, 9) in
+        let b = x_op("aesenc", 9, 0) in
+        __rt_xa_r1(p + 16, e)
+fn __rt_xa_go(r, e, d, o, n, c) =
+    if n >= 128 then
+        let a = x_load(r, 0, 9) in
+        let b0 = __rt_xm_ctr(0) in
+        let b1 = __rt_xm_ctr(1) in
+        let b2 = __rt_xm_ctr(2) in
+        let b3 = __rt_xm_ctr(3) in
+        let b4 = __rt_xm_ctr(4) in
+        let b5 = __rt_xm_ctr(5) in
+        let b6 = __rt_xm_ctr(6) in
+        let b7 = __rt_xm_ctr(7) in
+        let l = __rt_xa_r8(r + 16, e) in
+        let f = x_load(e, 0, 9) in
+        let g = __rt_xm_aes8("aesenclast") in
+        let h0 = __rt_xm_xor(d, o, 0, 0, 9) in
+        let h1 = __rt_xm_xor(d, o, 16, 1, 9) in
+        let h2 = __rt_xm_xor(d, o, 32, 2, 9) in
+        let h3 = __rt_xm_xor(d, o, 48, 3, 9) in
+        let h4 = __rt_xm_xor(d, o, 64, 4, 9) in
+        let h5 = __rt_xm_xor(d, o, 80, 5, 9) in
+        let h6 = __rt_xm_xor(d, o, 96, 6, 9) in
+        let h7 = __rt_xm_xor(d, o, 112, 7, 9) in
+        __rt_xa_go(r, e, d + 128, o + 128, n - 128, c)
+    else if n <= 0 then
+        0
+    else
+        let a = x_load(r, 0, 9) in
+        let b = __rt_xm_ctr(0) in
+        let l = __rt_xa_r1(r + 16, e) in
+        let f = x_load(e, 0, 9) in
+        let g = x_op("aesenclast", 9, 0) in
+        if n >= 16 then
+            let h = __rt_xm_xor(d, o, 0, 0, 9) in
+            __rt_xa_go(r, e, d + 16, o + 16, n - 16, c)
+        else
+            let h = x_store(c, 0, 0) in
+            __rt_ae_part(c, d, o, 0, n)
+
+## ======================= GHASH =======================
+## as POLYVAL (RFC 8452, appendix A): the bytes of every block turned around, H times x, products without carries, and the reduction of Gueron with
+## two more. xmm0 the value, 1 2 3 the low, high and middle parts of the sum, 4 5 8 aside, 6 the order of the bytes, 7 the polynomial.
+## At s: 48 the last block filled with zeros, 64 H, 80 its square, .. 176 its eighth power
+fn __rt_xm_clear() =
+    let z0 = x_op("pxor", 1, 1) in
+    let z1 = x_op("pxor", 2, 2) in
+    x_op("pxor", 3, 3)
+## the product of xmm4 and the power at s + h, added to the sum
+fn __rt_xm_mul(s, h) =
+    let z0 = x_load(s, h, 8) in
+    let z1 = x_op("movdqu", 4, 5) in
+    let z2 = x_imm("pclmulqdq", 0, 8, 5) in
+    let z3 = x_op("pxor", 5, 1) in
+    let z4 = x_op("movdqu", 4, 5) in
+    let z5 = x_imm("pclmulqdq", 17, 8, 5) in
+    let z6 = x_op("pxor", 5, 2) in
+    let z7 = x_op("movdqu", 4, 5) in
+    let z8 = x_imm("pclmulqdq", 16, 8, 5) in
+    let z9 = x_op("pxor", 5, 3) in
+    let w0 = x_imm("pclmulqdq", 1, 8, 4) in
+    x_op("pxor", 4, 3)
+fn __rt_xm_half() =
+    let z0 = x_op("movdqu", 1, 5) in
+    let z1 = x_imm("pclmulqdq", 16, 7, 5) in
+    let z2 = x_imm("pshufd", 78, 1, 1) in
+    x_op("pxor", 5, 1)
+fn __rt_xm_red() =
+    let y0 = x_op("movdqu", 3, 5) in
+    let y1 = x_sh("pslldq", 8, 5) in
+    let y2 = x_sh("psrldq", 8, 3) in
+    let y3 = x_op("pxor", 5, 1) in
+    let y4 = x_op("pxor", 3, 2) in
+    let y5 = __rt_xm_half() in
+    let y6 = __rt_xm_half() in
+    let y7 = x_op("pxor", 2, 1) in
+    x_op("movdqu", 1, 0)
+fn __rt_xm_block(d, o, s, h) =
+    let y0 = x_load(d, o, 4) in
+    let y1 = x_op("pshufb", 6, 4) in
+    __rt_xm_mul(s, h)
+fn __rt_xg_pow(s, i) =
+    if i >= 8 then
+        0
+    else
+        let p = s + 16 * i in
+        let a = __rt_xm_clear() in
+        let b = x_load(p, 48, 4) in
+        let c = __rt_xm_mul(s, 64) in
+        let d = __rt_xm_red() in
+        let e = x_store(p, 64, 0) in
+        __rt_xg_pow(s, i + 1)
+fn __rt_xghash(s, h, d, n, o) =
+    let hi = bswap64(load64(h)) in
+    let lo = bswap64(load64(h + 8)) in
+    let c = bit_shru(hi, 63) in
+    let a0 = store64(s + 64, bit_xor(bit_shl(lo, 1), c)) in
+    let a1 = store64(s + 72, bit_xor(bit_or(bit_shl(hi, 1), bit_shru(lo, 63)), bit_shl(c * 194, 56))) in
+    let k = __rt_xs_keep() in
+    let b0 = x_set(579005069656919567, 6) in
+    let b1 = x_set(283686952306183, 4) in
+    let b2 = x_op("punpcklqdq", 4, 6) in
+    let b3 = x_set(1, 7) in
+    let b4 = x_set(bit_shl(194, 56), 4) in
+    let b5 = x_op("punpcklqdq", 4, 7) in
+    let p = if n >= 128 then __rt_xg_pow(s, 1) else 0 in
+    let z = x_op("pxor", 0, 0) in
+    let g = __rt_xg_go(s, d, n) in
+    let e0 = x_op("pshufb", 6, 0) in
+    let e1 = x_store(o, 0, 0) in
+    let w = __rt_ae_wipe(s, 0, 256) in
+    __rt_xs_back()
+fn __rt_xg_go(s, d, n) =
+    if n >= 128 then
+        let a = __rt_xm_clear() in
+        let b = x_load(d, 0, 4) in
+        let c = x_op("pshufb", 6, 4) in
+        let e = x_op("pxor", 0, 4) in
+        let m0 = __rt_xm_mul(s, 176) in
+        let m1 = __rt_xm_block(d, 16, s, 160) in
+        let m2 = __rt_xm_block(d, 32, s, 144) in
+        let m3 = __rt_xm_block(d, 48, s, 128) in
+        let m4 = __rt_xm_block(d, 64, s, 112) in
+        let m5 = __rt_xm_block(d, 80, s, 96) in
+        let m6 = __rt_xm_block(d, 96, s, 80) in
+        let m7 = __rt_xm_block(d, 112, s, 64) in
+        let r = __rt_xm_red() in
+        __rt_xg_go(s, d + 128, n - 128)
+    else if n <= 0 then
+        0
+    else
+        let p = if n >= 16 then d else __rt_gh_last(s, d, n) in
+        let a = __rt_xm_clear() in
+        let b = x_load(p, 0, 4) in
+        let c = x_op("pshufb", 6, 4) in
+        let e = x_op("pxor", 0, 4) in
+        let m = __rt_xm_mul(s, 64) in
+        let r = __rt_xm_red() in
+        __rt_xg_go(s, d + 16, n - 16)
+
+## ======================= Argon2 =======================
+## The compression G of Argon2 (rt_crypto_blocks.src __rt_ar_fill) with two words in a register: xmm0, 1 the words a, 2, 3 b, 4, 5 c, 6, 7 d of one
+## permutation, xmm8 aside, xmm10 and xmm11 the orders of bytes that turn a word 16 and 24 to the right. The three blocks may be one another.
+## a = a + b + 2 * low(a) * low(b)
+fn __rt_xm_bla(a, b) =
+    let z0 = x_op("movdqu", a, 8) in
+    let z1 = x_op("pmuludq", b, 8) in
+    let z2 = x_op("paddq", b, a) in
+    let z3 = x_op("paddq", 8, a) in
+    x_op("paddq", 8, a)
+fn __rt_xm_arg(a, b, c, d) =
+    let z0 = __rt_xm_bla(a, b) in
+    let z1 = x_op("pxor", a, d) in
+    let z2 = x_imm("pshufd", 177, d, d) in
+    let z3 = __rt_xm_bla(c, d) in
+    let z4 = x_op("pxor", c, b) in
+    let z5 = x_op("pshufb", 11, b) in
+    let z6 = __rt_xm_bla(a, b) in
+    let z7 = x_op("pxor", a, d) in
+    let z8 = x_op("pshufb", 10, d) in
+    let z9 = __rt_xm_bla(c, d) in
+    let za = x_op("pxor", c, b) in
+    let zb = x_op("movdqu", b, 8) in
+    let zc = x_op("paddq", 8, 8) in
+    let zd = x_sh("psrlq", 63, b) in
+    x_op("pxor", 8, b)
+## the four words of x, y moved one place on, and one place back
+fn __rt_xm_aron(x, y) =
+    let z0 = x_op("movdqu", y, 8) in
+    let z1 = x_imm("palignr", 8, x, 8) in
+    let z2 = x_imm("palignr", 8, y, x) in
+    let z3 = x_op("movdqu", x, y) in
+    x_op("movdqu", 8, x)
+fn __rt_xm_arback(x, y) =
+    let z0 = x_op("movdqu", x, 8) in
+    let z1 = x_imm("palignr", 8, y, 8) in
+    let z2 = x_imm("palignr", 8, x, y) in
+    x_op("movdqu", 8, x)
+fn __rt_xm_arp() =
+    let a = __rt_xm_arg(0, 2, 4, 6) in
+    let b = __rt_xm_arg(1, 3, 5, 7) in
+    let c = __rt_xm_aron(2, 3) in
+    let d = __rt_xm_arback(6, 7) in
+    let e = __rt_xm_arg(0, 2, 5, 6) in
+    let f = __rt_xm_arg(1, 3, 4, 7) in
+    let g = __rt_xm_arback(2, 3) in
+    __rt_xm_aron(6, 7)
+fn __rt_xm_arin(p, q, r, o, x) =
+    let a = x_load(p, o, x) in
+    let b = x_load(q, o, 9) in
+    let c = x_op("pxor", 9, x) in
+    x_store(r, o, x)
+## the rows: p xor q goes to r, permuted to z
+fn __rt_xa2_rows(p, q, r, z, k) =
+    if k >= 8 then
+        0
+    else
+        let a0 = __rt_xm_arin(p, q, r, 0, 0) in
+        let a1 = __rt_xm_arin(p, q, r, 16, 1) in
+        let a2 = __rt_xm_arin(p, q, r, 32, 2) in
+        let a3 = __rt_xm_arin(p, q, r, 48, 3) in
+        let a4 = __rt_xm_arin(p, q, r, 64, 4) in
+        let a5 = __rt_xm_arin(p, q, r, 80, 5) in
+        let a6 = __rt_xm_arin(p, q, r, 96, 6) in
+        let a7 = __rt_xm_arin(p, q, r, 112, 7) in
+        let g = __rt_xm_arp() in
+        let b0 = x_store(z, 0, 0) in
+        let b1 = x_store(z, 16, 1) in
+        let b2 = x_store(z, 32, 2) in
+        let b3 = x_store(z, 48, 3) in
+        let b4 = x_store(z, 64, 4) in
+        let b5 = x_store(z, 80, 5) in
+        let b6 = x_store(z, 96, 6) in
+        let b7 = x_store(z, 112, 7) in
+        __rt_xa2_rows(p + 128, q + 128, r + 128, z + 128, k + 1)
+fn __rt_xm_arout(n, r, o, x) =
+    let a = x_load(r, o, 9) in
+    let b = x_op("pxor", 9, x) in
+    x_store(n, o, x)
+fn __rt_xm_arxor(n, r, o, x) =
+    let a = x_load(n, o, 9) in
+    let b = x_op("pxor", 9, x) in
+    __rt_xm_arout(n, r, o, x)
+## the columns: z permuted, xor r, goes to n (xor what n held when w is 1)
+fn __rt_xa2_cols(n, r, z, w, k) =
+    if k >= 8 then
+        0
+    else
+        let a0 = x_load(z, 0, 0) in
+        let a1 = x_load(z, 128, 1) in
+        let a2 = x_load(z, 256, 2) in
+        let a3 = x_load(z, 384, 3) in
+        let a4 = x_load(z, 512, 4) in
+        let a5 = x_load(z, 640, 5) in
+        let a6 = x_load(z, 768, 6) in
+        let a7 = x_load(z, 896, 7) in
+        let g = __rt_xm_arp() in
+        let o = if w == 1 then __rt_xa2_oxor(n, r) else __rt_xa2_out(n, r) in
+        __rt_xa2_cols(n + 16, r + 16, z + 16, w, k + 1)
+fn __rt_xa2_out(n, r) =
+    let b0 = __rt_xm_arout(n, r, 0, 0) in
+    let b1 = __rt_xm_arout(n, r, 128, 1) in
+    let b2 = __rt_xm_arout(n, r, 256, 2) in
+    let b3 = __rt_xm_arout(n, r, 384, 3) in
+    let b4 = __rt_xm_arout(n, r, 512, 4) in
+    let b5 = __rt_xm_arout(n, r, 640, 5) in
+    let b6 = __rt_xm_arout(n, r, 768, 6) in
+    __rt_xm_arout(n, r, 896, 7)
+fn __rt_xa2_oxor(n, r) =
+    let b0 = __rt_xm_arxor(n, r, 0, 0) in
+    let b1 = __rt_xm_arxor(n, r, 128, 1) in
+    let b2 = __rt_xm_arxor(n, r, 256, 2) in
+    let b3 = __rt_xm_arxor(n, r, 384, 3) in
+    let b4 = __rt_xm_arxor(n, r, 512, 4) in
+    let b5 = __rt_xm_arxor(n, r, 640, 5) in
+    let b6 = __rt_xm_arxor(n, r, 768, 6) in
+    __rt_xm_arxor(n, r, 896, 7)
+## one block: xmm6 .. xmm11 are kept by the caller (crypto_argon2id: __rt_xs_keep, __rt_xs_back)
+fn __rt_xa2(p, q, n, w, r, z) =
+    let a0 = x_set(bit_or(bit_shl(16779014, 32), 84148994), 10) in
+    let a1 = x_set(bit_or(bit_shl(151523086, 32), 218893066), 9) in
+    let a2 = x_op("punpcklqdq", 9, 10) in
+    let a3 = x_set(bit_or(bit_shl(33619975, 32), 100992003), 11) in
+    let a4 = x_set(bit_or(bit_shl(168364047, 32), 235736075), 9) in
+    let a5 = x_op("punpcklqdq", 9, 11) in
+    let b = __rt_xa2_rows(p, q, r, z, 0) in
+    __rt_xa2_cols(n, r, z, w, 0)

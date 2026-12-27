@@ -1,0 +1,151 @@
+## grpcd.src -- a gRPC server (`use std/grpcd`), in Lume, on `httpd`: the four kinds of calls, with and without TLS, beside the other routes of a program.
+##
+##   let app = httpd_app(grpcd_routes([
+##     grpcd_service("shop.Orders", [
+##       grpcd_unary("Get", fn(q, m) => grpcd_ok(find(m))),
+##       grpcd_server_stream("List", fn(q, m) => grpcd_go(first(m)), fn(st) => next(st)),
+##       grpcd_stream("Chat", {grpcd_handler() with msg: fn(st, m) => grpcd_say(st, [answer(m)])})]),
+##     grpcd_health(fn(name) => if db_is_up() then 1 else 0)]), [])
+##   print httpd_run(httpd_options("0.0.0.0", 50051), app)
+##
+##   A message is bytes; the pb_* functions of `grpc` read and write Protocol Buffers.
+##   grpcd_service(name, methods)       the routes of one service, "package.Service"; a method it does not have is the status 12
+##   grpcd_routes(services)             the routes of all of them, and the status 12 for a service that is not there. Other routes of httpd go before
+##                                      them, and the middlewares of the app run before each call: an answer of theirs, as 401, is what the client gets
+##   grpcd_unary(name, fn(q, m) => reply)              one message, one answer
+##   grpcd_server_stream(name, fn(q, m) => reply, fn(st) => reply)     one message, many answers: the second function gives the next ones, each time
+##                                      the client has taken what it was given (or after the time of grpcd_in)
+##   grpcd_stream(name, {grpcd_handler() with ..})     many messages (and many answers, in any order): start(q) -> reply, msg(st, m) -> reply, done(st)
+##                                      -> reply (the client has said its last message; it must end the call, now or later), tick(st) -> reply (the time
+##                                      of grpcd_in is over), drop(st) (the client is gone, or its time is over)
+##   {method with max: n}               the longest message taken (4 MiB: more is the status 8); {method with gzip: 1}: the answers are compressed for the
+##                                      clients that read gzip. Messages in gzip and deflate are always read
+##   q                                  the request as httpd has it: httpd_header(q, "authorization") is the metadata, httpd_peer(q), q.env, httpd_stopping(q)
+##   replies: grpcd_go(st)              nothing to say yet; st is the state for the next step
+##            grpcd_say(st, messages)   these messages go out; the call goes on
+##            grpcd_in(reply, ms)       and tick is called in ms; 0: when the client has taken most of what it was given; -1: not any more. Without it
+##                                      what was asked before stays
+##            grpcd_end(messages)       these messages, and the call is over with the status 0; grpcd_ok(message): the same with one
+##            grpcd_fail(code, text)    the call is over with that status
+##            grpcd_head(reply, name, value), grpcd_trail(reply, name, value)    metadata before the first message, and after the last one
+##   grpcd_health(fn(name) => n)        grpc.health.v1.Health, which Kubernetes and the balancers ask: 1 serving, 0 not, -1 no such service; name is
+##                                      "" for the whole server. Once it was asked to stop it is never serving
+##
+## The time the client gives (grpc-timeout) is kept here too: past it the call ends with the status 4 and drop. A method that stops with an error is
+## the status 13 of that call, and the error is told on the standard error. A slow method holds the other calls of its process, as in httpd. There is
+## no time limit for a quiet call; a client that takes nothing for `wait` ms, or does not answer a ping, is let go.
+use httpd
+use grpc
+use h2wire
+use text
+
+## --- replies. wait: -2 as before, -1 none, 0 when there is room, else ms; code: -1 the call goes on --------------------------------------
+fn grpcd_go(st) = {st: st, msgs: Nil, wait: 0 - 2, heads: Nil, trails: Nil, code: 0 - 1, text: ""}
+fn grpcd_say(st, msgs) = {grpcd_go(st) with msgs: msgs}
+fn grpcd_in(r, ms) = {r with wait: if ms < 0 then 0 - 1 else ms}
+fn grpcd_end(msgs) = {grpcd_go(0) with msgs: msgs, code: 0}
+fn grpcd_ok(m) = grpcd_end([m])
+fn grpcd_fail(code, why) = if code < 1 or code > 16 then ctfail("grpcd: the status " + str(code) + " is not one of 1 to 16\n") else {grpcd_go(0) with code: code, text: why}
+fn gd_kv(name, value) = if name == "" or hd_tokend(name, 0) != count(name) or not hd_clean(value, 0) or hd_starts(hd_lows(name, 0, ""), "grpc-") then ctfail("grpcd: metadata that may not be: " + name + "\n") else {k: hd_lows(name, 0, ""), v: value}
+fn grpcd_head(r, name, value) = {r with heads: h2_cat(r.heads, [gd_kv(name, value)])}
+fn grpcd_trail(r, name, value) = {r with trails: h2_cat(r.trails, [gd_kv(name, value)])}
+
+## --- methods ---
+fn grpcd_handler() = {start: fn(q) => grpcd_go(0), msg: fn(st, m) => grpcd_go(st), done: fn(st) => grpcd_end(Nil), tick: fn(st) => grpcd_go(st), drop: fn(st) => 0}
+fn grpcd_stream(name, h) = {name: name, start: h.start, msg: h.msg, done: h.done, tick: h.tick, drop: h.drop, max: 4194304, gzip: 0}
+## one message, then f: what both kinds with one message have in common. Its state: {q, m ([the message]), u ([the state of the method])}
+fn gd_first(st, m) = if st.m != Nil then grpcd_fail(13, "more than one message") else grpcd_go({st with m: [m]})
+fn gd_one(name, done, tick) = grpcd_stream(name, {start: fn(q) => grpcd_go({q: q, m: Nil, u: Nil}), msg: fn(st, m) => gd_first(st, m), done: done, tick: tick, drop: fn(st) => 0})
+fn grpcd_unary(name, f) = gd_one(name, fn(st) => if st.m == Nil then grpcd_fail(13, "no message") else gd_must(name, f(st.q, st.m[0])), fn(st) => grpcd_go(st))
+fn gd_must(name, r) = if r.code < 0 then ctfail("grpcd: " + name + " answers one message: grpcd_ok or grpcd_fail\n") else r
+fn grpcd_server_stream(name, f, next) = gd_one(name, fn(st) => if st.m == Nil then grpcd_fail(13, "no message") else gd_goes(st, f(st.q, st.m[0])), fn(st) => gd_goes(st, next(st.u[0])))
+## the next step of a stream is its own when nothing else is said: at once when there is room
+fn gd_goes(st, r) = {r with st: {st with u: [r.st]}, wait: if r.wait == 0 - 2 then 0 else r.wait}
+
+## --- a call. st: {w (the bytes that come), m (its method), u (the state of the method), at (when tick is called: -1, 0 or a time), dead (when the
+## time of the client is over, 0: never), gz (the answers are compressed)}
+fn gd_ms() = os_monotonic_ns() / 1000000
+fn gd_pct(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in gd_pct(s, i + 1, acc + (if c < 32 or c > 126 or c == 37 then "%" + gd_x(c / 16) + gd_x(c % 16) else chr(c)))
+fn gd_x(n) = chr(if n < 10 then 48 + n else 55 + n)
+fn gd_last(code, why, more) = Cons({k: "grpc-status", v: str(code)}, if why == "" then more else Cons({k: "grpc-message", v: gd_pct(why, 0, "")}, more))
+## "20000m" -> ms; -1 when it is not a time
+fn gd_time(s) =
+    let n = count(s) - 1 in
+    let u = (if n < 1 then "" else slice(s, n, n + 1)) in
+    if n < 1 or n > 8 or not hd_digits(slice(s, 0, n), 0) then
+        0 - 1
+    else
+        let v = toint(slice(s, 0, n)) in
+        if u == "H" then v * 3600000 else if u == "M" then v * 60000 else if u == "S" then v * 1000 else if u == "m" then v else if u == "u" then v / 1000 else if u == "n" then v / 1000000 else 0 - 1
+fn gd_isgrpc(t) = hd_starts(t, "application/grpc") and (count(t) == 16 or ord_at(t, 16) == 43 or ord_at(t, 16) == 59)
+## a list of words with commas has the word w
+fn gd_word(s, w, i) =
+    let e0 = hd_chr(s, 44, i) in
+    let e = (if e0 < 0 then count(s) else e0) in
+    let a = hd_skip(s, i, e) in
+    hd_is(s, a, hd_back(s, a, e), w) or e0 >= 0 and gd_word(s, w, e + 1)
+## what httpd sends for a reply
+fn gd_out(st, r) =
+    let over = r.code >= 0 in
+    let now = gd_ms() in
+    let at = (if over or r.wait == 0 - 1 then 0 - 1 else if r.wait == 0 - 2 then st.at else if r.wait == 0 then 0 else now + r.wait) in
+    let s0 = {st with u: r.st, at: at} in
+    let w = (if at <= 0 then at else if at > now then at - now else 1) in
+    let left = (if st.dead == 0 then 0 - 1 else if st.dead > now then st.dead - now else 1) in
+    let a = httpd_says(s0, if r.msgs == Nil then "" else if st.gz then grpc_frames_gzip(r.msgs, "") else grpc_frames(r.msgs, "")) in
+    {a with heads: r.heads, wait: if w < 0 then left else if left < 0 then w else hd_min(w, left), end: if over then [gd_last(r.code, r.text, r.trails)] else Nil}
+fn gd_join(a, b) = {b with msgs: h2_cat(a.msgs, b.msgs), heads: h2_cat(a.heads, b.heads), trails: h2_cat(a.trails, b.trails), wait: if b.wait == 0 - 2 then a.wait else b.wait}
+fn gd_start(m, q) =
+    let enc = httpd_header(q, "grpc-encoding") in
+    let t = httpd_header(q, "grpc-timeout") in
+    let ms = (if t == "" then 0 else gd_time(t)) in
+    let gz = m.gzip == 1 and gd_word(httpd_header(q, "grpc-accept-encoding"), "gzip", 0) in
+    let st = {w: grpc_w(enc, m.max), m: m, u: 0, at: 0 - 1, dead: if t == "" or ms < 0 then 0 else gd_ms() + ms, gz: gz} in
+    if not gd_isgrpc(httpd_header(q, "content-type")) then
+        {httpd_says(st, "") with http: [httpd_text(415, "this address is for gRPC\n")]}
+    else
+        let f = m.start in
+        let r = (if ms < 0 then grpcd_fail(13, "the grpc-timeout " + t + " is not a time") else if enc != "" and enc != "identity" and enc != "gzip" and enc != "deflate" then grpcd_fail(12, "the encoding " + enc + " is not read here") else f(q)) in
+        let a = gd_out(st, r) in
+        {a with heads: Cons({k: "content-type", v: "application/grpc"}, Cons({k: "grpc-accept-encoding", v: "identity,gzip,deflate"}, if gz then Cons({k: "grpc-encoding", v: "gzip"}, a.heads) else a.heads))}
+fn gd_msgs(m, ms, acc) = match ms
+    Nil        => acc
+    Cons(h, t) => if acc.code >= 0 then acc else let f = m.msg in gd_msgs(m, t, gd_join(acc, f(acc.st, h)))
+fn gd_piece(st, b) =
+    let w = grpc_in(st.w, b) in
+    let r = gd_msgs(st.m, h2_rev(w.msgs, Nil), grpcd_go(st.u)) in
+    gd_out({st with w: {w with msgs: Nil, n: 0}}, if w.err != "" and r.code < 0 then gd_join(r, grpcd_fail(w.code, w.err)) else r)
+fn gd_done(st) = let f = (st.m).done in gd_out(st, if st.w.have > 0 then grpcd_fail(13, "the last message is cut short") else f(st.u))
+fn gd_tick(st) =
+    let now = gd_ms() in
+    if st.dead > 0 and now >= st.dead then
+        (let z = gd_drop(st) in gd_out(st, grpcd_fail(4, "the time of the call is over")))
+    else if st.at >= 0 and st.at <= now then
+        (let f = (st.m).tick in gd_out({st with at: 0 - 1}, f(st.u)))
+    else
+        gd_out(st, grpcd_go(st.u))
+fn gd_drop(st) = let f = (st.m).drop in f(st.u)
+fn gd_route(address, m) = httpd_talk("POST", address, {start: fn(q) => gd_start(m, q), piece: fn(st, b) => gd_piece(st, b), done: fn(st) => gd_done(st), tick: fn(st) => gd_tick(st), drop: fn(st) => gd_drop(st), fault: fn(u) => gd_last(13, "the method stopped with an error", Nil)})
+
+## --- services ---
+fn gd_none(what) = grpcd_stream("", {grpcd_handler() with start: fn(q) => grpcd_fail(12, what)})
+fn gd_methods(name, ms) = match ms
+    Nil        => [gd_route("/" + name + "/<method:str>", gd_none("no such method of " + name))]
+    Cons(m, t) => Cons(gd_route("/" + name + "/" + m.name, m), gd_methods(name, t))
+fn grpcd_service(name, methods) = gd_methods(name, methods)
+fn grpcd_routes(services) = match services
+    Nil        => [gd_route("/<service:str>/<method:str>", gd_none("no such service"))]
+    Cons(h, t) => h2_cat(h, grpcd_routes(t))
+
+## --- grpc.health.v1.Health: the request is {1: the name of the service}, the answer {1: 1 serving, 2 not serving, 3 no such service} ---
+fn gd_name(m) = let d = pb_decode(m) in if d.ok == 1 then pb_get_bytes(d.fields, 1) else ctfail("grpcd: a HealthCheckRequest that cannot be read\n")
+fn gd_healthy(q, f, name) = let n = f(name) in if n < 0 then 3 else if n == 0 or httpd_stopping(q) then 2 else 1
+fn gd_check(q, f, name) = let n = gd_healthy(q, f, name) in if n == 3 then grpcd_fail(5, "no such service") else grpcd_ok(pb_int(1, n))
+## tells the state, and each change of it, looked at once a second
+fn gd_watch(st, f) =
+    let n = gd_healthy(st.q, f, st.name) in
+    let g = {st with was: n} in
+    grpcd_in(if n == st.was then grpcd_go(g) else grpcd_say(g, [pb_int(1, n)]), 1000)
+fn grpcd_health(f) = grpcd_service("grpc.health.v1.Health", [
+    grpcd_unary("Check", fn(q, m) => gd_check(q, f, gd_name(m))),
+    grpcd_server_stream("Watch", fn(q, m) => gd_watch({q: q, name: gd_name(m), was: 0}, f), fn(st) => gd_watch(st, f))])

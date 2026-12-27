@@ -1,0 +1,386 @@
+## cabi_elf.src -- pure-Lume ELF64 PT_DYNAMIC and Mach-O64 load-command dependency validator (`use cabi_elf`).
+## Used by cabi.src (SEC-H3) before dlopen so pinned libraries cannot inject untrusted RPATH/RUNPATH/LC_RPATH
+## directories or load unpinned non-system dependencies.
+
+fn ce_u16(b, o) =
+    if o < 0 or o + 2 > buf_len(b) then 0 else buf_get(b, o) + 256 * buf_get(b, o + 1)
+
+fn ce_u32(b, o) =
+    if o < 0 or o + 4 > buf_len(b) then
+        0
+    else
+        buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+
+fn ce_u64(b, o) =
+    if o < 0 or o + 8 > buf_len(b) then 0 else buf_get_u64le(b, o)
+
+fn ce_put16(b, o, v) =
+    buf_set(buf_set(b, o, bit_and(v, 255)), o + 1, bit_and(bit_shr(v, 8), 255))
+
+fn ce_put32(b, o, v) =
+    buf_set(buf_set(buf_set(buf_set(b, o, bit_and(v, 255)), o + 1, bit_and(bit_shr(v, 8), 255)), o + 2, bit_and(bit_shr(v, 16), 255)), o + 3, bit_and(bit_shr(v, 24), 255))
+
+fn ce_put64(b, o, v) = buf_set_u64le(b, o, v)
+
+fn ce_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+
+fn ce_has_ch(s, ch, i) =
+    if i >= count(s) then false else if ord_at(s, i) == ch then true else ce_has_ch(s, ch, i + 1)
+
+fn ce_has_ctrl(s, i) =
+    if i >= count(s) then
+        false
+    else
+        let c = ord_at(s, i) in
+        if c < 32 or c == 127 then true else ce_has_ctrl(s, i + 1)
+
+fn ce_has_dotdot(s, i) =
+    if i + 2 > count(s) then
+        false
+    else if slice(s, i, i + 2) == ".." then
+        true
+    else
+        ce_has_dotdot(s, i + 1)
+
+fn ce_base(p, i) =
+    if i < 0 then
+        p
+    else if ord_at(p, i) == 47 then
+        slice(p, i + 1, count(p))
+    else
+        ce_base(p, i - 1)
+
+fn ce_in_list(s, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == s or ce_in_list(s, t)
+
+fn ce_is_sys_dir(p) =
+    p == "/usr/lib/x86_64-linux-gnu" or p == "/lib/x86_64-linux-gnu" or
+    p == "/usr/lib64" or p == "/lib64" or p == "/usr/lib" or p == "/lib" or
+    p == "/usr/local/lib" or p == "/usr/lib/system"
+
+fn ce_under_sys(p) =
+    not ce_has_dotdot(p, 0) and not ce_has_ctrl(p, 0) and (
+        ce_starts(p, "/usr/lib/x86_64-linux-gnu/") or
+        ce_starts(p, "/lib/x86_64-linux-gnu/") or
+        ce_starts(p, "/usr/lib64/") or
+        ce_starts(p, "/lib64/") or
+        ce_starts(p, "/usr/lib/") or
+        ce_starts(p, "/lib/") or
+        ce_starts(p, "/usr/local/lib/") or
+        ce_starts(p, "/usr/lib/system/")
+    )
+
+fn ce_cstr(b, off, lim) =
+    if off < 0 or off >= lim or lim > buf_len(b) then
+        {ok: 0, s: ""}
+    else
+        let end = ce_nul_pos(b, off, lim) in
+        if end < 0 then {ok: 0, s: ""} else {ok: 1, s: buf_to_str(b, off, end - off)}
+
+fn ce_nul_pos(b, i, lim) =
+    if i >= lim then 0 - 1 else if buf_get(b, i) == 0 then i else ce_nul_pos(b, i + 1, lim)
+
+fn ce_split_colon(s, i, start, acc) =
+    if i >= count(s) then
+        Cons(slice(s, start, i), acc)
+    else if ord_at(s, i) == 58 then
+        ce_split_colon(s, i + 1, i + 1, Cons(slice(s, start, i), acc))
+    else
+        ce_split_colon(s, i + 1, start, acc)
+
+fn ce_rpaths_err(xs, what) = match xs
+    Nil        => ""
+    Cons(h, t) =>
+        if h == "" or ce_has_ch(h, 36, 0) or ce_has_dotdot(h, 0) or ce_has_ctrl(h, 0) or not (ce_is_sys_dir(h) or ce_under_sys(h)) then
+            "refused: untrusted " + what + " entry: " + h
+        else
+            ce_rpaths_err(t, what)
+
+fn ce_needed_err(xs, pinned) = match xs
+    Nil        => ""
+    Cons(h, t) =>
+        let bad = (
+            h == "" or ce_has_ctrl(h, 0) or ce_has_dotdot(h, 0) or ce_has_ch(h, 36, 0) or
+            (ord_at(h, 0) == 47 and not ce_under_sys(h) and not ce_in_list(h, pinned))
+        ) in
+        if bad then
+            "refused: untrusted DT_NEEDED dependency: " + h
+        else
+            ce_needed_err(t, pinned)
+
+## --- ELF64 PT_DYNAMIC parser -----------------------------------------------------------------------------------------
+fn ce_elf_loads(b, phoff, phsz, phnum, i, acc) =
+    if i >= phnum then
+        acc
+    else
+        let p = phoff + i * phsz in
+        if p < 0 or p + 56 > buf_len(b) then
+            acc
+        else if ce_u32(b, p) == 1 then
+            ce_elf_loads(b, phoff, phsz, phnum, i + 1, Cons({off: ce_u64(b, p + 8), va: ce_u64(b, p + 16), fsz: ce_u64(b, p + 32)}, acc))
+        else
+            ce_elf_loads(b, phoff, phsz, phnum, i + 1, acc)
+
+fn ce_elf_find_dyn(b, phoff, phsz, phnum, i) =
+    if i >= phnum then
+        {ok: 0, off: 0, sz: 0}
+    else
+        let p = phoff + i * phsz in
+        if p < 0 or p + 56 > buf_len(b) then
+            {ok: 0, off: 0, sz: 0}
+        else if ce_u32(b, p) == 2 then
+            {ok: 1, off: ce_u64(b, p + 8), sz: ce_u64(b, p + 32)}
+        else
+            ce_elf_find_dyn(b, phoff, phsz, phnum, i + 1)
+
+fn ce_va_to_off(loads, va) = match loads
+    Nil        => 0 - 1
+    Cons(h, t) =>
+        if va >= h.va and va < h.va + h.fsz then
+            h.off + (va - h.va)
+        else
+            ce_va_to_off(t, va)
+
+fn ce_elf_dyn_scan(b, cur, end, st) =
+    if cur + 16 > end then
+        st
+    else
+        let tag = ce_u64(b, cur) in
+        let val = ce_u64(b, cur + 8) in
+        if tag == 0 then
+            st
+        else if tag == 1 then
+            ce_elf_dyn_scan(b, cur + 16, end, {st with needed: Cons(val, st.needed)})
+        else if tag == 15 then
+            ce_elf_dyn_scan(b, cur + 16, end, {st with rpath: Cons(val, st.rpath)})
+        else if tag == 29 then
+            ce_elf_dyn_scan(b, cur + 16, end, {st with runpath: Cons(val, st.runpath)})
+        else if tag == 5 then
+            ce_elf_dyn_scan(b, cur + 16, end, {st with strtab: val, has_str: 1})
+        else if tag == 10 then
+            ce_elf_dyn_scan(b, cur + 16, end, {st with strsz: val})
+        else
+            ce_elf_dyn_scan(b, cur + 16, end, st)
+
+fn ce_resolve_offs(b, base, lim, offs, acc) = match offs
+    Nil        => {ok: 1, xs: acc}
+    Cons(o, t) =>
+        let c = ce_cstr(b, base + o, lim) in
+        if c.ok != 1 then
+            {ok: 0, xs: Nil}
+        else
+            ce_resolve_offs(b, base, lim, t, Cons(c.s, acc))
+
+fn ce_flatten_colons(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ce_flatten_colons(t, ce_split_colon(h, 0, 0, acc))
+
+fn ce_elf_check_dyn(b, loads, dyn, pinned) =
+    let st = ce_elf_dyn_scan(b, dyn.off, dyn.off + dyn.sz, {needed: Nil, rpath: Nil, runpath: Nil, strtab: 0, strsz: 0, has_str: 0}) in
+    if st.has_str == 0 and st.needed == Nil and st.rpath == Nil and st.runpath == Nil then
+        {ok: 1, err: ""}
+    else if st.has_str == 0 or st.strsz <= 0 then
+        {ok: 0, err: "refused: ELF64 dynamic section lacks valid DT_STRTAB/DT_STRSZ"}
+    else
+        let soff = ce_va_to_off(loads, st.strtab) in
+        if soff < 0 or soff + st.strsz > buf_len(b) then
+            {ok: 0, err: "refused: ELF64 DT_STRTAB out of file bounds"}
+        else
+            let lim = soff + st.strsz in
+            let nd = ce_resolve_offs(b, soff, lim, st.needed, Nil) in
+            let rp = ce_resolve_offs(b, soff, lim, st.rpath, Nil) in
+            let rn = ce_resolve_offs(b, soff, lim, st.runpath, Nil) in
+            if nd.ok != 1 or rp.ok != 1 or rn.ok != 1 then
+                {ok: 0, err: "refused: ELF64 dynamic string offset out of bounds"}
+            else
+                let e1 = ce_rpaths_err(ce_flatten_colons(rp.xs, Nil), "DT_RPATH") in
+                let e2 = (if e1 != "" then e1 else ce_rpaths_err(ce_flatten_colons(rn.xs, Nil), "DT_RUNPATH")) in
+                let e3 = (if e2 != "" then e2 else ce_needed_err(nd.xs, pinned)) in
+                if e3 != "" then {ok: 0, err: e3} else {ok: 1, err: ""}
+
+fn cabi_elf_check(b, pinned) =
+    let n = buf_len(b) in
+    if n < 64 or buf_get(b, 0) != 127 or buf_get(b, 1) != 69 or buf_get(b, 2) != 76 or buf_get(b, 3) != 70 then
+        {ok: 0, err: "refused: not an ELF binary"}
+    else if buf_get(b, 4) != 2 or buf_get(b, 5) != 1 then
+        {ok: 0, err: "refused: only ELF64 little-endian binaries are supported"}
+    else
+        let phoff = ce_u64(b, 32) in
+        let phsz = ce_u16(b, 54) in
+        let phnum = ce_u16(b, 56) in
+        if phsz < 56 or phoff < 0 or phoff + phsz * phnum > n then
+            {ok: 0, err: "refused: malformed ELF64 program header table"}
+        else
+            let dyn = ce_elf_find_dyn(b, phoff, phsz, phnum, 0) in
+            if dyn.ok != 1 then
+                {ok: 1, err: ""}
+            else if dyn.off < 0 or dyn.sz < 0 or dyn.off + dyn.sz > n then
+                {ok: 0, err: "refused: ELF64 PT_DYNAMIC out of file bounds"}
+            else
+                ce_elf_check_dyn(b, ce_elf_loads(b, phoff, phsz, phnum, 0, Nil), dyn, pinned)
+
+## --- Mach-O64 load-command parser ------------------------------------------------------------------------------------
+## A pinned set is loaded from one private folder `<d>/lib/`, so the neighbour a library names as
+## `@loader_path/../lib/NAME` (libpq names libssl so) is the file `<d>/lib/NAME`: accepted when NAME is one
+## plain name of the set, and only then (ledger 615).
+fn ce_macho_sib(s) = if ce_starts(s, "@loader_path/../lib/") then slice(s, 20, count(s)) else ""
+fn ce_macho_sib_ok(t) = t != "" and ce_base(t, count(t) - 1) == t and not ce_has_dotdot(t, 0) and not ce_has_ctrl(t, 0)
+
+## a full path under /usr/lib/ or /System/Library/ is on the sealed volume of macOS, the rule of cabi_open (cabi_mac_sealed)
+fn ce_macho_dylib_err(s, pinned) =
+    if ce_macho_sib_ok(ce_macho_sib(s)) then
+        (if ce_in_list(ce_macho_sib(s), pinned) then "" else "refused: unpinned @loader_path dependency: " + s)
+    else if s == "" or ce_has_ctrl(s, 0) or ce_has_dotdot(s, 0) then
+        "refused: malformed Mach-O dylib path: " + s
+    else if ce_starts(s, "@loader_path/") then
+        let tail = slice(s, 13, count(s)) in
+        if ce_in_list(tail, pinned) or ce_in_list(ce_base(tail, count(tail) - 1), pinned) then "" else "refused: unpinned @loader_path dependency: " + s
+    else if ce_starts(s, "@rpath/") then
+        let tail = slice(s, 7, count(s)) in
+        if ce_in_list(tail, pinned) or ce_in_list(ce_base(tail, count(tail) - 1), pinned) then "" else "refused: unpinned @rpath dependency: " + s
+    else if ce_starts(s, "@executable_path/") then
+        "refused: untrusted @executable_path dependency: " + s
+    else if ord_at(s, 0) == 47 and not ce_under_sys(s) and not ce_starts(s, "/System/Library/") and not ce_in_list(s, pinned) then
+        "refused: untrusted Mach-O dylib path: " + s
+    else
+        ""
+
+fn ce_macho_scan(b, cur, ncmds, end, pinned) =
+    if ncmds <= 0 then
+        {ok: 1, err: ""}
+    else if cur + 8 > end then
+        {ok: 0, err: "refused: truncated Mach-O64 load command"}
+    else
+        let cmd = ce_u32(b, cur) in
+        let sz = ce_u32(b, cur + 4) in
+        if sz < 8 or cur + sz > end then
+            {ok: 0, err: "refused: malformed Mach-O64 load command size"}
+        else if cmd == 2147483676 then
+            let noff = ce_u32(b, cur + 8) in
+            let s = if sz < 12 then {ok: 0, s: ""} else ce_cstr(b, cur + noff, cur + sz) in
+            if s.ok != 1 then
+                {ok: 0, err: "refused: malformed Mach-O64 LC_RPATH"}
+            else
+                let e = ce_rpaths_err([s.s], "LC_RPATH") in
+                if e != "" then {ok: 0, err: e} else ce_macho_scan(b, cur + sz, ncmds - 1, end, pinned)
+        else if cmd == 12 or cmd == 2147483672 or cmd == 2147483679 then
+            let noff = ce_u32(b, cur + 8) in
+            let s = if sz < 16 then {ok: 0, s: ""} else ce_cstr(b, cur + noff, cur + sz) in
+            if s.ok != 1 then
+                {ok: 0, err: "refused: malformed Mach-O64 LC_LOAD_DYLIB"}
+            else
+                let e = ce_macho_dylib_err(s.s, pinned) in
+                if e != "" then {ok: 0, err: e} else ce_macho_scan(b, cur + sz, ncmds - 1, end, pinned)
+        else
+            ce_macho_scan(b, cur + sz, ncmds - 1, end, pinned)
+
+## a library of one machine, or a universal one (0xCAFEBABE, big-endian): there the part for x86-64 is what the loader takes, so each such part is looked at
+fn cabi_macho_check(b, pinned) =
+    if buf_len(b) >= 8 and ce_u32be(b, 0) == 3405691582 then
+        ce_macho_fat(b, 0, ce_u32be(b, 4), 0, pinned)
+    else
+        ce_macho_part(b, 0, buf_len(b), pinned)
+fn ce_u32be(b, o) = buf_get(b, o) * 16777216 + buf_get(b, o + 1) * 65536 + buf_get(b, o + 2) * 256 + buf_get(b, o + 3)
+fn ce_macho_fat(b, i, n, seen, pinned) =
+    if n > 64 or 8 + 20 * n > buf_len(b) then
+        {ok: 0, err: "refused: malformed universal Mach-O header"}
+    else if i >= n then
+        (if seen > 0 then {ok: 1, err: ""} else {ok: 0, err: "refused: a universal Mach-O binary without a part for x86-64"})
+    else if ce_u32be(b, 8 + 20 * i) != 16777223 then
+        ce_macho_fat(b, i + 1, n, seen, pinned)
+    else
+        let off = ce_u32be(b, 8 + 20 * i + 8) in
+        let end = off + ce_u32be(b, 8 + 20 * i + 12) in
+        let r = if end > buf_len(b) then {ok: 0, err: "refused: malformed universal Mach-O header"} else ce_macho_part(b, off, end, pinned) in
+        if r.ok != 1 then r else ce_macho_fat(b, i + 1, n, seen + 1, pinned)
+## the part of the file from o to n
+fn ce_macho_part(b, o, n, pinned) =
+    if n - o < 32 or ce_u32(b, o) != 4277009103 then
+        {ok: 0, err: "refused: not a Mach-O64 little-endian binary"}
+    else
+        let ncmds = ce_u32(b, o + 16) in
+        let szcmds = ce_u32(b, o + 20) in
+        if o + 32 + szcmds > n then
+            {ok: 0, err: "refused: Mach-O64 load commands exceed file size"}
+        else
+            ce_macho_scan(b, o + 32, ncmds, o + 32 + szcmds, pinned)
+
+## --- unit tests ------------------------------------------------------------------------------------------------------
+fn ce_put_str(b, o, s, i) =
+    if i >= count(s) then buf_set(b, o + i, 0) else ce_put_str(buf_set(b, o + i, ord_at(s, i)), o, s, i + 1)
+
+fn ce_mk_elf(d_tag, d_val, str_data) =
+    let b = buf_new(512) in
+    let b0 = buf_set(buf_set(buf_set(buf_set(buf_set(buf_set(b, 0, 127), 1, 69), 2, 76), 3, 70), 4, 2), 5, 1) in
+    let b1 = ce_put16(ce_put16(ce_put64(b0, 32, 64), 54, 56), 56, 2) in
+    ## PH0: PT_LOAD (offset 0, vaddr 0, filesz 512)
+    let p0 = ce_put64(ce_put64(ce_put64(ce_put32(b1, 64, 1), 72, 0), 80, 0), 96, 512) in
+    ## PH1: PT_DYNAMIC (offset 200, filesz 64)
+    let p1 = ce_put64(ce_put64(ce_put32(p0, 120, 2), 128, 200), 152, 64) in
+    ## DT_STRTAB=300, DT_STRSZ=128, custom tag/val, DT_NULL
+    let d0 = ce_put64(ce_put64(p1, 200, 5), 208, 300) in
+    let d1 = ce_put64(ce_put64(d0, 216, 10), 224, 128) in
+    let d2 = ce_put64(ce_put64(d1, 232, d_tag), 240, d_val) in
+    let d3 = ce_put64(ce_put64(d2, 248, 0), 256, 0) in
+    ce_put_str(d3, 300, str_data, 0)
+
+fn ce_mk_macho(cmd, name) =
+    let sz = 24 + count(name) + 1 in
+    let b = buf_new(64 + sz) in
+    let b0 = ce_put32(ce_put32(ce_put32(b, 0, 4277009103), 16, 1), 20, sz) in
+    let b1 = ce_put32(ce_put32(ce_put32(b0, 32, cmd), 36, sz), 40, 24) in
+    ce_put_str(b1, 56, name, 0)
+
+fn test_cabi_elf_allows_system_needed_and_rpath() =
+    let e1 = ce_mk_elf(1, 0, "libc.so.6") in
+    let e2 = ce_mk_elf(29, 0, "/usr/lib/x86_64-linux-gnu") in
+    (cabi_elf_check(e1, Nil)).ok == 1 and (cabi_elf_check(e2, Nil)).ok == 1
+
+fn test_cabi_elf_rejects_untrusted_rpath_runpath_and_needed() =
+    let bad_rp = ce_mk_elf(15, 0, "/tmp/evil") in
+    let bad_run = ce_mk_elf(29, 0, "$ORIGIN/../lib") in
+    let bad_nd = ce_mk_elf(1, 0, "/tmp/evil.so") in
+    let ok_pin = ce_mk_elf(1, 0, "/tmp/pinned.so") in
+    (cabi_elf_check(bad_rp, Nil)).ok == 0 and
+    (cabi_elf_check(bad_run, Nil)).ok == 0 and
+    (cabi_elf_check(bad_nd, Nil)).ok == 0 and
+    (cabi_elf_check(ok_pin, ["/tmp/pinned.so"])).ok == 1 and
+    (cabi_elf_check(buf_new(8), Nil)).ok == 0
+
+fn test_cabi_macho_validates_rpath_and_loader_path() =
+    let ok_sys = ce_mk_macho(12, "/usr/lib/libSystem.B.dylib") in
+    let bad_rp = ce_mk_macho(2147483676, "/tmp/evil") in
+    let bad_lp = ce_mk_macho(12, "@loader_path/evil.dylib") in
+    let ok_lp = ce_mk_macho(12, "@loader_path/dep.dylib") in
+    let bad_ex = ce_mk_macho(12, "@executable_path/dep.dylib") in
+    (cabi_macho_check(ok_sys, Nil)).ok == 1 and
+    (cabi_macho_check(bad_rp, Nil)).ok == 0 and
+    (cabi_macho_check(bad_lp, Nil)).ok == 0 and
+    (cabi_macho_check(ok_lp, ["dep.dylib"])).ok == 1 and
+    (cabi_macho_check(bad_ex, ["dep.dylib"])).ok == 0
+
+fn ce_mk_be(b, o, v) = buf_set(buf_set(buf_set(buf_set(b, o, v / 16777216), o + 1, v / 65536 % 256), o + 2, v / 256 % 256), o + 3, v % 256)
+fn ce_mk_fat(cpu, part) =
+    let h = ce_mk_be(ce_mk_be(buf_new(64 + buf_len(part)), 0, 3405691582), 4, 2) in
+    let a = ce_mk_be(ce_mk_be(ce_mk_be(h, 8, 16777228), 16, 64), 20, 0) in
+    let c = ce_mk_be(ce_mk_be(ce_mk_be(a, 28, cpu), 36, 64), 40, buf_len(part)) in
+    buf_copy(c, 64, part, 0, buf_len(part))
+fn test_cabi_macho_neighbour_of_a_pinned_set() =
+    ce_macho_dylib_err("@loader_path/../lib/libssl.3.dylib", ["libssl.3.dylib"]) == "" and
+    ce_macho_dylib_err("@loader_path/../lib/libssl.3.dylib", ["libcrypto.3.dylib"]) != "" and
+    ce_macho_dylib_err("@loader_path/../lib/../x/libssl.3.dylib", ["libssl.3.dylib"]) != "" and
+    ce_macho_dylib_err("@loader_path/../lib/a/libssl.3.dylib", ["libssl.3.dylib"]) != "" and
+    ce_macho_dylib_err("@loader_path/../bin/libssl.3.dylib", ["libssl.3.dylib"]) != "" and
+    ce_macho_dylib_err("@loader_path/../lib/", ["libssl.3.dylib"]) != ""
+
+fn test_cabi_macho_frameworks_of_the_system() =
+    ce_macho_dylib_err("/System/Library/Frameworks/LDAP.framework/Versions/A/LDAP", Nil) == "" and ce_macho_dylib_err("/System/Library/../../tmp/x.dylib", Nil) != "" and
+    ce_macho_dylib_err("/System/Libraryx/x.dylib", Nil) != "" and ce_macho_dylib_err("/Library/Frameworks/x.dylib", Nil) != ""
+fn test_cabi_macho_universal() =
+    let good = ce_mk_macho(12, "/usr/lib/libSystem.B.dylib") in
+    let bad = ce_mk_macho(12, "/tmp/evil.dylib") in
+    (cabi_macho_check(ce_mk_fat(16777223, good), Nil)).ok == 1 and
+    (cabi_macho_check(ce_mk_fat(16777223, bad), Nil)).ok == 0 and
+    (cabi_macho_check(ce_mk_fat(16777228, good), Nil)).ok == 0 and
+    (cabi_macho_check(buf_slice(ce_mk_fat(16777223, good), 0, 80), Nil)).ok == 0

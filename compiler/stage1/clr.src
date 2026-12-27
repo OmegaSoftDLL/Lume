@@ -1,0 +1,359 @@
+## clr.src -- .NET inside the Lume process (`use std/clr`): the CoreCLR of an installed .NET runtime (8 or newer; no SDK),
+## loaded through a chameleon door and driven through the official hosting interface (hostfxr). Every public type is
+## callable: the base library and any .dll assembly (C#, F#, VB). One runtime per process (a .NET rule).
+##     Linux, macOS:  use std/cabi     ... clr_open(cabi_door(), Nil)
+##     Windows:       use lchameleon   ... clr_open(chameleon_door(), Nil)
+##
+##   clr_open(door, options) -> {ok, clr, err}      finds hostfxr (DOTNET_ROOT, the dotnet on PATH, the usual folders) and
+##                                                  starts the runtime; options is a list of "name=value" runtime settings,
+##                                                  e.g. ["System.Globalization.Invariant=true"] (a Linux without ICU)
+##   clr_open_lib(door, lib, root, options)         over a hostfxr the program opened itself (a pinned one); root is the
+##                                                  folder that holds shared/Microsoft.NETCore.App. The pin covers hostfxr
+##                                                  only: the runtime it starts is whatever is in that folder
+##   clr_lib_path(door) -> str                      the hostfxr found, "" when none
+##   clr_load(c, path) -> assembly                  an assembly file; its types are found by clr_type_in
+##   clr_type(c, name) -> type                      "System.Math"; "Name.Space.Type, Assembly" outside the base library
+##   clr_type_in(c, assembly, name) -> type
+##   clr_call_static(c, type, method, args) -> obj  args: a list of handles (0 is null); the overload is chosen by .NET
+##   clr_new(c, type, args) -> obj                  clr_call(c, obj, method, args) -> obj
+##   clr_get(c, obj, name) -> obj                   a property or a field; clr_set(c, obj, name, value) -> 1/0
+##   clr_get_static(c, type, name) -> obj           clr_set_static(c, type, name, value) -> 1/0
+##   values in:   clr_int (Int32 when it fits, else Int64)  clr_long  clr_double(c, f64)  clr_bool  clr_str  clr_bytes(c, buf)
+##                clr_ptr(c, address) (an IntPtr)  clr_array(c, handles) (an object[])
+##   values out:  clr_to_int  clr_to_double  clr_to_str (the object as text, invariant culture)  clr_to_bytes (a byte[])
+##   clr_free(c, obj)                               release a handle; every object, type and assembly answered is one
+##   clr_error(c) -> str                            the pending .NET exception as "Type: message" (cleared), "" when none
+## When .NET throws, the function answers 0 ("" / an empty buffer) and clr_error has the reason. A handle is the program's
+## promise, as in JNI: a number that is not a live handle ends the process. Generic methods, `ref` / `out` and Span
+## parameters are not reachable this way: give them an ordinary method in an assembly of yours.
+##
+## How: the runtime is handed one small assembly, made here byte by byte (cl_image): static functions that C can call
+## (UnmanagedCallersOnly), each a few instructions over GCHandle, Type.InvokeMember and Convert. Nothing is compiled on the
+## machine and no file stays behind.
+use winsys
+fn cl_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cl_rev(t, Cons(h, acc))
+fn cl_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => cl_len(t, n + 1)
+fn cl_join(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cl_join(t, acc + h)
+fn cl_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, cl_app(t, b))
+fn cl_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+## --- bytes as hexadecimal text, little endian
+fn cl_hd(n) = at("0123456789abcdef", n)
+fn cl_h8(n) = cl_hd(n / 16 % 16) + cl_hd(n % 16)
+fn cl_h16(n) = cl_h8(n % 256) + cl_h8(n / 256 % 256)
+fn cl_h32(n) = cl_h16(n % 65536) + cl_h16(n / 65536 % 65536)
+fn cl_h64(n) = cl_h32(n) + cl_h32(n / 4294967296)
+fn cl_hs(s, i, acc) = if i >= count(s) then acc else cl_hs(s, i + 1, acc + cl_h8(ord_at(s, i)))
+fn cl_zero(n, acc) = if n <= 0 then acc else cl_zero(n - 1, acc + "00")
+fn cl_pad(h, to) = let r = count(h) / 2 % to in if r == 0 then h else h + cl_zero(to - r, "")
+fn cl_hv(c) = if c >= 97 then c - 87 else c - 48
+fn cl_unhex(h, b, i) = if 2 * i >= count(h) then b else cl_unhex(h, buf_set(b, i, 16 * cl_hv(ord_at(h, 2 * i)) + cl_hv(ord_at(h, 2 * i + 1))), i + 1)
+## --- the metadata: references to the base library, signatures, names
+## references to types, in pairs: name, name space (row 1 is the first)
+fn cl_types() = ["Object", "System", "Exception", "System", "Type", "System", "GCHandle", "System.Runtime.InteropServices", "Marshal", "System.Runtime.InteropServices", "UnmanagedCallersOnlyAttribute", "System.Runtime.InteropServices", "Encoding", "System.Text", "BindingFlags", "System.Reflection", "Binder", "System.Reflection", "Assembly", "System.Reflection", "Convert", "System", "IFormatProvider", "System", "CultureInfo", "System.Globalization", "BitConverter", "System", "Int64", "System", "Double", "System", "Boolean", "System", "Int32", "System", "IntPtr", "System", "Byte", "System"]
+fn cl_row(xs, name, i) = match xs
+    Nil        => 0
+    Cons(n, t) => if n == name then i else cl_row(cl_tail(t), name, i + 1)
+fn cl_tr(name) = cl_row(cl_types(), name, 1)
+## a type inside a signature: 12 class, 11 value type, then the coded row
+fn cl_sc(name) = "12" + cl_h8(4 * cl_tr(name) + 1)
+fn cl_sv(name) = "11" + cl_h8(4 * cl_tr(name) + 1)
+## references to methods: type, name, signature (1c object, 0e string, 18 native int, 08 int32, 0a int64, 0d double, 02 bool,
+## 1d05 byte[], 1d1c object[])
+fn cl_mrefs() = [{ty: "UnmanagedCallersOnlyAttribute", n: ".ctor", sig: "200001"}, {ty: "GCHandle", n: "Alloc", sig: "0001" + cl_sv("GCHandle") + "1c"}, {ty: "GCHandle", n: "ToIntPtr", sig: "000118" + cl_sv("GCHandle")}, {ty: "GCHandle", n: "FromIntPtr", sig: "0001" + cl_sv("GCHandle") + "18"}, {ty: "GCHandle", n: "get_Target", sig: "20001c"}, {ty: "GCHandle", n: "Free", sig: "200001"}, {ty: "Exception", n: "GetBaseException", sig: "2000" + cl_sc("Exception")}, {ty: "Encoding", n: "get_UTF8", sig: "0000" + cl_sc("Encoding")}, {ty: "Encoding", n: "GetString", sig: "20020e0f0508"}, {ty: "Encoding", n: "GetBytes", sig: "20011d050e"}, {ty: "Marshal", n: "Copy", sig: "0004011d05081808"}, {ty: "Marshal", n: "Copy", sig: "000401181d050808"}, {ty: "Type", n: "GetType", sig: "0002" + cl_sc("Type") + "0e02"}, {ty: "Type", n: "InvokeMember", sig: "20051c0e" + cl_sv("BindingFlags") + cl_sc("Binder") + "1c1d1c"}, {ty: "Convert", n: "ToString", sig: "00020e1c" + cl_sc("IFormatProvider")}, {ty: "Convert", n: "ToInt64", sig: "00020a1c" + cl_sc("IFormatProvider")}, {ty: "Convert", n: "ToDouble", sig: "00020d1c" + cl_sc("IFormatProvider")}, {ty: "CultureInfo", n: "get_InvariantCulture", sig: "0000" + cl_sc("CultureInfo")}, {ty: "BitConverter", n: "Int64BitsToDouble", sig: "00010d0a"}, {ty: "BitConverter", n: "DoubleToInt64Bits", sig: "00010a0d"}, {ty: "Assembly", n: "LoadFrom", sig: "0001" + cl_sc("Assembly") + "0e"}, {ty: "Object", n: "GetType", sig: "2000" + cl_sc("Type")}]
+fn cl_mrow(ms, name, i) = match ms
+    Nil        => 0
+    Cons(m, t) => if m.ty + "." + m.n == name then i else cl_mrow(t, name, i + 1)
+fn cl_token(table, row) = cl_h32(table * 16777216 + row)
+fn cl_tt(name) = cl_token(1, cl_tr(name))
+## Marshal.Copy has two rows: "in" is the second, the one that fills a byte[]
+fn cl_mt(name) = cl_token(10, if name == "Marshal.Copy in" then cl_mrow(cl_mrefs(), "Marshal.Copy", 1) + 1 else cl_mrow(cl_mrefs(), name, 1))
+## --- the code of each function. Locals: 0 the answer, 1 a GCHandle, 2 an object, 3 a byte[]
+fn cl_call(name) = "28" + cl_mt(name)
+fn cl_callv(name) = "6f" + cl_mt(name)
+## object -> handle is the function H (row 1); handle -> object is O (row 2)
+fn cl_toh() = "28" + cl_token(6, 1)
+fn cl_obj(load) = load + "28" + cl_token(6, 2)
+## the byte[] on the stack goes to the address of argument 1 when argument 2 says it fits; the answer is its length
+fn cl_out() = let copy = "091603d3098e69" + cl_call("Marshal.Copy") in "0d098e690469" + "30" + cl_h8(count(copy) / 2) + copy + "098e6a"
+## name, number of parameters, code
+fn cl_prims() =
+    let inv = cl_call("CultureInfo.get_InvariantCulture") in
+    let other = "26" + cl_obj("03") + cl_callv("Object.GetType") in
+    [{n: "Str", k: 2, code: cl_call("Encoding.get_UTF8") + "02d30369" + cl_callv("Encoding.GetString") + cl_toh()}, {n: "I4", k: 1, code: "02698c" + cl_tt("Int32") + cl_toh()}, {n: "I8", k: 1, code: "028c" + cl_tt("Int64") + cl_toh()}, {n: "R8", k: 1, code: "02" + cl_call("BitConverter.Int64BitsToDouble") + "8c" + cl_tt("Double") + cl_toh()}, {n: "Bool", k: 1, code: "02698c" + cl_tt("Boolean") + cl_toh()}, {n: "Ptr", k: 1, code: "02d38c" + cl_tt("IntPtr") + cl_toh()}, {n: "Arr", k: 1, code: "02698d" + cl_tt("Object") + cl_toh()}, {n: "Put", k: 3, code: cl_obj("02") + "0369" + cl_obj("04") + "a2176a"}, {n: "Type", k: 1, code: cl_obj("02") + "17" + cl_call("Type.GetType") + cl_toh()}, {n: "Load", k: 1, code: cl_obj("02") + cl_call("Assembly.LoadFrom") + cl_toh()}, {n: "Call", k: 5, code: cl_obj("02") + "252d" + cl_h8(count(other) / 2) + other + "74" + cl_tt("Type") + cl_obj("04") + "0e046914" + cl_obj("03") + cl_obj("05") + cl_callv("Type.InvokeMember") + cl_toh()}, {n: "Text", k: 3, code: cl_call("Encoding.get_UTF8") + cl_obj("02") + inv + cl_call("Convert.ToString") + cl_callv("Encoding.GetBytes") + cl_out()}, {n: "Out", k: 3, code: cl_obj("02") + "74" + cl_token(27, 1) + cl_out()}, {n: "In", k: 2, code: "03698d" + cl_tt("Byte") + "0d02d309160369" + cl_call("Marshal.Copy in") + "09" + cl_toh()}, {n: "ToI", k: 1, code: cl_obj("02") + inv + cl_call("Convert.ToInt64")}, {n: "ToR", k: 1, code: cl_obj("02") + inv + cl_call("Convert.ToDouble") + cl_call("BitConverter.DoubleToInt64Bits")}, {n: "Free", k: 1, code: "02d3" + cl_call("GCHandle.FromIntPtr") + "0b1201" + cl_call("GCHandle.Free") + "176a"}, {n: "Err", k: 0, code: "7e" + cl_token(4, 1) + cl_toh() + "1480" + cl_token(4, 1)}]
+## a body: its header (12 bytes), the code; every body starts on a multiple of four
+fn cl_fat(flags, code, locals) = cl_pad(flags + cl_h16(8) + cl_h32(count(code) / 2) + cl_h32(locals) + code, 4)
+fn cl_h_body() = cl_fat("0330", "022d03166a2a02" + cl_call("GCHandle.Alloc") + cl_call("GCHandle.ToIntPtr") + "6a2a", 0)
+fn cl_o_body() = cl_fat("1330", "022d02142a02d3" + cl_call("GCHandle.FromIntPtr") + "0b1201" + cl_call("GCHandle.get_Target") + "2a", 285212673)
+## the code under a handler that keeps the exception in the field `err` and answers 0; the handler is 15 bytes
+fn cl_tried(code) =
+    let t = code + "0ade0f" in
+    let h = cl_callv("Exception.GetBaseException") + "80" + cl_token(4, 1) + "166a0ade00" in
+    cl_fat("1b30", t + h + "062a", 285212673) + "01100000" + cl_h16(0) + cl_h16(0) + cl_h8(count(t) / 2) + cl_h16(count(t) / 2) + cl_h8(count(h) / 2) + cl_tt("Exception")
+fn cl_bodies(ps, acc) = match ps
+    Nil        => cl_rev(acc, Nil)
+    Cons(p, t) => cl_bodies(t, Cons(cl_tried(p.code), acc))
+## --- heaps: an entry's offset is the sum of what comes before it
+fn cl_field_n(xs, acc) = match xs
+    Nil        => cl_rev(acc, Nil)
+    Cons(h, t) => cl_field_n(t, Cons(h.n, acc))
+fn cl_field_sig(xs, acc) = match xs
+    Nil        => cl_rev(acc, Nil)
+    Cons(h, t) => cl_field_sig(t, Cons(h.sig, acc))
+fn cl_names() = cl_app(["LumeBridge", "LumeBridge.dll", "System.Private.CoreLib", "<Module>", "B", "err", "H", "O"], cl_app(cl_types(), cl_app(cl_field_n(cl_mrefs(), Nil), cl_field_n(cl_prims(), Nil))))
+fn cl_name_at(xs, name, o) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == name then o else cl_name_at(t, name, o + count(h) + 1)
+fn cl_strings(xs, acc) = match xs
+    Nil        => cl_pad(acc, 4)
+    Cons(h, t) => cl_strings(t, acc + cl_hs(h, 0, "") + "00")
+fn cl_psig(n) = "00" + cl_h8(n) + "0a" + slice("0a0a0a0a0a", 0, 2 * n)
+fn cl_locals() = "07040a" + cl_sv("GCHandle") + "1c1d05"
+fn cl_blobs() = cl_app(["061c", "00010a1c", "00011c0a", "1d05", "01000000", cl_locals(), cl_psig(0), cl_psig(1), cl_psig(2), cl_psig(3), cl_psig(5)], cl_field_sig(cl_mrefs(), Nil))
+fn cl_blob_at(xs, b, o) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == b then o else cl_blob_at(t, b, o + count(h) / 2 + 1)
+fn cl_blob_heap(xs, acc) = match xs
+    Nil        => cl_pad(acc, 4)
+    Cons(h, t) => cl_blob_heap(t, acc + cl_h8(count(h) / 2) + h)
+## --- tables; hp = {ns: the names, bs: the blobs}
+fn cl_n(hp, name) = cl_h16(cl_name_at(hp.ns, name, 1))
+fn cl_b(hp, blob) = cl_h16(cl_blob_at(hp.bs, blob, 1))
+fn cl_t_types(hp, xs, acc) = match xs
+    Nil        => acc
+    Cons(n, t) => match t
+        Nil        => acc
+        Cons(s, r) => cl_t_types(hp, r, acc + cl_h16(6) + cl_n(hp, n) + cl_n(hp, s))
+fn cl_t_mrefs(hp, ms, acc) = match ms
+    Nil        => acc
+    Cons(m, t) => cl_t_mrefs(hp, t, acc + cl_h16(8 * cl_tr(m.ty) + 1) + cl_n(hp, m.n) + cl_b(hp, m.sig))
+fn cl_t_method(hp, rva, name, sig) = cl_h32(rva) + cl_h16(0) + cl_h16(150) + cl_n(hp, name) + cl_b(hp, sig) + cl_h16(1)
+fn cl_t_prims(hp, ps, rva, acc) = match ps
+    Nil        => acc
+    Cons(p, t) => cl_t_prims(hp, t, rva + count(cl_tried(p.code)) / 2, acc + cl_t_method(hp, rva, p.n, cl_psig(p.k)))
+fn cl_t_attrs(hp, row, last, acc) = if row > last then acc else cl_t_attrs(hp, row + 1, last, acc + cl_h16(32 * row) + cl_h16(11) + cl_b(hp, "01000000"))
+## the bodies start at `rva`, H and O first
+fn cl_tables(hp, rva) =
+    let np = cl_len(cl_prims(), 0) in
+    let r1 = rva + count(cl_h_body()) / 2 in
+    let r2 = r1 + count(cl_o_body()) / 2 in
+    let counts = cl_h32(1) + cl_h32(cl_len(cl_types(), 0) / 2) + cl_h32(2) + cl_h32(1) + cl_h32(np + 2) + cl_h32(cl_len(cl_mrefs(), 0)) + cl_h32(np) + cl_h32(1) + cl_h32(1) + cl_h32(1) + cl_h32(1) in
+    let head = cl_h32(0) + "02000001" + "5714020809000000" + "00fa013300160000" in
+    let module = cl_h16(0) + cl_n(hp, "LumeBridge.dll") + cl_h16(1) + cl_h16(0) + cl_h16(0) in
+    let typedefs = cl_h32(0) + cl_n(hp, "<Module>") + cl_h16(0) + cl_h16(0) + cl_h16(1) + cl_h16(1) + cl_h32(1048961) + cl_n(hp, "B") + cl_n(hp, "LumeBridge") + cl_h16(5) + cl_h16(1) + cl_h16(1) in
+    let field = cl_h16(22) + cl_n(hp, "err") + cl_b(hp, "061c") in
+    let methods = cl_t_method(hp, rva, "H", "00010a1c") + cl_t_method(hp, r1, "O", "00011c0a") + cl_t_prims(hp, cl_prims(), r2, "") in
+    let asm = cl_h32(32772) + cl_h16(1) + cl_h16(0) + cl_h16(0) + cl_h16(0) + cl_h32(0) + cl_h16(0) + cl_n(hp, "LumeBridge") + cl_h16(0) in
+    let aref = cl_zero(8, "") + cl_h32(0) + cl_h16(0) + cl_n(hp, "System.Private.CoreLib") + cl_h16(0) + cl_h16(0) in
+    cl_pad(head + counts + module + cl_t_types(hp, cl_types(), "") + typedefs + field + methods + cl_t_mrefs(hp, cl_mrefs(), "") + cl_t_attrs(hp, 3, np + 2, "") + cl_b(hp, cl_locals()) + cl_b(hp, "1d05") + asm + aref, 4)
+fn cl_stream(off, body, name) = cl_h32(off) + cl_h32(count(body) / 2) + cl_pad(cl_hs(name, 0, "") + "00", 4)
+fn cl_metadata(rva) =
+    let hp = {ns: cl_names(), bs: cl_blobs()} in
+    let ts = cl_tables(hp, rva) in
+    let ss = cl_strings(hp.ns, "00") in
+    let gs = "4c756d654272696467654d6f64756c65" in
+    let bs = cl_blob_heap(hp.bs, "00") in
+    let o1 = 32 + 12 + 20 + 16 + 16 in
+    let o2 = o1 + count(ts) / 2 in
+    let o3 = o2 + count(ss) / 2 in
+    let o4 = o3 + count(gs) / 2 in
+    "42534a4201000100" + cl_h32(0) + cl_h32(12) + cl_hs("v4.0.30319", 0, "") + "0000" + cl_h16(0) + cl_h16(4) + cl_stream(o1, ts, "#~") + cl_stream(o2, ss, "#Strings") + cl_stream(o3, gs, "#GUID") + cl_stream(o4, bs, "#Blob") + ts + ss + gs + bs
+## the assembly: a 64-bit PE image with one section, code only (no import, no relocation)
+fn cl_image_hex() =
+    let code = cl_join(Cons(cl_h_body(), Cons(cl_o_body(), cl_bodies(cl_prims(), Nil))), "") in
+    let mrva = 8192 + 72 + count(code) / 2 in
+    let md = cl_metadata(8192 + 72) in
+    let cor = cl_h32(72) + "02000500" + cl_h32(mrva) + cl_h32(count(md) / 2) + cl_h32(1) + cl_zero(52, "") in
+    let text = cor + code + md in
+    let n = count(text) / 2 in
+    let raw = cl_pad(text, 512) in
+    let dos = "4d5a" + cl_zero(58, "") + cl_h32(128) + cl_zero(64, "") in
+    let coff = "50450000" + "6486" + cl_h16(1) + cl_zero(12, "") + cl_h16(240) + cl_h16(8226) in
+    let opt = "0b02" + "3000" + cl_h32(count(raw) / 2) + cl_zero(12, "") + cl_h32(8192) + cl_h64(6442450944) + cl_h32(8192) + cl_h32(512) + cl_h16(4) + cl_zero(6, "") + cl_h16(4) + cl_h16(0) + cl_h32(0) + cl_h32(8192 + (n + 8191) / 8192 * 8192) + cl_h32(512) + cl_h32(0) + cl_h16(3) + cl_h16(34112) + cl_h64(4194304) + cl_h64(16384) + cl_h64(1048576) + cl_h64(8192) + cl_h32(0) + cl_h32(16) in
+    let dirs = cl_zero(112, "") + cl_h32(8192) + cl_h32(72) + cl_zero(8, "") in
+    let sect = "2e74657874000000" + cl_h32(n) + cl_h32(8192) + cl_h32(count(raw) / 2) + cl_h32(512) + cl_zero(12, "") + cl_h32(1610612768) in
+    cl_pad(dos + coff + opt + dirs + sect, 512) + raw
+fn cl_image() = let h = cl_image_hex() in cl_unhex(h, buf_new(count(h) / 2), 0)
+## --- where hostfxr is
+fn cl_sep(door) = if door.os == "windows" then chr(92) else "/"
+fn cl_split(s, sep, start, i, acc) = if i >= count(s) then cl_rev(if i > start then Cons(slice(s, start, i), acc) else acc, Nil) else if at(s, i) == sep then cl_split(s, sep, i + 1, i + 1, if i > start then Cons(slice(s, start, i), acc) else acc) else cl_split(s, sep, start, i + 1, acc)
+fn cl_digits(s, i) = if i >= count(s) then i > 0 else ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and cl_digits(s, i + 1)
+## "8.0.34" as one number that orders versions; 0 for anything else (a preview)
+fn cl_ver(s) = let p = cl_split(s, ".", 0, 0, Nil) in if cl_len(p, 0) != 3 or count(s) > 14 then 0 else if not cl_digits(p[0], 0) or not cl_digits(p[1], 0) or not cl_digits(p[2], 0) then 0 else toint(p[0]) * 1000000000 + toint(p[1]) * 100000 + toint(p[2])
+fn cl_best(xs, best) = match xs
+    Nil        => best
+    Cons(h, t) => cl_best(t, if cl_ver(h) > cl_ver(best) then h else best)
+fn cl_fxr_name(door) = if door.os == "windows" then "hostfxr.dll" else if door.os == "macos" then "libhostfxr.dylib" else "libhostfxr.so"
+fn cl_in_root(door, root) =
+    let s = cl_sep(door) in
+    let d = root + s + "host" + s + "fxr" in
+    if root == "" or fs_path_exists(d) != 1 then
+        ""
+    else
+        let v = cl_best(cl_split(fs_read_dir(d), chr(10), 0, 0, Nil), "") in
+        let p = d + s + v + s + cl_fxr_name(door) in
+        if v != "" and fs_path_exists(p) == 1 then p else ""
+fn cl_trim(d) = if count(d) > 1 and (at(d, count(d) - 1) == "/" or at(d, count(d) - 1) == chr(92)) then slice(d, 0, count(d) - 1) else d
+fn cl_dir_of(p, i) = if i <= 0 then "" else if at(p, i) == "/" or at(p, i) == chr(92) then slice(p, 0, i) else cl_dir_of(p, i - 1)
+fn cl_roots(door, rs) = match rs
+    Nil        => ""
+    Cons(h, t) => let p = cl_in_root(door, cl_trim(h)) in if p != "" then p else cl_roots(door, t)
+fn cl_usual(door) = if door.os == "windows" then [os_getenv("ProgramFiles") + chr(92) + "dotnet"] else if door.os == "macos" then ["/usr/local/share/dotnet"] else ["/usr/lib/dotnet", "/usr/share/dotnet", "/usr/lib64/dotnet"]
+fn clr_lib_path(door) = if door.ok != 1 then "" else cl_roots(door, Cons(os_getenv("DOTNET_ROOT"), cl_app(cl_split(os_getenv("PATH"), if door.os == "windows" then ";" else ":", 0, 0, Nil), cl_usual(door))))
+## ROOT/host/fxr/VERSION/hostfxr.dll -> ROOT
+fn cl_up(p, n) = if n == 0 then p else cl_up(cl_dir_of(p, count(p) - 1), n - 1)
+## --- start
+fn cl_fail(err) = {ok: 0, clr: {ok: 0, door: {ok: 0}, fns: Nil, last: buf_new(8)}, err: err}
+## a text of the hosting interface: UTF-16 on Windows, UTF-8 elsewhere
+fn cl_text(door, s) = if door.os == "windows" then ws_wstr(s) else (door.cstr)(s)
+fn cl_jesc(s, i, acc) = if i >= count(s) then acc else let c = at(s, i) in cl_jesc(s, i + 1, acc + (if c == chr(34) or c == chr(92) then chr(92) + c else if ord(c) < 32 then "" else c))
+fn cl_q(s) = chr(34) + cl_jesc(s, 0, "") + chr(34)
+fn cl_eq_at(s, i) = if i >= count(s) then 0 - 1 else if at(s, i) == "=" then i else cl_eq_at(s, i + 1)
+fn cl_props(os, acc) = match os
+    Nil        => acc
+    Cons(h, t) =>
+        let k = cl_eq_at(h, 0) in
+        if k <= 0 then
+            cl_props(t, acc)
+        else
+            let v = slice(h, k + 1, count(h)) in
+            cl_props(t, acc + (if acc == "" then "" else ",") + cl_q(slice(h, 0, k)) + ":" + (if v == "true" or v == "false" then v else cl_q(v)))
+fn cl_config(options) = "{{\"runtimeOptions\":{{\"rollForward\":\"LatestMajor\",\"framework\":{{\"name\":\"Microsoft.NETCore.App\",\"version\":\"8.0.0\"}},\"configProperties\":{{" + cl_props(options, "") + "}}}}}}"
+fn cl_hexcode(n) = let u = (if n < 0 then n + 4294967296 else n) in "0x" + cl_h8(u / 16777216) + cl_h8(u / 65536) + cl_h8(u / 256) + cl_h8(u)
+fn cl_tmp(door) = let t = (if door.os == "windows" then os_getenv("TEMP") else os_getenv("TMPDIR")) in if t == "" then "/tmp" else cl_trim(t)
+## hostfxr reads the settings from a file: a private folder that is gone when this returns
+fn cl_host(door, lib, root, options) =
+    let d = cl_tmp(door) + cl_sep(door) + "lume_clr_" + str(os_getpid()) + "_" + str(os_monotonic_ns()) in
+    let f = d + cl_sep(door) + "lume.runtimeconfig.json" in
+    if fs_mkdir_private(d) != 1 or fs_write_sync(f, cl_config(options)) != 1 then
+        {h: 0, rc: 0 - 1}
+    else
+        let wf = cl_text(door, f) in
+        let wr = cl_text(door, root) in
+        let pb = buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_new(24), 0, 24), 8, 0), 16, buf_addr(wr)) in
+        let h = buf_new(8) in
+        let rc = (door.call)((door.sym)(lib, "hostfxr_initialize_for_runtime_config"), "wiii", [buf_addr(wf), buf_addr(pb), buf_addr(h)]) in
+        let z = fs_remove(f) + fs_rmdir(d) + 0 * (buf_len(wr) + buf_len(pb)) in
+        {h: buf_get_u64le(h, 0), rc: rc}
+fn cl_delegate(door, lib, h, kind) = let p = buf_new(8) in let rc = (door.call)((door.sym)(lib, "hostfxr_get_runtime_delegate"), "wiwi", [h, kind, buf_addr(p)]) in if rc != 0 then 0 else buf_get_u64le(p, 0)
+fn cl_bind(door, getfp, ps, acc) = match ps
+    Nil        => cl_rev(acc, Nil)
+    Cons(p, t) =>
+        let tn = cl_text(door, "LumeBridge.B, LumeBridge") in
+        let mn = cl_text(door, p.n) in
+        let out = buf_new(8) in
+        let rc = (door.call)(getfp, "wiiiiii", [buf_addr(tn), buf_addr(mn), 0 - 1, 0, 0, buf_addr(out)]) in
+        if rc != 0 then Nil else cl_bind(door, getfp, t, Cons({n: p.n, f: buf_get_u64le(out, 0)}, acc))
+fn clr_open_lib(door, lib, root, options) =
+    if door.ok != 1 or lib.ok != 1 then
+        cl_fail(if door.ok != 1 then "no chameleon door" else lib.err)
+    else if (door.sym)(lib, "hostfxr_initialize_for_runtime_config") == 0 then
+        cl_fail("the library is not hostfxr of .NET")
+    else
+        let s = cl_host(door, lib, root, options) in
+        if s.rc < 0 or s.rc > 2 or s.h == 0 then
+            cl_fail(if s.rc == 0 - 1 then "cannot write the settings in " + cl_tmp(door) else "the .NET runtime (8 or newer) did not start: " + cl_hexcode(s.rc))
+        else
+            let load = cl_delegate(door, lib, s.h, 8) in
+            let getfp = cl_delegate(door, lib, s.h, 6) in
+            let z = (door.call)((door.sym)(lib, "hostfxr_close"), "wi", [s.h]) in
+            if load == 0 or getfp == 0 then
+                cl_fail("the .NET runtime (8 or newer) did not start")
+            else
+                cl_bridge(door, load, getfp)
+fn cl_bridge(door, load, getfp) =
+    let img = cl_image() in
+    let rc = (door.call)(load, "wiiiiii", [buf_addr(img), buf_len(img), 0, 0, 0, 0]) in
+    let fns = (if rc != 0 then Nil else cl_bind(door, getfp, cl_prims(), Nil)) in
+    if cl_len(fns, 0) == 0 then cl_fail("the .NET runtime refused the bridge: " + cl_hexcode(rc)) else {ok: 1, clr: {ok: 1, door: door, fns: fns, last: buf_new(8)}, err: ""}
+fn clr_open(door, options) = let p = clr_lib_path(door) in if door.ok != 1 then cl_fail("no chameleon door") else if p == "" then cl_fail("no .NET runtime found (install .NET 8 or newer, or set DOTNET_ROOT)") else clr_open_lib(door, (door.open)(p), cl_up(p, 4), options)
+## --- calls
+fn cl_fn(fns, name) = match fns
+    Nil        => 0
+    Cons(h, t) => if h.n == name then h.f else cl_fn(t, name)
+fn cl_c(c, name, sig, args) = if c.ok != 1 then 0 else (c.door.call)(cl_fn(c.fns, name), sig, args)
+fn clr_str(c, s) = let b = buf_from_str(s + " ") in cl_c(c, "Str", "iii", [buf_addr(b), count(s)])
+fn clr_long(c, n) = cl_c(c, "I8", "ii", [n])
+fn clr_int(c, n) = if n >= 0 - 2147483648 and n <= 2147483647 then cl_c(c, "I4", "ii", [n]) else clr_long(c, n)
+fn clr_double(c, x) = cl_c(c, "R8", "ii", [f64_bits(x)])
+fn clr_bool(c, b) = cl_c(c, "Bool", "ii", [if b then 1 else 0])
+fn clr_ptr(c, addr) = cl_c(c, "Ptr", "ii", [addr])
+fn clr_bytes(c, buf) = let b = (if buf_len(buf) == 0 then buf_new(1) else buf) in cl_c(c, "In", "iii", [buf_addr(b), buf_len(buf)])
+fn cl_fill(c, a, xs, i) = match xs
+    Nil        => a
+    Cons(h, t) => let z = cl_c(c, "Put", "iiii", [a, i, h]) in cl_fill(c, a, t, i + 1)
+fn clr_array(c, xs) = let a = cl_c(c, "Arr", "ii", [cl_len(xs, 0)]) in if a == 0 then 0 else cl_fill(c, a, xs, 0)
+fn clr_free(c, o) = if o == 0 then 0 else cl_c(c, "Free", "ii", [o])
+fn clr_load(c, path) = let s = clr_str(c, path) in let a = cl_c(c, "Load", "ii", [s]) in let z = clr_free(c, s) in a
+fn clr_type(c, name) = let s = clr_str(c, name) in let a = cl_c(c, "Type", "ii", [s]) in let z = clr_free(c, s) in a
+## flags is a sum of BindingFlags: Instance 4, Static 8, Public 16, FlattenHierarchy 64, InvokeMethod 256, CreateInstance
+## 512, GetField 1024, SetField 2048, GetProperty 4096, SetProperty 8192, OptionalParamBinding 262144
+fn cl_invoke(c, ty, obj, name, flags, args) =
+    if c.ok != 1 or (ty == 0 and obj == 0) then
+        0
+    else
+        let n = clr_str(c, name) in
+        let a = clr_array(c, args) in
+        let r = cl_c(c, "Call", "iiiiii", [ty, obj, n, a, flags]) in
+        let z = clr_free(c, n) + clr_free(c, a) in
+        r
+fn clr_call_static(c, ty, name, args) = cl_invoke(c, ty, 0, name, 262144 + 256 + 64 + 16 + 8, args)
+fn clr_new(c, ty, args) = cl_invoke(c, ty, 0, "", 262144 + 512 + 16 + 4, args)
+fn clr_call(c, obj, name, args) = cl_invoke(c, 0, obj, name, 262144 + 256 + 16 + 4, args)
+fn clr_get(c, obj, name) = cl_invoke(c, 0, obj, name, 4096 + 1024 + 16 + 4, Nil)
+fn clr_get_static(c, ty, name) = cl_invoke(c, ty, 0, name, 4096 + 1024 + 64 + 16 + 8, Nil)
+## a set answers nothing, so success is the absence of an exception: what was pending before is dropped first
+fn cl_set(c, ty, obj, name, flags, v) =
+    let e0 = cl_c(c, "Err", "i", Nil) in
+    let z0 = clr_free(c, e0) in
+    let z = cl_invoke(c, ty, obj, name, flags, [v]) in
+    let e = cl_c(c, "Err", "i", Nil) in
+    if e == 0 then
+        (if c.ok == 1 and ty + obj != 0 then 1 else 0)
+    else
+        let k = buf_set_u64le(c.last, 0, e) in
+        0
+fn clr_set(c, obj, name, v) = cl_set(c, 0, obj, name, 8192 + 2048 + 16 + 4, v)
+fn clr_set_static(c, ty, name, v) = cl_set(c, ty, 0, name, 8192 + 2048 + 64 + 16 + 8, v)
+fn clr_type_in(c, asm, name) = let n = clr_str(c, name) in let t = clr_bool(c, true) in let r = clr_call(c, asm, "GetType", [n, t]) in let z = clr_free(c, n) + clr_free(c, t) in r
+fn clr_to_int(c, o) = cl_c(c, "ToI", "ii", [o])
+fn clr_to_double(c, o) = f64_from_bits(cl_c(c, "ToR", "ii", [o]))
+## the bytes of a text or of a byte[]: a first try with room for most, a second one with the exact size
+fn cl_take(c, f, o) =
+    let b = buf_new(256) in
+    let n = cl_c(c, f, "iiii", [o, buf_addr(b), 256]) in
+    if n <= 256 then
+        buf_slice(b, 0, n)
+    else
+        let d = buf_new(n) in
+        let m = cl_c(c, f, "iiii", [o, buf_addr(d), n]) in
+        if m == n then d else buf_new(0)
+fn clr_to_str(c, o) = if o == 0 or c.ok != 1 then "" else let b = cl_take(c, "Text", o) in buf_to_str(b, 0, buf_len(b))
+fn clr_to_bytes(c, o) = if o == 0 or c.ok != 1 then buf_new(0) else cl_take(c, "Out", o)
+fn cl_exception(c, e) =
+    let t = clr_call(c, e, "GetType", Nil) in
+    let n = clr_get(c, t, "FullName") in
+    let m = clr_get(c, e, "Message") in
+    let s = clr_to_str(c, n) + ": " + clr_to_str(c, m) in
+    let z = clr_free(c, t) + clr_free(c, n) + clr_free(c, m) + clr_free(c, e) in
+    s
+fn clr_error(c) =
+    if c.ok != 1 then
+        ""
+    else
+        let k = buf_get_u64le(c.last, 0) in
+        let e = (if k != 0 then k else cl_c(c, "Err", "i", Nil)) in
+        let z = buf_set_u64le(c.last, 0, 0) in
+        if e == 0 then "" else cl_exception(c, e)
+fn test_versions_are_ordered() = cl_best(["8.0.34", "10.0.1", "9.0.0", "11.0.0-preview.1"], "") == "10.0.1" and cl_up("/r/host/fxr/8.0.1/libhostfxr.so", 4) == "/r"
+fn test_settings_are_json() = cl_config(["System.GC.Server=false", "a=b\"c"]) == "{{\"runtimeOptions\":{{\"rollForward\":\"LatestMajor\",\"framework\":{{\"name\":\"Microsoft.NETCore.App\",\"version\":\"8.0.0\"}},\"configProperties\":{{\"System.GC.Server\":false,\"a\":\"b\\\"c\"}}}}}}"
+fn test_bridge_is_a_whole_image() = let h = cl_image_hex() in count(h) % 1024 == 0 and slice(h, 0, 4) == "4d5a" and cl_tr("Byte") == 20 and cl_mrow(cl_mrefs(), "Object.GetType", 1) == 22 and cl_name_at(cl_names(), "Free", 1) > 0 and cl_blob_at(cl_blobs(), cl_psig(5), 1) > 0

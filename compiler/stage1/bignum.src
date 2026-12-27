@@ -127,18 +127,22 @@ fn bn_s1(x) = match x
     Cons(h, t) => Cons(bit_or(bit_shr(h, 1), bit_shl(bit_and(bn_hd(t), 1), 23)), bn_s1(t))
 fn bn_shl_limbs(x, k) = if k == 0 then x else Cons(0, bn_shl_limbs(x, k - 1))
 ## a mod m by shift-and-subtract (m > 0); fine for one-off reductions
-fn bn_mod(a, m) = let x = bn_norm(a) in if bn_cmp(x, m) < 0 then x else bn_modgo(x, m, bn_bits(x) - bn_bits(m))
-fn bn_modgo(x, m, k) =
-    if k < 0 then
+## the remainder takes the bits of x from the highest on: twice itself and the bit, less m when that is not below m
+fn bn_mod(a, m) =
+    let x = bn_norm(a) in
+    if bn_cmp(x, m) < 0 then
         x
     else
-        let mk = bn_shlb(m, k) in
-        bn_modgo(if bn_cmp(x, mk) >= 0 then bn_sub(x, mk) else x, m, k - 1)
-fn bn_shlb(x, k) = bn_norm(bn_shlbits(bn_shl_limbs(x, k / 24), k % 24))
-fn bn_shlbits(x, s) = if s == 0 then x else bn_sb(x, s, 0)
-fn bn_sb(x, s, c) = match x
-    Nil        => if c > 0 then Cons(c, Nil) else Nil
-    Cons(h, t) => let v = bit_shl(h, s) + c in Cons(bit_and(v, 16777215), bn_sb(t, s, bit_shr(v, 24)))
+        let mn = bn_norm(m) in
+        let k = bn_klenw(mn) in
+        let n = bn_bits(x) in
+        bn_towlist(bn_modgo(bn_fw(x, (n + 29) / 30), bn_fw(mn, k), k, n - 1, bn_lbnew(k + 1)), k)
+fn bn_modgo(x, mb, k, i, r) =
+    if i < 0 then
+        r
+    else
+        let d = bn_dbl2(r, k + 1, 0, bit_and(bit_shr(bn_lbget(x, i / 30), i % 30), 1)) in
+        bn_modgo(x, mb, k, i - 1, if bn_lbcmpm(d, mb, k, k) >= 0 then bn_lbset(bn_lbsubm(d, mb, k, 0, 0), k, 0) else d)
 
 ## --- Montgomery arithmetic (R = 2^(24 k)) ---------------------------------------------------------------------------
 ## -m^-1 mod 2^24 by Newton's iteration on the low limb
@@ -187,19 +191,35 @@ fn bn_pw(bm, e, i, acc, c) =
         bn_pw(bm, e, i - 1, if bn_bit(e, i) == 1 then bn_mm(s, bm, c) else s, c)
 fn bn_invmod(a, p) = bn_modexp(a, bn_sub(p, bn_small(2)), p)
 
-## --- fast bn_modexp: buffer-backed CIOS Montgomery + sliding window --------------------------------------------------
+## --- Montgomery on buffers (the field of P-384, the last step of an RSA signature) -------------------------------------
 ## The list form above (bn_mont/bn_mm/bn_pw) allocates a Cons cell per limb per op -> O(k^2) allocations -> the 616 ms.
-## Here a number is a contiguous buffer of k 24-bit limbs, one limb per 8-byte little-endian slot (buf_get/set_u64le,
-## shipped builtins -- no new runtime). The CIOS inner loops mutate the accumulator buffer in place (buf_set returns
-## the same cell): ZERO allocation in the hot loop. The public EC API (bn_mm/bn_tomont/... used by tlspki) is untouched;
-## only bn_modexp/bn_invmod take this path. bn_modexp_ref is the list oracle the tests check against.
+## Here a number is a contiguous buffer of 30-bit limbs, one limb per 8-byte little-endian slot (buf_get/set_u64le,
+## shipped builtins -- no new runtime). 30-bit limbs keep every CIOS product (a_i*b_j < 2^60) plus its accumulated
+## carry (< 2^31) well under the 63-bit wrap point, while cutting the limb count ~30 % versus the old 24-bit limbs
+## (a 2048-bit modulus is 69 limbs, not 86). The CIOS inner loops mutate the accumulator buffer in place (buf_set
+## returns the same cell): ZERO allocation in the hot loop. The public EC API (bn_mm/bn_tomont/... used by tlspki) works
+## on lists; bn_modexp, bn_invmod, bn_mod and P-384 of tlspki take this path. bn_modexp_ref is the list oracle the tests check against.
 fn bn_lbnew(n) = buf_new(8 * n)
 fn bn_lbget(b, j) = buf_get_u64le(b, 8 * j)
 fn bn_lbset(b, j, v) = buf_set_u64le(b, 8 * j, v)
-fn bn_lbfill(b, x, n, j) = if j >= n then b else bn_lbfill(bn_lbset(b, j, bn_hd(x)), bn_tl(x), n, j + 1)
-fn bn_lbfrom(x, n) = bn_lbfill(bn_lbnew(n), x, n, 0)
-fn bn_lblist(b, n, j) = if j >= n then Nil else Cons(bn_lbget(b, j), bn_lblist(b, n, j + 1))
-fn bn_lbtolist(b, n) = bn_norm(bn_lblist(b, n, 0))
+## the k limbs of 30 bits of x: v holds the n bits already taken from the 24-bit limbs
+fn bn_fromw(x, k, j, v, n, out) =
+    if j >= k then
+        out
+    else if n >= 30 then
+        bn_fromw(x, k, j + 1, bit_shr(v, 30), n - 30, bn_lbset(out, j, bit_and(v, 1073741823)))
+    else
+        bn_fromw(bn_tl(x), k, j, v + bit_shl(bn_hd(x), n), n + 24, out)
+fn bn_fw(x, k) = bn_fromw(x, k, 0, 0, 0, bn_lbnew(k))
+## the bignum value of the k 30-bit limbs in b (Sum limb_j * 2^(30 j))
+fn bn_tw(b, k, j, v, n, acc) =
+    if n >= 24 then
+        bn_tw(b, k, j, bit_shr(v, 24), n - 24, Cons(bit_and(v, 16777215), acc))
+    else if j >= k then
+        bn_rev(Cons(v, acc), Nil)
+    else
+        bn_tw(b, k, j + 1, v + bit_shl(bn_lbget(b, j), n), n + 30, acc)
+fn bn_towlist(b, k) = bn_norm(bn_tw(b, k, 0, 0, 0, Nil))
 fn bn_lbcopy(out, t, n, j) = if j >= n then out else bn_lbcopy(bn_lbset(out, j, bn_lbget(t, j)), t, n, j + 1)
 ## compare t (k+1 limbs) with m (k limbs, implicit 0 at index k), from the high limb down
 fn bn_lbcmpm(t, mb, k, i) =
@@ -209,101 +229,54 @@ fn bn_lbcmpm(t, mb, k, i) =
         let tv = bn_lbget(t, i) in
         let mv = if i >= k then 0 else bn_lbget(mb, i) in
         if tv > mv then 1 else if tv < mv then 0 - 1 else bn_lbcmpm(t, mb, k, i - 1)
-fn bn_lbsubm(out, t, mb, k, j, borrow) =
+## t - m, in place
+fn bn_lbsubm(t, mb, k, j, borrow) =
     if j >= k then
-        out
+        t
     else
         let d = bn_lbget(t, j) - bn_lbget(mb, j) - borrow in
         if d < 0 then
-            bn_lbsubm(bn_lbset(out, j, d + 16777216), t, mb, k, j + 1, 1)
+            bn_lbsubm(bn_lbset(t, j, d + 1073741824), mb, k, j + 1, 1)
         else
-            bn_lbsubm(bn_lbset(out, j, d), t, mb, k, j + 1, 0)
-## CIOS step 1: t[0..k-1] += a_i * b, returns the out-carry above limb k-1
-fn bn_mml1(t, ai, bb, k, j, carry) =
-    if j >= k then
-        carry
+            bn_lbsubm(bn_lbset(t, j, d), mb, k, j + 1, 0)
+## Montgomery product of two k-limb buffers -> a new one, by the runtime (rt_mont.src), in constant time
+fn bn_mmb(ab, bb, c) = crypto_mont_mul(bn_lbnew(c.k + 2), ab, bb, c.mb, c.minv)
+## 30-bit Montgomery context (R = 2^(30 k)); minv = -m^-1 mod 2^30 by Newton on the low 30 bits of m (m is odd)
+fn bn_newtonw(m0, x, k) = if k == 0 then x else bn_newtonw(m0, bit_and(x * (2 - bit_and(m0 * x, 1073741823)), 1073741823), k - 1)
+fn bn_klenw(m) = (bn_bits(m) + 29) / 30
+## 2^(60 k) mod m: from 2^(bits - 1), which is below m, one doubling after another
+fn bn_dbl2(a, k, j, c) = if j >= k then a else let v = 2 * bn_lbget(a, j) + c in bn_dbl2(bn_lbset(a, j, bit_and(v, 1073741823)), k, j + 1, bit_shr(v, 30))
+fn bn_dblm(a, mb, k, n) =
+    if n <= 0 then
+        a
     else
-        let p = bn_lbget(t, j) + ai * bn_lbget(bb, j) + carry in
-        let t2 = bn_lbset(t, j, bit_and(p, 16777215)) in
-        bn_mml1(t2, ai, bb, k, j + 1, bit_shr(p, 24))
-## CIOS step 2 (reduction): for j in 1..k-1, t[j-1] = (t[j] + u*m[j] + carry) low; returns the out-carry
-fn bn_mml2(t, u, mb, k, j, carry) =
-    if j >= k then
-        carry
-    else
-        let p = bn_lbget(t, j) + u * bn_lbget(mb, j) + carry in
-        let t2 = bn_lbset(t, j - 1, bit_and(p, 16777215)) in
-        bn_mml2(t2, u, mb, k, j + 1, bit_shr(p, 24))
-## one CIOS outer iteration for limb a_i of a (classic Koc CIOS; t has k+2 slots)
-fn bn_mmstep(t, ai, bb, c) =
-    let c1 = bn_mml1(t, ai, bb, c.k, 0, 0) in
-    let sK = bn_lbget(t, c.k) + c1 in
-    let ta = bn_lbset(t, c.k, bit_and(sK, 16777215)) in
-    let tb = bn_lbset(ta, c.k + 1, bit_shr(sK, 24)) in
-    let u = bit_and(bn_lbget(tb, 0) * c.minv, 16777215) in
-    let p0 = bn_lbget(tb, 0) + u * bn_lbget(c.mb, 0) in
-    let c2 = bn_mml2(tb, u, c.mb, c.k, 1, bit_shr(p0, 24)) in
-    let sK2 = bn_lbget(tb, c.k) + c2 in
-    let tc = bn_lbset(tb, c.k - 1, bit_and(sK2, 16777215)) in
-    bn_lbset(tc, c.k, bn_lbget(tc, c.k + 1) + bit_shr(sK2, 24))
-fn bn_mmouter(t, ab, bb, c, i) =
-    if i >= c.k then
-        t
-    else
-        bn_mmouter(bn_mmstep(t, bn_lbget(ab, i), bb, c), ab, bb, c, i + 1)
-## Montgomery product of two k-limb buffers -> a k-limb buffer
-fn bn_mmb(ab, bb, c) =
-    let t = bn_mmouter(bn_lbnew(c.k + 2), ab, bb, c, 0) in
-    let out = bn_lbnew(c.k) in
-    if bn_lbcmpm(t, c.mb, c.k, c.k) >= 0 then
-        bn_lbsubm(out, t, c.mb, c.k, 0, 0)
-    else
-        bn_lbcopy(out, t, c.k, 0)
-## buffer Montgomery context built once from the list context (reuses bn_newton / r2 of bn_mont)
+        let d = bn_dbl2(a, k + 1, 0, 0) in
+        bn_dblm(if bn_lbcmpm(d, mb, k, k) >= 0 then bn_lbset(bn_lbsubm(d, mb, k, 0, 0), k, 0) else d, mb, k, n - 1)
+fn bn_r2(mb, k, bits) = bn_dblm(bn_lbset(bn_lbnew(k + 1), (bits - 1) / 30, bit_shl(1, (bits - 1) % 30)), mb, k, 60 * k - bits + 1)
 fn bn_mont_buf(m) =
-    let c0 = bn_mont(m) in
-    {k: c0.k, minv: c0.minv, ml: bn_norm(m), mb: bn_lbfrom(c0.m, c0.k), r2b: bn_lbfrom(c0.r2, c0.k), oneb: bn_lbfrom(bn_small(1), c0.k)}
-fn bn_tomont_buf(x, c) = bn_mmb(bn_lbfrom(bn_mod(x, c.ml), c.k), c.r2b, c)
-fn bn_frommont_buf(x, c) = bn_lbtolist(bn_mmb(x, c.oneb, c), c.k)
-## sliding window (odd powers), window width bn_w()
-fn bn_w() = 5
-fn bn_pow2(k) = if k <= 0 then 1 else 2 * bn_pow2(k - 1)
-fn bn_sqn(a, n, c) = if n <= 0 then a else bn_sqn(bn_mmb(a, a, c), n - 1, c)
-## table of g^1, g^3, g^5, ...  (g2 = g^2); left entries, most-significant Cons first after bn_rev
-fn bn_tbl(cur, g2, c, left, acc) = if left <= 0 then bn_rev(acc, Nil) else bn_tbl(bn_mmb(cur, g2, c), g2, c, left - 1, Cons(cur, acc))
-fn bn_nthb(xs, k) = match xs
-    Nil        => Nil
-    Cons(h, t) => if k == 0 then h else bn_nthb(t, k - 1)
-fn bn_trim(e, l) = if bn_bit(e, l) == 0 then bn_trim(e, l + 1) else l
-fn bn_wval(e, l, i, b, acc) = if b > i then acc else bn_wval(e, l, i, b + 1, acc + bit_shl(bn_bit(e, b), b - l))
-fn bn_sw(acc, i, e, tbl, c) =
-    if i < 0 then
-        acc
-    else if bn_bit(e, i) == 0 then
-        bn_sw(bn_mmb(acc, acc, c), i - 1, e, tbl, c)
-    else
-        let l0 = if i - bn_w() + 1 > 0 then i - bn_w() + 1 else 0 in
-        let l = bn_trim(e, l0) in
-        let wv = bn_wval(e, l, i, l, 0) in
-        let a1 = bn_sqn(acc, i - l + 1, c) in
-        let a2 = bn_mmb(a1, bn_nthb(tbl, (wv - 1) / 2), c) in
-        bn_sw(a2, l - 1, e, tbl, c)
-fn bn_pw_buf(bm, e, onem, c) =
-    let n = bn_bits(e) in
-    if n == 0 then
-        onem
-    else
-        let g2 = bn_mmb(bm, bm, c) in
-        let tbl = bn_tbl(bm, g2, c, bn_pow2(bn_w() - 1), Nil) in
-        bn_sw(onem, n - 1, e, tbl, c)
-fn bn_modexp(b, e, m) =
-    let c = bn_mont_buf(m) in
-    let bm = bn_tomont_buf(b, c) in
-    let onem = bn_tomont_buf(bn_small(1), c) in
-    bn_frommont_buf(bn_pw_buf(bm, e, onem, c), c)
+    let mn = bn_norm(m) in
+    let k = bn_klenw(mn) in
+    let mb = bn_fw(mn, k) in
+    let m0 = bn_lbget(mb, 0) in
+    let inv = bn_newtonw(m0, 1, 6) in
+    {k: k, minv: bit_and(1073741824 - inv, 1073741823), ml: mn, mb: mb, r2b: bn_r2(mb, k, bn_bits(mn)), oneb: bn_fw(bn_small(1), k)}
+fn bn_tomont_buf(x, c) = bn_mmb(bn_fw(bn_mod(x, c.ml), c.k), c.r2b, c)
+fn bn_frommont_buf(x, c) = bn_towlist(bn_mmb(x, c.oneb, c), c.k)
+## b^e mod m, for an odd m above 2 (0 for any other): the work is the runtime's, crypto_modexp, in constant time for the sizes of the numbers
+fn bn_blen(x) = let n = (bn_bits(x) + 7) / 8 in if n == 0 then 1 else n
+fn bn_bytes(x) = bn_to_bytes(x, bn_blen(x))
+fn bn_modexp(b, e, m) = bn_from_bytes(crypto_modexp(bn_bytes(b), bn_bytes(e), bn_bytes(m)))
+## (a - b) mod m for a and b below m, in constant time: the subtraction, then m added back times its borrow
+fn bn_ctsubgo(out, a, b, k, j, br) = if j >= k then {out: out, br: br} else let d = bn_lbget(a, j) - bn_lbget(b, j) - br in let nb = 0 - bit_shr(d, 40) in bn_ctsubgo(bn_lbset(out, j, d + nb * 1073741824), a, b, k, j + 1, nb)
+fn bn_ctaddgo(out, a, b, f, k, j, cy) = if j >= k then out else let v = bn_lbget(a, j) + f * bn_lbget(b, j) + cy in bn_ctaddgo(bn_lbset(out, j, bit_and(v, 1073741823)), a, b, f, k, j + 1, bit_shr(v, 30))
+fn bn_ctsubm(a, b, c) = let s = bn_ctsubgo(bn_lbnew(c.k + 2), a, b, c.k, 0, 0) in bn_ctaddgo(bn_lbnew(c.k + 2), s.out, c.mb, s.br, c.k, 0, 0)
+## b^e mod m with e secret: big-endian bytes, of a length that does not depend on its value. The oracle of the tests is bn_modexp_ref
+fn bn_modexp_ct(b, e, m) = bn_from_bytes(crypto_modexp(bn_bytes(b), e, bn_bytes(m)))
 
 ## --- tests ----------------------------------------------------------------------------------------------------------
 fn bn_eqv(a, b) = bn_cmp(a, b) == 0
+fn bn_t_mod(i, x) = i == 0 or (let m = bn_mod(bn_mul(x, bn_from_hex("c4e19a7d3f05b28e6c1a4d7b90f3")), bn_from_hex("f3e582a6d0c1937e5b4a28f06d")) in let q = bn_add(m, bn_small(i)) in let r = bn_mod(x, q) in bn_cmp(r, q) < 0 and bn_eqv(bn_mod(bn_add(bn_mul(x, q), r), q), r) and bn_t_mod(i - 1, bn_add(bn_mul(m, m), bn_small(i * 7919))))
+fn test_bn_mod() = bn_t_mod(200, bn_from_hex("ffffffffffffffffffffffffffffffffffffffffffff")) and bn_eqv(bn_mod(bn_from_hex("123456789abcdef0123456789"), bn_small(97)), bn_small(72)) and bn_eqv(bn_mod(bn_from_hex("10000000000000000"), bn_from_hex("ffffffff")), bn_small(1)) and bn_is_zero(bn_mod(bn_mul(bn_small(12345), bn_small(1000003)), bn_small(1000003)))
 fn test_bn_modexp_tiny_vectors() =
     bn_eqv(bn_modexp(bn_small(3), bn_small(7), bn_small(7)), bn_small(3))
     and bn_eqv(bn_modexp(bn_small(2), bn_small(10), bn_small(1000003)), bn_small(1024))
@@ -324,8 +297,42 @@ fn test_bn_modexp_matches_ref_p256() =
     let b = bn_from_hex("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978") in
     bn_eqv(bn_modexp(b, bn_from_hex("10001"), m), bn_modexp_ref(b, bn_from_hex("10001"), m))
     and bn_eqv(bn_modexp(b, bn_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"), m), bn_modexp_ref(b, bn_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"), m))
+## a 512-bit modulus (17 limbs of 30 bits) exercises deeper carry chains than p256, vs the independent list oracle
+fn test_bn_modexp_matches_ref_512() =
+    let m = bn_from_hex("e3d1a7f04b92c6e58a1f3b7d0c94e26af85d1037b2e4c6981fa3d05b7c8e9124d6b8a3f10e295c7d48b1963fa0e5d2c71b4867f90a3e5d18c72f9b046e1a3d58f3") in
+    let b = bn_from_hex("1a2b3c4d5e6f708192a3b4c5d6e7f8091123344556677889900aabbccddeeff0123456789abcdeffedcba9876543210a1b2c3d4e5f6071829304152637485960") in
+    bn_eqv(bn_modexp(b, bn_from_hex("10001"), m), bn_modexp_ref(b, bn_from_hex("10001"), m))
+    and bn_eqv(bn_modexp(b, bn_from_hex("c4e19a7d3f05b28e6c1a4d7b90f3e582a6d0c1937e5b4a28f06d1c3b5a7e9024f1b8d6a3c5e70924b8d1f6a3c50e72b94"), m), bn_modexp_ref(b, bn_from_hex("c4e19a7d3f05b28e6c1a4d7b90f3e582a6d0c1937e5b4a28f06d1c3b5a7e9024f1b8d6a3c5e70924b8d1f6a3c50e72b94"), m))
 fn test_bn_invmod_roundtrip() =
     let p = bn_small(1000003) in
     let a = bn_small(12345) in
     let inv = bn_invmod(a, p) in
     bn_eqv(bn_mod(bn_mul(a, inv), p), bn_small(1))
+## a secret exponent in constant time agrees with the list oracle: exponents with zero bytes in front, 0, 1, a base above m and 0
+fn bn_ctx(b, eh, m) = let e = bn_unhex(eh) in bn_eqv(bn_modexp_ct(b, e, m), bn_modexp_ref(b, bn_from_bytes(e), m))
+fn test_bn_modexp_ct() =
+    let m = bn_from_hex("e3d1a7f04b92c6e58a1f3b7d0c94e26af85d1037b2e4c6981fa3d05b7c8e9124d6b8a3f10e295c7d48b1963fa0e5d2c71b4867f90a3e5d18c72f9b046e1a3d58f3") in
+    let b = bn_from_hex("1a2b3c4d5e6f708192a3b4c5d6e7f8091123344556677889900aabbccddeeff0123456789abcdeffedcba9876543210a1b2c3d4e5f6071829304152637485960") in
+    let p = bn_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff") in
+    bn_ctx(b, "c4e19a7d3f05b28e6c1a4d7b90f3e582a6d0c1937e5b4a28f06d1c3b5a7e9024f1b8d6a3c5e70924b8d1f6a3c50e72b94", m) and bn_ctx(b, "0000000000010001", m) and
+    bn_ctx(b, "00", m) and bn_ctx(b, "01", m) and bn_ctx(bn_add(m, b), "fedcba98", m) and bn_ctx(bn_small(0), "0102", m) and bn_ctx(bn_small(2), "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd", p) and
+    bn_ctx(bn_small(1), "fffff", bn_small(1000003)) and bn_ctx(bn_small(5), "f0", bn_small(7))
+## crypto_modexp against the reference for moduli of 1 to 41 bytes: digits of SHA-like noise, and long runs of ones, where every carry goes far
+fn bn_noise(n, s, acc) = if n <= 0 then acc else let v = bit_and(s * 1103515245 + 12345, 2147483647) in bn_noise(n - 1, v, acc + bn_byte(bit_and(bit_shr(v, 16), 255)))
+fn bn_ones(n) = if n <= 0 then "" else bn_byte(255) + bn_ones(n - 1)
+fn bn_vs(b, e, m) = bn_eqv(bn_from_bytes(crypto_modexp(b, e, m)), bn_modexp_ref(bn_mod(bn_from_bytes(b), bn_from_bytes(m)), bn_from_bytes(e), bn_from_bytes(m))) and count(crypto_modexp(b, e, m)) == count(m)
+fn bn_vsall(n) =
+    if n > 41 then
+        true
+    else
+        bn_vs(bn_noise(2 * n + 3, n, ""), bn_noise(5, n + 7, ""), bn_noise(n - 1, n + 99, "") + bn_byte(151)) and
+        bn_vs(bn_ones(n), bn_byte(1) + bn_ones(2), bn_ones(n)) and
+        bn_vs(bn_ones(3 * n), bn_ones(2), bn_byte(1) + bn_ones(n)) and
+        bn_vs(bn_noise(n, n, ""), bn_noise(4, n, ""), bn_ones(n - 1) + bn_byte(253)) and
+        bn_vsall(n + 1)
+fn test_modexp_every_size() = bn_vsall(1)
+fn test_modexp_refuses() = crypto_modexp("a", "b", "") == "" and crypto_modexp("a", "", "c") == "" and crypto_modexp("a", "b", bn_byte(1)) == "" and crypto_modexp("a", "b", bn_byte(0) + bn_byte(1)) == "" and crypto_modexp("a", "b", bn_byte(0)) == "" and crypto_modexp("a", "b", "cb") == ""
+fn bn_ctsx(a, b, m) = let c = bn_mont_buf(m) in bn_eqv(bn_towlist(bn_ctsubm(bn_fw(a, c.k), bn_fw(b, c.k), c), c.k), bn_mod(bn_add(bn_sub(m, b), a), m))
+fn test_bn_ctsubm() =
+    let m = bn_from_hex("e3d1a7f04b92c6e58a1f3b7d0c94e26af85d1037b2e4c6981fa3d05b7c8e9124d6") in
+    bn_ctsx(bn_small(5), bn_small(9), m) and bn_ctsx(bn_small(9), bn_small(5), m) and bn_ctsx(bn_small(0), bn_small(0), m) and bn_ctsx(bn_sub(m, bn_small(1)), bn_small(0), m) and bn_ctsx(bn_small(0), bn_sub(m, bn_small(1)), m) and bn_ctsx(bn_from_hex("3fffffff3fffffff"), bn_from_hex("40000000"), m)

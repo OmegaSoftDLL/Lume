@@ -1,0 +1,539 @@
+## baremetal.src -- Pure-Lume bare-metal building blocks testable outside a kernel (item H5).
+## Prefix: bmt_.
+## Subsystems:
+##   1. PS/2 Scancode Set 1 decoder (shift, caps lock, 0xE0 extended arrows/nav, release codes).
+##   2. Lossless FIFO ring buffer backed by `buf` (explicit full error, never overwrites silently).
+##   3. x86-64 4-level page tables in a `buf` (4 KiB & 2 MiB pages, R/W, U/S, NX, map/unmap/translate)
+##      plus an independent raw-buffer page-table walker (`bmt_pt_walk_raw`).
+##   4. PC16550D UART initialization port/value sequence (`bmt_uart16550_init`).
+##
+## Hardware references:
+##   - Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 3A:
+##     * Section 4.5 (4-Level Paging and 5-Level Paging), Figures 4-8 and 4-9
+##     * Section 4.6 (Access Rights)
+##     * Table 4-15 (Format of an IA-32e PML4 Entry (PML4E) that References a Page-Directory-Pointer Table)
+##     * Table 4-17 (Format of an IA-32e Page-Directory-Pointer-Table Entry (PDPTE) that References a Page Directory)
+##     * Table 4-18 (Format of an IA-32e Page-Directory Entry that Maps a 2-MByte Page, PS=1)
+##     * Table 4-19 (Format of an IA-32e Page-Directory Entry that References a Page Table, PS=0)
+##     * Table 4-20 (Format of an IA-32e Page-Table Entry that Maps a 4-KByte Page)
+##   - IBM PS/2 Technical Reference, Scan Code Set 1 (XT)
+##   - National Semiconductor PC16550D UART Datasheet, Section 7 (Registers)
+
+## --- 1. PS/2 Scancode Set 1 Decoder -----------------------------------------
+
+fn bmt_ps2_new() = {
+    lshift: false,
+    rshift: false,
+    ctrl: false,
+    alt: false,
+    caps: false,
+    extended: false
+}
+
+fn bmt_ps2_shift_active(st) = st.lshift or st.rshift
+
+fn bmt_ps2_letter(lo, hi, shift, caps) =
+    if shift != caps then hi else lo
+
+fn bmt_ps2_ext_key(code) =
+    if code == 72 then "Up"        ## 0xE0 0x48
+    else if code == 80 then "Down" ## 0xE0 0x50
+    else if code == 75 then "Left" ## 0xE0 0x4B
+    else if code == 77 then "Right"## 0xE0 0x4D
+    else if code == 71 then "Home" ## 0xE0 0x47
+    else if code == 79 then "End"  ## 0xE0 0x4F
+    else if code == 73 then "PageUp"   ## 0xE0 0x49
+    else if code == 81 then "PageDown" ## 0xE0 0x51
+    else if code == 82 then "Insert"   ## 0xE0 0x52
+    else if code == 83 then "Delete"   ## 0xE0 0x53
+    else if code == 28 then "Enter"    ## 0xE0 0x1C (keypad Enter)
+    else if code == 29 then "RCtrl"    ## 0xE0 0x1D
+    else if code == 56 then "RAlt"     ## 0xE0 0x38
+    else if code == 53 then "/"        ## 0xE0 0x35 (keypad /)
+    else ""
+
+fn bmt_ps2_base_char(code, shift, caps) =
+    ## Row 1: number row (0x02..0x0D)
+    if code == 2 then (if shift then "!" else "1")
+    else if code == 3 then (if shift then "@" else "2")
+    else if code == 4 then (if shift then "#" else "3")
+    else if code == 5 then (if shift then "$" else "4")
+    else if code == 6 then (if shift then "%" else "5")
+    else if code == 7 then (if shift then "^" else "6")
+    else if code == 8 then (if shift then "&" else "7")
+    else if code == 9 then (if shift then "*" else "8")
+    else if code == 10 then (if shift then "(" else "9")
+    else if code == 11 then (if shift then ")" else "0")
+    else if code == 12 then (if shift then "_" else "-")
+    else if code == 13 then (if shift then "+" else "=")
+    ## Tab & QWERTY row (0x0F..0x1B)
+    else if code == 15 then "\t"
+    else if code == 16 then bmt_ps2_letter("q", "Q", shift, caps)
+    else if code == 17 then bmt_ps2_letter("w", "W", shift, caps)
+    else if code == 18 then bmt_ps2_letter("e", "E", shift, caps)
+    else if code == 19 then bmt_ps2_letter("r", "R", shift, caps)
+    else if code == 20 then bmt_ps2_letter("t", "T", shift, caps)
+    else if code == 21 then bmt_ps2_letter("y", "Y", shift, caps)
+    else if code == 22 then bmt_ps2_letter("u", "U", shift, caps)
+    else if code == 23 then bmt_ps2_letter("i", "I", shift, caps)
+    else if code == 24 then bmt_ps2_letter("o", "O", shift, caps)
+    else if code == 25 then bmt_ps2_letter("p", "P", shift, caps)
+    else if code == 26 then (if shift then "{" else "[")
+    else if code == 27 then (if shift then "}" else "]")
+    else if code == 28 then "\n"
+    ## ASDF row (0x1E..0x29, 0x2B)
+    else if code == 30 then bmt_ps2_letter("a", "A", shift, caps)
+    else if code == 31 then bmt_ps2_letter("s", "S", shift, caps)
+    else if code == 32 then bmt_ps2_letter("d", "D", shift, caps)
+    else if code == 33 then bmt_ps2_letter("f", "F", shift, caps)
+    else if code == 34 then bmt_ps2_letter("g", "G", shift, caps)
+    else if code == 35 then bmt_ps2_letter("h", "H", shift, caps)
+    else if code == 36 then bmt_ps2_letter("j", "J", shift, caps)
+    else if code == 37 then bmt_ps2_letter("k", "K", shift, caps)
+    else if code == 38 then bmt_ps2_letter("l", "L", shift, caps)
+    else if code == 39 then (if shift then ":" else ";")
+    else if code == 40 then (if shift then "\"" else "'")
+    else if code == 41 then (if shift then "~" else "`")
+    else if code == 43 then (if shift then "|" else "\\")
+    ## ZXCV row (0x2C..0x35) & Space (0x39)
+    else if code == 44 then bmt_ps2_letter("z", "Z", shift, caps)
+    else if code == 45 then bmt_ps2_letter("x", "X", shift, caps)
+    else if code == 46 then bmt_ps2_letter("c", "C", shift, caps)
+    else if code == 47 then bmt_ps2_letter("v", "V", shift, caps)
+    else if code == 48 then bmt_ps2_letter("b", "B", shift, caps)
+    else if code == 49 then bmt_ps2_letter("n", "N", shift, caps)
+    else if code == 50 then bmt_ps2_letter("m", "M", shift, caps)
+    else if code == 51 then (if shift then "<" else ",")
+    else if code == 52 then (if shift then ">" else ".")
+    else if code == 53 then (if shift then "?" else "/")
+    else if code == 57 then " "
+    else ""
+
+fn bmt_ps2_special_name(code) =
+    if code == 1 then "Escape"
+    else if code == 14 then "Backspace"
+    else if code == 15 then "Tab"
+    else if code == 28 then "Enter"
+    else if code == 29 then "LCtrl"
+    else if code == 42 then "LShift"
+    else if code == 54 then "RShift"
+    else if code == 56 then "LAlt"
+    else if code == 57 then "Space"
+    else if code == 58 then "CapsLock"
+    else ""
+
+## Feed one raw byte (0x00..0xFF) from PS/2 Set 1 into decoder state `st`.
+## Returns `{state, event}` where `event` is `None` for prefix/unknown bytes,
+## or `Some({pressed, extended, scancode, key, ch})`.
+fn bmt_ps2_feed(st, raw_byte) =
+    let b = bit_and(raw_byte, 255) in
+    if b == 224 then ## 0xE0 extended prefix
+        {state: {st with extended: true}, event: None}
+    else
+        let released = bit_and(b, 128) != 0 in
+        let code = bit_and(b, 127) in
+        let is_ext = st.extended in
+        let st0 = {st with extended: false} in
+        if is_ext then
+            let key = bmt_ps2_ext_key(code) in
+            let st1 =
+                if code == 29 then {st0 with ctrl: not released}
+                else if code == 56 then {st0 with alt: not released}
+                else st0 in
+            let ch = if not released and code == 28 then "\n"
+                     else if not released and code == 53 then "/"
+                     else "" in
+            if key == "" then {state: st1, event: None}
+            else {state: st1, event: Some({pressed: not released, extended: true, scancode: code, key: key, ch: ch})}
+        else
+            let st1 =
+                if code == 42 then {st0 with lshift: not released}
+                else if code == 54 then {st0 with rshift: not released}
+                else if code == 29 then {st0 with ctrl: not released}
+                else if code == 56 then {st0 with alt: not released}
+                else if code == 58 and not released then {st0 with caps: not st0.caps}
+                else st0 in
+            let shift = bmt_ps2_shift_active(st1) in
+            let base_ch = bmt_ps2_base_char(code, shift, st1.caps) in
+            let ch = if released then "" else base_ch in
+            let sp = bmt_ps2_special_name(code) in
+            let key = if sp != "" then sp else base_ch in
+            if key == "" then {state: st1, event: None}
+            else {state: st1, event: Some({pressed: not released, extended: false, scancode: code, key: key, ch: ch})}
+
+## --- 2. Lossless FIFO Ring Buffer -------------------------------------------
+
+fn bmt_ring_new(cap) =
+    if cap <= 0 then ctfail("baremetal: ring buffer capacity must be > 0\n")
+    else {buf: buf_new(cap * 8), cap: cap, head: 0, tail: 0, count: 0, dropped: 0}
+
+fn bmt_ring_len(rb) = rb.count
+fn bmt_ring_is_full(rb) = rb.count >= rb.cap
+fn bmt_ring_is_empty(rb) = rb.count == 0
+
+## Push `val` (int) into `rb`. Refuses with `{ok: false, full: true, ring, error}` when full.
+fn bmt_ring_push(rb, val) =
+    if rb.count >= rb.cap then
+        {ok: false, full: true, ring: {rb with dropped: rb.dropped + 1}, error: "ring buffer full (capacity " + str(rb.cap) + ")"}
+    else
+        let _w = buf_set_u64le(rb.buf, rb.tail * 8, val) in
+        let next_tail = (rb.tail + 1) % rb.cap in
+        {ok: true, full: false, ring: {rb with tail: next_tail, count: rb.count + 1}, error: ""}
+
+## Pop oldest item from `rb`. Returns `{ok, empty, value, ring, error}`.
+fn bmt_ring_pop(rb) =
+    if rb.count <= 0 then
+        {ok: false, empty: true, value: 0, ring: rb, error: "ring buffer empty"}
+    else
+        let v = buf_get_u64le(rb.buf, rb.head * 8) in
+        let next_head = (rb.head + 1) % rb.cap in
+        {ok: true, empty: false, value: v, ring: {rb with head: next_head, count: rb.count - 1}, error: ""}
+
+## --- 3. x86-64 4-Level Page Tables (Intel SDM Vol. 3A, Section 4.5 / 4.6) ---
+
+## Entry control bits (Tables 4-15, 4-17, 4-18, 4-19, 4-20):
+fn bmt_pte_p() = 1        ## Bit 0: Present
+fn bmt_pte_rw() = 2       ## Bit 1: Read/Write
+fn bmt_pte_us() = 4       ## Bit 2: User/Supervisor
+fn bmt_pte_pwt() = 8      ## Bit 3: Page-Level Write-Through
+fn bmt_pte_pcd() = 16     ## Bit 4: Page-Level Cache Disable
+fn bmt_pte_a() = 32       ## Bit 5: Accessed
+fn bmt_pte_d() = 64       ## Bit 6: Dirty (leaf entries)
+fn bmt_pte_ps() = 128     ## Bit 7: Page Size (PDE=1 => 2 MiB page, Table 4-18)
+fn bmt_pte_g() = 256      ## Bit 8: Global (leaf entries)
+fn bmt_pte_nx() = 0 - 9223372036854775807 - 1 ## Bit 63: Execute-Disable (XD/NX)
+
+## Physical address masks (bits 51:12 for 4 KiB, bits 51:21 for 2 MiB)
+fn bmt_mask_4k() = 4503599627366400  ## 0x000FFFFFFFFFF000
+fn bmt_mask_2m() = 4503599625273344  ## 0x000FFFFFFFE00000
+fn bmt_page_size() = 4096            ## 4 KiB
+fn bmt_large_size() = 2097152        ## 2 MiB
+
+fn bmt_pt_flags(rw, user, nx) =
+    let f0 = bmt_pte_p() in
+    let f1 = if rw then bit_or(f0, bmt_pte_rw()) else f0 in
+    let f2 = if user then bit_or(f1, bmt_pte_us()) else f1 in
+    if nx then bit_or(f2, bmt_pte_nx()) else f2
+
+## Intel SDM Vol. 3A §3.3.7.1: 48-bit canonical address sign-extends bit 47 into bits 63:48.
+fn bmt_pt_is_canonical(vaddr) =
+    let top = bit_shr(vaddr, 47) in
+    top == 0 or top == (0 - 1)
+
+fn bmt_pt_idx(vaddr, shift) = bit_and(bit_shr(vaddr, shift), 511)
+
+fn bmt_pt_zero_page(buf, off, i) =
+    if i >= 512 then 0
+    else
+        let _w = buf_set_u64le(buf, off + i * 8, 0) in
+        bmt_pt_zero_page(buf, off, i + 1)
+
+## Allocate a pool of `num_pages` 4-KiB page-table frames in a single `buf`.
+## Frame 0 (offset 0) is the PML4 table.
+fn bmt_pt_new(num_pages) =
+    let n = if num_pages < 4 then 4 else num_pages in
+    let b = buf_new(n * 4096) in
+    let _z = bmt_pt_zero_page(b, 0, 0) in
+    {buf: b, num_pages: n, next_page: 1, pml4_phys: 0}
+
+fn bmt_pt_alloc_page(pt) =
+    if pt.next_page >= pt.num_pages then
+        {ok: false, phys: 0, pt: pt, error: "page-table frame pool exhausted"}
+    else
+        let phys = pt.next_page * 4096 in
+        let _z = bmt_pt_zero_page(pt.buf, phys, 0) in
+        {ok: true, phys: phys, pt: {pt with next_page: pt.next_page + 1}, error: ""}
+
+## Intermediate table entry flags allow RW and US so leaf entries govern final access rights.
+fn bmt_pt_inter_flags() = bit_or(bmt_pte_p(), bit_or(bmt_pte_rw(), bmt_pte_us()))
+
+fn bmt_pt_ensure_table(pt, tbl_phys, idx) =
+    let e_off = tbl_phys + idx * 8 in
+    let ent = buf_get_u64le(pt.buf, e_off) in
+    if bit_and(ent, bmt_pte_p()) != 0 then
+        if bit_and(ent, bmt_pte_ps()) != 0 then
+            {ok: false, next_phys: 0, pt: pt, error: "large-page leaf conflict at table index " + str(idx)}
+        else
+            {ok: true, next_phys: bit_and(ent, bmt_mask_4k()), pt: pt, error: ""}
+    else
+        let al = bmt_pt_alloc_page(pt) in
+        if not al.ok then {ok: false, next_phys: 0, pt: pt, error: al.error}
+        else
+            let _w = buf_set_u64le(al.pt.buf, e_off, bit_or(al.phys, bmt_pt_inter_flags())) in
+            {ok: true, next_phys: al.phys, pt: al.pt, error: ""}
+
+## Map a 4-KiB page at `vaddr` -> `paddr` (Intel SDM Vol. 3A Tables 4-15, 4-17, 4-19, 4-20).
+fn bmt_pt_map_4k(pt, vaddr, paddr, flags) =
+    if not bmt_pt_is_canonical(vaddr) then
+        {ok: false, pt: pt, error: "non-canonical virtual address"}
+    else if bit_and(vaddr, 4095) != 0 or bit_and(paddr, 4095) != 0 then
+        {ok: false, pt: pt, error: "4 KiB mapping requires 4096-byte aligned addresses"}
+    else if bit_and(paddr, 0 - 1 - bmt_mask_4k()) != 0 then
+        {ok: false, pt: pt, error: "physical address exceeds 52-bit architectural width"}
+    else
+        let s1 = bmt_pt_ensure_table(pt, pt.pml4_phys, bmt_pt_idx(vaddr, 39)) in
+        if not s1.ok then {ok: false, pt: s1.pt, error: "PML4: " + s1.error}
+        else
+            let s2 = bmt_pt_ensure_table(s1.pt, s1.next_phys, bmt_pt_idx(vaddr, 30)) in
+            if not s2.ok then {ok: false, pt: s2.pt, error: "PDPT: " + s2.error}
+            else
+                let s3 = bmt_pt_ensure_table(s2.pt, s2.next_phys, bmt_pt_idx(vaddr, 21)) in
+                if not s3.ok then {ok: false, pt: s3.pt, error: "PD: " + s3.error}
+                else
+                    let pte_off = s3.next_phys + bmt_pt_idx(vaddr, 12) * 8 in
+                    let leaf_flags = bit_and(bit_or(flags, bmt_pte_p()), 0 - 1 - bmt_pte_ps()) in
+                    let _w = buf_set_u64le(s3.pt.buf, pte_off, bit_or(paddr, leaf_flags)) in
+                    {ok: true, pt: s3.pt, error: ""}
+
+## Map a 2-MiB large page at `vaddr` -> `paddr` (Intel SDM Vol. 3A Tables 4-15, 4-17, 4-18).
+fn bmt_pt_map_2m(pt, vaddr, paddr, flags) =
+    if not bmt_pt_is_canonical(vaddr) then
+        {ok: false, pt: pt, error: "non-canonical virtual address"}
+    else if bit_and(vaddr, 2097151) != 0 or bit_and(paddr, 2097151) != 0 then
+        {ok: false, pt: pt, error: "2 MiB mapping requires 2097152-byte aligned addresses"}
+    else if bit_and(paddr, 0 - 1 - bmt_mask_2m()) != 0 then
+        {ok: false, pt: pt, error: "physical address exceeds 52-bit architectural width"}
+    else
+        let s1 = bmt_pt_ensure_table(pt, pt.pml4_phys, bmt_pt_idx(vaddr, 39)) in
+        if not s1.ok then {ok: false, pt: s1.pt, error: "PML4: " + s1.error}
+        else
+            let s2 = bmt_pt_ensure_table(s1.pt, s1.next_phys, bmt_pt_idx(vaddr, 30)) in
+            if not s2.ok then {ok: false, pt: s2.pt, error: "PDPT: " + s2.error}
+            else
+                let pde_off = s2.next_phys + bmt_pt_idx(vaddr, 21) * 8 in
+                let cur = buf_get_u64le(s2.pt.buf, pde_off) in
+                if bit_and(cur, bmt_pte_p()) != 0 and bit_and(cur, bmt_pte_ps()) == 0 then
+                    {ok: false, pt: s2.pt, error: "PD: cannot replace existing 4 KiB page-table directory with 2 MiB leaf"}
+                else
+                    let leaf_flags = bit_or(flags, bit_or(bmt_pte_p(), bmt_pte_ps())) in
+                    let _w = buf_set_u64le(s2.pt.buf, pde_off, bit_or(paddr, leaf_flags)) in
+                    {ok: true, pt: s2.pt, error: ""}
+
+## Unmap the 4-KiB or 2-MiB leaf mapping covering `vaddr`. Returns `{ok, pt, error}`.
+fn bmt_pt_unmap(pt, vaddr) =
+    if not bmt_pt_is_canonical(vaddr) then
+        {ok: false, pt: pt, error: "non-canonical virtual address"}
+    else
+        let pml4e = buf_get_u64le(pt.buf, pt.pml4_phys + bmt_pt_idx(vaddr, 39) * 8) in
+        if bit_and(pml4e, bmt_pte_p()) == 0 then {ok: false, pt: pt, error: "PML4E not present"}
+        else
+            let pdpt = bit_and(pml4e, bmt_mask_4k()) in
+            let pdpte = buf_get_u64le(pt.buf, pdpt + bmt_pt_idx(vaddr, 30) * 8) in
+            if bit_and(pdpte, bmt_pte_p()) == 0 then {ok: false, pt: pt, error: "PDPTE not present"}
+            else
+                let pd = bit_and(pdpte, bmt_mask_4k()) in
+                let pde_off = pd + bmt_pt_idx(vaddr, 21) * 8 in
+                let pde = buf_get_u64le(pt.buf, pde_off) in
+                if bit_and(pde, bmt_pte_p()) == 0 then {ok: false, pt: pt, error: "PDE not present"}
+                else if bit_and(pde, bmt_pte_ps()) != 0 then
+                    let _w = buf_set_u64le(pt.buf, pde_off, 0) in
+                    {ok: true, pt: pt, error: ""}
+                else
+                    let ptbl = bit_and(pde, bmt_mask_4k()) in
+                    let pte_off = ptbl + bmt_pt_idx(vaddr, 12) * 8 in
+                    let pte = buf_get_u64le(pt.buf, pte_off) in
+                    if bit_and(pte, bmt_pte_p()) == 0 then {ok: false, pt: pt, error: "PTE not present"}
+                    else
+                        let _w = buf_set_u64le(pt.buf, pte_off, 0) in
+                        {ok: true, pt: pt, error: ""}
+
+## Independent raw-buffer 4-level page-table walker (Intel SDM Vol. 3A §4.5 & §4.6).
+## Does not inspect mapper metadata; reads raw 64-bit little-endian entries directly from `buf`.
+fn bmt_pt_walk_raw(buf, pml4_phys, vaddr) =
+    if not bmt_pt_is_canonical(vaddr) then
+        {present: false, paddr: 0, page_size: 0, writable: false, user: false, nx: true, fault_level: "canonical", error: "non-canonical linear address"}
+    else
+        let nx_mask = bmt_pte_nx() in
+        let i4 = bit_and(bit_shr(vaddr, 39), 511) in
+        let e4 = buf_get_u64le(buf, pml4_phys + i4 * 8) in
+        if bit_and(e4, 1) == 0 then
+            {present: false, paddr: 0, page_size: 0, writable: false, user: false, nx: true, fault_level: "PML4", error: "PML4E not present"}
+        else
+            let rw4 = bit_and(e4, 2) != 0 in
+            let us4 = bit_and(e4, 4) != 0 in
+            let nx4 = bit_and(e4, nx_mask) != 0 in
+            let pdpt = bit_and(e4, bmt_mask_4k()) in
+            let i3 = bit_and(bit_shr(vaddr, 30), 511) in
+            let e3 = buf_get_u64le(buf, pdpt + i3 * 8) in
+            if bit_and(e3, 1) == 0 then
+                {present: false, paddr: 0, page_size: 0, writable: false, user: false, nx: true, fault_level: "PDPT", error: "PDPTE not present"}
+            else
+                let rw3 = rw4 and (bit_and(e3, 2) != 0) in
+                let us3 = us4 and (bit_and(e3, 4) != 0) in
+                let nx3 = nx4 or (bit_and(e3, nx_mask) != 0) in
+                let pd = bit_and(e3, bmt_mask_4k()) in
+                let i2 = bit_and(bit_shr(vaddr, 21), 511) in
+                let e2 = buf_get_u64le(buf, pd + i2 * 8) in
+                if bit_and(e2, 1) == 0 then
+                    {present: false, paddr: 0, page_size: 0, writable: false, user: false, nx: true, fault_level: "PD", error: "PDE not present"}
+                else
+                    let rw2 = rw3 and (bit_and(e2, 2) != 0) in
+                    let us2 = us3 and (bit_and(e2, 4) != 0) in
+                    let nx2 = nx3 or (bit_and(e2, nx_mask) != 0) in
+                    if bit_and(e2, 128) != 0 then
+                        let base = bit_and(e2, bmt_mask_2m()) in
+                        let off = bit_and(vaddr, 2097151) in
+                        {present: true, paddr: bit_or(base, off), page_size: 2097152, writable: rw2, user: us2, nx: nx2, fault_level: "", error: ""}
+                    else
+                        let ptbl = bit_and(e2, bmt_mask_4k()) in
+                        let i1 = bit_and(bit_shr(vaddr, 12), 511) in
+                        let e1 = buf_get_u64le(buf, ptbl + i1 * 8) in
+                        if bit_and(e1, 1) == 0 then
+                            {present: false, paddr: 0, page_size: 0, writable: false, user: false, nx: true, fault_level: "PT", error: "PTE not present"}
+                        else
+                            let rw1 = rw2 and (bit_and(e1, 2) != 0) in
+                            let us1 = us2 and (bit_and(e1, 4) != 0) in
+                            let nx1 = nx2 or (bit_and(e1, nx_mask) != 0) in
+                            let base = bit_and(e1, bmt_mask_4k()) in
+                            let off = bit_and(vaddr, 4095) in
+                            {present: true, paddr: bit_or(base, off), page_size: 4096, writable: rw1, user: us1, nx: nx1, fault_level: "", error: ""}
+
+fn bmt_pt_translate(pt, vaddr) = bmt_pt_walk_raw(pt.buf, pt.pml4_phys, vaddr)
+
+## --- 4. PC16550D UART Initialization Sequence -------------------------------
+
+## Build ordered list of `(port, value)` register writes to initialize a 16550 UART
+## at `base_port` (e.g., 0x3F8 for COM1) to `baud` bps, 8N1, FIFO enabled, 14-byte threshold.
+fn bmt_uart16550_init(base_port, baud) =
+    if base_port <= 0 or base_port > 65528 then
+        {ok: false, seq: Nil, error: "invalid UART base port " + str(base_port)}
+    else if baud <= 0 or baud > 115200 or 115200 % baud != 0 then
+        {ok: false, seq: Nil, error: "unsupported 16550 baud rate " + str(baud) + " (must divide 115200)"}
+    else
+        let divisor = 115200 / baud in
+        let dll = bit_and(divisor, 255) in
+        let dlm = bit_and(bit_shr(divisor, 8), 255) in
+        let seq = [
+            {port: base_port + 1, value: 0, reg: "IER"},   ## Disable all interrupts
+            {port: base_port + 3, value: 128, reg: "LCR"}, ## Enable DLAB (0x80)
+            {port: base_port + 0, value: dll, reg: "DLL"}, ## Divisor low byte
+            {port: base_port + 1, value: dlm, reg: "DLM"}, ## Divisor high byte
+            {port: base_port + 3, value: 3, reg: "LCR"},   ## 8 bits, no parity, 1 stop bit (0x03)
+            {port: base_port + 2, value: 199, reg: "FCR"}, ## Enable & clear FIFO, 14-byte threshold (0xC7)
+            {port: base_port + 4, value: 11, reg: "MCR"}   ## OUT2 (IRQ enable), RTS, DTR (0x0B)
+        ] in
+        {ok: true, seq: seq, error: ""}
+
+## --- Unit tests (`lume test --own compiler/stage1/baremetal.src`) -----------
+
+fn bmt_ev(r) = match r.event
+    Some(e) => e
+    None    => {pressed: false, extended: false, scancode: 0, key: "none", ch: "none"}
+
+fn test_bmt_ps2_set1_shift_caps_arrows_and_release() =
+    let s0 = bmt_ps2_new() in
+    ## 'a' press/release
+    let r1 = bmt_ps2_feed(s0, 30) in       ## 0x1E 'a'
+    let r2 = bmt_ps2_feed(r1.state, 158) in ## 0x9E release 'a'
+    ## LShift + 'a' -> 'A', then '1' -> '!'
+    let r3 = bmt_ps2_feed(r2.state, 42) in  ## 0x2A LShift
+    let r4 = bmt_ps2_feed(r3.state, 30) in  ## 'A'
+    let r5 = bmt_ps2_feed(r4.state, 2) in   ## '!'
+    let r6 = bmt_ps2_feed(r5.state, 170) in ## 0xAA release LShift
+    ## CapsLock on -> 'b' is 'B', Shift+'b' is 'b', '2' is '2'
+    let r7 = bmt_ps2_feed(r6.state, 58) in  ## 0x3A CapsLock
+    let r8 = bmt_ps2_feed(r7.state, 48) in  ## 'B'
+    let r9 = bmt_ps2_feed(r8.state, 54) in  ## 0x36 RShift
+    let r10 = bmt_ps2_feed(r9.state, 48) in ## 'b'
+    let r11 = bmt_ps2_feed(r10.state, 182) in ## 0xB6 release RShift
+    let r12 = bmt_ps2_feed(r11.state, 3) in   ## '2' (Caps does not shift digits)
+    ## Extended 0xE0 arrows (Up/Down/Left/Right) + release
+    let e0 = bmt_ps2_feed(r12.state, 224) in
+    let eu = bmt_ps2_feed(e0.state, 72) in
+    let e1 = bmt_ps2_feed(eu.state, 224) in
+    let eur = bmt_ps2_feed(e1.state, 200) in ## 0x80 | 0x48
+    let e2 = bmt_ps2_feed(eur.state, 224) in
+    let el = bmt_ps2_feed(e2.state, 75) in
+    let e3 = bmt_ps2_feed(el.state, 224) in
+    let er = bmt_ps2_feed(e3.state, 77) in
+    let e4 = bmt_ps2_feed(er.state, 224) in
+    let ed = bmt_ps2_feed(e4.state, 80) in
+    bmt_ev(r1).pressed and bmt_ev(r1).ch == "a" and
+    not bmt_ev(r2).pressed and bmt_ev(r2).ch == "" and
+    bmt_ev(r4).ch == "A" and bmt_ev(r5).ch == "!" and
+    bmt_ev(r8).ch == "B" and bmt_ev(r10).ch == "b" and bmt_ev(r12).ch == "2" and
+    e0.event == None and bmt_ev(eu).extended and bmt_ev(eu).key == "Up" and bmt_ev(eu).pressed and
+    not bmt_ev(eur).pressed and bmt_ev(eur).key == "Up" and
+    bmt_ev(el).key == "Left" and bmt_ev(er).key == "Right" and bmt_ev(ed).key == "Down"
+
+fn test_bmt_ring_fifo_wrap_and_full_refusal() =
+    let r0 = bmt_ring_new(3) in
+    let e0 = bmt_ring_pop(r0) in
+    let p1 = bmt_ring_push(r0, 10) in
+    let p2 = bmt_ring_push(p1.ring, 20) in
+    let p3 = bmt_ring_push(p2.ring, 30) in
+    let p4 = bmt_ring_push(p3.ring, 40) in ## must fail without overwriting 10
+    let o1 = bmt_ring_pop(p4.ring) in
+    let p5 = bmt_ring_push(o1.ring, 40) in ## wrap around
+    let o2 = bmt_ring_pop(p5.ring) in
+    let o3 = bmt_ring_pop(o2.ring) in
+    let o4 = bmt_ring_pop(o3.ring) in
+    not e0.ok and e0.empty and
+    p1.ok and p2.ok and p3.ok and bmt_ring_is_full(p3.ring) and
+    not p4.ok and p4.full and p4.ring.dropped == 1 and
+    o1.ok and o1.value == 10 and
+    p5.ok and bmt_ring_len(p5.ring) == 3 and
+    o2.value == 20 and o3.value == 30 and o4.value == 40 and
+    bmt_ring_is_empty(o4.ring)
+
+fn test_bmt_x86_64_paging_4k_2m_flags_unmap_and_independent_walker() =
+    let pt0 = bmt_pt_new(32) in
+    let fl_u_ro_nx = bmt_pt_flags(false, true, true) in
+    let fl_k_rw_x = bmt_pt_flags(true, false, false) in
+    let fl_k_rw_nx = bmt_pt_flags(true, false, true) in
+    let va_4k = 1048576 + 4096 in ## 0x101000
+    let pa_4k = 2097152 + 8192 in ## 0x202000
+    let va_2m = 4194304 in        ## 0x400000
+    let pa_2m = 16777216 in       ## 0x1000000
+    let va_kern = 0 - 2147483648 in ## 0xFFFFFFFF80000000 (canonical high half)
+    let pa_kern = 1048576 in        ## 0x100000
+    let m1 = bmt_pt_map_4k(pt0, va_4k, pa_4k, fl_u_ro_nx) in
+    let m2 = bmt_pt_map_2m(m1.pt, va_2m, pa_2m, fl_k_rw_x) in
+    let m3 = bmt_pt_map_4k(m2.pt, va_kern, pa_kern, fl_k_rw_nx) in
+    let w1 = bmt_pt_walk_raw(m3.pt.buf, m3.pt.pml4_phys, va_4k + 123) in
+    let w2 = bmt_pt_walk_raw(m3.pt.buf, m3.pt.pml4_phys, va_2m + 1048579) in
+    let w3 = bmt_pt_walk_raw(m3.pt.buf, m3.pt.pml4_phys, va_kern + 64) in
+    let w_miss = bmt_pt_translate(m3.pt, 8192) in
+    ## Negative checks: non-canonical, unaligned, conflict 4k inside 2m
+    let bad_canon = bmt_pt_map_4k(m3.pt, bit_shl(1, 50), 4096, fl_k_rw_x) in
+    let bad_align = bmt_pt_map_4k(m3.pt, 4097, 4096, fl_k_rw_x) in
+    let bad_2m_al = bmt_pt_map_2m(m3.pt, 4096, 2097152, fl_k_rw_x) in
+    let bad_conf = bmt_pt_map_4k(m3.pt, va_2m, 4096, fl_k_rw_x) in
+    let bad_conf2 = bmt_pt_map_2m(m3.pt, 0, 2097152, fl_k_rw_x) in
+    let u1 = bmt_pt_unmap(m3.pt, va_4k) in
+    let wu = bmt_pt_walk_raw(u1.pt.buf, u1.pt.pml4_phys, va_4k) in
+    let u2 = bmt_pt_unmap(u1.pt, va_2m) in
+    let wu2 = bmt_pt_walk_raw(u2.pt.buf, u2.pt.pml4_phys, va_2m) in
+    m1.ok and m2.ok and m3.ok and
+    w1.present and w1.page_size == 4096 and w1.paddr == pa_4k + 123 and
+    not w1.writable and w1.user and w1.nx and
+    w2.present and w2.page_size == 2097152 and w2.paddr == pa_2m + 1048579 and
+    w2.writable and not w2.user and not w2.nx and
+    w3.present and w3.page_size == 4096 and w3.paddr == pa_kern + 64 and
+    w3.writable and not w3.user and w3.nx and
+    not w_miss.present and
+    not bad_canon.ok and not bad_align.ok and not bad_2m_al.ok and
+    not bad_conf.ok and not bad_conf2.ok and
+    u1.ok and not wu.present and wu.fault_level == "PT" and
+    u2.ok and not wu2.present and wu2.fault_level == "PD"
+
+fn test_bmt_uart16550_init_sequence_and_invalid_baud() =
+    let r = bmt_uart16550_init(1016, 115200) in ## COM1 = 0x3F8
+    let r2 = bmt_uart16550_init(1016, 38400) in ## divisor = 3
+    let bad = bmt_uart16550_init(1016, 12345) in
+    let bad2 = bmt_uart16550_init(0, 9600) in
+    match r.seq
+        Cons(s0, Cons(s1, Cons(s2, Cons(s3, Cons(s4, Cons(s5, Cons(s6, Nil))))))) =>
+            r.ok and
+            s0.port == 1017 and s0.value == 0 and
+            s1.port == 1019 and s1.value == 128 and
+            s2.port == 1016 and s2.value == 1 and
+            s3.port == 1017 and s3.value == 0 and
+            s4.port == 1019 and s4.value == 3 and
+            s5.port == 1018 and s5.value == 199 and
+            s6.port == 1020 and s6.value == 11 and
+            r2.ok and (match r2.seq
+                Cons(_, Cons(_, Cons(d0, _))) => d0.value == 3
+                _ => false) and
+            not bad.ok and not bad2.ok
+        _ => false

@@ -1,0 +1,245 @@
+## cellnet.src -- cells of std/cells that live on other machines (`use std/cellnet`). The machines know each other by key and nothing travels open (std/noise);
+## a value goes with the names of what it is made of (std/lumewire), so the two programs need not be the same one: they share the types of the messages.
+##
+## The machine that lends its processors:
+##   cells_serve({cells_serve_options() with key: my_key, port: 7640, allow: [their_public]}, kinds)        stays, until the program is asked to stop
+##        options: host ("0.0.0.0"), port (0: one the system chooses), key (noise_keys().key: keep it in a file only this program reads),
+##                 allow: the public keys that may come in; may: |public, name| ..   which cell each may use (true);
+##                 most (64): connections at a time; announce (false): tells its place to the local network;
+##                 ready: |port| ..   called when it listens
+##   Each connection has a cell of its own, that begins with init and ends with the connection. A kind with a box lives in the box here too, and `takes` and
+##   `gives` written here are looked at here, whatever the other side has. (With a box the program begins with cells_main.)
+##
+## The program that uses them:
+##   let far = cells_there(my_key, [cells_at("10.0.0.7", 7640, public_a), cells_at("10.0.0.8", 7640, public_b)])
+##   let body = cells_open(cells_options(), [{kind with far: far}])        cells_ask, cells_send, cells_next ... as for any other cell
+##        The first place that answers has the cell. When its machine is gone (the connection ends, or nothing is heard for 10 s) who waits is told, and
+##        the cell begins again, from init, at the first place that answers now. The state goes along only with cells_replace, which moves a cell:
+##   cells_replace(body, {kind with far: cells_there(my_key, [other])}, cells_replace_options())       to another machine, while it works. The version there is
+##        the one of the program that runs there: this is how a cell gets a new version without a stop
+##   cells_find(ms) -> [{host, port, public, names}]      who announces cells in the local network. An announcement proves nothing: compare `public` with the
+##        keys that are known; who has not the key of it does not get through cells_there
+use cells
+use noise
+use lumewire
+use netctl
+use text
+
+fn cells_at(host: str, port: int, public: str) -> any = {host: host, port: port, public: public}
+priv fn cn_ms() -> int = os_monotonic_ns() / 1000000
+priv fn cn_text(b: any) -> str = buf_to_str(b, 0, buf_len(b))
+priv const CN_QUIET: int = 10000
+priv fn cn_link(l: any) -> any
+    let beat = cell(cn_ms())
+    let alive = || if cn_ms() - beat.get() > 2000 then (let z = beat.set(cn_ms()) in noise_beat(l)) else true
+    {fd: l.fd, read: |b, o, n| (let z = alive() in noise_some(l, b, o, n)), write: |b, o, n| noise_put(l, b, o, n), close: |z| noise_close(l), silent: |z| noise_silent(l, CN_QUIET)}
+fn cells_there(key: str, places: any) -> any = |name| cn_first(key, places, name, "no place was given")
+priv fn cn_first(key: str, places: any, name: str, why: str) -> any = match places
+    Nil        => {link: Nil, err: why}
+    Cons(p, t) => let r = cn_reach(key, p, name) in if r.err == "" then r else cn_first(key, t, name, (if why == "no place was given" then "" else why + "; ") + p.host + ":" + str(p.port) + ": " + r.err)
+priv fn cn_reach(key: str, p: any, name: str) -> any
+    let fd = net_tcp_connect_addr_timeout(p.host, p.port, 3000)
+    if fd < 0
+        return {link: Nil, err: "no connection"}
+    net_tcp_nodelay(fd, 1)
+    let c = noise_connect(fd, key, p.public, 5000)
+    if not c.ok
+        net_close(fd)
+        return {link: Nil, err: c.err}
+    if not noise_send(c.link, buf_from_str(name), 5000)
+        noise_close(c.link)
+        return {link: Nil, err: "the connection ended"}
+    {link: cn_link(c.link), err: ""}
+
+fn cells_serve_options() -> any = {host: "0.0.0.0", port: 0, key: "", allow: Nil, may: |public, name| true, most: 64, announce: false, ready: |port| 0, size: 16777216}
+priv fn cn_has(xs: any, x: str) -> bool = match xs
+    Nil        => false
+    Cons(h, t) => h == x or cn_has(t, x)
+fn cells_serve(o: any, kinds: any) -> str
+    if count(o.key) != 32
+        return "cells_serve: the option key is wanted (noise_keys().key)"
+    let l = net_tcp_listen_backlog(o.host, o.port, 64)
+    if l < 0
+        return "cells_serve: cannot listen at {o.host}:{o.port}"
+    net_set_nonblocking(l, 1)
+    let port = net_local_port(l)
+    (o.ready)(port)
+    os_stop_catch()
+    let says = if o.announce then net_udp_bind_addr("0.0.0.0", 0) else 0 - 1
+    if says >= 0
+        net_udp_group_out(says, CN_GROUP, 0, 1, 1)
+    var kids = []
+    var told = 0 - 100000
+    while not os_stop_asked()
+        if says >= 0 and cn_ms() - told > 2000
+            told = cn_ms()
+            net_udp_send_to(says, CN_GROUP, CN_PORT, "LUMECELL1 " + noise_hex(noise_public(o.key)) + " " + str(port) + " " + cn_names(kinds, ""))
+        kids = cn_reap(kids, Nil)
+        if kids.len() >= o.most
+            os_sleep_ms(20)
+            continue
+        net_wait(l, 1, 500)
+        let fd = net_tcp_accept_now(l)
+        if fd >= 0
+            let pid = (unsafe os_fork())
+            if pid == 0
+                net_close(l)
+                if says >= 0
+                    net_close(says)
+                cn_keep(o, kinds, fd)
+                os_exit(0)
+            net_close(fd)
+            if pid > 0
+                kids.push(pid)
+    net_close(l)
+    if says >= 0
+        net_close(says)
+    cn_stop(kids)
+    ""
+priv fn cn_reap(ks: any, acc: any) -> any = match ks
+    Nil        => acc
+    Cons(p, t) => let st = buf_new(8) in let r = (unsafe sys_call(61, p, buf_addr(st), 1, 0, 0)) in if (r == 0 or r == 0 - 4) and buf_len(st) == 8 then cn_reap(t, Cons(p, acc)) else cn_reap(t, acc)
+priv fn cn_stop(ks: any) -> any = match ks
+    Nil        => 0
+    Cons(p, t) => let z = os_kill(p, 15) in let y = cn_gone(p, cn_ms() + 3000) in cn_stop(t)
+priv fn cn_gone(p: int, till: int) -> any
+    while cn_ms() < till
+        if cn_reap([p], Nil) == Nil
+            return 0
+        os_sleep_ms(5)
+    os_kill(p, 9)
+    os_waitpid(p)
+priv fn cn_names(ks: any, acc: str) -> str = match ks
+    Nil        => acc
+    Cons(k, t) => cn_names(t, if acc == "" then k.name else acc + "," + k.name)
+
+## --- one connection: this process keeps it alive and speaks with the cell, which is a process of its own; so a long message does not look like silence -------------
+priv fn cn_say(l: any, id: int, what: int, v: any) -> bool
+    let r = wire_bytes(v)
+    if not r.ok
+        return cn_say(l, id, 2, r.err)
+    let m = buf_new(24 + buf_len(r.b))
+    buf_copy(m, 0, cz_head(id, what, buf_len(r.b)), 0, 24)
+    buf_copy(m, 24, r.b, 0, buf_len(r.b))
+    var at_ = 0
+    let till = cn_ms() + 60000
+    while at_ < buf_len(m) or noise_waits(l)
+        let r = noise_put(l, m, at_, buf_len(m) - at_)
+        if r < 0 or cn_ms() > till
+            return false
+        at_ += r
+        if noise_waits(l)
+            net_wait(l.fd, 4, 100)
+    true
+priv fn cn_keep(o: any, kinds: any, fd: int)
+    net_tcp_nodelay(fd, 1)
+    let who = cell("")
+    let a = noise_accept(fd, o.key, |p| (let z = who.set(p) in cn_has(o.allow, p)), 10000)
+    if not a.ok
+        return 0
+    let l = a.link
+    let first = noise_receive(l, 10000)
+    if not first.ok or buf_len(first.b) > 200
+        return 0
+    let name = cn_text(first.b)
+    let k = cz_named(kinds, name)
+    if k == Nil or (o.may)(who.get(), name) != true
+        cn_say(l, 0, 2, "there is no cell " + name + " for this key")
+        os_sleep_ms(200)
+        return 0
+    let body = cells_open({cells_options() with size: o.size, tries: 1}, [{k[0] with far: Nil}])
+    let c = body.cs[0]
+    if not cz_idle(body, c, cn_ms() + 30000)
+        cn_say(l, 0, 2, cells_look(body, name).why)
+        os_sleep_ms(200)
+        cells_close(body)
+        return 0
+    cn_say(l, 0, 3, 0)
+    cn_work(o, l, body, c, name)
+    cells_close(body)
+    noise_close(l)
+## n bytes, however long it takes: "" or the end; beats meanwhile
+priv fn cn_fill(l: any, b: any, n: int, beat: any) -> bool
+    var at_ = 0
+    while at_ < n
+        let r = noise_some(l, b, at_, n - at_)
+        if r < 0 or os_stop_asked()
+            return false
+        at_ += r
+        if r == 0
+            net_wait(l.fd, 1, 1000)
+            cn_beat(l, beat)
+    true
+priv fn cn_beat(l: any, beat: any)
+    if cn_ms() - beat.get() > 2000
+        beat.set(cn_ms())
+        noise_beat(l)
+priv fn cn_work(o: any, l: any, body: any, c: any, name: str)
+    let beat = cell(cn_ms())
+    let h = buf_new(24)
+    let none = buf_new(1)
+    while cn_fill(l, h, 24, beat)
+        if buf_get_u64le(h, 0) != cz_mark() or buf_get(h, 15) > 0 or buf_get(h, 23) > 0
+            return 0
+        let id = buf_get_u64le(h, 8) / 4
+        let what = buf_get_u64le(h, 8) % 4
+        let n = buf_get_u64le(h, 16)
+        if n > o.size
+            return 0
+        let p = buf_new(n)
+        if not cn_fill(l, p, n, beat)
+            return 0
+        let v = wire_value(p, n / 8)
+        if not v.ok
+            cn_say(l, id, 2, "the message cannot be read: " + v.err)
+            return 0
+        if what > 0
+            let s = cz_ctl(body, c, what, v.v, 60000)
+            if s == Nil
+                cn_say(l, id, 2, "the state was not given or taken: " + cells_look(body, name).why)
+                return 0
+            if not cn_say(l, id, 1, s[0])
+                return 0
+        else
+            let i = cells_send(body, name, v.v)
+            var r = cells_next(body, 1)
+            while r.id == 0
+                if noise_some(l, none, 0, 0) < 0
+                    return 0
+                cn_beat(l, beat)
+                r = cells_next(body, 50)
+            if not r.ok
+                cn_say(l, id, 2, r.err)
+                return 0
+            if not cn_say(l, id, 1, r.v)
+                return 0
+
+## --- who is there -----------------------------------------------------------------------------------------------------------------------
+priv const CN_GROUP: str = "239.255.76.76"
+priv const CN_PORT: int = 7647
+fn cells_find(ms: int) -> any
+    let fd = net_udp_group(CN_GROUP, CN_PORT, 0)
+    if fd < 0
+        return []
+    net_set_nonblocking(fd, 1)
+    let till = cn_ms() + ms
+    var found = []
+    while cn_ms() < till
+        let left = till - cn_ms()
+        net_wait(fd, 1, if left > 0 then left else 0)
+        let d = net_udp_recv_from(fd, 2000)
+        if d == ""
+            continue
+        let from = net_last_peer_ip()
+        let w = str_split(d, " ")
+        if w.len() == 4 and w[0] == "LUMECELL1" and noise_unhex(w[1]) != "" and cn_port(w[2]) > 0
+            let one = {host: from, port: cn_port(w[2]), public: noise_unhex(w[1]), names: str_split(w[3], ",")}
+            if not cn_seen(found, one)
+                found.push(one)
+    net_close(fd)
+    found
+priv fn cn_digits(t: str, i: int) -> bool = i >= count(t) or ord_at(t, i) >= 48 and ord_at(t, i) <= 57 and cn_digits(t, i + 1)
+priv fn cn_port(t: str) -> int = if count(t) < 1 or count(t) > 5 or not cn_digits(t, 0) or toint(t) > 65535 then 0 else toint(t)
+priv fn cn_seen(xs: any, x: any) -> bool = match xs
+    Nil        => false
+    Cons(h, t) => h.public == x.public and h.host == x.host and h.port == x.port or cn_seen(t, x)

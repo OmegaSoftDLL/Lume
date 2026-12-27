@@ -1,0 +1,216 @@
+# bench_http.src -- requests a second of `httpd` and of Go's net/http, by the same clients, on this machine.
+#   Usage:  lume run scripts/bench_http.src
+#           LUME_BENCH_SECONDS=5     how long each measure takes
+#           LUME_BENCH_CONNS=64      connections, kept open, each with one request at a time
+#           LUME_BENCH_CLIENTS=0     processes of the clients (0: half of the processors)
+#           LUME_BENCH_WORKERS=0     processes of the Lume server (0: what it chooses, one for each processor)
+#           LUME_BENCH_ROUNDS=3      the best round of each is told
+#           LUME_BENCH_GO=/path/go   a Go installed in the folder of a user, named under contract; none: only Lume
+#   Both servers run with what they choose by themselves: a process for each processor in Lume, a thread for each in Go. Neither writes a
+#   log. The clients are the same Lume program; they take processors from both servers alike. Go runs through the chameleon
+#   (`use lchameleon`), under its rule for runtimes; where it is not installed only Lume is measured. The first answer of each route is
+#   compared with what it must be, and an answer of another length, or a connection that ends, fails the run.
+#
+#   text   GET /hello            a text of 13 bytes
+#   json   GET /orders/<id>      the address read as a number, an object written in JSON
+#   echo   POST /echo            1 KB in, the same 1 KB out
+use std/httpd
+use std/netctl
+use std/json
+use std/text
+use lchameleon
+
+fn bh_num(nm, d) = let v = os_getenv(nm) in if v == "" then d else toint(v)
+fn bh_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + bh_rep(s, n - 1) else let h = bh_rep(s, n / 2) in h + h
+fn bh_kb() = bh_rep("0123456789abcdef", 64)
+
+## --- the two servers -----------------------------------------------------------------------------------------------------------
+fn bh_order(id) = json_write(jv_obj([jv_field("id", jv_int(id)), jv_field("item", jv_str("book")), jv_field("qty", jv_int(2))]))
+fn bh_app() = httpd_app([
+    httpd_route("GET", "/hello", fn(q) => httpd_text(200, "Hello, World!")),
+    httpd_route("GET", "/orders/<id:int>", fn(q) => httpd_json(200, bh_order(httpd_int(q, "id")))),
+    httpd_route("POST", "/echo", fn(q) => httpd_answer(200, "application/octet-stream", q.body))
+  ], [])
+fn bh_lume(f) =
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then (let r = httpd_run({httpd_options("127.0.0.1", 0) with workers: bh_num("LUME_BENCH_WORKERS", 0), log: 0, ready: fn(p) => fs_write_sync(f, str(p))}, bh_app()) in os_exit(0)) else pid
+fn bh_gosrc() = """package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+)
+
+type order struct {{
+	ID   int    `json:"id"`
+	Item string `json:"item"`
+	Qty  int    `json:"qty"`
+}
+
+func main() {{
+	var f string
+	fmt.Scanln(&f)
+	m := http.NewServeMux()
+	m.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {{ io.WriteString(w, "Hello, World!") })
+	m.HandleFunc("GET /orders/{{id}", func(w http.ResponseWriter, r *http.Request) {{
+		n, e := strconv.Atoi(r.PathValue("id"))
+		if e != nil {{
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := json.Marshal(order{{n, "book", 2})
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+	})
+	m.HandleFunc("POST /echo", func(w http.ResponseWriter, r *http.Request) {{
+		b, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(b)
+	})
+	m.HandleFunc("GET /quit", func(w http.ResponseWriter, r *http.Request) {{ os.Exit(0) })
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {{
+		panic(e)
+	}
+	os.WriteFile(f, []byte(strconv.Itoa(l.Addr().(*net.TCPAddr).Port)), 0600)
+	http.Serve(l, m)
+}
+"""
+fn bh_go(f) =
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then (let g = os_getenv("LUME_BENCH_GO") in let r = (if g == "" then chameleon_run_flags("go", Nil, bh_gosrc(), f + "\n", 900000) else chameleon_run_pinned("go", chameleon_pin(g, fs_sha256_file(g)), bh_gosrc(), f + "\n", 900000)) in let w = (if r.ok == 1 then 0 else os_fd_write(2, r.err + "\n")) in os_exit(0)) else pid
+
+## --- the clients ---------------------------------------------------------------------------------------------------------------
+fn bh_req(k) = if k == "text" then "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n" else if k == "json" then "GET /orders/4711 HTTP/1.1\r\nHost: t\r\n\r\n" else "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 1024\r\n\r\n" + bh_kb()
+fn bh_body(k) = if k == "text" then "Hello, World!" else if k == "json" then "\{\"id\":4711,\"item\":\"book\",\"qty\":2}" else bh_kb()
+fn bh_first(fd, acc, want) =
+    let e = str_find(acc, "\r\n\r\n", 0) in
+    if e >= 0 and count(acc) >= e + 4 + count(want) then
+        if slice(acc, 0, 12) == "HTTP/1.1 200" and slice(acc, e + 4, count(acc)) == want then count(acc) else 0 - 1
+    else
+        let s = net_recv_str(fd, 8192) in if s == "" then 0 - 1 else bh_first(fd, acc + s, want)
+## the length of an answer, learned from the first one, which is compared; -1 when it is not what it must be
+fn bh_len(port, k) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 3000) in
+    let s = (if fd < 0 then 0 else net_send_str(fd, bh_req(k))) in
+    let n = (if fd < 0 then 0 - 1 else bh_first(fd, "", bh_body(k))) in
+    let z = (if fd < 0 then 0 else net_close(fd)) in n
+fn bh_open(ep, port, n, req, at0) =
+    if n == 0 then
+        at0
+    else
+        let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 3000) in
+        let z = net_tcp_nodelay(fd, 1) + epoll_add(ep, fd, fd, 1) in
+        let w = buf_set_u64le(at0, fd * 16, os_monotonic_ns()) in
+        let y = buf_set_u64le(at0, fd * 16 + 8, 0) in
+        let s = net_send_str(fd, req) in bh_open(ep, port, n - 1, req, at0)
+## one process: st holds for each connection when its request went and how much of the answer came; out counts the answers by their time,
+## in steps of 20 microseconds (the last place: longer), and the place before them all the mistakes
+fn bh_turn(ep, st, o, req, want, until) =
+    let e = epoll_wait_ev(ep, 1000) in
+    let fd = e.tag in
+    let now = os_monotonic_ns() in
+    if now > until then
+        0
+    else if fd < 0 then
+        bh_turn(ep, st, o, req, want, until)
+    else
+        let r = net_recv_some(fd, 65536) in
+        let got = buf_get_u64le(st, fd * 16 + 8) + r.n in
+        if r.n <= 0 or got > want then
+            let w = buf_set_u64le(o.b, o.p, buf_get_u64le(o.b, o.p) + 1) in
+            let z = epoll_del(ep, fd) in bh_turn(ep, st, o, req, want, until)
+        else if got < want then
+            let w = buf_set_u64le(st, fd * 16 + 8, got) in bh_turn(ep, st, o, req, want, until)
+        else
+            let us = (now - buf_get_u64le(st, fd * 16)) / 20000 in
+            let p = o.p + 8 + 8 * (if us > 5000 then 5000 else us) in
+            let w = buf_set_u64le(o.b, p, buf_get_u64le(o.b, p) + 1) in
+            let y = buf_set_u64le(st, fd * 16 + 8, 0) in
+            let x = buf_set_u64le(st, fd * 16, now) in
+            let s = net_send_str(fd, req) in bh_turn(ep, st, o, req, want, until)
+fn bh_room() = 8 * 5002
+fn bh_kids(port, k, want, c, b, i) =
+    if i == c.procs then
+        Nil
+    else
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            let ep = epoll_create_fd() in
+            let st = bh_open(ep, port, c.conns / c.procs, bh_req(k), buf_new(16 * 4096)) in
+            let z = bh_turn(ep, st, {b: b, p: i * bh_room()}, bh_req(k), want, os_monotonic_ns() + c.secs * 1000000000) in os_exit(0)
+        else
+            Cons(pid, bh_kids(port, k, want, c, b, i + 1))
+fn bh_wait(ks) = match ks
+    Nil        => 0
+    Cons(h, t) => let w = os_waitpid(h) in bh_wait(t)
+fn bh_col(b, j, i, n) = if i == n then 0 else buf_get_u64le(b, i * bh_room() + 8 * j) + bh_col(b, j, i + 1, n)
+fn bh_total(b, j, n, acc) = if j > 5001 then acc else bh_total(b, j + 1, n, acc + bh_col(b, j, 0, n))
+fn bh_at(b, j, n, left) = let c = bh_col(b, j, 0, n) in if j >= 5001 or left <= c then (j - 1) * 20 else bh_at(b, j + 1, n, left - c)
+fn bh_clear(b, i, n) = if i >= n then 0 else let z = buf_set_u64le(b, i, 0) in bh_clear(b, i + 8, n)
+## one measure: {rate, p50, p99 (microseconds), bad}
+fn bh_once(port, k, c) =
+    let want = bh_len(port, k) in
+    let z = bh_clear(c.b, 0, c.procs * bh_room()) in
+    if want < 0 then
+        {rate: 0, p50: 0, p99: 0, bad: 1}
+    else
+        let w = bh_wait(bh_kids(port, k, want, c, c.b, 0)) in
+        let n = bh_total(c.b, 1, c.procs, 0) in {rate: n / c.secs, p50: bh_at(c.b, 1, c.procs, n / 2), p99: bh_at(c.b, 1, c.procs, n - n / 100), bad: bh_col(c.b, 0, 0, c.procs)}
+fn bh_better(a, b) = let m = (if b.rate > a.rate then b else a) in {m with bad: a.bad + b.bad}
+fn bh_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in bh_port(f, n - 1)
+fn bh_quit(port) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 2000) in if fd < 0 then 0 else let s = net_send_str(fd, "GET /quit HTTP/1.1\r\nHost: t\r\n\r\n") in let r = net_recv_str(fd, 10) in net_close(fd)
+fn bh_rows(port, ks, c) = match ks
+    Nil        => Nil
+    Cons(k, t) => let r = bh_once(port, k, c) in Cons(r, bh_rows(port, t, c))
+## the three routes of one server, which runs alone while it is measured
+fn bh_server(lang, c) =
+    let f = fs_current_dir() + "/bench_http_" + str(os_getpid()) + ".port" in
+    let a = fs_remove(f) in
+    let pid = (if lang == "go" then bh_go(f) else bh_lume(f)) in
+    let p = bh_port(f, 2400) in
+    let rs = (if p > 0 then bh_rows(p, ["text", "json", "echo"], c) else Nil) in
+    let q = (if lang == "go" then bh_quit(p) else os_kill(pid, 15)) in
+    let w = os_waitpid(pid) + fs_remove(f) in rs
+fn bh_merge(a, b) = match a
+    Nil        => b
+    Cons(h, t) => match b
+        Nil        => a
+        Cons(x, y) => Cons(bh_better(h, x), bh_merge(t, y))
+## the servers take turns, so that what else the machine does falls on both
+fn bh_rounds(n, c, go, l, g) = if n == 0 then {l: l, g: g} else let a = bh_merge(l, bh_server("lume", c)) in let b = (if go then bh_merge(g, bh_server("go", c)) else Nil) in bh_rounds(n - 1, c, go, a, b)
+
+## --- the table -----------------------------------------------------------------------------------------------------------------
+fn bh_pad(s, w) = if count(s) >= w then s else bh_pad(" " + s, w)
+fn bh_cells(r) = bh_pad(str(r.rate), 11) + bh_pad(str(r.p50), 9) + bh_pad(str(r.p99), 9)
+fn bh_hundredths(a, b) = if b == 0 then "-" else let x = a * 100 / b in str(x / 100) + "." + (if x % 100 < 10 then "0" else "") + str(x % 100)
+fn bh_table(ks, l, g) = match ks
+    Nil        => ""
+    Cons(k, t) => match l
+        Nil        => k + ": the server did not start\n"
+        Cons(a, u) => match g
+            Nil        => bh_pad(k, 6) + bh_cells(a) + "\n" + bh_table(t, u, Nil)
+            Cons(b, v) => bh_pad(k, 6) + bh_cells(a) + bh_cells(b) + bh_pad(bh_hundredths(a.rate, b.rate), 9) + "\n" + bh_table(t, u, v)
+fn bh_bad(rs) = match rs
+    Nil        => 0
+    Cons(h, t) => h.bad + bh_bad(t)
+fn bh_main() =
+    let cpus = os_cpu_count() in
+    let p0 = bh_num("LUME_BENCH_CLIENTS", 0) in
+    let procs = (if p0 > 0 then p0 else if cpus < 4 then 1 else cpus / 2) in
+    let conns = bh_num("LUME_BENCH_CONNS", 64) in
+    let c = {procs: procs, conns: (conns + procs - 1) / procs * procs, secs: bh_num("LUME_BENCH_SECONDS", 5), b: (unsafe buf_shared(procs * bh_room()))} in
+    let g = os_getenv("LUME_BENCH_GO") in
+    let go = g != "none" and (g != "" or chameleon_runtime("go") != "") in
+    let r = bh_rounds(bh_num("LUME_BENCH_ROUNDS", 3), c, go, Nil, Nil) in
+    let bad = bh_bad(r.l) + bh_bad(r.g) in
+    let h = str(cpus) + " processors, " + str(c.conns) + " connections, " + str(procs) + " processes of clients, " + str(c.secs) + " s each\n" in
+    let t = bh_pad("route", 6) + bh_pad("lume/s", 11) + bh_pad("p50 us", 9) + bh_pad("p99 us", 9) + (if go then bh_pad("go/s", 11) + bh_pad("p50 us", 9) + bh_pad("p99 us", 9) + bh_pad("lume/go", 9) else "") + "\n" in
+    let w = os_fd_write(1, h + t + bh_table(["text", "json", "echo"], r.l, r.g) + (if go then "" else "go: not measured\n") + (if bad == 0 and r.l != Nil then "BENCH: OK\n" else "BENCH: FAILED (" + str(bad) + " mistakes)\n")) in
+    if bad == 0 and r.l != Nil then 0 else 1
+let done = bh_main()

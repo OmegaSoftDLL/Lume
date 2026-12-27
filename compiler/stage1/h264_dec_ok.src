@@ -1,0 +1,302 @@
+## h264_dec_ok.src -- the decoder's half of the H.264 builtins: buf_h264_cavlc_read and the two macroblock readers
+## give back what the CAVLC writers wrote, and the residual added in place (buf_h264_add4x4, _add_luma, _add_chroma,
+## _rec_i4) rebuilds the very picture the macroblock coders left. `lume test compiler/stage1/h264_dec_ok.src`
+use h264
+
+fn w32(b, o, v) =
+    let u = if v < 0 then v + 4294967296 else v in
+    let a = buf_set(b, o, u % 256) in
+    let c = buf_set(b, o + 1, u / 256 % 256) in
+    let d = buf_set(b, o + 2, u / 65536 % 256) in
+    buf_set(b, o + 3, u / 16777216)
+fn r32(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+fn puts32(b, l) = match l
+    Nil        => b
+    Cons(h, t) => let w = w32(b, h[0], h[1]) in puts32(b, t)
+fn p16(b, o, v) =
+    let u = if v < 0 then v + 65536 else v in
+    let x = buf_set(b, o, u % 256) in
+    buf_set(b, o + 1, u / 256)
+fn same(a, ao, b, bo, n) = buf_to_str(a, ao, n) == buf_to_str(b, bo, n)
+fn lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+## --- one block ---
+fn round(lev, n, nc, maxc, size, pos) =
+    let out = buf_new(size) in
+    let w = buf_h264_cavlc6(lev, 0, nc, maxc, out, pos) in
+    if w < 0 then
+        size < 400 or nc < 0
+    else
+        let back = buf_from_str(repeat_ff(40)) in
+        let r = buf_h264_cavlc_read(out, pos, nc, maxc, back, 4) in
+        r == w and same(lev, 0, back, 4, 2 * maxc) and buf_get(back, 3) == 255 and buf_get(back, 4 + 2 * maxc) == 255
+fn repeat_ff(n) = if n == 0 then "" else chr(255) + repeat_ff(n - 1)
+
+## every set of places of the 16 coefficients: every TotalCoeff, total_zeros and run_before code there is, with one to
+## three trailing ones or none, the four tables of nC in turn
+fn put_mask(lev, m, i, big) =
+    if i >= 16 then
+        lev
+    else
+        let bit = bit_and(bit_shr(m, i), 1) in
+        let w = p16(lev, 2 * i, if bit == 0 then 0 else if i % 3 == big % 5 then 2 + big % 7 else if (m + i) % 2 == 0 then 1 else 0 - 1) in
+        put_mask(lev, m, i + 1, big)
+fn masks(m) =
+    if m >= 65536 then
+        true
+    else
+        let lev = put_mask(buf_new(32), m, 0, m / 7) in
+        let nc = [0, 2, 4, 8][m % 4] in
+        if round(lev, 16, nc, 16, 400, m % 11) == false then
+            false
+        else if m < 32768 and round(lev, 15, [4, 0, 9, 3][m % 4], 15, 400, m % 13) == false then
+            false
+        else if m < 16 and round(lev, 4, 0 - 1, 4, 400, m % 8) == false then
+            false
+        else
+            masks(m + 1)
+fn test_every_set_of_places_comes_back() = masks(0)
+
+fn rlev(s) =
+    let k = bit_shr(s, 8) % 100 in
+    let g = bit_shr(s, 16) in
+    if k < 35 then
+        0
+    else if k < 60 then
+        (if g % 2 == 0 then 1 else 0 - 1)
+    else if k < 85 then
+        g % 64 - 32
+    else if k < 96 then
+        g % 1200 - 600
+    else
+        g % 4096 - 2048
+fn fill_lev(b, s, i) = if i >= 16 then b else let w = p16(b, 2 * i, rlev(s)) in fill_lev(b, lcg(s), i + 1)
+fn fuzz(s, k) =
+    if k == 0 then
+        true
+    else
+        let maxc = [16, 15, 4][s % 3] in
+        let nc = if maxc == 4 then 0 - 1 else [0, 1, 2, 3, 4, 7, 8, 16][bit_shr(s, 4) % 8] + 4096 in
+        let b = fill_lev(buf_new(32), lcg(s), 0) in
+        round(b, maxc, nc, maxc, 400, bit_shr(s, 9) % 90) and round(b, maxc, nc, maxc, 90, bit_shr(s, 9) % 90) and fuzz(lcg(lcg(s)), k - 1)
+fn test_levels_of_every_size_at_any_bit() = fuzz(4711, 20000)
+
+fn one_level(v, nc) = let b = buf_new(32) in let a = p16(b, 0, 1) in let c = p16(b, 6, v) in round(b, 16, nc, 16, 400, 3)
+fn test_the_longest_levels_of_the_high_profiles() = one_level(32767, 4096) and one_level(0 - 32768, 4096) and one_level(0 - 32767, 4100) and one_level(5000, 4096) and one_level(2063, 0) and one_level(0 - 2063, 0)
+## the same stream read as Baseline is refused: level_prefix above 15
+fn test_a_baseline_stream_has_no_long_prefix() =
+    let b = buf_new(32) in
+    let a = p16(b, 0, 9000) in
+    let out = buf_new(400) in
+    let w = buf_h264_cavlc6(b, 0, 4096, 16, out, 0) in
+    w > 0 and buf_h264_cavlc_read(out, 0, 4096, 16, b, 0) == w and buf_h264_cavlc_read(out, 0, 0, 16, b, 0) == 0 - 1
+
+## noise: an answer is a block that ends inside the buffer and that the writer writes with the same TotalCoeff
+fn noise(b, i, s) = if i >= buf_len(b) then b else let w = buf_set(b, i, if i % 5 < bit_shr(s, 30) then 0 else bit_shr(s, 16) % 256) in noise(b, i + 1, lcg(s))
+fn noisy(b, pos, nc, maxc) =
+    let lev = buf_new(32) in
+    let r = buf_h264_cavlc_read(b, pos, nc, maxc, lev, 0) in
+    if r < 0 then
+        r == 0 - 1
+    else
+        let w = buf_h264_cavlc6(lev, 0, nc, maxc, buf_new(400), 0) in
+        r / 32 > pos and r / 32 <= 8 * buf_len(b) and r % 32 <= maxc and w % 32 == r % 32
+fn noises(s, k) =
+    if k == 0 then
+        true
+    else
+        let b = noise(buf_new(1 + s % 24), 0, lcg(s)) in
+        let p = bit_shr(s, 7) % (8 * buf_len(b) + 1) in
+        noisy(b, p, 4095, 4) and noisy(b, p, 4096, 16) and noisy(b, p, 4098, 15) and noisy(b, p, 4100, 16) and noisy(b, p, 4104, 15) and noises(lcg(lcg(s)), k - 1)
+fn test_noise_is_refused_or_is_a_block() = noises(99, 30000)
+
+fn test_the_end_of_the_buffer() =
+    let b = buf_new(32) in
+    let o = buf_new(4) in
+    buf_h264_cavlc_read(buf_new(0), 0, 0, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 32, 0, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 33, 0, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(buf_from_str(chr(1)), 7, 0, 16, b, 0) == 8 * 32
+fn test_wrong_arguments() =
+    let b = buf_new(32) in
+    let o = buf_new(64) in
+    let s = buf_set(o, 0, 255) in
+    buf_h264_cavlc_read(o, 0, 0, 8, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 0, 0 - 1, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 0, 0, 4, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 0 - 1, 0, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 0, 0, 16, b, 1) == 0 - 1 and buf_h264_cavlc_read(7, 0, 0, 16, b, 0) == 0 - 1 and buf_h264_cavlc_read(o, 0, 0, 16, b, 0) == 32
+
+## --- the residual of a macroblock ---
+fn seeds(b, o, n, s) =
+    if n <= 0 then
+        b
+    else
+        let v = bit_shr(s, 16) % 23 in
+        let w = p16(b, o, if v < 15 then 0 else if v < 18 then 1 else if v < 20 then 0 - 1 else if v < 22 then 3 else 0 - 17) in
+        seeds(b, o + 2, n - 1, lcg(s))
+fn zero_at(b, o, n) = if n <= 0 then b else let w = p16(b, o, 0) in zero_at(b, o + 32, n - 1)
+fn sides(c, o, s, n) = if n <= 0 then c else let w = buf_set(c, o, [255, 0, 1, 3, 9, 16][bit_shr(s, 16) % 6]) in sides(c, o + 1, lcg(s), n - 1)
+fn blocks_same(a, ao, b, bo, cnt, co, n, i) = if i >= n then true else (buf_get(cnt, co + i) == 0 or same(a, ao + 32 * i, b, bo + 32 * i, 32)) and blocks_same(a, ao, b, bo, cnt, co, n, i + 1)
+fn luma_back(mode, cbp, s) =
+    let lev = seeds(buf_new(600), 0, 300, s) in
+    let z = if mode == 1 then zero_at(lev, 40, 16) else lev in
+    let c = sides(buf_new(64), 16, lcg(s), 8) in
+    let c1 = w32(c, 0, mode) in
+    let c2 = w32(c, 4, cbp) in
+    let c3 = w32(c, 8, 40) in
+    let d = buf_from_str(buf_to_str(c, 0, 64)) in
+    let d1 = w32(d, 8, 64) in
+    let d2 = w32(d, 12, 8) in
+    let out = buf_new(3000) in
+    let p = buf_h264_cavlc_luma(lev, c, out, s % 17) in
+    let back = buf_from_str(repeat_ff(600)) in
+    let q = buf_h264_cavlc_luma_read(out, d, back, s % 17) in
+    p > 0 and q == p and same(c, 32, d, 32, 16) and blocks_same(lev, 40, back, 64, d, 32, 16, 0) and (mode == 0 or same(lev, 0, back, 8, 32))
+fn luma_all(s, k) = if k == 0 then true else luma_back(s % 2, if s % 2 == 1 then bit_shr(s, 5) % 2 * 15 else bit_shr(s, 5) % 16, lcg(s)) and luma_all(lcg(lcg(s)), k - 1)
+fn test_luma_of_a_macroblock_comes_back() = luma_all(5, 4000)
+fn chroma_back(cbp, s) =
+    let lev = seeds(buf_new(400), 0, 200, s) in
+    let z1 = zero_at(lev, 64, 4) in
+    let z2 = zero_at(lev, 264, 4) in
+    let c = sides(buf_new(64), 16, lcg(s), 8) in
+    let c1 = w32(c, 0, cbp) in
+    let c3 = w32(c, 8, 200) in
+    let d = buf_from_str(buf_to_str(c, 0, 64)) in
+    let out = buf_new(2000) in
+    let p = buf_h264_cavlc_chroma(lev, c, out, s % 17) in
+    let back = buf_from_str(repeat_ff(400)) in
+    let q = buf_h264_cavlc_chroma_read(out, d, back, s % 17) in
+    p >= 0 and q == p and same(c, 32, d, 32, 8) and blocks_same(lev, 64, back, 64, d, 32, 4, 0) and blocks_same(lev, 264, back, 264, d, 36, 4, 0) and (if cbp == 0 then buf_to_str(back, 48, 8) == buf_to_str(buf_new(8), 0, 8) else same(lev, 48, back, 48, 8) and same(lev, 248, back, 248, 8))
+fn chroma_all(s, k) = if k == 0 then true else chroma_back(bit_shr(s, 5) % 3, lcg(s)) and chroma_all(lcg(lcg(s)), k - 1)
+fn test_chroma_of_a_macroblock_comes_back() = chroma_all(8, 4000)
+fn test_macroblock_readers_refuse() =
+    let o = buf_new(100) in
+    let c = buf_new(64) in
+    let a = w32(c, 4, 15) in
+    let l = buf_new(600) in
+    buf_h264_cavlc_luma_read(o, c, l, 0) == 0 - 1 and buf_h264_cavlc_luma_read(o, buf_new(63), l, 0) == 0 - 1 and buf_h264_cavlc_luma_read(o, c, buf_new(500), 0) == 0 - 1 and buf_h264_cavlc_luma_read(o, buf_new(64), l, 801) == 0 - 1 and buf_h264_cavlc_luma_read(o, buf_new(64), l, 800) == 800 and buf_h264_cavlc_chroma_read(o, buf_new(64), l, 5) == 5 and buf_h264_cavlc_chroma_read(o, c, buf_new(100), 5) == 0 - 1
+
+## --- decoding what the macroblock coders coded: levels through the writer and the reader, then the sum in place ---
+fn pix(x, y, k) = if (x / 3 + y / 5 + k) % 7 == 0 then 235 else if y % 16 < 2 then 30 else 16 + (x * 3 + y * 2 + k * 5) % 200
+fn fillpic(b, w, n, k, i) = if i >= n then b else let q = buf_set(b, i, pix(i % w, i / w, k)) in fillpic(b, w, n, k, i + 1)
+fn pic(w, h, k) = fillpic(buf_new(w * h), w, w * h, k, 0)
+fn rows(dst, o, step, src, so, ss, wid, n) = if n <= 0 then dst else let q = buf_copy(dst, o, src, so, wid) in rows(dst, o + step, step, src, so + ss, ss, wid, n - 1)
+fn plane_same(a, b) = buf_to_str(a, 0, buf_len(a)) == buf_to_str(b, 0, buf_len(b))
+fn qpc(q) = if q < 0 then 0 else if q < 30 then q else [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39][if q > 51 then 21 else q - 30]
+## a context for the luma readers: the neighbours are not available
+fn ctx_of(mode, cbp, base, dc, qp) =
+    let c = buf_from_str(repeat_ff(64)) in
+    let a = w32(c, 0, mode) in
+    let b = w32(c, 4, cbp) in
+    let d = w32(c, 8, base) in
+    let e = w32(c, 12, dc) in
+    let f = buf_set(c, 28, qp) in
+    c
+## levels -> bits -> levels, in a buffer of their own; {c, lev}
+fn through(mode, cbp, lev, base, dc, qp) =
+    let out = buf_new(4000) in
+    let p = buf_h264_cavlc_luma(lev, ctx_of(mode, cbp, base, dc, qp), out, 0) in
+    let c = ctx_of(mode, cbp, 32, 0, qp) in
+    let back = buf_new(544) in
+    let q = buf_h264_cavlc_luma_read(out, c, back, 0) in
+    {ok: p >= 0 and p == q, c: c, lev: back}
+
+fn inter_mb(qp, vx, vy) =
+    let ref = pic(64, 48, 0) in
+    let rec = pic(64, 48, 4) in
+    let cfg = buf_new(896) in
+    let a = puts32(cfg, [[0, 64], [4, qp], [8, 64], [12, 48], [16, 16], [20, 16], [24, vx], [28, vy]]) in
+    let n = buf_h264_mb_p(pic(64, 48, 1), 16 * 64 + 16, 64, ref, rec, cfg) in
+    let t = through(0, r32(cfg, 576), cfg, 64, 0, qp) in
+    let d = rows(pic(64, 48, 4), 16 * 64 + 16, 64, cfg, 640, 16, 16, 16) in
+    let r = buf_h264_add_luma(t.lev, t.c, d, 16 * 64 + 16, 64) in
+    n > 0 and t.ok and r == 0 and plane_same(d, rec)
+fn inter_all(qp) = if qp > 51 then true else inter_mb(qp, qp % 9 - 4, 3 - qp % 5) and inter_all(qp + 1)
+fn test_inter_macroblock_is_the_coders() = inter_all(6)
+
+fn i16_mb(qp, av, mx, my) =
+    let rec = pic(64, 48, 2) in
+    let ri = my * 64 + mx in
+    let cfg = buf_new(896) in
+    let a = puts32(cfg, [[0, 64], [4, qp], [12, av]]) in
+    let n = buf_h264_mb_i16(pic(64, 48, 0), ri, 64, rec, ri, cfg) in
+    let t = through(1, r32(cfg, 608), cfg, 96, 24, qp) in
+    let d = pic(64, 48, 2) in
+    let pred = buf_new(256) in
+    let g = buf_h264_intra16x16(d, ri, 64, r32(cfg, 16), av, pred) in
+    let e = rows(d, ri, 64, pred, 0, 16, 16, 16) in
+    let r = buf_h264_add_luma(t.lev, t.c, d, ri, 64) in
+    n >= 0 and g == 0 and t.ok and r == 0 and plane_same(d, rec)
+fn i16_all(qp) = if qp > 51 then true else i16_mb(qp, 11, 16, 16) and i16_mb(qp, 0, 0, 0) and i16_mb(qp, 1, 32, 0) and i16_all(qp + 1)
+fn test_intra16x16_macroblock_is_the_coders() = i16_all(10)
+
+fn i4_mb(qp, av, mx, my) =
+    let rec = pic(64, 48, 2) in
+    let ri = my * 64 + mx in
+    let cfg = buf_new(592) in
+    let a = puts32(cfg, [[0, 64], [4, qp], [8, 4], [12, av], [16, 4294967295], [20, 4294967295]]) in
+    let n = buf_h264_mb_i4(pic(64, 48, 0), ri, 64, rec, ri, cfg) in
+    let t = through(0, 15, cfg, 64, 0, qp) in
+    let m = buf_copy(t.c, 48, cfg, 32, 16) in
+    let v = buf_set(t.c, 30, av) in
+    let d = pic(64, 48, 2) in
+    let r = buf_h264_rec_i4(t.lev, t.c, d, ri, 64) in
+    n >= 0 and t.ok and r == 0 and plane_same(d, rec)
+fn i4_all(qp) = if qp > 51 then true else i4_mb(qp, 15, 16, 16) and i4_mb(qp, 0, 0, 0) and i4_mb(qp, 1, 32, 0) and i4_mb(qp, 6, 0, 16) and i4_mb(qp, 11, 48, 32) and i4_all(qp + 1)
+fn test_intra4x4_macroblock_is_the_coders() = i4_all(8)
+
+fn chroma_mb(qy, off) =
+    let ru = pic(48, 32, 1) in
+    let rv = pic(48, 32, 4) in
+    let o = 8 * 48 + 8 in
+    let cfg = buf_new(1344) in
+    let a = puts32(cfg, [[0, 48], [4, 48], [8, qy], [12, off], [16, o], [20, o], [24, 11]]) in
+    let n = buf_h264_mb_ic(pic(48, 32, 0), pic(48, 32, 3), ru, rv, cfg) in
+    let pu = r32(cfg, 712) in
+    let pv = r32(cfg, 1224) in
+    let cbp = if pu > pv then pu else pv in
+    let out = buf_new(3000) in
+    let p = buf_h264_cavlc_chroma(cfg, ctx_of(cbp, 512, 1024, 0, 0), out, 0) in
+    let c = ctx_of(cbp, 0, 192, 0, qpc(qy + off)) in
+    let e = buf_set(c, 29, qpc(qy + off)) in
+    let lev = buf_new(384) in
+    let q = buf_h264_cavlc_chroma_read(out, c, lev, 0) in
+    let du = rows(pic(48, 32, 1), o, 48, cfg, 768, 8, 8, 8) in
+    let dv = rows(pic(48, 32, 4), o, 48, cfg, 1280, 8, 8, 8) in
+    let r = buf_h264_add_chroma(lev, c, du, dv, o, 48) in
+    n >= 0 and p >= 0 and p == q and r == 0 and plane_same(du, ru) and plane_same(dv, rv)
+fn chroma_qps(qy) = if qy > 51 then true else chroma_mb(qy, 0) and chroma_mb(qy, qy % 13) and chroma_mb(qy, 0 - qy % 11) and chroma_qps(qy + 1)
+fn test_chroma_planes_are_the_coders() = chroma_qps(12)
+
+## one block: the sum in place against the block builtins one after the other
+fn zz(k) = buf_get(buf_from_str("ABEIFCDGJMNKHLOP"), k) - 65
+fn raster(lev, o, k) = if k >= 16 then o else let w = buf_copy(o, 2 * zz(k), lev, 2 * k, 2) in raster(lev, o, k + 1)
+fn blk_case(s, qp) =
+    let lev = seeds(buf_new(32), 0, 16, s) in
+    let d = pic(20, 12, s % 5) in
+    let p = rows(buf_new(16), 0, 4, d, 47, 20, 4, 4) in
+    let w = buf_new(32) in
+    let a = buf_h264_dequant4x4(raster(lev, buf_new(32), 0), 0, qp, w, 0) in
+    let r = buf_new(32) in
+    let b = buf_h264_idct4x4(w, 0, r, 0) in
+    let q = buf_new(16) in
+    let c = buf_h264_recon4x4(p, 0, r, 0, q, 0) in
+    let want = rows(pic(20, 12, s % 5), 47, 20, q, 0, 4, 4, 4) in
+    buf_h264_add4x4(lev, 0, qp, d, 47, 20) == 0 and plane_same(d, want)
+fn blk_cases(s, k) = if k == 0 then true else blk_case(bit_shr(s, 3), k % 52) and blk_cases(lcg(s), k - 1)
+fn test_one_block_in_place() = blk_cases(321, 2000)
+
+fn test_the_sums_refuse_wrong_arguments() =
+    let l = buf_new(600) in
+    let c = buf_new(64) in
+    let d = buf_new(64 * 16) in
+    let q = buf_from_str(buf_to_str(c, 0, 28) + chr(52) + buf_to_str(c, 0, 35)) in
+    buf_h264_add4x4(l, 0, 52, d, 0, 64) == 0 - 1 and buf_h264_add4x4(l, 570, 20, d, 0, 64) == 0 - 1 and buf_h264_add4x4(l, 0, 20, d, 64 * 13, 64) == 0 - 1 and buf_h264_add_luma(l, c, d, 1, 64) == 0 and buf_h264_add_luma(l, c, d, 49, 64) == 0 - 1 and buf_h264_add_luma(l, q, d, 0, 64) == 0 - 1 and buf_h264_add_luma(buf_new(500), c, d, 0, 64) == 0 - 1 and buf_h264_add_chroma(l, c, d, d, 0, 64) == 0 and buf_h264_add_chroma(l, c, d, buf_new(400), 0, 64) == 0 - 1 and buf_h264_rec_i4(l, c, d, 0, 8) == 0 - 1 and buf_h264_rec_i4(l, c, d, 0, 64) == 0 - 1 and buf_h264_rec_i4(7, c, d, 0, 64) == 0 - 1
+
+## --- Exp-Golomb ---
+fn put_bits(b, p, n, v) = if n == 0 then p else let x = if bit_and(bit_shr(v, n - 1), 1) == 1 then buf_set(b, p / 8, bit_or(buf_get(b, p / 8), bit_shl(1, 7 - p % 8))) else b in put_bits(b, p + 1, n - 1, v)
+fn bit_count(v) = if v <= 1 then 1 else 1 + bit_count(v / 2)
+fn ue_back(v, p) =
+    let n = bit_count(v + 1) in
+    let b = buf_new((p + 2 * n - 1 + 7) / 8) in
+    let q = put_bits(b, p + n - 1, n, v + 1) in
+    let r = buf_h264_ue(b, p) in
+    r / 4294967296 == q and r % 4294967296 == v and buf_h264_ue(buf_from_str(buf_to_str(b, 0, buf_len(b) - 1)), p) == 0 - 1
+fn ue_small(v) = if v >= 5000 then true else ue_back(v, v % 23) and ue_small(v + 1)
+fn ue_edges(k) = if k > 31 then true else let e = bit_shl(1, k) in ue_back(e - 1, k % 9) and ue_back(2 * e - 2, 7 - k % 8) and ue_back(e - 1 + e / 3, k) and ue_edges(k + 1)
+fn test_ue_every_length_at_any_bit() = ue_small(0) and ue_edges(1)
+fn test_ue_refuses() = let z = buf_new(12) in let o = buf_set(z, 4, 128) in buf_h264_ue(z, 0) == 0 - 1 and buf_h264_ue(buf_new(0), 0) == 0 - 1 and buf_h264_ue(z, 96) == 0 - 1 and buf_h264_ue(z, 0 - 1) == 0 - 1 and buf_h264_ue(5, 0) == 0 - 1 and buf_h264_ue(buf_new(2), 3) == 0 - 1 and buf_h264_ue(z, 32) == 33 * 4294967296 and buf_h264_ue(z, 1) == 64 * 4294967296 + 2147483647

@@ -1,0 +1,96 @@
+# docker_selftest.src -- a 100% Lume self-test: `lume package docker`.
+#   Usage:  lume run scripts/docker_selftest.src     (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+#   It makes the image of a small server twice (the bytes must be the same), reads it back with the `tar` of the system, and on Linux,
+#   as root, runs it as a container engine does: the layer is the whole file system, the program is process 1, its user is not root.
+#   There it answers, sees its files, its environment and its certificates, keeps an upload in /tmp and stops when it is asked to.
+use std/netctl
+use std/hostio
+use std/text
+use std/ocimage
+use std/json
+use std/deflate
+use std/fs_sha256_file
+
+fn dt_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn dt_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "lume_docker_selftest" else e
+fn dt_path(name) = dt_work() + "/" + name
+fn dt_mark(name, ok, why) = (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + why) + "\n"
+fn dt_source() =
+    "use std/httpd\nuse std/tls\n" +
+    "fn see(q) = os_getenv(\"GREETING\") + \" \" + fs_read_file(\"/srv/hello.txt\") + \" \" + fs_read_file(\"/srv/deep/b.txt\") + \" \" + str((unsafe sys_call(107, 0, 0, 0, 0, 0))) + \" \" + str(count(tls_system_roots()) > 10)\n" +
+    "fn routes() = [httpd_route(\"GET\", \"/\", fn(q) => httpd_text(200, see(q))), httpd_route(\"GET\", \"/slow\", fn(q) => let z = os_sleep_ms(1500) in httpd_text(200, \"whole\")), httpd_upload(\"PUT\", \"/up\", 1000, fn(q) => httpd_text(200, fs_read_file(q.file)))]\n" +
+    "print httpd_run(\{httpd_options(\"127.0.0.1\", toint(os_getenv(\"PORT\"))) with workers: 2\}, httpd_app(routes(), Nil))\n"
+fn dt_args(out, port) = ["package", "docker", dt_path("srv.src"), "-o", dt_path(out), "--name", "team/shop:1.4", "--expose", str(port), "--env", "PORT=" + str(port), "--env=GREETING=good day", "--add", dt_path("files") + ":/srv"]
+fn dt_run(prog, args) = let r = os_run_capture(prog, args, dt_path("o.out"), dt_path("o.err")) in {rc: r, out: fs_read_file(dt_path("o.out")) + fs_read_file(dt_path("o.err"))}
+fn dt_get(port, req) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 1000) in if fd < 0 then "" else let s = net_send_str(fd, req) in let r = dt_all(fd, "") in let z = net_close(fd) in r
+fn dt_all(fd, acc) = let s = net_recv_str(fd, 4096) in if s == "" then acc else dt_all(fd, acc + s)
+fn dt_wait(port, left) = let r = dt_get(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") in if r != "" or left <= 0 then r else let z = os_sleep_ms(100) in dt_wait(port, left - 1)
+fn dt_port() = let l = net_tcp_listen_addr("127.0.0.1", 0) in let p = net_local_port(l) in let z = net_close(l) in p
+fn dt_first(v) = json_at(v, 0)
+fn dt_json(f) = json_parse(fs_read_file(dt_path(f))).value
+fn dt_blob(d) = let g = json_str(json_get(d, "digest")) in "x/blobs/sha256/" + slice(g, 7, count(g))
+## the layer, as the tar of the system gave it
+fn dt_layer() = dt_path(dt_blob(dt_first(json_get(dt_json(dt_blob(dt_first(json_get(dt_json("x/index.json"), "manifests")))), "layers"))))
+## the image is named by the sum of its configuration; that one names the layer by the sum of the bare tar, the manifest by the sum of the
+## packed one
+fn dt_sums() =
+    let m = dt_json(dt_blob(dt_first(json_get(dt_json("x/index.json"), "manifests")))) in
+    let cf = dt_blob(json_get(m, "config")) in
+    let diff = json_str(dt_first(json_get(json_get(dt_json(cf), "rootfs"), "diff_ids"))) in
+    let tarname = dt_path("layer.tar") in
+    let w = fs_write_sync(tarname, gunzip_str(fs_read_file(dt_layer()))) in
+    diff == "sha256:" + fs_sha256_file(tarname) and dt_summed(json_get(m, "config")) and dt_summed(dt_first(json_get(m, "layers"))) and dt_summed(dt_first(json_get(dt_json("x/index.json"), "manifests"))) and json_str(json_get(dt_first(dt_json("x/manifest.json")), "Config")) == slice(cf, 2, count(cf))
+fn dt_summed(d) = json_str(json_get(d, "digest")) == "sha256:" + fs_sha256_file(dt_path(dt_blob(d))) and json_int(json_get(d, "size")) == count(fs_read_file(dt_path(dt_blob(d))))
+fn dt_first_child(pid) = toint("0" + str_trim(fs_read_file("/proc/" + str(pid) + "/task/" + str(pid) + "/children")))
+fn dt_container(port) =
+    let d = fs_mkdir(dt_path("root")) in
+    let t = dt_run(hio_which("tar"), ["-xpzf", dt_layer(), "-C", dt_path("root")]) in
+    let e1 = os_setenv("PORT", str(port)) + os_setenv("GREETING", "good day") in
+    let pid = os_spawn_capture(hio_which("unshare"), ["--pid", "--fork", "--kill-child", hio_which("chroot"), "--userspec=65532:65532", "--groups=", dt_path("root"), "/app"], dt_path("c.out"), dt_path("c.err")) in
+    let a = dt_wait(port, 100) in
+    let u = dt_get(port, "PUT /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes") in
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 1000) in
+    let s = net_send_str(fd, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") + os_sleep_ms(400) in
+    let k = os_kill(dt_first_child(pid), 15) in
+    let w = dt_all(fd, "") in
+    let st = (let z = net_close(fd) in os_waitpid_status(pid)) in
+    let said = fs_read_file(dt_path("c.out")) + fs_read_file(dt_path("c.err")) in
+    dt_mark("the program runs with the image as its file system, as user 65532", str_after(a, "\r\n\r\n") == "good day hello deep 65532 1", a + t.out + said) +
+    dt_mark("an upload has its place in /tmp", str_after(u, "\r\n\r\n") == "bytes", u) +
+    dt_mark("asked to stop, process 1 ends after the open answer, with status 0", str_after(w, "\r\n\r\n") == "whole" and st == 0 and str_contains(said, "stopped") == 1, w + " status " + str(st) + " " + said)
+## the machine the image says and the machine of the program in it (bytes 18 of the ELF header)
+fn dt_arch(x) = if fs_path_exists(dt_path(x + "/index.json")) == 0 then "no image in " + x else
+    let q = fn(d) => (let g = json_str(json_get(d, "digest")) in x + "/blobs/sha256/" + slice(g, 7, count(g))) in
+    let m = dt_json(q(dt_first(json_get(dt_json(x + "/index.json"), "manifests")))) in
+    let app = oci_find(oci_untar(gunzip_str(fs_read_file(dt_path(q(dt_first(json_get(m, "layers"))))))), "app") in
+    json_str(json_get(dt_json(q(json_get(m, "config"))), "architecture")) + " " + str(ord_at(app, 18))
+fn dt_main() =
+    let d = fs_mkdir(dt_work()) + fs_mkdir(dt_path("files")) + fs_mkdir(dt_path("files/deep")) + fs_mkdir(dt_path("x")) in
+    let f = fs_write_sync(dt_path("srv.src"), dt_source()) + fs_write_sync(dt_path("files/hello.txt"), "hello") + fs_write_sync(dt_path("files/deep/b.txt"), "deep") in
+    let port = dt_port() in
+    let c = dt_run(dt_bin(), ["package", "docker", dt_path("srv.src"), "-o", dt_path("n.tar"), "--certs", "none"]) in
+    let a = dt_run(dt_bin(), dt_args("a.tar", port)) in
+    let b = dt_run(dt_bin(), dt_args("b.tar", port)) in
+    let t = dt_run(hio_which("tar"), ["-xf", dt_path("a.tar"), "-C", dt_path("x")]) in
+    let names = (if a.rc == 0 and t.rc == 0 then oci_untar(gunzip_str(fs_read_file(dt_layer()))) else Nil) in
+    let arm = dt_run(dt_bin(), ["package", "docker", dt_path("srv.src"), "-o", dt_path("arm.tar"), "--platform", "linux/arm64"]) in
+    let y = fs_mkdir(dt_path("y")) in
+    let ta = dt_run(hio_which("tar"), ["-xf", dt_path("arm.tar"), "-C", dt_path("y")]) in
+    let odd = dt_run(dt_bin(), ["package", "docker", dt_path("srv.src"), "-o", dt_path("z.tar"), "--platform", "linux/mips"]) in
+    let bad = dt_run(dt_bin(), ["package", "docker", dt_path("srv.src"), "-o", dt_path("z.tar"), "--name", "Shop"]) in
+    dt_mark("the image is made", a.rc == 0 and str_contains(a.out, "team/shop:1.4") == 1, a.out) +
+    dt_mark("made again it has the same bytes", b.rc == 0 and fs_read_file(dt_path("a.tar")) == fs_read_file(dt_path("b.tar")), b.out) +
+    dt_mark("without certificates it is made too", c.rc == 0, c.out) +
+    dt_mark("the tar of the system reads it", t.rc == 0 and json_str(dt_first(json_get(dt_first(dt_json("x/manifest.json")), "RepoTags"))) == "team/shop:1.4" and oci_find(names, "srv/deep/b.txt") == "deep", t.out) +
+    dt_mark("the sums are the ones a container engine checks", a.rc == 0 and t.rc == 0 and dt_sums(), "a digest is not the sum of its bytes") +
+    dt_mark("the program holds no folder of this machine", a.rc == 0 and count(oci_find(names, "app")) > 100000 and str_contains(oci_find(names, "app"), "/compiler/stage1/") == 0, "a path of the library") +
+    dt_mark("an image for linux/arm64 has a program of that machine", arm.rc == 0 and ta.rc == 0 and dt_arch("y") == "arm64 183" and str_contains(arm.out, "linux/arm64") == 1 and dt_arch("x") == "amd64 62", arm.out + dt_arch("y") + ", " + dt_arch("x")) +
+    dt_mark("another platform is refused", odd.rc != 0 and str_contains(odd.out, "linux/amd64 or linux/arm64") == 1 and fs_path_exists(dt_path("z.tar")) == 0, odd.out) +
+    dt_mark("a name an image cannot have is refused", bad.rc != 0 and str_contains(bad.out, "not the name of an image") == 1 and fs_path_exists(dt_path("z.tar")) == 0, bad.out) +
+    (if a.rc == 0 and os_platform() == "linux" and (unsafe sys_call(107, 0, 0, 0, 0, 0)) == 0 and hio_which("unshare") != "" and hio_which("chroot") != "" then dt_container(port) else "")
+
+## a report with a line that failed ends with the status 1: who runs it from a script reads the status, not the text
+fn report_failed(s, i) = i + 6 <= count(s) and (slice(s, i, i + 6) == "FAILED" or report_failed(s, i + 1))
+let report = dt_main()
+print report
+let ended = if report_failed(report, 0) then os_exit(1) else 0

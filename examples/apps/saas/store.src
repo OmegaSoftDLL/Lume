@@ -1,0 +1,93 @@
+## store.src -- the database of the service. Everything a tenant owns is read and written inside pgtenant_run, so PostgreSQL itself
+## (row level security) keeps the tenants apart; the table tenant is the only one shared, and the program may only read it and add to it.
+## Each answer is {ok, err, ..}; err is for the log, never for the person on the page. What a transaction answers is read only when it was
+## committed (ok 1). When the body gives a transaction up, pgsql_tx and pgtenant_run answer an err of their own and keep what the body
+## answered in `out`: the kind of failure ("taken", "full") is out.err.
+use std/pgsql
+use std/pgtenant
+use rules
+
+fn st_cell(row, i) = match row
+    Nil        => ""
+    Cons(h, t) => if i == 0 then h else st_cell(t, i - 1)
+fn st_first(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => h
+fn st_fail(err) = {ok: false, err: err, id: "", name: "", plan: "", pass: "", role: ""}
+
+## the tenant of an address: {ok, id, name, plan}; ok false when there is none
+fn st_tenant(db, slug) =
+    let q = pgsql_query(db, "select id::text, name, plan from tenant where slug = $1", [slug]) in
+    let r = st_first(q.rows) in
+    if q.ok != 1 then st_fail(q.err) else if r == Nil then st_fail("") else {ok: true, err: "", id: st_cell(r, 0), name: st_cell(r, 1), plan: st_cell(r, 2), pass: "", role: ""}
+
+## a new tenant and its owner, in one transaction: {ok, err, id (the tenant), member}; err "taken" when the address is someone's
+fn st_signup(db, slug, name, email, pass) =
+    let t = pgsql_tx(db, fn(d) => st_signup_in(d, slug, name, email, pass)) in
+    if t.ok == 1 then {ok: true, err: "", id: t.out.id, member: t.out.member} else {ok: false, err: (if t.out.err != "" then t.out.err else t.err), id: "", member: ""}
+fn st_signup_in(d, slug, name, email, pass) =
+    let q = pgsql_query(d, "insert into tenant (slug, name) values ($1, $2) returning id::text", [slug, name]) in
+    let id = st_cell(st_first(q.rows), 0) in
+    if q.ok != 1 then
+        {ok: 0, err: st_why(q), id: "", member: ""}
+    else
+        let m = pgtenant_run(d, id, fn(e) => st_add_member_in(e, id, email, pass, "owner")) in
+        if m.ok != 1 then {ok: 0, err: m.err, id: "", member: ""} else {ok: 1, err: "", id: id, member: m.out.id}
+fn st_add_member_in(e, tenant, email, pass, role) =
+    let q = pgsql_query(e, "insert into member (tenant_id, email, pass, role) values ($1::bigint, $2, $3, $4) returning id::text", [tenant, email, pass, role]) in
+    {ok: q.ok, err: st_why(q), id: st_cell(st_first(q.rows), 0)}
+fn st_why(q) = if q.ok == 1 then "" else if q.code == "23505" then "taken" else q.err
+
+## the member of a tenant with that address: {ok, id, pass, role}
+fn st_member(db, tenant, email) =
+    let r = pgtenant_run(db, tenant, fn(e) => let q = pgsql_query(e, "select id::text, pass, role from member where email = $1", [email]) in {ok: q.ok, err: q.err, rows: q.rows}) in
+    let row = (if r.ok == 1 then st_first(r.out.rows) else Nil) in
+    if r.ok != 1 then st_fail(r.err) else if row == Nil then st_fail("") else {ok: true, err: "", id: st_cell(row, 0), name: "", plan: "", pass: st_cell(row, 1), role: st_cell(row, 2)}
+fn st_new_pass(db, tenant, member, pass) =
+    let r = pgtenant_run(db, tenant, fn(e) => let q = pgsql_query(e, "update member set pass = $2 where id = $1::bigint", [member, pass]) in {ok: q.ok, err: q.err}) in
+    r.ok == 1
+
+## the members: [{id, email, role}]
+fn st_members(db, tenant) =
+    let r = pgtenant_run(db, tenant, fn(e) => let q = pgsql_query(e, "select id::text, email, role from member order by id", Nil) in {ok: q.ok, err: q.err, rows: q.rows}) in
+    if r.ok != 1 then Nil else st_people(r.out.rows)
+fn st_people(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => Cons({id: st_cell(h, 0), email: st_cell(h, 1), role: st_cell(h, 2)}, st_people(t))
+
+## a member more, within the plan. err: "full", "taken" or the database's
+fn st_add_member(db, tenant, plan, email, pass, role) =
+    let r = pgtenant_run(db, tenant, fn(e) => st_counted(e, tenant, "member", plan_members(plan), fn(f) => st_add_member_in(f, tenant, email, pass, role))) in
+    if r.ok == 1 then "" else if r.out.err == "full" or r.out.err == "taken" then r.out.err else "the database: " + r.err
+
+## what the plan allows is counted with the tenant locked, so that two requests at once cannot both take the last place
+fn st_counted(e, tenant, table, limit, add) =
+    let l = pgsql_query(e, "select pg_advisory_xact_lock($1::bigint)", [tenant]) in
+    let c = pgsql_query(e, "select count(*)::text from " + (if table == "note" then "note" else "member"), Nil) in
+    let n = toint(st_cell(st_first(c.rows), 0)) in
+    if l.ok != 1 then
+        {ok: 0, err: l.err, id: ""}
+    else if c.ok != 1 then
+        {ok: 0, err: c.err, id: ""}
+    else if not may_add(n, limit) then
+        {ok: 0, err: "full", id: ""}
+    else
+        add(e)
+
+## notes: [{id, title, body, author, created}], the newest first
+fn st_notes(db, tenant) =
+    let r = pgtenant_run(db, tenant, fn(e) => let q = pgsql_query(e, "select n.id::text, n.title, n.body, m.email, to_char(n.created, 'YYYY-MM-DD HH24:MI') from note n join member m on m.tenant_id = n.tenant_id and m.id = n.author order by n.id desc limit 200", Nil) in {ok: q.ok, err: q.err, rows: q.rows}) in
+    if r.ok != 1 then Nil else st_notelist(r.out.rows)
+fn st_notelist(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => Cons({id: st_cell(h, 0), title: st_cell(h, 1), body: st_cell(h, 2), author: st_cell(h, 3), created: st_cell(h, 4)}, st_notelist(t))
+fn st_add_note(db, tenant, plan, author, title, body) =
+    let r = pgtenant_run(db, tenant, fn(e) => st_counted(e, tenant, "note", plan_notes(plan), fn(f) => st_note_in(f, tenant, author, title, body))) in
+    if r.ok == 1 then "" else if r.out.err == "full" then "full" else "the database: " + r.err
+fn st_note_in(f, tenant, author, title, body) =
+    let q = pgsql_query(f, "insert into note (tenant_id, author, title, body) values ($1::bigint, $2::bigint, $3, $4) returning id::text", [tenant, author, title, body]) in
+    {ok: q.ok, err: st_why(q), id: st_cell(st_first(q.rows), 0)}
+## a note goes away; one of another tenant is not seen, so it is not removed either
+fn st_del_note(db, tenant, id) =
+    let r = pgtenant_run(db, tenant, fn(e) => let q = pgsql_query(e, "delete from note where id = $1::bigint", [id]) in {ok: q.ok, err: q.err, n: q.changed}) in
+    r.ok == 1 and r.out.n == 1

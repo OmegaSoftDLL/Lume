@@ -1,16 +1,51 @@
-## http.src -- an HTTP/1.1 client in Lume (`use std/http`), over TCP with deadlines (netctl, dns)
+## http.src -- an HTTP client in Lume (`use std/http`), over TCP with deadlines (netctl, dns): HTTP/1.1, and HTTP/2 for an answer read as it comes
 ##   http_get(url)                         -> {ok, status, headers, body, err}
 ##   http_post(url, content_type, body)
 ##   http_request(method, url, headers, body, ms)   headers: a list of {k, v}; ms: the deadline for each step
 ##   http_header(resp, name)               a response header, case-insensitive ("" when absent)
+##   resp.headers                          every header the server sent, a list of {k, v} in its order: a name that comes more than once (Set-Cookie)
+##                                         is there each time, where http_header gives the first
 ##   http_parse_url(url)                   {ok, scheme, host, port, path}
+##   http_request_policy(method, url, headers, body, policy)     the same under a policy:
+##   http_policy(ms, max_bytes, transport) max_bytes: the largest answer accepted, on the wire and after gzip (0: no
+##                                         limit); transport: "https" (every hop, redirects included, must be https),
+##                                         "https+loopback" (plain http only to 127.0.0.1, ::1 or localhost) or "any"
+##                                         The policy has `redirects` too, 5 as it is made: {http_policy(ms, 0, "any") with redirects: 0} follows none and
+##                                         gives the answer with its Location and its cookies as it came (1 to 5: that many). And `tls12`: true takes a
+##                                         server that has only TLS 1.2 (off unless asked for)
+## An answer read while it comes (a model that writes, a feed, a file larger than memory); `std/sse` reads events on it, `std/loop` many at once:
+##   http_open(method, url, headers, body, ms) -> s      s: {ok, status, headers, err, why}, when the head of the answer is there. ms: for the
+##                                         connection, for the handshake and for the head, each. http_header(s, name) works on it
+##   http_read(s, ms) -> {k, data, why, err}     k: "data" (the bytes that came: a chunk, a part of one, or several) | "none" (nothing in ms; 0 asks
+##                                         without waiting, -1 waits as long as it takes) | "end" (the whole answer came) | "error": the
+##                                         answer is not whole, and what was read before it is not all
+##   http_close(s)                         at any moment: the connection ends at once and is given back. Also after "end" or "error", where it
+##                                         does nothing: the connection went already
+##   http_fd(s)                            what a loop waits for (readable), -1 when it is closed; then http_read(s, 0) until it says "none"
+##   http_protocol(s)                      "h2" when the answer comes over HTTP/2, "http/1.1" otherwise
+##   http_open_with(method, url, headers, body, {http_options() with roots: pem, transport: "https"})     options: ms 30000; transport as in a
+##                                         policy; roots: the text of a PEM file, a private authority in place of those of the system
+##                                         redirects: how many are followed, 5 at most, 0 for none
+##                                         tls12: true takes a server that has only TLS 1.2 (off unless asked for)
+##   http_rest(s, max, ms) -> text         the rest of the answer, max bytes at most (what a server says with a 429)
+##                                         protocols: what is asked of an https server, the preferred first: "h2,http/1.1" (HTTP/2 when the
+##                                         server has it, chosen in the handshake by ALPN), or "http/1.1" alone; encoding: what
+##                                         Accept-Encoding says: "gzip, deflate", or "identity" for a body as it is
+## why, in one word: "address" "connect" "tls" "send" "time" "protocol" "encoding" "cut" "closed". A body the server sent in gzip or deflate is
+## opened as it comes: http_read gives the bytes of the document, 256 KiB of them at most in one call, so a small answer that opens into
+## gigabytes takes no memory; a body that is broken or that does not reach its end is the error "encoding" or "cut". Content-Length is then the
+## length on the wire. With an Accept-Encoding among the headers the body is given as the server sent it. Over HTTP/2 the server may send 1 MiB
+## ahead of what http_read took, and waits then. In a task of the language (`s.spawn`) every wait here lets the other tasks go on.
+## A method, an address or a header that carries a line end is refused before anything is sent.
 ## The client sends Connection: close and Accept-Encoding: gzip, reads until the server closes, decodes chunked
-## bodies and gzip content (std/deflate) and follows up to 5 redirects (301, 302, 303, 307, 308). https:// goes through
+## bodies and gzip content (std/deflate) and follows up to 5 redirects (301, 302, 303, 307, 308); a redirect to another
+## scheme, host or port carries only Accept, Accept-Language, Content-Type, User-Agent, Range and If-*. https:// goes through
 ## the TLS 1.3 client of std/tls, which checks the server certificate against the system roots and the host name.
 use dns
 use netctl
 use deflate
 use tls
+use h2wire
 
 fn ht_fail(err) = {ok: 0, status: 0, headers: Nil, body: "", err: err}
 fn ht_find(s, w, i) =
@@ -38,9 +73,10 @@ fn ht_trimr(s) =
         ht_trimr(slice(s, 0, count(s) - 1))
     else
         s
+## the server chooses these numbers: past 10^15 they stop growing, so that none overflows
 fn ht_num(s, i, acc, any) =
     if i < count(s) and at(s, i) >= "0" and at(s, i) <= "9" then
-        ht_num(s, i + 1, acc * 10 + ord(at(s, i)) - 48, 1)
+        ht_num(s, i + 1, if acc > 999999999999999 then acc else acc * 10 + ord(at(s, i)) - 48, 1)
     else if any == 1 then
         acc
     else
@@ -60,38 +96,28 @@ fn http_parse_url(url) =
         let co = ht_find(hp, ":", 0) in
         let host = if co < 0 then hp else slice(hp, 0, co) in
         let port = if co < 0 then (if scheme == "https" then 443 else 80) else ht_num(hp, co + 1, 0, 0) in
-        {ok: if host != "" and port > 0 and (scheme == "http" or scheme == "https") then 1 else 0, scheme: scheme, host: host, port: port, path: path}
+        {ok: if host != "" and port > 0 and port < 65536 and (scheme == "http" or scheme == "https") then 1 else 0, scheme: scheme, host: host, port: port, path: path}
 
 ## --- the request on the wire -----------------------------------------------------------------------------------------
 fn ht_hdrs(hs) = match hs
     Nil        => ""
     Cons(h, t) => h.k + ": " + h.v + chr(13) + chr(10) + ht_hdrs(t)
 fn ht_crlf() = chr(13) + chr(10)
-fn ht_wire(method, u, hs, body) = method + " " + u.path + " HTTP/1.1" + ht_crlf() + "Host: " + u.host + (if u.port == 80 then "" else ":" + str(u.port)) + ht_crlf() + "User-Agent: lume-http/1.0" + ht_crlf() + "Accept-Encoding: gzip" + ht_crlf() + "Connection: close" + ht_crlf() + (if body != "" or method == "POST" or method == "PUT" then "Content-Length: " + str(count(body)) + ht_crlf() else "") + ht_hdrs(hs) + ht_crlf() + body
+fn ht_wire(method, u, hs, body, enc) = method + " " + u.path + " HTTP/1.1" + ht_crlf() + "Host: " + u.host + (if u.port == 80 then "" else ":" + str(u.port)) + ht_crlf() + "User-Agent: lume-http/1.0" + ht_crlf() + (if enc == "" then "" else "Accept-Encoding: " + enc + ht_crlf()) + "Connection: close" + ht_crlf() + (if body != "" or method == "POST" or method == "PUT" then "Content-Length: " + str(count(body)) + ht_crlf() else "") + ht_hdrs(hs) + ht_crlf() + body
+## the socket does not wait: when the system has no room, wait until it has, ms at most without a byte taken
 fn ht_sendall(fd, data, ms, tries) =
     if count(data) == 0 then
         1
-    else if tries > 1000 then
+    else if tries > 1000000 then
         0
     else
         let n = net_send_some(fd, data) in
         if n < 0 then
             0
+        else if n == 0 then
+            (if net_wait(fd, 4, ms) == 0 then 0 else ht_sendall(fd, data, ms, tries + 1))
         else
             ht_sendall(fd, slice(data, n, count(data)), ms, tries + 1)
-## read until the peer closes: "" plus ok 0 on a deadline
-fn ht_readall(fd, ep, ms, acc) =
-    let e = epoll_wait_ev(ep, ms) in
-    if e.tag < 0 then
-        {ok: 0, data: acc}
-    else
-        let r = net_recv_some(fd, 65536) in
-        if r.n > 0 then
-            ht_readall(fd, ep, ms, acc + r.data)
-        else if r.n == 0 then
-            {ok: 1, data: acc}
-        else
-            ht_readall(fd, ep, ms, acc)
 
 ## --- the response ----------------------------------------------------------------------------------------------------
 fn ht_lines(s, i) =
@@ -125,106 +151,587 @@ fn ht_hexv(c) =
         0 - 1
 fn ht_hexn(s, i, acc, any) =
     if i < count(s) and ht_hexv(at(s, i)) >= 0 then
-        ht_hexn(s, i + 1, acc * 16 + ht_hexv(at(s, i)), 1)
+        ht_hexn(s, i + 1, if acc > 999999999999999 then acc else acc * 16 + ht_hexv(at(s, i)), 1)
     else if any == 1 then
         acc
     else
         0 - 1
-## chunked transfer coding: size line (hex, optional extensions), data, CRLF, ... until a zero size
-fn ht_unchunk(s, i, acc) =
-    let e = ht_find(s, chr(13) + chr(10), i) in
-    if e < 0 then
-        {ok: 0, body: acc}
+## --- the answer, from pieces cut anywhere -----------------------------------------------------------------------------
+## st: "head" | "len" (left: the bytes still to come) | "close" (until the server ends) | "size" (the line of a chunk) | "data" (left of the chunk) |
+## "eol" (the line end after it) | "over" | "bad" (err, why). held: bytes that are not whole yet; got: bytes of the body so far; want: the
+## length told, or -1; bare: the answer has no body (HEAD)
+fn ht_new(bare) = {st: "head", held: "", left: 0, want: 0 - 1, got: 0, status: 0, headers: Nil, bare: bare, err: "", why: ""}
+fn ht_bad(d, why, err) = {d with st: "bad", held: "", why: why, err: err}
+fn ht_head_max() = 262144
+## {d, out}: out has the pieces of the body in these bytes, the newest first
+fn ht_feed(d, s) = ht_step({d with held: ""}, if d.held == "" then s else d.held + s, Nil)
+fn ht_step(d, s, out) =
+    if d.st == "over" or d.st == "bad" or s == "" and (d.st != "len" or d.left > 0) then
+        {d: d, out: out}
+    else if d.st == "head" then
+        ht_step_head(d, s, out)
+    else if d.st == "close" then
+        {d: {d with got: d.got + count(s)}, out: Cons(s, out)}
+    else if d.st == "len" or d.st == "data" then
+        let n = (if d.left < count(s) then d.left else count(s)) in
+        let e = {d with left: d.left - n, got: d.got + n, st: if d.left > n then d.st else if d.st == "len" then "over" else "eol"} in
+        ht_step(e, slice(s, n, count(s)), if n == 0 then out else Cons(slice(s, 0, n), out))
+    else if d.st == "eol" then
+        (if count(s) < 2 then {d: {d with held: s}, out: out} else if ord_at(s, 0) != 13 or ord_at(s, 1) != 10 then {d: ht_bad(d, "protocol", "bad chunked body"), out: out} else ht_step({d with st: "size"}, slice(s, 2, count(s)), out))
     else
-        let n = ht_hexn(s, i, 0, 0) in
-        if n < 0 then
-            {ok: 0, body: acc}
-        else if n == 0 then
-            {ok: 1, body: acc}
-        else if e + 2 + n > count(s) then
-            {ok: 0, body: acc}
+        let e = ht_eol(s, 0) in
+        if e < 0 then
+            {d: (if count(s) > 4096 then ht_bad(d, "protocol", "bad chunked body") else {d with held: s}), out: out}
         else
-            ht_unchunk(s, e + 2 + n + 2, acc + slice(s, e + 2, e + 2 + n))
-fn ht_response(raw) =
-    let sep = ht_find(raw, chr(13) + chr(10) + chr(13) + chr(10), 0) in
-    if sep < 0 then
-        ht_fail("no response header")
+            let n = ht_hexn(s, 0, 0, 0) in
+            if n < 0 or not ht_sized(s, 0, e) then
+                {d: ht_bad(d, "protocol", "bad chunked body"), out: out}
+            else if n == 0 then
+                {d: {d with st: "over"}, out: out}
+            else
+                ht_step({d with st: "data", left: n}, slice(s, e + 2, count(s)), out)
+fn ht_eol(s, i) = if i + 1 >= count(s) then 0 - 1 else if ord_at(s, i) == 13 and ord_at(s, i + 1) == 10 then i else ht_eol(s, i + 1)
+## after the digits of a size come its line end, a blank or the ";" of an extension
+fn ht_sized(s, i, e) = if i >= e then true else if ht_hexv(at(s, i)) >= 0 then ht_sized(s, i + 1, e) else let c = ord_at(s, i) in c == 59 or c == 32 or c == 9
+fn ht_ends(s, i) = if i + 3 >= count(s) then 0 - 1 else if ord_at(s, i) == 13 and ord_at(s, i + 1) == 10 and ord_at(s, i + 2) == 13 and ord_at(s, i + 3) == 10 then i else ht_ends(s, i + 1)
+fn ht_step_head(d, s, out) =
+    let sep = ht_ends(s, 0) in
+    if sep > ht_head_max() or sep < 0 and count(s) > ht_head_max() then
+        {d: ht_bad(d, "protocol", "the head of the answer is longer than " + str(ht_head_max()) + " bytes"), out: out}
+    else if sep < 0 then
+        {d: {d with held: s}, out: out}
     else
-        let ls = ht_lines(slice(raw, 0, sep), 0) in
-        let status_line = ht_first(ls) in
-        let st = ht_num(status_line, 9, 0, 0) in
-        if count(status_line) < 12 or slice(status_line, 0, 5) != "HTTP/" or st < 100 then
-            ht_fail("bad status line")
+        let ls = ht_lines(slice(s, 0, sep), 0) in
+        let line = ht_first(ls) in
+        let st = ht_num(line, 9, 0, 0) in
+        let rest = slice(s, sep + 4, count(s)) in
+        if count(line) < 12 or slice(line, 0, 5) != "HTTP/" or st < 100 then
+            {d: ht_bad(d, "protocol", "bad status line"), out: out}
+        else if st < 200 and st != 101 then
+            ht_step(d, rest, out)
         else
-            ht_body(st, ht_hparse(ls), slice(raw, sep + 4, count(raw)))
+            let hs = ht_hparse(ls) in
+            let te = ht_lower(ht_hget(hs, "transfer-encoding")) in
+            let cl = ht_num(ht_hget(hs, "content-length"), 0, 0, 0) in
+            let h = {d with status: st, headers: hs, want: cl} in
+            if d.bare or st == 204 or st == 304 then
+                {d: {h with st: "over"}, out: out}
+            else if te == "chunked" then
+                ht_step({h with st: "size", want: 0 - 1}, rest, out)
+            else if te != "" and te != "identity" then
+                {d: ht_bad(h, "protocol", "a transfer encoding that is not known: " + slice(te, 0, 60)), out: out}
+            else if cl >= 0 then
+                ht_step({h with st: "len", left: cl}, rest, out)
+            else
+                ht_step({h with st: "close"}, rest, out)
+## nothing more comes. clean: the server ended the connection by itself; else the time was over or the connection broke
+fn ht_finish(d, clean) =
+    if d.st == "over" or d.st == "bad" then
+        d
+    else if d.st == "close" and clean then
+        {d with st: "over"}
+    else if d.st == "head" then
+        ht_bad(d, "protocol", "no response header")
+    else if d.st == "h2" then
+        ht_bad(d, "cut", "the connection ended before the answer did" + (if d.status > 0 then ": " + str(d.got) + " bytes" + (if d.want > 0 then " of " + str(d.want) else "") else ""))
+    else if d.st == "len" or d.st == "close" then
+        ht_bad(d, "cut", "the answer was cut: " + str(d.got) + " bytes" + (if d.want > 0 then " of " + str(d.want) else ""))
+    else
+        ht_bad(d, "cut", "bad chunked body: the answer was cut after " + str(d.got) + " bytes")
+## how: {head, done}: the answer to a HEAD has no body; done: the server ended the connection by itself
+fn ht_response(raw, max, how) = let r = ht_feed(ht_new(how.head), raw) in ht_whole_answer(ht_finish(r.d, how.done), ht_join(r.out), max)
+fn ht_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ht_rev(t, Cons(h, acc))
+fn ht_total(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => ht_total(t, n + count(h))
+fn ht_pour(b, xs, e) = match xs
+    Nil        => b
+    Cons(h, t) => let z = (if h == "" then b else buf_copy(b, e - count(h), h, 0, count(h))) in ht_pour(b, t, e - count(h))
+## the pieces, the newest first, as one text
+fn ht_join(out) = match out
+    Nil        => ""
+    Cons(h, t) => if t == Nil then h else let n = ht_total(out, 0) in buf_to_str(ht_pour(buf_new(n + 1), out, n), 0, n)
 fn ht_first(ls) = match ls
     Nil        => ""
     Cons(h, t) => h
-fn ht_body(st, hs, rest) =
-    let ch = if ht_lower(ht_hget(hs, "transfer-encoding")) == "chunked" then ht_unchunk(rest, 0, "") else {ok: 1, body: rest} in
-    if ch.ok == 0 then
-        ht_fail("bad chunked body")
+fn ht_whole_answer(d, body, max) =
+    if d.st != "over" then
+        ht_fail(d.err)
+    else if ht_lower(ht_hget(d.headers, "content-encoding")) == "gzip" and body != "" then
+        ht_gz(d.status, d.headers, body, max)
+    else if max > 0 and count(body) > max then
+        ht_fail("the answer is larger than the limit")
     else
-        let cl = ht_num(ht_hget(hs, "content-length"), 0, 0, 0) in
-        let b1 = if cl >= 0 and cl < count(ch.body) then slice(ch.body, 0, cl) else ch.body in
-        if ht_lower(ht_hget(hs, "content-encoding")) == "gzip" then
-            ht_gz(st, hs, b1)
-        else
-            {ok: 1, status: st, headers: hs, body: b1, err: ""}
-fn ht_gz(st, hs, b1) =
+        {ok: 1, status: d.status, headers: d.headers, body: body, err: ""}
+## a gzip body is decompressed up to 512 MiB: a small malicious response cannot make the client allocate without bound
+fn ht_gz_max() = 536870912
+fn ht_gz(st, hs, b1, max) =
     let b = buf_from_str(b1) in
-    let r = gunzip(b, buf_len(b)) in
+    let r = gunzip_max(b, buf_len(b), if max > 0 and max < ht_gz_max() then max else ht_gz_max()) in
     if r.ok == 0 then
         ht_fail("gzip body: " + r.err)
     else
         {ok: 1, status: st, headers: hs, body: buf_to_str(r.buf, 0, r.n), err: ""}
 
 ## --- the exchange ------------------------------------------------------------------------------------------------------
-fn ht_once(method, u, hs, body, ms) =
-    if u.scheme == "https" then
-        ht_tls(method, u, hs, body, ms)
-    else
-        let fd = dns_tcp_connect_timeout(u.host, u.port, ms) in
-        if fd < 0 then
-            ht_fail("cannot connect to " + u.host + ":" + str(u.port))
+## c is an open answer: {fd, tls (Nil, or [conn] of std/tls), d (a cell with the decoder), out (a cell: pieces read and not handed out, the newest
+## first), up (a cell: 1 while the connection is open), loose}. loose: a connection of TLS that ends without saying so ends an answer without a length; a
+## stream says that it was cut
+fn ht_shut(c) = if c.up.get() == 0 then 0 else let z = c.up.set(0) in match c.tls
+    Nil        => net_close(c.fd)
+    Cons(t, r) => tls_drop(t)
+## what came and nobody waits for: {n, data, bye}: n > 0 bytes, 0 the end (bye 1: said by the server), -1 broken, -2 nothing now
+fn ht_pull(c) = match c.tls
+    Nil        => let r = net_recv_some(c.fd, 65536) in {n: r.n, data: r.data, bye: 1}
+    Cons(t, u) =>
+        let r = tls_recv(t, 65536, 0) in
+        if r.ok == 1 then
+            {n: count(r.data), data: r.data, bye: 1}
+        else if r.timed_out == 1 then
+            {n: 0 - 2, data: "", bye: 0}
+        else if r.err == tls_bye() then
+            {n: 0, data: "", bye: 1}
+        else if r.err == tls_gone() then
+            {n: 0, data: "", bye: if c.loose then 1 else 0}
         else
-            let ep = epoll_create_fd() in
-            let a = epoll_add(ep, fd, 1, 1) in
-            let s = ht_sendall(fd, ht_wire(method, u, hs, body), ms, 0) in
-            let r = if s == 1 then ht_readall(fd, ep, ms, "") else {ok: 0, data: ""} in
-            let c = net_close(fd) in
-            let c2 = net_close(ep) in
-            if s != 1 then
-                ht_fail("send failed")
-            else if r.ok == 0 and r.data == "" then
-                ht_fail("no answer before the deadline")
+            {n: 0 - 1, data: "", bye: 0}
+## reads once: 1 when something changed (bytes, the end), 0 when nothing is there now
+fn ht_turn(c) =
+    let r = ht_pull(c) in
+    if r.n == 0 - 2 then
+        0
+    else if r.n > 0 then
+        let f = (if c.x.get() == Nil then ht_feed(c.d.get(), r.data) else hx_feed(c, c.d.get(), r.data)) in
+        let a = c.d.set(f.d) in
+        let b = c.out.set(ht_onto(f.out, c.out.get())) in
+        let z = (if f.d.st == "over" or f.d.st == "bad" then ht_shut(c) else 0) in
+        1
+    else
+        let a = c.d.set(ht_finish(c.d.get(), r.n == 0 and r.bye == 1)) in
+        let z = ht_shut(c) in
+        1
+fn ht_onto(xs, ys) = if ys == Nil then xs else ht_rev(ht_rev(xs, Nil), ys)
+fn ht_ms() = os_monotonic_ns() / 1000000
+fn ht_left(ms, t0) = if ms < 0 then 0 - 1 else let r = t0 + ms - ht_ms() in if r > 0 then r else 0
+fn ht_done(d) = d.st == "over" or d.st == "bad"
+fn ht_headed(d) = d.status > 0
+## waits for the head: 1 when it is there, 0 when the time was over, -1 when it will not come
+fn ht_await(c, ms, t0) =
+    let d = c.d.get() in
+    if ht_headed(d) then
+        1
+    else if d.st == "bad" then
+        0 - 1
+    else if ht_turn(c) == 1 then
+        ht_await(c, ms, t0)
+    else
+        let left = ht_left(ms, t0) in
+        if left == 0 then 0 else let w = net_wait(c.fd, 1, left) in ht_await(c, ms, t0)
+fn ht_noconn(why, err) = {ok: 0, why: why, err: err, c: Nil}
+## the connection, and the request sent. pol: {ms, roots (Nil: the system's), loose, enc (what Accept-Encoding says, unless the headers say it), alpn}
+fn ht_connect(method, u, hs, body, pol) =
+    let fd = dns_tcp_connect_timeout(u.host, u.port, pol.ms) in
+    if fd < 0 then
+        ht_noconn("connect", (if u.scheme == "https" then "https: " else "") + "cannot connect to " + u.host + ":" + str(u.port))
+    else
+        let nb = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) in
+        let own_enc = ht_hget(ht_lows(hs), "accept-encoding") != "" in
+        let enc = (if own_enc then "" else pol.enc) in
+        let w = ht_wire(method, {u with port: if u.scheme == "https" and u.port == 443 then 80 else u.port}, hs, body, enc) in
+        if u.scheme != "https" then
+            (if ht_sendall(fd, w, pol.ms, 0) == 1 then {ok: 1, why: "", err: "", c: [ht_conn(fd, Nil, method, pol)]} else let z = net_close(fd) in ht_noconn("send", "send failed"))
+        else
+            let t = tls_upgrade_certs12(fd, u.host, pol.ms, pol.alpn, pol.roots, pol.tls12) in
+            if t.ok != 1 then
+                ht_noconn("tls", "https: " + t.err)
+            else if tls_alpn(t.conn) == "h2" then
+                (let c = ht_conn(fd, [t.conn], method, pol) in
+                 let a = c.d.set({ht_new(method == "HEAD") with st: "h2"}) in
+                 if hx_start(c, hx_request(method, u, hs, body, enc), body) == 1 then {ok: 1, why: "", err: "", c: [c]} else let z = ht_shut(c) in ht_noconn("send", "https: send failed"))
+            else if (tls_send(t.conn, w)).ok != 1 then
+                (let z = tls_drop(t.conn) in ht_noconn("send", "https: send failed"))
             else
-                ht_response(r.data)
-## https: the same request through the TLS 1.3 client (std/tls), certificates checked against the system roots
-fn ht_tls(method, u, hs, body, ms) =
-    let r = tls_request(u.host, u.port, ht_wire(method, {scheme: u.scheme, host: u.host, port: if u.port == 443 then 80 else u.port, path: u.path}, hs, body), ms) in
-    if r.ok == 0 then
-        ht_fail("https: " + r.err)
-    else if r.data == "" then
-        ht_fail("https: no answer")
+                {ok: 1, why: "", err: "", c: [ht_conn(fd, [t.conn], method, pol)]}
+## x: Nil, or [the state of HTTP/2] when the server chose it; z: Nil, or [the decoder of a body in gzip or deflate]; zmore: 1 while that decoder has
+## more to give from what it holds; zfed: 1 once it was given a byte
+fn ht_conn(fd, tls, method, pol) = {fd: fd, tls: tls, d: cell(ht_new(method == "HEAD")), out: cell(Nil), up: cell(1), loose: pol.loose, x: cell(Nil), z: cell(Nil), zmore: cell(0), zfed: cell(0)}
+fn ht_lows(hs) = match hs
+    Nil        => Nil
+    Cons(h, t) => Cons({k: ht_lower(h.k), v: h.v}, ht_lows(t))
+## one request and its whole answer; ms: the longest silence, max: the longest body, on the wire and after gzip (0: no limit)
+fn ht_once(method, u, hs, body, pol) =
+    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: Nil, loose: true, enc: "gzip", alpn: "http/1.1", tls12: pol.tls12}) in
+    match r.c
+        Nil        => ht_fail(r.err)
+        Cons(c, t) => let a = ht_all(c, pol, u.scheme == "https") in let z = ht_shut(c) in a
+fn ht_all(c, pol, tls) =
+    let d = c.d.get() in
+    if pol.max > 0 and d.got > pol.max then
+        ht_fail("the answer is larger than the limit")
+    else if ht_done(d) then
+        ht_whole_answer(d, ht_join(c.out.get()), pol.max)
+    else if ht_turn(c) == 1 or net_wait(c.fd, 1, pol.ms) != 0 then
+        ht_all(c, pol, tls)
+    else if d.st == "head" and d.held == "" then
+        ht_fail(if tls then "https: no answer" else "no answer before the deadline")
     else
-        ht_response(r.data)
+        ht_whole_answer(ht_finish(d, false), "", pol.max)
 fn ht_redirect(st) = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
-fn ht_resolve(u, loc) =
-    if ht_find(loc, "://", 0) >= 0 then
+## the address a Location names, seen from u: whole, //host/path, /path, ?query or a name beside the last one of the path
+fn ht_before(s, w) = let i = ht_find(s, w, 0) in if i < 0 then s else slice(s, 0, i)
+fn ht_folder(p, i) = if i <= 0 then "/" else if at(p, i - 1) == "/" then slice(p, 0, i) else ht_folder(p, i - 1)
+fn ht_whole(s) = let i = ht_find(s, "://", 0) in i > 0 and ht_find(slice(s, 0, i), "/", 0) < 0 and ht_find(slice(s, 0, i), "?", 0) < 0
+fn ht_resolve(u, to) =
+    let loc = ht_before(to, "#") in
+    let base = u.scheme + "://" + u.host + (if u.scheme == "http" and u.port == 80 or u.scheme == "https" and u.port == 443 then "" else ":" + str(u.port)) in
+    let path = ht_before(u.path, "?") in
+    if ht_whole(loc) then
         loc
+    else if count(loc) > 1 and slice(loc, 0, 2) == "//" then
+        u.scheme + ":" + loc
+    else if count(loc) > 0 and at(loc, 0) == "/" then
+        base + loc
+    else if loc == "" then
+        base + u.path
     else
-        u.scheme + "://" + u.host + (if u.scheme == "http" and u.port == 80 or u.scheme == "https" and u.port == 443 then "" else ":" + str(u.port)) + (if count(loc) > 0 and at(loc, 0) == "/" then loc else "/" + loc)
-fn ht_go(method, url, hs, body, ms, hops) =
+        base + (if at(loc, 0) == "?" then path else ht_folder(path, count(path))) + loc
+## another scheme, host or port is another server: it gets the headers that say what is asked, and none that could be a
+## credential (Authorization, Cookie, an X-Api-Key of any name)
+fn ht_same(a, b) = a.scheme == b.scheme and ht_lower(a.host) == ht_lower(b.host) and a.port == b.port
+fn ht_plain(k) = k == "accept" or k == "accept-language" or k == "content-type" or k == "user-agent" or k == "range" or k == "if-none-match" or k == "if-modified-since"
+fn ht_public(hs) = match hs
+    Nil        => Nil
+    Cons(h, t) => if ht_plain(ht_lower(h.k)) then Cons(h, ht_public(t)) else ht_public(t)
+## what goes on the request line and in the header must not be able to end a line: a CR, LF or NUL in a method, an
+## address or a header would let a value write header lines of its own
+fn ht_ctl(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c == 13 or c == 10 or c == 0 then true else ht_ctl(s, i + 1)
+fn ht_blank(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c <= 32 or c == 127 then true else ht_blank(s, i + 1)
+fn ht_bad_headers(hs) = match hs
+    Nil        => false
+    Cons(h, t) => if h.k == "" or ht_blank(h.k, 0) or ht_find(h.k, ":", 0) >= 0 or ht_ctl(h.v, 0) then true else ht_bad_headers(t)
+fn ht_loopback(h) = h == "127.0.0.1" or h == "localhost" or h == "[::1]"
+## the transport rule, asked for every hop: a redirect to a plain-http address does not pass an https policy
+fn ht_allowed(u, pol) = u.scheme == "https" or pol.transport == "any" or (pol.transport == "https+loopback" and ht_loopback(u.host))
+## hops: the redirects followed already, 5 at most. After a 303, and after a 301 or 302 of a POST, the next request is a GET without the body, as
+## browsers do: a form is never sent again to where the server points
+fn ht_go(method, url, hs, body, pol, hops) = ht_walk(0, method, url, hs, body, {pol: pol, hops: hops})
+## open: 0 for the whole answer of a request (ht_once), 1 for an answer read as it comes (ht_begin). ht_ask makes one request, ht_no is an answer there
+## is not, ht_end gives back what r holds before the next request. They are called by their names: a function given as a value is counted as `io`
+## wherever it is called, and a function `/ {net}` could then make no request ([E0200]).
+fn ht_ask(open, method, u, hs, body, pol) = if open == 1 then ht_begin(method, u, hs, body, pol) else ht_once(method, u, hs, body, pol)
+fn ht_no(open, why, err) = if open == 1 then ht_open_no(why, err) else ht_fail(err)
+fn ht_end(open, r) = if open == 1 then http_close(r) else 0
+fn ht_walk(open, method, url, hs, body, w) =
+    let pol = w.pol in
     let u = http_parse_url(url) in
     if u.ok == 0 then
-        ht_fail("bad URL: " + url)
+        ht_no(open, "address", "bad URL: " + url)
+    else if method == "" or ht_blank(method, 0) or ht_blank(url, 0) then
+        ht_no(open, "address", "a blank or control character in the method or the address")
+    else if ht_bad_headers(hs) then
+        ht_no(open, "address", "a header name or value that cannot be sent (a line end, or a blank or colon in the name)")
+    else if not ht_allowed(u, pol) then
+        ht_no(open, "address", "the policy admits https only: " + u.scheme + "://" + u.host)
     else
-        let r = ht_once(method, u, hs, body, ms) in
-        if r.ok == 1 and ht_redirect(r.status) and hops < 5 and ht_hget(r.headers, "location") != "" then
-            ht_go(if r.status == 303 then "GET" else method, ht_resolve(u, ht_hget(r.headers, "location")), hs, if r.status == 303 then "" else body, ms, hops + 1)
+        let r = ht_ask(open, method, u, hs, body, pol) in
+        if r.ok == 1 and ht_redirect(r.status) and w.hops < 5 and ht_hget(r.headers, "location") != "" then
+            let to = ht_resolve(u, ht_hget(r.headers, "location")) in
+            let get = (r.status == 303 and method != "HEAD") or ((r.status == 301 or r.status == 302) and method == "POST") in
+            let z = ht_end(open, r) in
+            ht_walk(open, if get then "GET" else method, to, (if ht_same(u, http_parse_url(to)) then hs else ht_public(hs)), if get then "" else body, {pol: pol, hops: w.hops + 1})
         else
             r
-fn http_request(method, url, hs, body, ms) = ht_go(method, url, hs, body, ms, 0)
+## what `redirects` says (0 to 5 are followed), as the number of those already spent of the 5
+fn ht_spent(n) = if n <= 0 then 5 else if n >= 5 then 0 else 5 - n
+fn http_policy(ms, max_bytes, transport) = {ms: ms, max: max_bytes, transport: transport, redirects: 5, tls12: false}
+fn http_request_policy(method, url, hs, body, policy) = if policy.transport != "https" and policy.transport != "https+loopback" and policy.transport != "any" then ht_fail("unknown transport in the policy: " + policy.transport) else ht_go(method, url, hs, body, policy, ht_spent(policy.redirects))
+fn http_request(method, url, hs, body, ms) = ht_go(method, url, hs, body, http_policy(ms, 0, "any"), 0)
 fn http_get(url) = http_request("GET", url, Nil, "", 10000)
 fn http_post(url, content_type, body) = http_request("POST", url, Cons({k: "Content-Type", v: content_type}, Nil), body, 10000)
+
+## --- an answer read as it comes ---------------------------------------------------------------------------------------
+fn http_options() = {ms: 30000, transport: "any", roots: "", protocols: "h2,http/1.1", encoding: "gzip, deflate", redirects: 5, tls12: false}
+fn ht_open_no(why, err) = {ok: 0, status: 0, headers: Nil, err: err, why: why, c: Nil}
+fn http_open(method, url, headers, body, ms) = http_open_with(method, url, headers, body, {http_options() with ms: ms})
+fn http_open_with(method, url, headers, body, o) = http_open_certs(method, url, headers, body, o, if o.roots == "" then Nil else tls_certs(o.roots))
+## the same with the roots already read (tls_certs, tls_system_certs), for who opens many
+fn http_open_certs(method, url, headers, body, o, certs) =
+    if o.transport != "https" and o.transport != "https+loopback" and o.transport != "any" then
+        ht_open_no("address", "unknown transport in the options: " + o.transport)
+    else
+        ht_walk(1, method, url, headers, body, {pol: {ms: o.ms, max: 0, transport: o.transport, roots: certs, alpn: (if o.protocols == "" then "http/1.1" else o.protocols), enc: if o.encoding == "" then "identity" else o.encoding, tls12: o.tls12}, hops: ht_spent(o.redirects)})
+fn ht_begin(method, u, hs, body, pol) =
+    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: pol.roots, loose: false, enc: pol.enc, alpn: pol.alpn, tls12: pol.tls12}) in
+    match r.c
+        Nil        => ht_open_no(r.why, r.err)
+        Cons(c, t) =>
+            let g = ht_await(c, pol.ms, ht_ms()) in
+            let d = c.d.get() in
+            let enc = ht_lower(ht_hget(d.headers, "content-encoding")) in
+            if g == 0 then
+                (let z = ht_shut(c) in ht_open_no("time", "no answer before the deadline"))
+            else if g < 0 then
+                (let z = ht_shut(c) in ht_open_no(d.why, d.err))
+            else if enc == "" or enc == "identity" or ht_hget(ht_lows(hs), "accept-encoding") != "" then
+                {ok: 1, status: d.status, headers: d.headers, err: "", why: "", c: r.c}
+            else if enc != "gzip" and enc != "x-gzip" and enc != "deflate" then
+                (let z = ht_shut(c) in ht_open_no("encoding", "the server sent a body in " + slice(enc, 0, 40) + ", which this client does not read"))
+            else
+                let z = c.z.set([inflate_stream(enc)]) in
+                {ok: 1, status: d.status, headers: d.headers, err: "", why: "", c: r.c}
+fn ht_piece(k, data, why, err) = {k: k, data: data, why: why, err: err}
+fn http_read(s, ms) = match s.c
+    Nil        => ht_piece("error", "", if s.why == "" then "closed" else s.why, if s.err == "" then "there is no answer to read" else s.err)
+    Cons(c, t) => ht_next(c, ms, if ms > 0 then ht_ms() else 0)
+## how much of a compressed body one call of http_read opens at most: a small answer that would open into gigabytes is given by pieces of this
+## size, and nothing of it is held
+fn ht_zstep() = 262144
+fn ht_next(c, ms, t0) =
+    if c.out.get() != Nil or c.zmore.get() == 1 then
+        let data = ht_join(c.out.get()) in
+        let z = c.out.set(Nil) in
+        let cr = hx_credit(c) in
+        match c.z.get()
+            Nil         => ht_piece("data", data, "", "")
+            Cons(zs, u) =>
+                let s = inflate_stream_step(zs, data, ht_zstep()) in
+                let a = c.z.set([s.z]) in
+                let b = c.zmore.set(if s.k == "more" then 1 else 0) in
+                let e = c.zfed.set(1) in
+                if s.k == "error" then
+                    ## what was opened before the broken place is given first; the call after it says the error
+                    let w = c.d.set(ht_bad(c.d.get(), "encoding", "the compressed body is broken: " + s.err)) in
+                    let y = ht_shut(c) in
+                    if s.out == "" then ht_piece("error", "", "encoding", "the compressed body is broken: " + s.err) else ht_piece("data", s.out, "", "")
+                else if s.out == "" then
+                    ht_next(c, ms, t0)
+                else
+                    ht_piece("data", s.out, "", "")
+    else
+        let d = c.d.get() in
+        if d.st == "over" then
+            (let z = ht_shut(c) in if ht_zcut(c) then ht_piece("error", "", "cut", "the compressed body ended before its end") else ht_piece("end", "", "", ""))
+        else if d.st == "bad" then
+            (let z = ht_shut(c) in ht_piece("error", "", d.why, d.err))
+        else if c.up.get() == 0 then
+            ht_piece("error", "", "closed", "the answer was closed by this program")
+        else if ht_turn(c) == 1 then
+            ht_next(c, ms, t0)
+        else
+            let left = (if ms == 0 then 0 else ht_left(ms, t0)) in
+            if left == 0 then ht_piece("none", "", "", "") else let w = net_wait(c.fd, 1, left) in ht_next(c, ms, t0)
+## the answer is whole and its compressed body is not: a body that began and did not reach the check at its end
+fn ht_zcut(c) = match c.z.get()
+    Nil         => false
+    Cons(zs, u) => c.zfed.get() == 1 and not inflate_stream_done(zs)
+
+## --- HTTP/2 (RFC 9113), when the server chose it (ALPN): one request on its connection, stream 1 ---------------------------------------------
+## mute: a frame could not be sent (the server ended the connection, which it may do with the whole answer on its way): nothing more is sent, and what
+## came is read to its end; an answer that is not whole there is the error "cut"
+## x: {hp (the table of HPACK of what the server sends), held (bytes that are not a whole frame yet), swin / cwin (how much of the body the server
+## takes still, on the stream and on the connection), body / at (the body of the request and how much of it went), owed (bytes of DATA that came
+## and were not given back to the window of the server), open / blk / bfl (a block of headers that goes on in CONTINUATION frames)}
+## The window this side gives is hx_window() bytes, for the stream and for the connection, and it is given back only when http_read hands the
+## bytes out: a program that reads slowly holds that much at most, and the server waits.
+fn hx_window() = 1048576
+fn hx_preface() = "PRI * HTTP/2.0" + ht_crlf() + ht_crlf() + "SM" + ht_crlf() + ht_crlf()
+fn hx_new(body) = {hp: {hp_new() with cap: ht_head_max()}, held: "", swin: 65535, cwin: 65535, iws: 65535, body: body, at: 0, owed: 0, open: false, blk: "", bfl: 0, mute: false}
+fn hx_say(c, s) = match c.tls
+    Nil        => 0
+    Cons(t, r) => (tls_send(t, s)).ok
+## what a connection of HTTP/1.1 says of itself has no place here (RFC 9113 8.2.2); the length is said by this side
+fn hx_hop(k) = k == "connection" or k == "host" or k == "keep-alive" or k == "proxy-connection" or k == "transfer-encoding" or k == "upgrade" or k == "te" or k == "content-length"
+fn hx_heads(hs) = match hs
+    Nil        => Nil
+    Cons(h, t) => if hx_hop(h.k) then hx_heads(t) else Cons(h, hx_heads(t))
+fn hx_request(method, u, hs, body, enc) =
+    let ls = ht_lows(hs) in
+    let host = ht_hget(ls, "host") in
+    let auth = (if host != "" then host else u.host + (if u.port == 443 then "" else ":" + str(u.port))) in
+    let mine = hx_heads(ls) in
+    let len = (if body != "" or method == "POST" or method == "PUT" then Cons({k: "content-length", v: str(count(body))}, mine) else mine) in
+    let ae = (if enc == "" then len else Cons({k: "accept-encoding", v: enc}, len)) in
+    let ua = (if ht_hget(ls, "user-agent") != "" then ae else Cons({k: "user-agent", v: "lume-http/1.0"}, ae)) in
+    Cons({k: ":method", v: method}, Cons({k: ":scheme", v: "https"}, Cons({k: ":authority", v: auth}, Cons({k: ":path", v: u.path}, ua))))
+## the preface, what this side allows (no pushed answers, its window), the request, and as much of its body as the server takes now
+fn hx_start(c, heads, body) =
+    let settings = h2_frame_bytes(4, 0, 0, h2_u16(2) + h2_u32(0) + h2_u16(4) + h2_u32(hx_window())) in
+    let first = hx_preface() + settings + h2_frame_bytes(8, 0, 0, h2_u32(hx_window() - 65535)) + h2_head_frames(hp_encode(heads, ""), 1, 16384, true, body == "") in
+    if hx_say(c, first) != 1 then
+        0
+    else
+        let f = hx_flush(c, hx_new(body)) in
+        let z = c.x.set([f.x]) in
+        1
+## the body of the request, as far as the two windows of the server let it go: frames of 16384 bytes at most, the last one ends the stream
+fn hx_flush(c, x) =
+    let rest = count(x.body) - x.at in
+    let room = h2_min(x.swin, x.cwin) in
+    if rest <= 0 or room <= 0 or x.mute then
+        {ok: 1, x: x}
+    else
+        let n = h2_min(rest, h2_min(room, 16384)) in
+        if hx_say(c, h2_frame_bytes(0, (if n == rest then 1 else 0), 1, slice(x.body, x.at, x.at + n))) != 1 then
+            {ok: 0, x: {x with mute: true}}
+        else
+            hx_flush(c, {x with at: x.at + n, swin: x.swin - n, cwin: x.cwin - n})
+## the bytes handed to the program are given back to the server, when they are a quarter of the window or more
+fn hx_credit(c) = match c.x.get()
+    Nil        => 0
+    Cons(x, r) =>
+        if x.owed < hx_window() / 4 or x.mute or ht_done(c.d.get()) or c.up.get() == 0 then
+            0
+        else
+            let z = c.x.set([{x with owed: 0}]) in
+            hx_say(c, h2_frame_bytes(8, 0, 0, h2_u32(x.owed)) + h2_frame_bytes(8, 0, 1, h2_u32(x.owed)))
+fn hx_feed(c, d, s) = match c.x.get()
+    Nil        => {d: d, out: Nil}
+    Cons(x, r) =>
+        let f = hx_frames(c, {x: {x with held: ""}, d: d, out: Nil}, x.held + s, 0) in
+        let z = c.x.set([f.x]) in
+        {d: f.d, out: f.out}
+fn hx_bad(g, why, err) = {x: g.x, d: ht_bad(g.d, why, err), out: g.out}
+## g: {x, d, out}. A frame longer than 16384 bytes is one this side never allowed
+fn hx_frames(c, g, s, i) =
+    if g.d.st == "over" or g.d.st == "bad" then
+        g
+    else if i + 9 > count(s) then
+        {x: {g.x with held: slice(s, i, count(s))}, d: g.d, out: g.out}
+    else
+        let n = h2_g24(s, i) in
+        if n > 16384 then
+            hx_bad(g, "protocol", "a frame of HTTP/2 longer than was allowed")
+        else if i + 9 + n > count(s) then
+            {x: {g.x with held: slice(s, i, count(s))}, d: g.d, out: g.out}
+        else
+            hx_frames(c, hx_frame(c, g, {ft: ord_at(s, i + 3), fl: ord_at(s, i + 4), sid: h2_g32(s, i + 5) % 2147483648, p: slice(s, i + 9, i + 9 + n)}), s, i + 9 + n)
+## the payload without its padding (flag 8) and without the `skip` bytes of a priority; ok 0 when the padding is longer than the frame
+fn hx_strip(f, skip) =
+    let padded = h2_flag(f.fl, 8) in
+    let pad = (if padded and count(f.p) > 0 then ord_at(f.p, 0) else 0) in
+    let a = (if padded then 1 else 0) + skip in
+    if (padded and count(f.p) == 0) or a + pad > count(f.p) then {ok: 0, p: ""} else {ok: 1, p: slice(f.p, a, count(f.p) - pad)}
+fn hx_over(d) = if d.want >= 0 and d.got != d.want and not d.bare then ht_bad(d, "cut", "the answer was cut: " + str(d.got) + " bytes of " + str(d.want)) else {d with st: "over"}
+fn hx_frame(c, g, f) =
+    let x = g.x in
+    if x.open and (f.ft != 9 or f.sid != 1) then
+        hx_bad(g, "protocol", "a block of headers of HTTP/2 that another frame cuts")
+    else if f.ft == 0 then
+        let b = hx_strip(f, 0) in
+        if f.sid != 1 or g.d.status == 0 or b.ok == 0 then
+            hx_bad(g, "protocol", "a DATA frame of HTTP/2 that has no place")
+        else
+            let d = {g.d with got: g.d.got + count(b.p)} in
+            {x: {x with owed: x.owed + count(f.p)}, d: (if h2_flag(f.fl, 1) then hx_over(d) else d), out: if b.p == "" then g.out else Cons(b.p, g.out)}
+    else if f.ft == 1 then
+        let b = hx_strip(f, if h2_flag(f.fl, 32) then 5 else 0) in
+        if f.sid != 1 or b.ok == 0 then
+            hx_bad(g, "protocol", "a HEADERS frame of HTTP/2 that has no place")
+        else if h2_flag(f.fl, 4) then
+            hx_block(g, b.p, h2_flag(f.fl, 1))
+        else
+            {x: {x with open: true, blk: b.p, bfl: f.fl}, d: g.d, out: g.out}
+    else if f.ft == 9 then
+        (if not x.open or f.sid != 1 then
+            hx_bad(g, "protocol", "a CONTINUATION frame of HTTP/2 that continues nothing")
+        else if count(x.blk) + count(f.p) > ht_head_max() then
+            hx_bad(g, "protocol", "the head of the answer is longer than " + str(ht_head_max()) + " bytes")
+        else if h2_flag(f.fl, 4) then
+            hx_block({x: {x with open: false, blk: ""}, d: g.d, out: g.out}, x.blk + f.p, h2_flag(x.bfl, 1))
+        else
+            {x: {x with blk: x.blk + f.p}, d: g.d, out: g.out})
+    else if f.ft == 3 then
+        (if f.sid != 1 then g else hx_bad(g, "cut", "the server ended the stream of HTTP/2 (code " + str(if count(f.p) == 4 then h2_g32(f.p, 0) else 0 - 1) + ")"))
+    else if f.ft == 4 then
+        (if h2_flag(f.fl, 1) then
+            g
+        else if count(f.p) % 6 != 0 or f.sid != 0 then
+            hx_bad(g, "protocol", "a SETTINGS frame of HTTP/2 that cannot be read")
+        else
+            let iws = hx_setting(f.p, 0, 4, x.iws) in
+            if iws > 2147483647 then
+                hx_bad(g, "protocol", "a window of HTTP/2 larger than there is")
+            else
+                hx_sent(c, g, {x with iws: iws, swin: x.swin + iws - x.iws}, h2_frame_bytes(4, 1, 0, "")))
+    else if f.ft == 6 then
+        (if h2_flag(f.fl, 1) or count(f.p) != 8 then g else hx_sent(c, g, x, h2_frame_bytes(6, 1, 0, f.p)))
+    else if f.ft == 7 then
+        (if count(f.p) >= 8 and h2_g32(f.p, 0) % 2147483648 < 1 then hx_bad(g, "cut", "the server took the request back (GOAWAY of HTTP/2, code " + str(h2_g32(f.p, 4)) + ")") else g)
+    else if f.ft == 8 then
+        let inc = (if count(f.p) == 4 then h2_g32(f.p, 0) % 2147483648 else 0) in
+        if inc == 0 and f.sid <= 1 then
+            hx_bad(g, "protocol", "a WINDOW_UPDATE frame of HTTP/2 that adds nothing")
+        else if f.sid == 0 then
+            hx_sent(c, g, {x with cwin: x.cwin + inc}, "")
+        else if f.sid == 1 then
+            hx_sent(c, g, {x with swin: x.swin + inc}, "")
+        else
+            g
+    else if f.ft == 5 then
+        hx_bad(g, "protocol", "a pushed answer of HTTP/2, which was not allowed")
+    else
+        g
+fn hx_setting(p, i, id, v) = if i + 6 > count(p) then v else hx_setting(p, i + 6, id, if h2_g16(p, i) == id then h2_g32(p, i + 2) else v)
+## x is the state now: `say` goes to the server (an answer to its SETTINGS or PING), then what the windows let go of the body
+fn hx_sent(c, g, x, say) =
+    if x.mute then
+        {x: x, d: g.d, out: g.out}
+    else if say != "" and hx_say(c, say) != 1 then
+        {x: {x with mute: true}, d: g.d, out: g.out}
+    else
+        {x: (hx_flush(c, x)).x, d: g.d, out: g.out}
+fn hx_real(hs) = match hs
+    Nil        => Nil
+    Cons(h, t) => if count(h.k) > 0 and ord_at(h.k, 0) == 58 then hx_real(t) else Cons(h, hx_real(t))
+## a whole block of headers: an answer of the 100s is passed over, the first other one is the head of the answer, one after it is the trailers and
+## ends the stream
+fn hx_block(g, blk, last) =
+    let r = hp_decode(blk, 0, g.x.hp, Nil) in
+    let x = {g.x with hp: r.st} in
+    if r.ok != 1 then
+        hx_bad(g, "protocol", "a block of headers of HTTP/2 that cannot be read")
+    else if g.d.status > 0 then
+        (if last then {x: x, d: hx_over(g.d), out: g.out} else hx_bad(g, "protocol", "headers of HTTP/2 in the middle of the body"))
+    else
+        let st = ht_num(ht_hget(r.hs, ":status"), 0, 0, 0) in
+        if st < 100 or st > 999 then
+            hx_bad(g, "protocol", "an answer of HTTP/2 without its status")
+        else if st < 200 then
+            (if last then hx_bad(g, "protocol", "an answer of HTTP/2 that ends before it begins") else {x: x, d: g.d, out: g.out})
+        else
+            let hs = hx_real(r.hs) in
+            let d = {g.d with status: st, headers: hs, want: ht_num(ht_hget(hs, "content-length"), 0, 0, 0)} in
+            {x: x, d: (if last then hx_over(d) else d), out: g.out}
+
+fn http_close(s) = match s.c
+    Nil        => 0
+    Cons(c, t) => let was = c.up.get() in let z = ht_shut(c) in was
+fn http_fd(s) = match s.c
+    Nil        => 0 - 1
+    Cons(c, t) => if c.up.get() == 1 then c.fd else 0 - 1
+## what the answer came over: "h2" or "http/1.1" ("" when there was no connection)
+fn http_protocol(s) = match s.c
+    Nil        => ""
+    Cons(c, t) => if c.x.get() == Nil then "http/1.1" else "h2"
+## what is left of the answer, at most max bytes: for the text a server sends with a refusal
+fn http_rest(s, max, ms) = ht_rest(s, max, ms, ht_ms(), "")
+fn ht_rest(s, max, ms, t0, acc) =
+    if count(acc) >= max then
+        slice(acc, 0, max)
+    else
+        let r = http_read(s, ht_left(ms, t0)) in
+        if r.k == "data" then ht_rest(s, max, ms, t0, acc + r.data) else acc
+
+## what went wrong before there was an answer: the address, the connection, the certificate, the time. A status such as 404 is an answer
+type Error__http = enum Failed(url: str, why: str)
+type Answer = record
+    status:  int
+    headers: [any]
+    body:    str
+
+## `http.get(url)?` and `http.post(url, content_type, body)?`
+fn get__http(url: str) -> Answer ! Error__http = ht_answer(url, http_get(url))
+fn post__http(url: str, content_type: str, body: str) -> Answer ! Error__http = ht_answer(url, http_post(url, content_type, body))
+fn ht_answer(url: str, r: any) -> Answer ! Error__http = if r.ok == 0 then fail Failed(url, r.err) else Answer(status: r.status, headers: r.headers, body: r.body)

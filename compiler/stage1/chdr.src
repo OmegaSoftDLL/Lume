@@ -1,0 +1,3332 @@
+## chdr.src -- C header preprocessor, fail-closed GNU/ISO C declaration parser,
+## and SysV x86-64 / Win64 ABI layout engine (sizeof, alignof, field offsets, bitfields).
+##
+## Import with `use chdr`. All public symbols use the `ci_` prefix.
+## Any unsupported construct, directive, or syntax error fails closed with
+## `<file>:<line>:<col>: <message>` and is never silently ignored.
+## Unrepresentable C types (e.g. `long double`, `_Float128`, `__builtin_va_list`)
+## are reported lazily per declaration via `error` in `ci_interface`.
+use std/process
+
+## --- Small list, string & buffer helpers -------------------------------------
+
+fn ci_len_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(_, t) => ci_len_go(t, acc + 1)
+
+fn ci_len(xs) = ci_len_go(xs, 0)
+
+fn ci_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ci_rev_go(t, Cons(h, acc))
+
+fn ci_rev(xs) = ci_rev_go(xs, Nil)
+
+fn ci_app(a, b) = ci_rev_go(ci_rev(a), b)
+
+fn ci_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else ci_nth(t, i - 1, dflt)
+
+fn ci_str_in(xs, s) = match xs
+    Nil        => false
+    Cons(h, t) => if h == s then true else ci_str_in(t, s)
+
+fn ci_is_alpha(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 36
+fn ci_is_digit(c) = c >= 48 and c <= 57
+fn ci_is_alnum(c) = ci_is_alpha(c) or ci_is_digit(c)
+fn ci_is_ws(c) = c == 32 or c == 9 or c == 13 or c == 11 or c == 12
+fn ci_is_hex(c) = ci_is_digit(c) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+
+fn ci_fmt_err(file, line, col, msg) =
+    file + ":" + str(line) + ":" + str(col) + ": " + msg
+
+fn ci_trim_lp(s, i, n) = if i < n and ci_is_ws(ord_at(s, i)) then ci_trim_lp(s, i + 1, n) else i
+fn ci_rtrim_lp(s, n) = if n > 0 and ci_is_ws(ord_at(s, n - 1)) then ci_rtrim_lp(s, n - 1) else n
+fn ci_trim(s) =
+    let n = count(s) in
+    let a = ci_trim_lp(s, 0, n) in
+    let b = ci_rtrim_lp(s, n) in
+    if a >= b then "" else if a == 0 and b == n then s else slice(s, a, b)
+
+fn ci_has_sub_at(s, pat, i, n, m) =
+    if i + m > n then false
+    else if slice(s, i, i + m) == pat then true
+    else ci_has_sub_at(s, pat, i + 1, n, m)
+
+fn ci_has_sub(s, pat) = ci_has_sub_at(s, pat, 0, count(s), count(pat))
+
+fn ci_find_ch(s, ch, i, n) =
+    if i >= n then n else if ord_at(s, i) == ch then i else ci_find_ch(s, ch, i + 1, n)
+
+fn ci_starts_with(s, pfx) =
+    let np = count(pfx) in
+    count(s) >= np and slice(s, 0, np) == pfx
+
+fn ci_chunks_total(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ci_chunks_total(t, acc + count(h))
+
+fn ci_chunks_copy(xs, out, off) = match xs
+    Nil        => off
+    Cons(h, t) =>
+        let hn = count(h) in
+        if hn == 0 then ci_chunks_copy(t, out, off)
+        else
+            let b = buf_from_str(h) in
+            let _c = buf_copy(out, off, b, 0, hn) in
+            ci_chunks_copy(t, out, off + hn)
+
+## O(N) string concatenation for a list of chunks.
+fn ci_join_chunks(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => match t
+        Nil => h
+        _   =>
+            let total = ci_chunks_total(xs, 0) in
+            if total == 0 then ""
+            else
+                let out = buf_new(total) in
+                let _c = ci_chunks_copy(xs, out, 0) in
+                buf_to_str(out, 0, total)
+
+fn ci_join_rev(rev_xs) = ci_join_chunks(ci_rev(rev_xs))
+
+fn ci_join_sep_go(xs, sep, first, acc) = match xs
+    Nil        => ci_join_rev(acc)
+    Cons(h, t) =>
+        let acc2 = if first then Cons(h, acc) else Cons(h, Cons(sep, acc)) in
+        ci_join_sep_go(t, sep, false, acc2)
+
+fn ci_join_sp(xs) = ci_join_sep_go(xs, " ", true, Nil)
+
+fn ci_push_slice(s, st, en, acc) =
+    if en > st then Cons(slice(s, st, en), acc) else acc
+
+fn ci_repeat_nl_go(k, acc) = if k <= 0 then acc else ci_repeat_nl_go(k - 1, Cons("\n", acc))
+
+## --- Assoc-list KV helpers (preserved for public API compatibility) ----------
+
+fn ci_kv_get(xs, k, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if h.k == k then h.v else ci_kv_get(t, k, dflt)
+
+fn ci_kv_has(xs, k) = match xs
+    Nil        => false
+    Cons(h, t) => if h.k == k then true else ci_kv_has(t, k)
+
+fn ci_kv_del_go(xs, k, acc) = match xs
+    Nil        => ci_rev(acc)
+    Cons(h, t) => if h.k == k then ci_kv_del_go(t, k, acc) else ci_kv_del_go(t, k, Cons(h, acc))
+
+fn ci_kv_del(xs, k) = ci_kv_del_go(xs, k, Nil)
+
+fn ci_kv_set(xs, k, v) = Cons({k: k, v: v}, ci_kv_del(xs, k))
+
+## --- Persistent AVL map (O(log N) lookup/insert/delete) ----------------------
+
+type CiMap = CiEmpty | CiNode(k: str, v: any, l: CiMap, r: CiMap, h: int)
+
+fn ci_mempty() = CiEmpty
+
+fn ci_mh(m) = match m
+    CiEmpty           => 0
+    CiNode(_, _, _, _, h) => h
+
+fn ci_mmk(k, v, l, r) =
+    let hl = ci_mh(l) in
+    let hr = ci_mh(r) in
+    CiNode(k, v, l, r, (if hl > hr then hl else hr) + 1)
+
+fn ci_mbal(k, v, l, r) =
+    let hl = ci_mh(l) in
+    let hr = ci_mh(r) in
+    if hl > hr + 1 then
+        match l
+            CiNode(lk, lv, ll, lr, _) =>
+                if ci_mh(ll) >= ci_mh(lr) then ci_mmk(lk, lv, ll, ci_mmk(k, v, lr, r))
+                else match lr
+                    CiNode(lrk, lrv, lrl, lrr, _) => ci_mmk(lrk, lrv, ci_mmk(lk, lv, ll, lrl), ci_mmk(k, v, lrr, r))
+                    _ => ci_mmk(k, v, l, r)
+            _ => ci_mmk(k, v, l, r)
+    else if hr > hl + 1 then
+        match r
+            CiNode(rk, rv, rl, rr, _) =>
+                if ci_mh(rr) >= ci_mh(rl) then ci_mmk(rk, rv, ci_mmk(k, v, l, rl), rr)
+                else match rl
+                    CiNode(rlk, rlv, rll, rlr, _) => ci_mmk(rlk, rlv, ci_mmk(k, v, l, rll), ci_mmk(rk, rv, rlr, rr))
+                    _ => ci_mmk(k, v, l, r)
+            _ => ci_mmk(k, v, l, r)
+    else ci_mmk(k, v, l, r)
+
+fn ci_mset(m, k, v) = match m
+    CiEmpty => CiNode(k, v, CiEmpty, CiEmpty, 1)
+    CiNode(mk, mv, l, r, _) =>
+        if k < mk then ci_mbal(mk, mv, ci_mset(l, k, v), r)
+        else if k > mk then ci_mbal(mk, mv, l, ci_mset(r, k, v))
+        else ci_mmk(k, v, l, r)
+
+fn ci_mhas(m, k) = match m
+    CiEmpty => false
+    CiNode(mk, _, l, r, _) =>
+        if k < mk then ci_mhas(l, k)
+        else if k > mk then ci_mhas(r, k)
+        else true
+
+fn ci_mget(m, k, dflt) = match m
+    CiEmpty => dflt
+    CiNode(mk, mv, l, r, _) =>
+        if k < mk then ci_mget(l, k, dflt)
+        else if k > mk then ci_mget(r, k, dflt)
+        else mv
+
+fn ci_mmin(m) = match m
+    CiNode(k, v, CiEmpty, _, _) => {k: k, v: v}
+    CiNode(_, _, l, _, _)       => ci_mmin(l)
+    CiEmpty                     => {k: "", v: None}
+
+fn ci_mdel(m, k) = match m
+    CiEmpty => CiEmpty
+    CiNode(mk, mv, l, r, _) =>
+        if k < mk then ci_mbal(mk, mv, ci_mdel(l, k), r)
+        else if k > mk then ci_mbal(mk, mv, l, ci_mdel(r, k))
+        else match l
+            CiEmpty => r
+            _ => match r
+                CiEmpty => l
+                _ =>
+                    let s = ci_mmin(r) in
+                    ci_mbal(s.k, s.v, l, ci_mdel(r, s.k))
+
+fn ci_mitems_go(m, acc) = match m
+    CiEmpty => acc
+    CiNode(k, v, l, r, _) =>
+        let a1 = ci_mitems_go(r, acc) in
+        ci_mitems_go(l, Cons({k: k, v: v}, a1))
+
+fn ci_mitems(m) = ci_mitems_go(m, Nil)
+
+fn ci_kv_to_map(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => ci_kv_to_map(t, ci_mset(m, h.k, h.v))
+
+## --- Options & ABI predefined macros -----------------------------------------
+
+fn ci_opts_default() = {inc_map: Nil, inc_dirs: Nil, defines: Nil}
+
+fn ci_obj_macro(body) = {is_fn: false, params: Nil, variadic: false, var_name: "", body: body}
+
+fn ci_predef_add(m, k, v) = ci_mset(m, k, ci_obj_macro(v))
+
+fn ci_norm_once_key(path) =
+    if os_platform() == "windows" then ci_norm_win_path_lp(path, 0, count(path), 0, Nil)
+    else path
+
+fn ci_norm_win_path_lp(s, i, n, st, acc) =
+    if i >= n then ci_join_rev(ci_push_slice(s, st, n, acc))
+    else
+        let c = ord_at(s, i) in
+        if c == 92 then
+            ci_norm_win_path_lp(s, i + 1, n, i + 1, Cons("/", ci_push_slice(s, st, i, acc)))
+        else if c >= 65 and c <= 90 then
+            ci_norm_win_path_lp(s, i + 1, n, i + 1, Cons(chr(c + 32), ci_push_slice(s, st, i, acc)))
+        else
+            ci_norm_win_path_lp(s, i + 1, n, st, acc)
+
+fn ci_predefined_defs(abi) =
+    let m0 = ci_mempty() in
+    if abi == "win64" then
+        let m = ci_predef_add(m0, "_WIN64", "1") in
+        let m = ci_predef_add(m, "_WIN32", "1") in
+        let m = ci_predef_add(m, "__x86_64__", "1") in
+        let m = ci_predef_add(m, "__amd64__", "1") in
+        let m = ci_predef_add(m, "_M_X64", "100") in
+        let m = ci_predef_add(m, "_M_AMD64", "100") in
+        let m = ci_predef_add(m, "_MSC_VER", "1944") in
+        let m = ci_predef_add(m, "_MSC_FULL_VER", "194435207") in
+        let m = ci_predef_add(m, "_MSC_BUILD", "1") in
+        let m = ci_predef_add(m, "_MSC_EXTENSIONS", "1") in
+        let m = ci_predef_add(m, "_INTEGRAL_MAX_BITS", "64") in
+        let m = ci_predef_add(m, "__BYTE_ORDER__", "1234") in
+        let m = ci_predef_add(m, "__ORDER_LITTLE_ENDIAN__", "1234") in
+        let m = ci_predef_add(m, "__ORDER_BIG_ENDIAN__", "4321") in
+        let m = ci_predef_add(m, "__USER_LABEL_PREFIX__", "") in
+        let m = ci_predef_add(m, "__STDC_HOSTED__", "1") in
+        let m = ci_predef_add(m, "__STDC_VERSION__", "201710L") in
+        let m = ci_predef_add(m, "__SIZE_TYPE__", "long long unsigned int") in
+        let m = ci_predef_add(m, "__PTRDIFF_TYPE__", "long long int") in
+        let m = ci_predef_add(m, "__WCHAR_TYPE__", "short unsigned int") in
+        let m = ci_predef_add(m, "__CHAR_BIT__", "8") in
+        let m = ci_predef_add(m, "__INT_MAX__", "2147483647") in
+        let m = ci_predef_add(m, "__LONG_MAX__", "2147483647L") in
+        let m = ci_predef_add(m, "__LONG_LONG_MAX__", "9223372036854775807LL") in
+        let m = ci_predef_add(m, "__SIZEOF_SHORT__", "2") in
+        let m = ci_predef_add(m, "__SIZEOF_INT__", "4") in
+        let m = ci_predef_add(m, "__SIZEOF_LONG__", "4") in
+        let m = ci_predef_add(m, "__SIZEOF_LONG_LONG__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_POINTER__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_SIZE_T__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_FLOAT__", "4") in
+        let m = ci_predef_add(m, "__SIZEOF_DOUBLE__", "8") in
+        ci_predef_add(m, "__SIZEOF_LONG_DOUBLE__", "8")
+    else
+        let m = ci_predef_add(m0, "__x86_64__", "1") in
+        let m = ci_predef_add(m, "__amd64__", "1") in
+        let m = ci_predef_add(m, "__LP64__", "1") in
+        let m = ci_predef_add(m, "_LP64", "1") in
+        let m = ci_predef_add(m, "__linux__", "1") in
+        let m = ci_predef_add(m, "__unix__", "1") in
+        let m = ci_predef_add(m, "linux", "1") in
+        let m = ci_predef_add(m, "unix", "1") in
+        let m = ci_predef_add(m, "__BYTE_ORDER__", "1234") in
+        let m = ci_predef_add(m, "__ORDER_LITTLE_ENDIAN__", "1234") in
+        let m = ci_predef_add(m, "__ORDER_BIG_ENDIAN__", "4321") in
+        let m = ci_predef_add(m, "__FLOAT_WORD_ORDER__", "1234") in
+        let m = ci_predef_add(m, "__USER_LABEL_PREFIX__", "") in
+        let m = ci_predef_add(m, "__STDC__", "1") in
+        let m = ci_predef_add(m, "__STDC_HOSTED__", "1") in
+        let m = ci_predef_add(m, "__STDC_VERSION__", "201710L") in
+        let m = ci_predef_add(m, "__GNUC__", "12") in
+        let m = ci_predef_add(m, "__GNUC_MINOR__", "0") in
+        let m = ci_predef_add(m, "__GNUC_PATCHLEVEL__", "0") in
+        let m = ci_predef_add(m, "__GNUC_STDC_INLINE__", "1") in
+        let m = ci_predef_add(m, "__FLT_EVAL_METHOD__", "0") in
+        let m = ci_predef_add(m, "__SIZE_TYPE__", "long unsigned int") in
+        let m = ci_predef_add(m, "__PTRDIFF_TYPE__", "long int") in
+        let m = ci_predef_add(m, "__WCHAR_TYPE__", "int") in
+        let m = ci_predef_add(m, "__WINT_TYPE__", "unsigned int") in
+        let m = ci_predef_add(m, "__INTMAX_TYPE__", "long int") in
+        let m = ci_predef_add(m, "__UINTMAX_TYPE__", "long unsigned int") in
+        let m = ci_predef_add(m, "__INT8_TYPE__", "signed char") in
+        let m = ci_predef_add(m, "__INT16_TYPE__", "short int") in
+        let m = ci_predef_add(m, "__INT32_TYPE__", "int") in
+        let m = ci_predef_add(m, "__INT64_TYPE__", "long int") in
+        let m = ci_predef_add(m, "__UINT8_TYPE__", "unsigned char") in
+        let m = ci_predef_add(m, "__UINT16_TYPE__", "short unsigned int") in
+        let m = ci_predef_add(m, "__UINT32_TYPE__", "unsigned int") in
+        let m = ci_predef_add(m, "__UINT64_TYPE__", "long unsigned int") in
+        let m = ci_predef_add(m, "__CHAR_BIT__", "8") in
+        let m = ci_predef_add(m, "__SCHAR_MAX__", "127") in
+        let m = ci_predef_add(m, "__SHRT_MAX__", "32767") in
+        let m = ci_predef_add(m, "__INT_MAX__", "2147483647") in
+        let m = ci_predef_add(m, "__LONG_MAX__", "9223372036854775807L") in
+        let m = ci_predef_add(m, "__LONG_LONG_MAX__", "9223372036854775807LL") in
+        let m = ci_predef_add(m, "__SCHAR_WIDTH__", "8") in
+        let m = ci_predef_add(m, "__SHRT_WIDTH__", "16") in
+        let m = ci_predef_add(m, "__INT_WIDTH__", "32") in
+        let m = ci_predef_add(m, "__LONG_WIDTH__", "64") in
+        let m = ci_predef_add(m, "__LONG_LONG_WIDTH__", "64") in
+        let m = ci_predef_add(m, "__SIZEOF_SHORT__", "2") in
+        let m = ci_predef_add(m, "__SIZEOF_INT__", "4") in
+        let m = ci_predef_add(m, "__SIZEOF_LONG__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_LONG_LONG__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_POINTER__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_SIZE_T__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_PTRDIFF_T__", "8") in
+        let m = ci_predef_add(m, "__SIZEOF_FLOAT__", "4") in
+        let m = ci_predef_add(m, "__SIZEOF_DOUBLE__", "8") in
+        ci_predef_add(m, "__SIZEOF_LONG_DOUBLE__", "16")
+
+fn ci_map_init_defs_go(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => ci_map_init_defs_go(t, ci_mset(m, h.k, ci_obj_macro(str(h.v))))
+
+fn ci_map_init_defs(xs) = ci_map_init_defs_go(xs, ci_mempty())
+
+## --- Preprocessor: line splices, comments, path helpers ----------------------
+
+fn ci_pp_splice_lp(s, i, n, st, acc, pending_nl) =
+    if i >= n then
+        let a1 = ci_push_slice(s, st, n, acc) in
+        ci_join_rev(ci_repeat_nl_go(pending_nl, a1))
+    else
+        let c = ord_at(s, i) in
+        if c == 92 and i + 1 < n and ord_at(s, i + 1) == 10 then
+            ci_pp_splice_lp(s, i + 2, n, i + 2, Cons(" ", ci_push_slice(s, st, i, acc)), pending_nl + 1)
+        else if c == 92 and i + 2 < n and ord_at(s, i + 1) == 13 and ord_at(s, i + 2) == 10 then
+            ci_pp_splice_lp(s, i + 3, n, i + 3, Cons(" ", ci_push_slice(s, st, i, acc)), pending_nl + 1)
+        else if c == 10 and pending_nl > 0 then
+            let a1 = ci_push_slice(s, st, i + 1, acc) in
+            ci_pp_splice_lp(s, i + 1, n, i + 1, ci_repeat_nl_go(pending_nl, a1), 0)
+        else if c == 13 then
+            ci_pp_splice_lp(s, i + 1, n, i + 1, ci_push_slice(s, st, i, acc), pending_nl)
+        else
+            ci_pp_splice_lp(s, i + 1, n, st, acc, pending_nl)
+
+fn ci_pp_splice(s) =
+    if (not ci_has_sub(s, "\\")) and (not ci_has_sub(s, "\r")) then s
+    else ci_pp_splice_lp(s, 0, count(s), 0, Nil, 0)
+
+fn ci_pp_skip_block(s, i, n, line, col) =
+    if i >= n then {ok: false, i: i, line: line, col: col}
+    else if ord_at(s, i) == 42 and i + 1 < n and ord_at(s, i + 1) == 47 then
+        {ok: true, i: i + 2, line: line, col: col + 2}
+    else if ord_at(s, i) == 10 then
+        ci_pp_skip_block(s, i + 1, n, line + 1, 1)
+    else
+        ci_pp_skip_block(s, i + 1, n, line, col + 1)
+
+fn ci_pp_skip_line(s, i, n) =
+    if i >= n or ord_at(s, i) == 10 then i else ci_pp_skip_line(s, i + 1, n)
+
+fn ci_pp_quoted_end(s, i, n, q) =
+    if i >= n then i
+    else
+        let c = ord_at(s, i) in
+        if c == 92 and i + 1 < n then ci_pp_quoted_end(s, i + 2, n, q)
+        else if c == q then i + 1
+        else if c == 10 then i
+        else ci_pp_quoted_end(s, i + 1, n, q)
+
+fn ci_pp_strip_comments_lp(s, file, i, n, st, line, col, acc) =
+    if i >= n then {ok: true, text: ci_join_rev(ci_push_slice(s, st, n, acc)), err: ""}
+    else
+        let c = ord_at(s, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            ci_pp_strip_comments_lp(s, file, qe, n, st, line, col + (qe - i), acc)
+        else if c == 47 and i + 1 < n and ord_at(s, i + 1) == 47 then
+            let le = ci_pp_skip_line(s, i + 2, n) in
+            let a1 = Cons(" ", ci_push_slice(s, st, i, acc)) in
+            ci_pp_strip_comments_lp(s, file, le, n, le, line, col + (le - i), a1)
+        else if c == 47 and i + 1 < n and ord_at(s, i + 1) == 42 then
+            let sk = ci_pp_skip_block(s, i + 2, n, line, col + 2) in
+            if not sk.ok then {ok: false, text: "", err: ci_fmt_err(file, line, col, "unclosed block comment")}
+            else
+                let a1 = Cons(" ", ci_push_slice(s, st, i, acc)) in
+                let a2 = ci_repeat_nl_go(sk.line - line, a1) in
+                ci_pp_strip_comments_lp(s, file, sk.i, n, sk.i, sk.line, sk.col, a2)
+        else if c == 10 then
+            ci_pp_strip_comments_lp(s, file, i + 1, n, st, line + 1, 1, acc)
+        else
+            ci_pp_strip_comments_lp(s, file, i + 1, n, st, line, col + 1, acc)
+
+fn ci_read_ident_end(s, i, n) =
+    if i < n and ci_is_alnum(ord_at(s, i)) then ci_read_ident_end(s, i + 1, n) else i
+
+fn ci_split_lines_lp(s, i, n, st, acc) =
+    if i >= n then ci_rev(if i > st then Cons(slice(s, st, i), acc) else acc)
+    else if ord_at(s, i) == 10 then ci_split_lines_lp(s, i + 1, n, i + 1, Cons(slice(s, st, i), acc))
+    else ci_split_lines_lp(s, i + 1, n, st, acc)
+
+fn ci_dirname_lp(s, i) =
+    if i < 0 then ""
+    else if ord_at(s, i) == 47 or ord_at(s, i) == 92 then slice(s, 0, i)
+    else ci_dirname_lp(s, i - 1)
+
+fn ci_dirname(p) = ci_dirname_lp(p, count(p) - 1)
+
+fn ci_pp_cond_active(stack) = match stack
+    Nil        => true
+    Cons(f, r) => if f.active then ci_pp_cond_active(r) else false
+
+## --- Macro expansion engine (ISO C §6.10.3: prescan, #, ##, variadics) -------
+
+fn ci_stringify_lp(s, i, n, st, acc, in_ws) =
+    if i >= n then ci_join_rev(ci_push_slice(s, st, n, acc))
+    else
+        let c = ord_at(s, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            let a0 = if in_ws then Cons(" ", acc) else acc in
+            let a1 = ci_esc_q_lp(s, i, qe, i, a0) in
+            ci_stringify_lp(s, qe, n, qe, a1, false)
+        else if ci_is_ws(c) or c == 10 then
+            let a1 = ci_push_slice(s, st, i, acc) in
+            ci_stringify_lp(s, i + 1, n, i + 1, a1, true)
+        else
+            let a0 = if in_ws then Cons(" ", ci_push_slice(s, st, i, acc)) else acc in
+            let st0 = if in_ws then i else st in
+            ci_stringify_lp(s, i + 1, n, st0, a0, false)
+
+fn ci_esc_q_lp(s, i, n, st, acc) =
+    if i >= n then ci_push_slice(s, st, n, acc)
+    else
+        let c = ord_at(s, i) in
+        if c == 92 then ci_esc_q_lp(s, i + 1, n, i + 1, Cons("\\\\", ci_push_slice(s, st, i, acc)))
+        else if c == 34 then ci_esc_q_lp(s, i + 1, n, i + 1, Cons("\\\"", ci_push_slice(s, st, i, acc)))
+        else ci_esc_q_lp(s, i + 1, n, st, acc)
+
+fn ci_stringify(raw) = "\"" + ci_stringify_lp(ci_trim(raw), 0, count(ci_trim(raw)), 0, Nil, false) + "\""
+
+fn ci_find_param_idx(params, nm, idx) = match params
+    Nil        => 0 - 1
+    Cons(p, r) => if p == nm then idx else ci_find_param_idx(r, nm, idx + 1)
+
+fn ci_parse_macro_args_lp(s, i, n, paren, arg_st, acc, total_seen) =
+    if i >= n then {ok: false, args: Nil, next: i}
+    else
+        let c = ord_at(s, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            ci_parse_macro_args_lp(s, qe, n, paren, arg_st, acc, total_seen + 1)
+        else if c == 40 then
+            ci_parse_macro_args_lp(s, i + 1, n, paren + 1, arg_st, acc, total_seen + 1)
+        else if c == 41 then
+            if paren == 0 then
+                let part = ci_trim(slice(s, arg_st, i)) in
+                let final_args = if total_seen == 0 and part == "" then Nil else ci_rev(Cons(part, acc)) in
+                {ok: true, args: final_args, next: i + 1}
+            else
+                ci_parse_macro_args_lp(s, i + 1, n, paren - 1, arg_st, acc, total_seen + 1)
+        else if c == 44 and paren == 0 then
+            let part = ci_trim(slice(s, arg_st, i)) in
+            ci_parse_macro_args_lp(s, i + 1, n, 0, i + 1, Cons(part, acc), total_seen + 1)
+        else
+            ci_parse_macro_args_lp(s, i + 1, n, paren, arg_st, acc, total_seen + 1)
+
+fn ci_parse_macro_args(s, i, n) = ci_parse_macro_args_lp(s, i, n, 0, i, Nil, 0)
+
+fn ci_take_n_args(args, n, acc) =
+    if n <= 0 then {fixed: ci_rev(acc), rest: args}
+    else match args
+        Nil        => {fixed: ci_rev(acc), rest: Nil}
+        Cons(h, t) => ci_take_n_args(t, n - 1, Cons(h, acc))
+
+fn ci_join_comma(xs) = ci_join_sep_go(xs, ", ", true, Nil)
+
+fn ci_bind_macro_args(d, raw_args) =
+    let np = ci_len(d.params) in
+    let na = ci_len(raw_args) in
+    if not d.variadic then
+        if np == 1 and na == 0 then {ok: true, raw: [""], var_raw: ""}
+        else if np == na then {ok: true, raw: raw_args, var_raw: ""}
+        else {ok: false, raw: Nil, var_raw: ""}
+    else
+        if na < np then {ok: false, raw: Nil, var_raw: ""}
+        else
+            let sp = ci_take_n_args(raw_args, np, Nil) in
+            {ok: true, raw: sp.fixed, var_raw: ci_join_comma(sp.rest)}
+
+fn ci_exp_arg_list(xs, defs, hidden, depth, acc) = match xs
+    Nil        => ci_rev(acc)
+    Cons(h, t) =>
+        let ex = ci_expand_go(h, defs, hidden, depth) in
+        ci_exp_arg_list(t, defs, hidden, depth, Cons(ex, acc))
+
+## Tokenize a macro body into lightweight PP pieces for accurate #, ## and prescan.
+## Piece kinds: "id", "ws", "paste" (##), "strify" (#), "q" (quoted), "other".
+fn ci_mbody_tok_lp(s, i, n, acc) =
+    if i >= n then ci_rev(acc)
+    else
+        let c = ord_at(s, i) in
+        if ci_is_ws(c) or c == 10 then
+            let e = ci_mbody_ws_end(s, i + 1, n) in
+            ci_mbody_tok_lp(s, e, n, Cons({k: "ws", t: " "}, acc))
+        else if (c == 76 or c == 117 or c == 85) and i + 1 < n and (ord_at(s, i + 1) == 34 or ord_at(s, i + 1) == 39) then
+            let qch = ord_at(s, i + 1) in
+            let qe = ci_pp_quoted_end(s, i + 2, n, qch) in
+            ci_mbody_tok_lp(s, qe, n, Cons({k: "q", t: slice(s, i, qe)}, acc))
+        else if c == 117 and i + 2 < n and ord_at(s, i + 1) == 56 and (ord_at(s, i + 2) == 34 or ord_at(s, i + 2) == 39) then
+            let qch = ord_at(s, i + 2) in
+            let qe = ci_pp_quoted_end(s, i + 3, n, qch) in
+            ci_mbody_tok_lp(s, qe, n, Cons({k: "q", t: slice(s, i, qe)}, acc))
+        else if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            ci_mbody_tok_lp(s, qe, n, Cons({k: "q", t: slice(s, i, qe)}, acc))
+        else if c == 35 and i + 1 < n and ord_at(s, i + 1) == 35 then
+            ci_mbody_tok_lp(s, i + 2, n, Cons({k: "paste", t: "##"}, acc))
+        else if c == 35 then
+            ci_mbody_tok_lp(s, i + 1, n, Cons({k: "strify", t: "#"}, acc))
+        else if ci_is_alpha(c) then
+            let e = ci_read_ident_end(s, i + 1, n) in
+            ci_mbody_tok_lp(s, e, n, Cons({k: "id", t: slice(s, i, e)}, acc))
+        else if ci_is_digit(c) then
+            let e = ci_read_num_end(s, i + 1, n) in
+            ci_mbody_tok_lp(s, e, n, Cons({k: "other", t: slice(s, i, e)}, acc))
+        else
+            ci_mbody_tok_lp(s, i + 1, n, Cons({k: "other", t: at(s, i)}, acc))
+
+fn ci_mbody_ws_end(s, i, n) =
+    if i < n and (ci_is_ws(ord_at(s, i)) or ord_at(s, i) == 10) then ci_mbody_ws_end(s, i + 1, n) else i
+
+fn ci_skip_mws(ts) = match ts
+    Cons(h, t) => if h.k == "ws" then ci_skip_mws(t) else ts
+    Nil        => Nil
+
+fn ci_next_is_paste(ts) = match ci_skip_mws(ts)
+    Cons(h, _) => h.k == "paste"
+    Nil        => false
+
+fn ci_drop_prev_ws(acc) = match acc
+    Cons(h, t) => if h == " " then ci_drop_prev_ws(t) else acc
+    Nil        => Nil
+
+fn ci_drop_prev_ws_and_comma(acc) =
+    let a1 = ci_drop_prev_ws(acc) in
+    match a1
+        Cons(h, t) => if h == "," then t else acc
+        Nil        => acc
+
+fn ci_lookup_param(d, nm, args_list) =
+    if d.variadic and (nm == "__VA_ARGS__" or (d.var_name != "" and nm == d.var_name)) then
+        {hit: true, val: args_list.var}
+    else
+        let idx = ci_find_param_idx(d.params, nm, 0) in
+        if idx >= 0 then {hit: true, val: ci_nth(args_list.vals, idx, "")}
+        else {hit: false, val: nm}
+
+fn ci_subst_toks_lp(ts, d, raw_b, exp_b, prev_paste, acc) = match ts
+    Nil => ci_join_rev(acc)
+    Cons(h, r) =>
+        if h.k == "ws" then
+            if prev_paste or ci_next_is_paste(r) then
+                ci_subst_toks_lp(r, d, raw_b, exp_b, prev_paste, acc)
+            else
+                ci_subst_toks_lp(r, d, raw_b, exp_b, false, Cons(h.t, acc))
+        else if h.k == "paste" then
+            let a1 = ci_drop_prev_ws(acc) in
+            let r2 = ci_skip_mws(r) in
+            match r2
+                Cons(nx, r3) =>
+                    if nx.k == "id" then
+                        let is_va = d.variadic and (nx.t == "__VA_ARGS__" or (d.var_name != "" and nx.t == d.var_name)) in
+                        if is_va and raw_b.var == "" then
+                            ci_subst_toks_lp(r3, d, raw_b, exp_b, false, ci_drop_prev_ws_and_comma(a1))
+                        else
+                            let lk = ci_lookup_param(d, nx.t, raw_b) in
+                            let val = if lk.hit then lk.val else nx.t in
+                            ci_subst_toks_lp(r3, d, raw_b, exp_b, false, Cons(val, a1))
+                    else
+                        ci_subst_toks_lp(r3, d, raw_b, exp_b, false, Cons(nx.t, a1))
+                Nil => ci_join_rev(a1)
+        else if h.k == "strify" then
+            let r2 = ci_skip_mws(r) in
+            match r2
+                Cons(nx, r3) =>
+                    if nx.k == "id" then
+                        let lk = ci_lookup_param(d, nx.t, raw_b) in
+                        if lk.hit then
+                            ci_subst_toks_lp(r3, d, raw_b, exp_b, false, Cons(ci_stringify(lk.val), acc))
+                        else
+                            ci_subst_toks_lp(r3, d, raw_b, exp_b, false, Cons(nx.t, Cons("#", acc)))
+                    else
+                        ci_subst_toks_lp(r3, d, raw_b, exp_b, false, Cons(nx.t, Cons("#", acc)))
+                Nil => ci_join_rev(Cons("#", acc))
+        else if h.k == "id" then
+            let adj_paste = prev_paste or ci_next_is_paste(r) in
+            let lk = ci_lookup_param(d, h.t, if adj_paste then raw_b else exp_b) in
+            let val = if lk.hit then lk.val else h.t in
+            ci_subst_toks_lp(r, d, raw_b, exp_b, false, Cons(val, acc))
+        else
+            ci_subst_toks_lp(r, d, raw_b, exp_b, false, Cons(h.t, acc))
+
+fn ci_subst_macro(d, raw_args, defs, hidden, depth) =
+    let exp_fixed = ci_exp_arg_list(raw_args.raw, defs, hidden, depth, Nil) in
+    let exp_var = if d.variadic and raw_args.var_raw != "" then ci_expand_go(raw_args.var_raw, defs, hidden, depth) else "" in
+    let toks = ci_mbody_tok_lp(d.body, 0, count(d.body), Nil) in
+    ci_subst_toks_lp(toks, d, {vals: raw_args.raw, var: raw_args.var_raw}, {vals: exp_fixed, var: exp_var}, false, Nil)
+
+fn ci_expand_lp(text, i, n, st, defs, hidden, depth, acc) =
+    if i >= n then ci_join_rev(ci_push_slice(text, st, n, acc))
+    else
+        let c = ord_at(text, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(text, i + 1, n, c) in
+            ci_expand_lp(text, qe, n, st, defs, hidden, depth, acc)
+        else if ci_is_alpha(c) then
+            let e = ci_read_ident_end(text, i + 1, n) in
+            let nm = slice(text, i, e) in
+            if (not ci_str_in(hidden, nm)) and ci_mhas(defs, nm) then
+                let d = ci_mget(defs, nm, ci_obj_macro("")) in
+                if not d.is_fn then
+                    let ex = if d.body == "" then "" else ci_expand_go(d.body, defs, Cons(nm, hidden), depth + 1) in
+                    let a1 = Cons(ex, ci_push_slice(text, st, i, acc)) in
+                    ci_expand_lp(text, e, n, e, defs, hidden, depth, a1)
+                else
+                    let ws = ci_trim_lp(text, e, n) in
+                    if ws < n and ord_at(text, ws) == 40 then
+                        let ca = ci_parse_macro_args(text, ws + 1, n) in
+                        if ca.ok then
+                            let ba = ci_bind_macro_args(d, ca.args) in
+                            if ba.ok then
+                                let sub = ci_subst_macro(d, ba, defs, hidden, depth + 1) in
+                                let ex = ci_expand_go(sub, defs, Cons(nm, hidden), depth + 1) in
+                                let a1 = Cons(ex, ci_push_slice(text, st, i, acc)) in
+                                ci_expand_lp(text, ca.next, n, ca.next, defs, hidden, depth, a1)
+                            else
+                                ci_expand_lp(text, e, n, st, defs, hidden, depth, acc)
+                        else
+                            ci_expand_lp(text, e, n, st, defs, hidden, depth, acc)
+                    else
+                        ci_expand_lp(text, e, n, st, defs, hidden, depth, acc)
+            else
+                ci_expand_lp(text, e, n, st, defs, hidden, depth, acc)
+        else
+            ci_expand_lp(text, i + 1, n, st, defs, hidden, depth, acc)
+
+fn ci_expand_go(text, defs, hidden, depth) =
+    if depth > 64 or count(text) == 0 then text
+    else ci_expand_lp(text, 0, count(text), 0, defs, hidden, depth, Nil)
+
+## Detect if a line has an unclosed invocation of a known function-like macro.
+fn ci_has_unclosed_fn_macro(s, i, n, defs) =
+    if i >= n then false
+    else
+        let c = ord_at(s, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            ci_has_unclosed_fn_macro(s, qe, n, defs)
+        else if ci_is_alpha(c) then
+            let e = ci_read_ident_end(s, i + 1, n) in
+            let nm = slice(s, i, e) in
+            if ci_mhas(defs, nm) then
+                let d = ci_mget(defs, nm, ci_obj_macro("")) in
+                if d.is_fn then
+                    let ws = ci_trim_lp(s, e, n) in
+                    if ws < n and ord_at(s, ws) == 40 then
+                        let ca = ci_parse_macro_args(s, ws + 1, n) in
+                        if not ca.ok then true
+                        else ci_has_unclosed_fn_macro(s, ca.next, n, defs)
+                    else ci_has_unclosed_fn_macro(s, e, n, defs)
+                else ci_has_unclosed_fn_macro(s, e, n, defs)
+            else ci_has_unclosed_fn_macro(s, e, n, defs)
+        else ci_has_unclosed_fn_macro(s, i + 1, n, defs)
+
+## --- Constant integer expression evaluator (#if, enum, array dims) -----------
+
+fn ci_is_builtin_has(nm) =
+    nm == "__has_include" or nm == "__has_include_next" or nm == "__has_attribute" or
+    nm == "__has_builtin" or nm == "__has_feature" or nm == "__has_extension" or
+    nm == "__has_c_attribute" or nm == "__has_cpp_attribute"
+
+fn ci_resolve_include_ctx(name, is_quoted, is_next, cur_dir, cur_dir_idx, inc_map, inc_dirs) =
+    if is_next then
+        ci_find_inc_disk_from(name, inc_dirs, 0, cur_dir_idx + 1)
+    else
+        let r0 = if is_quoted and cur_dir != "" then
+            let lp = cur_dir + "/" + name in
+            if fs_path_exists(lp) == 1 then {ok: true, content: fs_read_file(lp), path: lp, dir_idx: cur_dir_idx}
+            else {ok: false, content: "", path: "", dir_idx: 0 - 1}
+        else {ok: false, content: "", path: "", dir_idx: 0 - 1} in
+        if r0.ok then r0
+        else if ci_mhas(inc_map, name) then {ok: true, content: ci_mget(inc_map, name, ""), path: name, dir_idx: 0 - 1}
+        else ci_find_inc_disk_from(name, inc_dirs, 0, 0)
+
+fn ci_find_inc_disk_from(name, dirs, idx, start_idx) = match dirs
+    Nil        => {ok: false, content: "", path: "", dir_idx: 0 - 1}
+    Cons(d, r) =>
+        if idx < start_idx then ci_find_inc_disk_from(name, r, idx + 1, start_idx)
+        else
+            let p = d + "/" + name in
+            if fs_path_exists(p) == 1 then {ok: true, content: fs_read_file(p), path: p, dir_idx: idx}
+            else ci_find_inc_disk_from(name, r, idx + 1, start_idx)
+
+fn ci_pp_has_inc_eval(s, p, n, is_next, ppctx) =
+    let q = ci_trim_lp(s, p, n) in
+    if q >= n or ord_at(s, q) != 40 then {val: 0, next: q}
+    else
+        let cl = ci_find_ch(s, 41, q + 1, n) in
+        let raw = ci_trim(slice(s, q + 1, cl)) in
+        let ex = ci_expand_go(raw, ppctx.defs, Nil, 0) in
+        let t = ci_trim(ex) in
+        let tn = count(t) in
+        let nx = if cl < n then cl + 1 else n in
+        if tn >= 2 and ((ord_at(t, 0) == 34 and ord_at(t, tn - 1) == 34) or (ord_at(t, 0) == 60 and ord_at(t, tn - 1) == 62)) then
+            let is_q = ord_at(t, 0) == 34 in
+            let nm = slice(t, 1, tn - 1) in
+            let hit = ci_resolve_include_ctx(nm, is_q, is_next, ppctx.cur_dir, ppctx.cur_dir_idx, ppctx.inc_map, ppctx.inc_dirs) in
+            {val: if hit.ok then 1 else 0, next: nx}
+        else {val: 0, next: nx}
+
+fn ci_pp_prep_if_go(s, defs, ppctx, hidden, depth) =
+    if depth > 48 or count(s) == 0 then s
+    else ci_pp_prep_if_lp2(s, 0, count(s), 0, defs, ppctx, hidden, depth, Nil)
+
+fn ci_pp_prep_if_lp2(s, i, n, st, defs, ppctx, hidden, depth, acc) =
+    if i >= n then ci_join_rev(ci_push_slice(s, st, n, acc))
+    else
+        let c = ord_at(s, i) in
+        if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            ci_pp_prep_if_lp2(s, qe, n, st, defs, ppctx, hidden, depth, acc)
+        else if ci_is_alpha(c) then
+            let e = ci_read_ident_end(s, i + 1, n) in
+            let nm = slice(s, i, e) in
+            if nm == "defined" then
+                let p = ci_trim_lp(s, e, n) in
+                if p < n and ord_at(s, p) == 40 then
+                    let q = ci_trim_lp(s, p + 1, n) in
+                    let qe = ci_read_ident_end(s, q, n) in
+                    let id = slice(s, q, qe) in
+                    let r = ci_trim_lp(s, qe, n) in
+                    let nx = if r < n and ord_at(s, r) == 41 then r + 1 else r in
+                    let hit = ci_mhas(defs, id) or ci_is_builtin_has(id) in
+                    ci_pp_prep_if_lp2(s, nx, n, nx, defs, ppctx, hidden, depth, Cons(if hit then "1" else "0", ci_push_slice(s, st, i, acc)))
+                else
+                    let qe = ci_read_ident_end(s, p, n) in
+                    let id = slice(s, p, qe) in
+                    let hit = ci_mhas(defs, id) or ci_is_builtin_has(id) in
+                    ci_pp_prep_if_lp2(s, qe, n, qe, defs, ppctx, hidden, depth, Cons(if hit then "1" else "0", ci_push_slice(s, st, i, acc)))
+            else if nm == "__has_include" or nm == "__has_include_next" then
+                let p = ci_trim_lp(s, e, n) in
+                let hi = ci_pp_has_inc_eval(s, p, n, nm == "__has_include_next", ppctx) in
+                ci_pp_prep_if_lp2(s, hi.next, n, hi.next, defs, ppctx, hidden, depth, Cons(str(hi.val), ci_push_slice(s, st, i, acc)))
+            else if nm == "__has_attribute" or nm == "__has_builtin" or nm == "__has_feature" or nm == "__has_extension" or nm == "__has_c_attribute" or nm == "__has_cpp_attribute" then
+                let p = ci_trim_lp(s, e, n) in
+                let cl = if p < n and ord_at(s, p) == 40 then ci_find_ch(s, 41, p + 1, n) else e in
+                let arg_b = if p < n and ord_at(s, p) == 40 then ci_trim(slice(s, p + 1, cl)) else "" in
+                let nx = if p < n and ord_at(s, p) == 40 then (if cl < n then cl + 1 else n) else e in
+                let hv = if nm == "__has_builtin" and arg_b == "__builtin_offsetof" then "1" else "0" in
+                ci_pp_prep_if_lp2(s, nx, n, nx, defs, ppctx, hidden, depth, Cons(hv, ci_push_slice(s, st, i, acc)))
+            else if (not ci_str_in(hidden, nm)) and ci_mhas(defs, nm) then
+                let d = ci_mget(defs, nm, ci_obj_macro("")) in
+                if not d.is_fn then
+                    let ex = if d.body == "" then "" else ci_pp_prep_if_go(d.body, defs, ppctx, Cons(nm, hidden), depth + 1) in
+                    ci_pp_prep_if_lp2(s, e, n, e, defs, ppctx, hidden, depth, Cons(ex, ci_push_slice(s, st, i, acc)))
+                else
+                    let ws = ci_trim_lp(s, e, n) in
+                    if ws < n and ord_at(s, ws) == 40 then
+                        let ca = ci_parse_macro_args(s, ws + 1, n) in
+                        if ca.ok then
+                            let ba = ci_bind_macro_args(d, ca.args) in
+                            if ba.ok then
+                                let sub = ci_subst_macro(d, ba, defs, hidden, depth + 1) in
+                                let ex = ci_pp_prep_if_go(sub, defs, ppctx, Cons(nm, hidden), depth + 1) in
+                                ci_pp_prep_if_lp2(s, ca.next, n, ca.next, defs, ppctx, hidden, depth, Cons(ex, ci_push_slice(s, st, i, acc)))
+                            else ci_pp_prep_if_lp2(s, e, n, st, defs, ppctx, hidden, depth, acc)
+                        else ci_pp_prep_if_lp2(s, e, n, st, defs, ppctx, hidden, depth, acc)
+                    else ci_pp_prep_if_lp2(s, e, n, st, defs, ppctx, hidden, depth, acc)
+            else
+                ci_pp_prep_if_lp2(s, e, n, st, defs, ppctx, hidden, depth, acc)
+        else
+            ci_pp_prep_if_lp2(s, i + 1, n, st, defs, ppctx, hidden, depth, acc)
+
+fn ci_pp_prep_if(s, defs, ppctx, hidden) = ci_pp_prep_if_go(s, defs, ppctx, hidden, 0)
+
+fn ci_strip_msvc_int_suffix(s) =
+    let n = count(s) in
+    if n >= 4 then
+        let c4 = ord_at(s, n - 4) in
+        let c3 = ord_at(s, n - 3) in
+        let c2 = ord_at(s, n - 2) in
+        let c1 = ord_at(s, n - 1) in
+        if (c4 == 117 or c4 == 85) and (c3 == 105 or c3 == 73) and ((c2 == 54 and c1 == 52) or (c2 == 51 and c1 == 50) or (c2 == 49 and c1 == 54)) then
+            slice(s, 0, n - 4)
+        else if (c3 == 105 or c3 == 73) and ((c2 == 54 and c1 == 52) or (c2 == 51 and c1 == 50) or (c2 == 49 and c1 == 54)) then
+            slice(s, 0, n - 3)
+        else if (c3 == 117 or c3 == 85) and (c2 == 105 or c2 == 73) and c1 == 56 then
+            slice(s, 0, n - 3)
+        else if (c2 == 105 or c2 == 73) and c1 == 56 then
+            slice(s, 0, n - 2)
+        else s
+    else if n >= 3 then
+        let c3 = ord_at(s, n - 3) in
+        let c2 = ord_at(s, n - 2) in
+        let c1 = ord_at(s, n - 1) in
+        if (c3 == 105 or c3 == 73) and ((c2 == 54 and c1 == 52) or (c2 == 51 and c1 == 50) or (c2 == 49 and c1 == 54)) then
+            slice(s, 0, n - 3)
+        else if (c3 == 117 or c3 == 85) and (c2 == 105 or c2 == 73) and c1 == 56 then
+            slice(s, 0, n - 3)
+        else if (c2 == 105 or c2 == 73) and c1 == 56 then
+            slice(s, 0, n - 2)
+        else s
+    else if n >= 2 and (ord_at(s, n - 2) == 105 or ord_at(s, n - 2) == 73) and ord_at(s, n - 1) == 56 then
+        slice(s, 0, n - 2)
+    else s
+
+fn ci_strip_int_suffix(s) =
+    let s1 = ci_strip_msvc_int_suffix(s) in
+    let n = count(s1) in
+    if n > 0 and (ord_at(s1, n - 1) == 85 or ord_at(s1, n - 1) == 117 or ord_at(s1, n - 1) == 76 or ord_at(s1, n - 1) == 108) then
+        ci_strip_int_suffix(slice(s1, 0, n - 1))
+    else s1
+
+fn ci_parse_hex_val(s, i, n, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        let d = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 in
+        ci_parse_hex_val(s, i + 1, n, (acc *% 16) +% d)
+
+fn ci_parse_oct_val(s, i, n, acc) =
+    if i >= n then acc
+    else ci_parse_oct_val(s, i + 1, n, (acc *% 8) +% (ord_at(s, i) - 48))
+
+fn ci_parse_bin_val(s, i, n, acc) =
+    if i >= n then acc
+    else ci_parse_bin_val(s, i + 1, n, (acc *% 2) +% (ord_at(s, i) - 48))
+
+fn ci_parse_dec_val(s, i, n, acc) =
+    if i >= n then acc
+    else ci_parse_dec_val(s, i + 1, n, (acc *% 10) +% (ord_at(s, i) - 48))
+
+fn ci_all_digits(s, i, n) =
+    if i >= n then n > 0
+    else if ci_is_digit(ord_at(s, i)) then ci_all_digits(s, i + 1, n)
+    else false
+
+fn ci_all_hex(s, i, n) =
+    if i >= n then n > 2
+    else
+        let c = ord_at(s, i) in
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102) then
+            ci_all_hex(s, i + 1, n)
+        else false
+
+fn ci_parse_c_int(raw) =
+    let s = ci_strip_int_suffix(raw) in
+    let n = count(s) in
+    if n == 0 then {ok: false, val: 0}
+    else if n >= 2 and ord_at(s, 0) == 48 and (ord_at(s, 1) == 120 or ord_at(s, 1) == 88) then
+        if ci_all_hex(s, 2, n) then {ok: true, val: ci_parse_hex_val(s, 2, n, 0)} else {ok: false, val: 0}
+    else if n >= 2 and ord_at(s, 0) == 48 and (ord_at(s, 1) == 98 or ord_at(s, 1) == 66) then
+        {ok: true, val: ci_parse_bin_val(s, 2, n, 0)}
+    else if n >= 2 and ord_at(s, 0) == 48 and ci_is_digit(ord_at(s, 1)) then
+        if ci_all_digits(s, 1, n) then {ok: true, val: ci_parse_oct_val(s, 1, n, 0)} else {ok: false, val: 0}
+    else if ci_is_digit(ord_at(s, 0)) then
+        if ci_all_digits(s, 0, n) then {ok: true, val: ci_parse_dec_val(s, 0, n, 0)} else {ok: false, val: 0}
+    else {ok: false, val: 0}
+
+fn ci_parse_c_char(txt0) =
+    let txt = if count(txt0) >= 2 and (ord_at(txt0, 0) == 76 or ord_at(txt0, 0) == 117 or ord_at(txt0, 0) == 85) and ord_at(txt0, 1) == 39 then slice(txt0, 1, count(txt0)) else txt0 in
+    let n = count(txt) in
+    if n < 3 then 0
+    else if ord_at(txt, 1) == 92 and n >= 4 then
+        let e = ord_at(txt, 2) in
+        if e == 110 then 10
+        else if e == 114 then 13
+        else if e == 116 then 9
+        else if e == 48 then 0
+        else if e == 120 then ci_parse_hex_val(txt, 3, n - 1, 0)
+        else if e >= 48 and e <= 55 then ci_parse_oct_val(txt, 2, n - 1, 0)
+        else e
+    else ord_at(txt, 1)
+
+fn ci_ce_skip_branch(ts, stop_colon, depth) = match ts
+    Nil => Nil
+    Cons(t, r) =>
+        if t.text == "(" then ci_ce_skip_branch(r, stop_colon, depth + 1)
+        else if t.text == ")" then
+            if depth == 0 then ts else ci_ce_skip_branch(r, stop_colon, depth - 1)
+        else if depth == 0 and stop_colon and t.text == ":" then r
+        else if depth == 0 and stop_colon and t.text == "?" then ci_ce_skip_branch(ci_ce_skip_branch(r, true, 0), true, 0)
+        else if depth == 0 and (not stop_colon) and (t.text == "||" or t.text == ":" or t.text == "?") then ts
+        else ci_ce_skip_branch(r, stop_colon, depth)
+
+fn ci_ce_skip_rhs(ts, stop_tok, depth) = match ts
+    Nil => Nil
+    Cons(t, r) =>
+        if t.text == "(" then ci_ce_skip_rhs(r, stop_tok, depth + 1)
+        else if t.text == ")" then
+            if depth == 0 then ts else ci_ce_skip_rhs(r, stop_tok, depth - 1)
+        else if depth == 0 and (t.text == stop_tok or t.text == "?" or t.text == ":") then ts
+        else ci_ce_skip_rhs(r, stop_tok, depth)
+
+fn ci_ce_skip_to_colon(ts, depth, qdepth) = match ts
+    Nil => {ok: false, rest: Nil}
+    Cons(t, r) =>
+        if t.text == "(" then ci_ce_skip_to_colon(r, depth + 1, qdepth)
+        else if t.text == ")" then
+            if depth == 0 then {ok: false, rest: ts} else ci_ce_skip_to_colon(r, depth - 1, qdepth)
+        else if depth == 0 and t.text == "?" then ci_ce_skip_to_colon(r, depth, qdepth + 1)
+        else if depth == 0 and t.text == ":" then
+            if qdepth == 0 then {ok: true, rest: r} else ci_ce_skip_to_colon(r, depth, qdepth - 1)
+        else ci_ce_skip_to_colon(r, depth, qdepth)
+
+fn ci_ce_skip_false_end(ts, depth) = match ts
+    Nil => Nil
+    Cons(t, r) =>
+        if t.text == "(" then ci_ce_skip_false_end(r, depth + 1)
+        else if t.text == ")" then
+            if depth == 0 then ts else ci_ce_skip_false_end(r, depth - 1)
+        else if depth == 0 and t.text == ":" then ts
+        else ci_ce_skip_false_end(r, depth)
+
+fn ci_eval_const_ctx(expr, defs, is_pp, ppctx, decls, abi) =
+    let s1 = if is_pp then ci_pp_prep_if(expr, defs, ppctx, Nil)
+             else ci_expand_go(expr, defs, Nil, 0) in
+    if ci_trim(s1) == "" then {ok: false, val: 0, err: "empty constant expression"}
+    else
+        let toks = ci_lex_raw(s1, "<expr>", 1, 1, Nil) in
+        if not toks.ok then {ok: false, val: 0, err: toks.err}
+        else
+            let r = ci_ce_cond(toks.toks, {is_pp: is_pp, decls: decls, abi: abi}) in
+            if not r.ok then r
+            else match r.rest
+                Nil => r
+                Cons(t, _) => {ok: false, val: 0, err: "unexpected token '" + t.text + "' in constant expression"}
+
+fn ci_eval_const_str(expr, defs, is_pp) =
+    let m = ci_kv_to_map(defs, ci_mempty()) in
+    ci_eval_const_ctx(expr, m, is_pp, {defs: m, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, None, "sysv64")
+
+fn ci_ce_cond(ts, ctx) =
+    let c = ci_ce_lor(ts, ctx) in
+    if not c.ok then c
+    else match c.rest
+        Cons(t, r) => if t.text == "?" then
+            if c.val != 0 then
+                let tv = ci_ce_cond(r, ctx) in
+                if not tv.ok then tv
+                else match tv.rest
+                    Cons(co, r2) => if co.text == ":" then
+                        {ok: true, val: tv.val, rest: ci_ce_false_skip(r2, 0), err: ""}
+                    else {ok: false, val: 0, rest: Nil, err: "expected ':' in ternary expression"}
+                    _ => {ok: false, val: 0, rest: Nil, err: "expected ':' in ternary expression"}
+            else
+                let sc = ci_ce_skip_to_colon(r, 0, 0) in
+                if not sc.ok then {ok: false, val: 0, rest: Nil, err: "expected ':' in ternary expression"}
+                else ci_ce_cond(sc.rest, ctx)
+            else c
+        _ => c
+
+fn ci_ce_false_skip(ts, depth) = match ts
+    Nil => Nil
+    Cons(t, r) =>
+        if t.text == "(" then ci_ce_false_skip(r, depth + 1)
+        else if t.text == ")" then
+            if depth == 0 then ts else ci_ce_false_skip(r, depth - 1)
+        else if depth == 0 and t.text == ":" then ts
+        else ci_ce_false_skip(r, depth)
+
+fn ci_ce_lor(ts, ctx) =
+    let l = ci_ce_land(ts, ctx) in
+    if not l.ok then l else ci_ce_lor_t(l, ctx)
+fn ci_ce_lor_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "||" then
+        if l.val != 0 then
+            let rest = ci_ce_skip_rhs(r, "||", 0) in
+            ci_ce_lor_t({ok: true, val: 1, rest: rest, err: ""}, ctx)
+        else
+            let rr = ci_ce_land(r, ctx) in
+            if not rr.ok then rr else ci_ce_lor_t({ok: true, val: if rr.val != 0 then 1 else 0, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_land(ts, ctx) =
+    let l = ci_ce_bor(ts, ctx) in
+    if not l.ok then l else ci_ce_land_t(l, ctx)
+fn ci_ce_land_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "&&" then
+        if l.val == 0 then
+            let rest = ci_ce_skip_rhs(r, "&&", 0) in
+            ci_ce_land_t({ok: true, val: 0, rest: rest, err: ""}, ctx)
+        else
+            let rr = ci_ce_bor(r, ctx) in
+            if not rr.ok then rr else ci_ce_land_t({ok: true, val: if rr.val != 0 then 1 else 0, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_bor(ts, ctx) =
+    let l = ci_ce_bxor(ts, ctx) in
+    if not l.ok then l else ci_ce_bor_t(l, ctx)
+fn ci_ce_bor_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "|" then
+        let rr = ci_ce_bxor(r, ctx) in
+        if not rr.ok then rr else ci_ce_bor_t({ok: true, val: bit_or(l.val, rr.val), rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_bxor(ts, ctx) =
+    let l = ci_ce_band(ts, ctx) in
+    if not l.ok then l else ci_ce_bxor_t(l, ctx)
+fn ci_ce_bxor_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "^" then
+        let rr = ci_ce_band(r, ctx) in
+        if not rr.ok then rr else ci_ce_bxor_t({ok: true, val: bit_xor(l.val, rr.val), rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_band(ts, ctx) =
+    let l = ci_ce_eq(ts, ctx) in
+    if not l.ok then l else ci_ce_band_t(l, ctx)
+fn ci_ce_band_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "&" then
+        let rr = ci_ce_eq(r, ctx) in
+        if not rr.ok then rr else ci_ce_band_t({ok: true, val: bit_and(l.val, rr.val), rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_eq(ts, ctx) =
+    let l = ci_ce_rel(ts, ctx) in
+    if not l.ok then l else ci_ce_eq_t(l, ctx)
+fn ci_ce_eq_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "==" or t.text == "!=" then
+        let rr = ci_ce_rel(r, ctx) in
+        if not rr.ok then rr else ci_ce_eq_t({ok: true, val: if (if t.text == "==" then l.val == rr.val else l.val != rr.val) then 1 else 0, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_rel(ts, ctx) =
+    let l = ci_ce_sh(ts, ctx) in
+    if not l.ok then l else ci_ce_rel_t(l, ctx)
+fn ci_ce_rel_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "<" or t.text == "<=" or t.text == ">" or t.text == ">=" then
+        let rr = ci_ce_sh(r, ctx) in
+        if not rr.ok then rr else
+            let hit = if t.text == "<" then l.val < rr.val else if t.text == "<=" then l.val <= rr.val else if t.text == ">" then l.val > rr.val else l.val >= rr.val in
+            ci_ce_rel_t({ok: true, val: if hit then 1 else 0, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_sh(ts, ctx) =
+    let l = ci_ce_add(ts, ctx) in
+    if not l.ok then l else ci_ce_sh_t(l, ctx)
+fn ci_ce_sh_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "<<" or t.text == ">>" then
+        let rr = ci_ce_add(r, ctx) in
+        if not rr.ok then rr else ci_ce_sh_t({ok: true, val: if t.text == "<<" then bit_shl(l.val, rr.val) else bit_shr(l.val, rr.val), rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_add(ts, ctx) =
+    let l = ci_ce_mul(ts, ctx) in
+    if not l.ok then l else ci_ce_add_t(l, ctx)
+fn ci_ce_add_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "+" or t.text == "-" then
+        let rr = ci_ce_mul(r, ctx) in
+        if not rr.ok then rr else ci_ce_add_t({ok: true, val: if t.text == "+" then l.val + rr.val else l.val - rr.val, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_mul(ts, ctx) =
+    let l = ci_ce_un(ts, ctx) in
+    if not l.ok then l else ci_ce_mul_t(l, ctx)
+fn ci_ce_mul_t(l, ctx) = match l.rest
+    Cons(t, r) => if t.text == "*" or t.text == "/" or t.text == "%" then
+        let rr = ci_ce_un(r, ctx) in
+        if not rr.ok then rr
+        else if (t.text == "/" or t.text == "%") and rr.val == 0 then {ok: false, val: 0, rest: Nil, err: "division by zero in constant expression"}
+        else ci_ce_mul_t({ok: true, val: if t.text == "*" then l.val * rr.val else if t.text == "/" then l.val / rr.val else l.val % rr.val, rest: rr.rest, err: ""}, ctx)
+        else l
+    _ => l
+
+fn ci_ce_try_cast_end(ts, ctx) =
+    if ctx.decls == None then {ok: false, rest: ts}
+    else
+        let bt = ci_parse_base_type_i(ts, ctx.decls) in
+        if not bt.ok then {ok: false, rest: ts}
+        else
+            let pr = ci_skip_ptrs(bt.rest, 0) in
+            match pr.rest
+                Cons(cl, rr) => if cl.text == ")" then {ok: true, rest: rr} else {ok: false, rest: ts}
+                _ => {ok: false, rest: ts}
+
+fn ci_ce_offsetof(r, ctx) =
+    if ctx.decls == None then {ok: false, val: 0, rest: Nil, err: "__builtin_offsetof requires parsed declarations"}
+    else match r
+        Cons(op, r2) =>
+            if op.text == "(" then
+                let bt = ci_parse_base_type_i(r2, ctx.decls) in
+                if not bt.ok then {ok: false, val: 0, rest: Nil, err: bt.err}
+                else
+                    match ci_skip_quals(bt.rest)
+                        Cons(cm, r3) =>
+                            if cm.text == "," then
+                                match r3
+                                    Cons(fl, r4) =>
+                                        let cl = ci_expect(r4, ")") in
+                                        if not cl.ok then {ok: false, val: 0, rest: Nil, err: cl.err}
+                                        else if bt.ty.kind == "struct" or bt.ty.kind == "union" then
+                                            let lo = ci_layout_agg_i(bt.decls.smap, bt.decls.umap, bt.ty.kind, bt.ty.name, ctx.abi) in
+                                            if not lo.ok then {ok: false, val: 0, rest: Nil, err: lo.error}
+                                            else
+                                                let f = ci_field_of(lo, fl.text) in
+                                                if f == None then {ok: false, val: 0, rest: Nil, err: "unknown field '" + fl.text + "' in offsetof"}
+                                                else {ok: true, val: f.byte_offset, rest: cl.rest, err: ""}
+                                        else {ok: false, val: 0, rest: Nil, err: "offsetof requires struct or union"}
+                                    Nil => {ok: false, val: 0, rest: Nil, err: "expected field name in offsetof"}
+                            else {ok: false, val: 0, rest: Nil, err: "expected ',' in offsetof"}
+                        Nil => {ok: false, val: 0, rest: Nil, err: "expected ',' in offsetof"}
+            else {ok: false, val: 0, rest: Nil, err: "expected '(' after offsetof"}
+        Nil => {ok: false, val: 0, rest: Nil, err: "expected '(' after offsetof"}
+
+fn ci_ce_alignof(r, ctx) =
+    if ctx.decls == None then {ok: false, val: 0, rest: Nil, err: "alignof requires parsed declarations"}
+    else match r
+        Cons(op, r2) =>
+            if op.text == "(" then
+                let bt = ci_parse_base_type_i(r2, ctx.decls) in
+                if not bt.ok then {ok: false, val: 0, rest: Nil, err: bt.err}
+                else
+                    let pr = ci_skip_ptrs(bt.rest, 0) in
+                    let ty = ci_wrap_ptrs(bt.ty, pr.ptrs) in
+                    match pr.rest
+                        Cons(cl, r3) =>
+                            if cl.text == ")" then
+                                let sz = ci_type_size_align_i(bt.decls, ty, ctx.abi) in
+                                if not sz.ok then {ok: false, val: 0, rest: Nil, err: sz.err}
+                                else {ok: true, val: sz.align, rest: r3, err: ""}
+                            else {ok: false, val: 0, rest: Nil, err: "expected ')' in alignof"}
+                        _ => {ok: false, val: 0, rest: Nil, err: "expected ')' in alignof"}
+            else {ok: false, val: 0, rest: Nil, err: "expected '(' after alignof"}
+        Nil => {ok: false, val: 0, rest: Nil, err: "expected '(' after alignof"}
+
+fn ci_ce_sizeof(r, ctx) =
+    if ctx.decls == None then {ok: false, val: 0, rest: Nil, err: "sizeof requires parsed declarations"}
+    else match r
+        Cons(op, r2) =>
+            if op.text == "(" then
+                let bt = ci_parse_base_type_i(r2, ctx.decls) in
+                if not bt.ok then {ok: false, val: 0, rest: Nil, err: bt.err}
+                else
+                    let pr = ci_skip_ptrs(bt.rest, 0) in
+                    let ty = ci_wrap_ptrs(bt.ty, pr.ptrs) in
+                    match pr.rest
+                        Cons(cl, r3) =>
+                            if cl.text == ")" then
+                                let sz = ci_type_size_align_i(bt.decls, ty, ctx.abi) in
+                                if not sz.ok then {ok: false, val: 0, rest: Nil, err: sz.err}
+                                else {ok: true, val: sz.size, rest: r3, err: ""}
+                            else {ok: false, val: 0, rest: Nil, err: "expected ')' in sizeof"}
+                        _ => {ok: false, val: 0, rest: Nil, err: "expected ')' in sizeof"}
+            else
+                {ok: false, val: 0, rest: Nil, err: "expected '(' after sizeof"}
+        Nil => {ok: false, val: 0, rest: Nil, err: "expected '(' after sizeof"}
+
+fn ci_ce_count_lp(ts, k) = match ts
+    Cons(t, r) => if t.text == "(" then ci_ce_count_lp(r, k + 1) else {k: k, rest: ts}
+    Nil => {k: k, rest: Nil}
+
+fn ci_ce_skip_rp(ts, k) =
+    if k <= 0 then {ok: true, rest: ts}
+    else match ts
+        Cons(t, r) => if t.text == ")" then ci_ce_skip_rp(r, k - 1) else {ok: false, rest: ts}
+        Nil => {ok: false, rest: Nil}
+
+fn ci_ce_expect_arrow(ts) = match ts
+    Cons(t, r) =>
+        if t.text == "->" then {ok: true, rest: r}
+        else if t.text == "-" then
+            match r
+                Cons(t2, r2) => if t2.text == ">" then {ok: true, rest: r2} else {ok: false, rest: ts}
+                Nil => {ok: false, rest: ts}
+        else {ok: false, rest: ts}
+    Nil => {ok: false, rest: Nil}
+
+fn ci_ce_addr_offsetof_chain(ts, decls, cur_ty, acc_off, abi) = match ts
+    Cons(fl, r) =>
+        if fl.kind != "id" or (cur_ty.kind != "struct" and cur_ty.kind != "union") then
+            {ok: false, val: 0, rest: Nil, err: "invalid member access in offsetof expression"}
+        else
+            let lo = ci_layout_agg_i(decls.smap, decls.umap, cur_ty.kind, cur_ty.name, abi) in
+            if not lo.ok then {ok: false, val: 0, rest: Nil, err: lo.error}
+            else
+                let f = ci_field_of(lo, fl.text) in
+                if f == None then {ok: false, val: 0, rest: Nil, err: "unknown field '" + fl.text + "' in offsetof"}
+                else
+                    let off2 = acc_off + f.byte_offset in
+                    match r
+                        Cons(d, r2) =>
+                            if d.text == "." then
+                                ci_ce_addr_offsetof_chain(r2, decls, f.ty, off2, abi)
+                            else {ok: true, val: off2, rest: r, err: ""}
+                        Nil => {ok: true, val: off2, rest: Nil, err: ""}
+    Nil => {ok: false, val: 0, rest: Nil, err: "expected field name in offsetof expression"}
+
+fn ci_ce_addr_offsetof_inner(ts, ctx, depth) =
+    let lp = ci_ce_count_lp(ts, 0) in
+    let k = depth + lp.k in
+    let bt = ci_parse_base_type_i(lp.rest, ctx.decls) in
+    if not bt.ok or (bt.ty.kind != "struct" and bt.ty.kind != "union") then
+        {ok: false, val: 0, rest: Nil, err: "unsupported address-of constant expression"}
+    else
+        let pr = ci_skip_ptrs(bt.rest, 0) in
+        if pr.ptrs < 1 then {ok: false, val: 0, rest: Nil, err: "expected pointer cast in offsetof expression"}
+        else match pr.rest
+            Cons(cl, rz) =>
+                if cl.text != ")" or k < 1 then {ok: false, val: 0, rest: Nil, err: "expected ')' after cast in offsetof expression"}
+                else
+                    let zr = match rz
+                        Cons(zt, zrr) => if zt.kind == "num" then {ok: true, rest: zrr} else {ok: false, rest: rz}
+                        Nil => {ok: false, rest: Nil} in
+                    if not zr.ok then {ok: false, val: 0, rest: Nil, err: "expected 0 base in offsetof expression"}
+                    else
+                        let r_tail = ci_ce_addr_offsetof_try_close(zr.rest, k - 1, bt, ctx) in
+                        r_tail
+            Nil => {ok: false, val: 0, rest: Nil, err: "expected ')' in offsetof expression"}
+
+fn ci_ce_addr_offsetof_try_close(ts, rem, bt, ctx) =
+    let ar = ci_ce_expect_arrow(ts) in
+    if ar.ok then
+        let res = ci_ce_addr_offsetof_chain(ar.rest, bt.decls, bt.ty, 0, ctx.abi) in
+        if not res.ok then res
+        else
+            let rp = ci_ce_skip_rp(res.rest, rem) in
+            if not rp.ok then {ok: false, val: 0, rest: Nil, err: "unbalanced ')' in offsetof expression"}
+            else {ok: true, val: res.val, rest: rp.rest, err: ""}
+    else if rem > 0 then
+        match ts
+            Cons(t, r) =>
+                if t.text == ")" then ci_ce_addr_offsetof_try_close(r, rem - 1, bt, ctx)
+                else {ok: false, val: 0, rest: Nil, err: "expected '->' in offsetof expression"}
+            Nil => {ok: false, val: 0, rest: Nil, err: "expected '->' in offsetof expression"}
+    else {ok: false, val: 0, rest: Nil, err: "expected '->' in offsetof expression"}
+
+fn ci_ce_addr_offsetof(r, ctx) =
+    if ctx.decls == None then {ok: false, val: 0, rest: Nil, err: "address-of constant requires parsed declarations"}
+    else ci_ce_addr_offsetof_inner(r, ctx, 0)
+
+fn ci_ce_un(ts, ctx) = match ts
+    Nil => {ok: false, val: 0, rest: Nil, err: "expected constant expression"}
+    Cons(t, r) =>
+        if t.text == "+" then ci_ce_un(r, ctx)
+        else if t.text == "-" then
+            let v = ci_ce_un(r, ctx) in if not v.ok then v else {v with val: 0 - v.val}
+        else if t.text == "!" then
+            let v = ci_ce_un(r, ctx) in if not v.ok then v else {v with val: if v.val == 0 then 1 else 0}
+        else if t.text == "~" then
+            let v = ci_ce_un(r, ctx) in if not v.ok then v else {v with val: 0 - 1 - v.val}
+        else if t.text == "&" and not ctx.is_pp then
+            ci_ce_addr_offsetof(r, ctx)
+        else if t.text == "sizeof" and not ctx.is_pp then
+            ci_ce_sizeof(r, ctx)
+        else if (t.text == "__builtin_offsetof" or t.text == "offsetof") and not ctx.is_pp then
+            ci_ce_offsetof(r, ctx)
+        else if (t.text == "__alignof" or t.text == "__alignof__" or t.text == "_Alignof" or t.text == "alignof") and not ctx.is_pp then
+            ci_ce_alignof(r, ctx)
+        else if t.text == "(" then
+            let ca = if not ctx.is_pp then ci_ce_try_cast_end(r, ctx) else {ok: false, rest: r} in
+            if ca.ok then
+                ci_ce_un(ca.rest, ctx)
+            else
+                let v = ci_ce_cond(r, ctx) in
+                if not v.ok then v
+                else match v.rest
+                    Cons(cl, rr) => if cl.text == ")" then {ok: true, val: v.val, rest: rr, err: ""} else {ok: false, val: 0, rest: Nil, err: "expected ')' in constant expression"}
+                    _ => {ok: false, val: 0, rest: Nil, err: "expected ')' in constant expression"}
+        else if t.kind == "num" then
+            let p = ci_parse_c_int(t.text) in
+            if not p.ok then {ok: false, val: 0, rest: Nil, err: "invalid integer '" + t.text + "'"}
+            else {ok: true, val: p.val, rest: r, err: ""}
+        else if t.kind == "char" then
+            {ok: true, val: ci_parse_c_char(t.text), rest: r, err: ""}
+        else if t.kind == "id" then
+            if ctx.is_pp then {ok: true, val: 0, rest: r, err: ""}
+            else {ok: false, val: 0, rest: Nil, err: "unknown constant '" + t.text + "'"}
+        else {ok: false, val: 0, rest: Nil, err: "unexpected token '" + t.text + "' in constant expression"}
+
+## --- Lexer with exact file:line:col (tracks `#line` markers from PP) ---------
+
+fn ci_lex_raw(s, file, line, col, acc) =
+    ci_lex_lp(s, 0, count(s), {file: file, line: line, col: col}, acc)
+
+fn ci_lex_parse_line_dir(s, i, n, pos) =
+    let le = ci_pp_skip_line(s, i, n) in
+    let rest = ci_trim(slice(s, i, le)) in
+    let rn = count(rest) in
+    let ne = ci_read_num_end(rest, 0, rn) in
+    if ne > 0 and ci_is_digit(ord_at(rest, 0)) then
+        let ln = toint(slice(rest, 0, ne)) in
+        let q0 = ci_trim_lp(rest, ne, rn) in
+        let fn_s = if q0 < rn and ord_at(rest, q0) == 34 then
+            let qe = ci_pp_quoted_end(rest, q0 + 1, rn, 34) in
+            if qe > q0 + 1 then slice(rest, q0 + 1, qe - 1) else pos.file
+        else pos.file in
+        let next_i = if le < n then le + 1 else n in
+        {i: next_i, pos: {file: fn_s, line: ln, col: 1}}
+    else
+        let next_i = if le < n then le + 1 else n in
+        {i: next_i, pos: {pos with line: pos.line + 1, col: 1}}
+
+fn ci_lex_lp(s, i, n, pos, acc) =
+    if i >= n then {ok: true, toks: ci_rev(acc), err: ""}
+    else
+        let c = ord_at(s, i) in
+        if c == 10 then ci_lex_lp(s, i + 1, n, {pos with line: pos.line + 1, col: 1}, acc)
+        else if ci_is_ws(c) then ci_lex_lp(s, i + 1, n, {pos with col: pos.col + 1}, acc)
+        else if c == 35 and pos.col == 1 then
+            let ld = ci_lex_parse_line_dir(s, i + 1, n, pos) in
+            ci_lex_lp(s, ld.i, n, ld.pos, acc)
+        else if (c == 76 or c == 117 or c == 85) and i + 1 < n and (ord_at(s, i + 1) == 34 or ord_at(s, i + 1) == 39) then
+            let qch = ord_at(s, i + 1) in
+            let qe = ci_pp_quoted_end(s, i + 2, n, qch) in
+            let kind = if qch == 34 then "str" else "char" in
+            let tok = {kind: kind, text: slice(s, i, qe), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, qe, n, {pos with col: pos.col + (qe - i)}, Cons(tok, acc))
+        else if c == 117 and i + 2 < n and ord_at(s, i + 1) == 56 and (ord_at(s, i + 2) == 34 or ord_at(s, i + 2) == 39) then
+            let qch = ord_at(s, i + 2) in
+            let qe = ci_pp_quoted_end(s, i + 3, n, qch) in
+            let kind = if qch == 34 then "str" else "char" in
+            let tok = {kind: kind, text: slice(s, i, qe), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, qe, n, {pos with col: pos.col + (qe - i)}, Cons(tok, acc))
+        else if c == 34 or c == 39 then
+            let qe = ci_pp_quoted_end(s, i + 1, n, c) in
+            let kind = if c == 34 then "str" else "char" in
+            let tok = {kind: kind, text: slice(s, i, qe), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, qe, n, {pos with col: pos.col + (qe - i)}, Cons(tok, acc))
+        else if ci_is_alpha(c) then
+            let e = ci_read_ident_end(s, i + 1, n) in
+            let tok = {kind: "id", text: slice(s, i, e), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, e, n, {pos with col: pos.col + (e - i)}, Cons(tok, acc))
+        else if ci_is_digit(c) then
+            let e = ci_read_num_end(s, i + 1, n) in
+            let tok = {kind: "num", text: slice(s, i, e), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, e, n, {pos with col: pos.col + (e - i)}, Cons(tok, acc))
+        else if c == 46 and i + 2 < n and ord_at(s, i + 1) == 46 and ord_at(s, i + 2) == 46 then
+            let tok = {kind: "sym", text: "...", file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, i + 3, n, {pos with col: pos.col + 3}, Cons(tok, acc))
+        else if i + 1 < n and ci_is_sym2(slice(s, i, i + 2)) then
+            let tok = {kind: "sym", text: slice(s, i, i + 2), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, i + 2, n, {pos with col: pos.col + 2}, Cons(tok, acc))
+        else
+            let tok = {kind: "sym", text: at(s, i), file: pos.file, line: pos.line, col: pos.col} in
+            ci_lex_lp(s, i + 1, n, {pos with col: pos.col + 1}, Cons(tok, acc))
+
+fn ci_read_num_end(s, i, n) =
+    if i < n and (ci_is_alnum(ord_at(s, i)) or ord_at(s, i) == 46) then ci_read_num_end(s, i + 1, n) else i
+
+fn ci_is_sym2(s) =
+    s == "==" or s == "!=" or s == "<=" or s == ">=" or s == "&&" or s == "||" or s == "<<" or s == ">>"
+
+## --- Preprocessor driver -----------------------------------------------------
+
+fn ci_split_comma_trim(s, i, n, st, acc) =
+    if i >= n then ci_rev(Cons(ci_trim(slice(s, st, n)), acc))
+    else if ord_at(s, i) == 44 then ci_split_comma_trim(s, i + 1, n, i + 1, Cons(ci_trim(slice(s, st, i)), acc))
+    else ci_split_comma_trim(s, i + 1, n, st, acc)
+
+fn ci_parse_macro_params(s) =
+    let t = ci_trim(s) in
+    if t == "" then {params: Nil, variadic: false, var_name: ""}
+    else
+        let parts = ci_split_comma_trim(t, 0, count(t), 0, Nil) in
+        ci_pmp_go(parts, Nil)
+
+fn ci_pmp_go(parts, acc) = match parts
+    Nil => {params: ci_rev(acc), variadic: false, var_name: ""}
+    Cons(p, r) =>
+        if p == "..." then
+            {params: ci_rev(acc), variadic: true, var_name: "__VA_ARGS__"}
+        else if count(p) > 3 and slice(p, count(p) - 3, count(p)) == "..." then
+            let vn = ci_trim(slice(p, 0, count(p) - 3)) in
+            {params: ci_rev(acc), variadic: true, var_name: vn}
+        else
+            ci_pmp_go(r, Cons(p, acc))
+
+fn ci_line_marker(ln, file) = "# " + str(ln) + " \"" + file + "\""
+
+fn ci_pp_directive(rest, st, line_no) =
+    let n = count(rest) in
+    let i0 = ci_trim_lp(rest, 0, n) in
+    if i0 >= n then {ok: true, st: st, err: ""}
+    else
+        let de = ci_read_ident_end(rest, i0, n) in
+        let kw = slice(rest, i0, de) in
+        let arg = ci_trim(slice(rest, de, n)) in
+        let active = ci_pp_cond_active(st.stack) in
+        if kw == "ifdef" or kw == "ifndef" then
+            let parent = active in
+            let hit = ci_mhas(st.defs, arg) in
+            let cond = if kw == "ifdef" then hit else not hit in
+            let act = parent and cond in
+            {ok: true, st: {st with stack: Cons({active: act, seen: act}, st.stack)}, err: ""}
+        else if kw == "if" then
+            if not active then
+                {ok: true, st: {st with stack: Cons({active: false, seen: true}, st.stack)}, err: ""}
+            else
+                let ppctx = {defs: st.defs, cur_dir: st.cur_dir, cur_dir_idx: st.cur_dir_idx, inc_map: st.inc_map, inc_dirs: st.inc_dirs} in
+                let ev = ci_eval_const_ctx(arg, st.defs, true, ppctx, None, st.abi) in
+                if not ev.ok then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, ev.err)}
+                else
+                    let act = ev.val != 0 in
+                    {ok: true, st: {st with stack: Cons({active: act, seen: act}, st.stack)}, err: ""}
+        else if kw == "elif" or kw == "elifdef" or kw == "elifndef" then
+            match st.stack
+                Nil        => {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "#" + kw + " without #if")}
+                Cons(f, r) =>
+                    let parent = ci_pp_cond_active(r) in
+                    if not parent or f.seen then
+                        {ok: true, st: {st with stack: Cons({active: false, seen: true}, r)}, err: ""}
+                    else if kw == "elifdef" or kw == "elifndef" then
+                        let hit = ci_mhas(st.defs, arg) in
+                        let act = if kw == "elifdef" then hit else not hit in
+                        {ok: true, st: {st with stack: Cons({active: act, seen: act}, r)}, err: ""}
+                    else
+                        let ppctx = {defs: st.defs, cur_dir: st.cur_dir, cur_dir_idx: st.cur_dir_idx, inc_map: st.inc_map, inc_dirs: st.inc_dirs} in
+                        let ev = ci_eval_const_ctx(arg, st.defs, true, ppctx, None, st.abi) in
+                        if not ev.ok then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, ev.err)}
+                        else
+                            let act = ev.val != 0 in
+                            {ok: true, st: {st with stack: Cons({active: act, seen: act}, r)}, err: ""}
+        else if kw == "else" then
+            match st.stack
+                Nil        => {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "#else without #if")}
+                Cons(f, r) =>
+                    let parent = ci_pp_cond_active(r) in
+                    let act = parent and not f.seen in
+                    {ok: true, st: {st with stack: Cons({active: act, seen: true}, r)}, err: ""}
+        else if kw == "endif" then
+            match st.stack
+                Nil        => {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "#endif without #if")}
+                Cons(_, r) => {ok: true, st: {st with stack: r}, err: ""}
+        else if not active then
+            {ok: true, st: st, err: ""}
+        else if kw == "define" then
+            let an = count(arg) in
+            let ne = ci_read_ident_end(arg, 0, an) in
+            let nm = slice(arg, 0, ne) in
+            if nm == "" then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "expected macro name in #define")}
+            else if ne < an and ord_at(arg, ne) == 40 then
+                let cl = ci_find_ch(arg, 41, ne + 1, an) in
+                if cl >= an then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "unclosed macro parameter list")}
+                else
+                    let mp = ci_parse_macro_params(slice(arg, ne + 1, cl)) in
+                    let body = ci_trim(slice(arg, cl + 1, an)) in
+                    let mac = {is_fn: true, params: mp.params, variadic: mp.variadic, var_name: mp.var_name, body: body} in
+                    {ok: true, st: {st with defs: ci_mset(st.defs, nm, mac)}, err: ""}
+            else
+                let body = ci_trim(slice(arg, ne, an)) in
+                let d2 = ci_mset(st.defs, nm, ci_obj_macro(body)) in
+                {ok: true, st: {st with defs: d2, consts: Cons({name: nm, value: body, file: st.file, line: line_no, col: 1}, st.consts)}, err: ""}
+        else if kw == "undef" then
+            {ok: true, st: {st with defs: ci_mdel(st.defs, arg)}, err: ""}
+        else if kw == "include" or kw == "include_next" then
+            if st.depth >= 32 then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "include depth limit exceeded")}
+            else
+                let a0 = (if arg == "" then 0 else ord_at(arg, 0)) in
+                let ex_arg = (if a0 == 34 or a0 == 60 then arg else ci_expand_go(arg, st.defs, Nil, 0)) in
+                let ta = ci_trim(ex_arg) in
+                let an = count(ta) in
+                if an < 2 then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "malformed #" + kw)}
+                else
+                    let q0 = ord_at(ta, 0) in
+                    let q1 = ord_at(ta, an - 1) in
+                    if not ((q0 == 34 and q1 == 34) or (q0 == 60 and q1 == 62)) then
+                        {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "malformed #" + kw + " filename")}
+                    else
+                        let inc_name = slice(ta, 1, an - 1) in
+                        let is_q = q0 == 34 in
+                        let is_nx = kw == "include_next" in
+                        let found = ci_resolve_include_ctx(inc_name, is_q, is_nx, st.cur_dir, st.cur_dir_idx, st.inc_map, st.inc_dirs) in
+                        if not found.ok then
+                            {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "cannot find included header '" + inc_name + "'")}
+                        else if ci_mhas(st.once_files, ci_norm_once_key(found.path)) then
+                            {ok: true, st: st, err: ""}
+                        else
+                            let out0 = Cons(ci_line_marker(1, found.path), st.out) in
+                            let sub_dir = if found.dir_idx >= 0 then ci_dirname(found.path) else st.cur_dir in
+                            let sub_st = {st with file: found.path, cur_dir: sub_dir, cur_dir_idx: found.dir_idx, stack: Nil, out: out0, depth: st.depth + 1} in
+                            let sub = ci_pp_go(found.content, found.path, sub_st) in
+                            if not sub.ok then sub
+                            else
+                                let out_back = Cons(ci_line_marker(line_no + 1, st.file), sub.st.out) in
+                                {ok: true, st: {st with defs: sub.st.defs, consts: sub.st.consts, once_files: sub.st.once_files, out: out_back}, err: ""}
+        else if kw == "pragma" then
+            if arg == "once" then
+                {ok: true, st: {st with once_files: ci_mset(st.once_files, ci_norm_once_key(st.file), true)}, err: ""}
+            else if ci_starts_with(arg, "pack") then
+                let ex_arg = ci_expand_go(arg, st.defs, Nil, 0) in
+                {ok: true, st: {st with out: Cons("__pragma(" + ex_arg + ")", st.out)}, err: ""}
+            else
+                {ok: true, st: st, err: ""}
+        else if kw == "warning" or kw == "line" then
+            {ok: true, st: st, err: ""}
+        else if kw == "error" then
+            {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "#error " + arg)}
+        else
+            {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "unsupported preprocessor directive '#" + kw + "'")}
+
+fn ci_gather_macro_lines(lines, buf, line_no, defs, blanks) = match lines
+    Nil => {text: buf, rest: Nil, line_no: line_no, blanks: blanks}
+    Cons(ln, r) =>
+        let a = ci_trim_lp(ln, 0, count(ln)) in
+        if a < count(ln) and ord_at(ln, a) == 35 then
+            {text: buf, rest: lines, line_no: line_no, blanks: blanks}
+        else
+            let joined = buf + " " + ln in
+            if ci_has_unclosed_fn_macro(joined, 0, count(joined), defs) then
+                ci_gather_macro_lines(r, joined, line_no + 1, defs, Cons("", blanks))
+            else
+                {text: joined, rest: r, line_no: line_no + 1, blanks: Cons("", blanks)}
+
+fn ci_pp_lines(lines, line_no, st) = match lines
+    Nil        =>
+        if ci_len(st.stack) != 0 then {ok: false, st: st, err: ci_fmt_err(st.file, line_no, 1, "unterminated #if/#ifdef directive")}
+        else {ok: true, st: st, err: ""}
+    Cons(ln, r) =>
+        let ln_len = count(ln) in
+        let a = ci_trim_lp(ln, 0, ln_len) in
+        if a < ln_len and ord_at(ln, a) == 35 then
+            let d = ci_pp_directive(slice(ln, a + 1, ln_len), st, line_no) in
+            if not d.ok then d
+            else ci_pp_lines(r, line_no + 1, {d.st with out: Cons("", d.st.out)})
+        else if ci_pp_cond_active(st.stack) then
+            if ci_has_sub(ln, "(") and ci_has_unclosed_fn_macro(ln, 0, ln_len, st.defs) then
+                let g = ci_gather_macro_lines(r, ln, line_no + 1, st.defs, Nil) in
+                let ex = ci_expand_go(g.text, st.defs, Nil, 0) in
+                let out2 = ci_rev_go(g.blanks, Cons(ex, st.out)) in
+                ci_pp_lines(g.rest, g.line_no, {st with out: out2})
+            else
+                let ex = ci_expand_go(ln, st.defs, Nil, 0) in
+                ci_pp_lines(r, line_no + 1, {st with out: Cons(ex, st.out)})
+        else
+            ci_pp_lines(r, line_no + 1, {st with out: Cons("", st.out)})
+
+fn ci_pp_go(text, filename, st) =
+    let sp = ci_pp_splice(text) in
+    let sc = ci_pp_strip_comments_lp(sp, filename, 0, count(sp), 0, 1, 1, Nil) in
+    if not sc.ok then {ok: false, st: st, err: sc.err}
+    else
+        let ls = ci_split_lines_lp(sc.text, 0, count(sc.text), 0, Nil) in
+        ci_pp_lines(ls, 1, {st with file: filename})
+
+fn ci_join_lines_rev(rev_lines) =
+    let ls = ci_rev(rev_lines) in
+    ci_join_sep_go(ls, "\n", true, Nil) + "\n"
+
+fn ci_preprocess_abi(text, filename, opts, abi) =
+    let base_defs = ci_predefined_defs(abi) in
+    let init_defs = ci_map_init_defs_go(opts.defines, base_defs) in
+    let imap = ci_kv_to_map(opts.inc_map, ci_mempty()) in
+    let cur_dir = ci_dirname(filename) in
+    let st0 = {file: filename, cur_dir: cur_dir, cur_dir_idx: 0 - 1, defs: init_defs, consts: Nil, stack: Nil, out: Nil, inc_map: imap, inc_dirs: opts.inc_dirs, once_files: ci_mempty(), abi: abi, depth: 0} in
+    let r = ci_pp_go(text, filename, st0) in
+    if not r.ok then {ok: false, text: "", defs: Nil, def_map: init_defs, consts: Nil, err: r.err}
+    else {ok: true, text: ci_join_lines_rev(r.st.out), defs: Nil, def_map: r.st.defs, consts: ci_rev(r.st.consts), err: ""}
+
+## Run the C preprocessor over `text`.
+## Returns `{ok, text, defs, consts, err}` (error formatted `file:line:col: ...`).
+fn ci_preprocess(text, filename, opts) =
+    let r = ci_preprocess_abi(text, filename, opts, "sysv64") in
+    {ok: r.ok, text: r.text, defs: if r.ok then ci_mitems(r.def_map) else Nil, consts: r.consts, err: r.err}
+
+## --- Fail-closed GNU/ISO C Header Parser -------------------------------------
+
+fn ci_expect(ts, want) = match ts
+    Cons(t, r) =>
+        if t.text == want then {ok: true, tok: t, rest: r, err: ""}
+        else {ok: false, tok: t, rest: ts, err: ci_fmt_err(t.file, t.line, t.col, "expected '" + want + "', got '" + t.text + "'")}
+    Nil => {ok: false, tok: {kind: "", text: "", file: "", line: 0, col: 0}, rest: Nil, err: "unexpected EOF, expected '" + want + "'"}
+
+fn ci_is_qual(w) =
+    w == "const" or w == "__const" or w == "__const__" or
+    w == "volatile" or w == "__volatile" or w == "__volatile__" or
+    w == "restrict" or w == "__restrict" or w == "__restrict__" or
+    w == "extern" or w == "static" or w == "inline" or w == "__inline" or w == "__inline__" or
+    w == "__forceinline" or
+    w == "__cdecl" or w == "__stdcall" or w == "__fastcall" or
+    w == "__vectorcall" or w == "__clrcall" or w == "__thiscall" or
+    w == "__unaligned" or w == "__ptr32" or w == "__ptr64" or
+    w == "__w64" or w == "__sptr" or w == "__uptr" or
+    w == "__extension__" or w == "_Noreturn" or w == "_Thread_local" or
+    w == "register" or w == "auto"
+
+fn ci_is_attr_kw(w) =
+    w == "__attribute__" or w == "__attribute" or w == "_Alignas" or
+    w == "__declspec" or w == "__pragma" or w == "_Pragma" or w == "__based"
+
+fn ci_is_asm_kw(w) =
+    w == "__asm__" or w == "__asm" or w == "asm"
+
+fn ci_is_prim_kw(w) =
+    w == "void" or w == "char" or w == "short" or w == "int" or w == "long" or
+    w == "float" or w == "double" or w == "signed" or w == "__signed" or w == "__signed__" or
+    w == "unsigned" or w == "_Bool" or w == "bool" or w == "_Complex" or w == "__complex__" or
+    w == "__int8" or w == "__int16" or w == "__int32" or w == "__int64" or
+    w == "_Float16" or w == "_Float32" or w == "_Float64" or w == "_Float128" or
+    w == "_Float32x" or w == "_Float64x" or w == "_Float128x" or
+    w == "__float128" or w == "__int128" or w == "__int128_t" or w == "__uint128_t" or
+    w == "__builtin_va_list"
+
+fn ci_skip_balanced(ts, open_t, close_t, depth) = match ts
+    Nil => Nil
+    Cons(t, r) =>
+        if t.text == open_t then ci_skip_balanced(r, open_t, close_t, depth + 1)
+        else if t.text == close_t then
+            if depth <= 1 then r else ci_skip_balanced(r, open_t, close_t, depth - 1)
+        else ci_skip_balanced(r, open_t, close_t, depth)
+
+fn ci_skip_balanced_info(ts, open_t, close_t, depth, acc) = match ts
+    Nil => {items: ci_rev(acc), rest: Nil}
+    Cons(t, r) =>
+        if t.text == open_t then ci_skip_balanced_info(r, open_t, close_t, depth + 1, Cons(t, acc))
+        else if t.text == close_t then
+            if depth <= 1 then {items: ci_rev(acc), rest: r}
+            else ci_skip_balanced_info(r, open_t, close_t, depth - 1, Cons(t, acc))
+        else ci_skip_balanced_info(r, open_t, close_t, depth, Cons(t, acc))
+
+fn ci_skip_attrs_quals_info(ts, mode, min_al) = match ts
+    Cons(t, r) =>
+        if t.kind == "id" and ci_is_qual(t.text) then
+            ci_skip_attrs_quals_info(r, mode, min_al)
+        else if t.kind == "id" and ci_is_attr_kw(t.text) then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then
+                        let bi = ci_skip_balanced_info(r2, "(", ")", 1, Nil) in
+                        let m2 = if ci_attr_has_mode_word(bi.items) then "word" else mode in
+                        let al2 = ci_attr_align_val(bi.items, min_al) in
+                        ci_skip_attrs_quals_info(bi.rest, m2, al2)
+                    else {rest: r, mode: mode, min_al: min_al}
+                Nil => {rest: Nil, mode: mode, min_al: min_al}
+        else {rest: ts, mode: mode, min_al: min_al}
+    Nil => {rest: Nil, mode: mode, min_al: min_al}
+
+fn ci_skip_attrs_quals_mode(ts, mode) =
+    let info = ci_skip_attrs_quals_info(ts, mode, 1) in
+    {rest: info.rest, mode: info.mode}
+
+fn ci_attr_align_val(ts, cur) = match ts
+    Cons(t, r) =>
+        if t.text == "align" or t.text == "__aligned__" or t.text == "aligned" then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then match r2
+                        Cons(n, _) =>
+                            if n.kind == "num" then
+                                let p = ci_parse_c_int(n.text) in
+                                let v = if p.ok and p.val > cur then p.val else cur in
+                                ci_attr_align_val(r2, v)
+                            else ci_attr_align_val(r2, cur)
+                        Nil => cur
+                    else ci_attr_align_val(r, cur)
+                Nil => cur
+        else ci_attr_align_val(r, cur)
+    Nil => cur
+
+fn ci_attr_has_mode_word(ts) = match ts
+    Cons(t, r) =>
+        if t.text == "__mode__" or t.text == "mode" then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then match r2
+                        Cons(m, _) => m.text == "__word__" or m.text == "word" or ci_attr_has_mode_word(r2)
+                        Nil => false
+                    else ci_attr_has_mode_word(r)
+                Nil => false
+        else ci_attr_has_mode_word(r)
+    Nil => false
+
+fn ci_apply_pragma_pack(items, decls) = match items
+    Cons(kw, r) =>
+        if kw.text == "pack" then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then
+                        let bi = ci_skip_balanced_info(r2, "(", ")", 1, Nil) in
+                        ci_apply_pack_args(bi.items, decls)
+                    else decls
+                Nil => decls
+        else decls
+    Nil => decls
+
+fn ci_apply_pack_args(args, decls) = match args
+    Nil => {decls with pack_cur: 0}
+    Cons(a, r) =>
+        if a.text == "push" then
+            let stk2 = Cons(decls.pack_cur, decls.pack_stack) in
+            let next_p = ci_pack_find_num(r, decls.pack_cur) in
+            {decls with pack_cur: next_p, pack_stack: stk2}
+        else if a.text == "pop" then
+            match decls.pack_stack
+                Cons(prev, sr) => {decls with pack_cur: prev, pack_stack: sr}
+                Nil => {decls with pack_cur: 0}
+        else if a.kind == "num" then
+            let p = ci_parse_c_int(a.text) in
+            {decls with pack_cur: if p.ok then p.val else 0}
+        else decls
+
+fn ci_pack_find_num(ts, dflt) = match ts
+    Nil => dflt
+    Cons(t, r) =>
+        if t.kind == "num" then
+            let p = ci_parse_c_int(t.text) in
+            if p.ok then p.val else dflt
+        else ci_pack_find_num(r, dflt)
+
+fn ci_skip_attrs_apply_decls(ts, decls, min_al) = match ts
+    Cons(t, r) =>
+        if t.kind == "id" and ci_is_qual(t.text) then
+            ci_skip_attrs_apply_decls(r, decls, min_al)
+        else if t.kind == "id" and ci_is_attr_kw(t.text) then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then
+                        let bi = ci_skip_balanced_info(r2, "(", ")", 1, Nil) in
+                        let d2 = if t.text == "__pragma" or t.text == "_Pragma" then ci_apply_pragma_pack(bi.items, decls) else decls in
+                        let al2 = ci_attr_align_val(bi.items, min_al) in
+                        ci_skip_attrs_apply_decls(bi.rest, d2, al2)
+                    else {rest: r, decls: decls, min_al: min_al}
+                Nil => {rest: Nil, decls: decls, min_al: min_al}
+        else {rest: ts, decls: decls, min_al: min_al}
+    Nil => {rest: Nil, decls: decls, min_al: min_al}
+
+fn ci_skip_quals(ts) = (ci_skip_attrs_quals_info(ts, "", 1)).rest
+
+fn ci_norm_prim_cnt(ts, c) = match ts
+    Nil =>
+        if c.cpx > 0 then "complex"
+        else if c.va > 0 then "va_list"
+        else if c.f128 > 0 then "f128"
+        else if c.f64x > 0 then "f64x"
+        else if c.f32x > 0 then "f32x"
+        else if c.f16 > 0 then "f16"
+        else if c.f64 > 0 then "double"
+        else if c.f32 > 0 then "float"
+        else if c.i128 > 0 then (if c.uns > 0 then "uint128" else "int128")
+        else if c.void_n > 0 then "void"
+        else if c.bool_n > 0 then "bool"
+        else if c.dbl > 0 then (if c.lng > 0 then "ldouble" else "double")
+        else if c.flt > 0 then "float"
+        else if c.chr > 0 then (if c.uns > 0 then "uchar" else if c.sgn > 0 then "schar" else "char")
+        else if c.sht > 0 then (if c.uns > 0 then "ushort" else "short")
+        else if c.lng >= 2 then (if c.uns > 0 then "ullong" else "llong")
+        else if c.lng == 1 then (if c.uns > 0 then "ulong" else "long")
+        else if c.uns > 0 then "uint"
+        else if c.int_n > 0 or c.sgn > 0 then "int"
+        else ""
+    Cons(w, r) =>
+        if w == "void" then ci_norm_prim_cnt(r, {c with void_n: c.void_n + 1})
+        else if w == "char" then ci_norm_prim_cnt(r, {c with chr: c.chr + 1})
+        else if w == "short" then ci_norm_prim_cnt(r, {c with sht: c.sht + 1})
+        else if w == "int" then ci_norm_prim_cnt(r, {c with int_n: c.int_n + 1})
+        else if w == "long" then ci_norm_prim_cnt(r, {c with lng: c.lng + 1})
+        else if w == "float" then ci_norm_prim_cnt(r, {c with flt: c.flt + 1})
+        else if w == "double" then ci_norm_prim_cnt(r, {c with dbl: c.dbl + 1})
+        else if w == "signed" or w == "__signed" or w == "__signed__" then ci_norm_prim_cnt(r, {c with sgn: c.sgn + 1})
+        else if w == "unsigned" then ci_norm_prim_cnt(r, {c with uns: c.uns + 1})
+        else if w == "_Bool" or w == "bool" then ci_norm_prim_cnt(r, {c with bool_n: c.bool_n + 1})
+        else if w == "_Complex" or w == "__complex__" then ci_norm_prim_cnt(r, {c with cpx: c.cpx + 1})
+        else if w == "_Float16" then ci_norm_prim_cnt(r, {c with f16: c.f16 + 1})
+        else if w == "_Float32" then ci_norm_prim_cnt(r, {c with f32: c.f32 + 1})
+        else if w == "_Float64" then ci_norm_prim_cnt(r, {c with f64: c.f64 + 1})
+        else if w == "_Float128" or w == "__float128" or w == "_Float128x" then ci_norm_prim_cnt(r, {c with f128: c.f128 + 1})
+        else if w == "_Float32x" then ci_norm_prim_cnt(r, {c with f32x: c.f32x + 1})
+        else if w == "_Float64x" then ci_norm_prim_cnt(r, {c with f64x: c.f64x + 1})
+        else if w == "__int128" or w == "__int128_t" then ci_norm_prim_cnt(r, {c with i128: c.i128 + 1})
+        else if w == "__uint128_t" then ci_norm_prim_cnt(r, {c with i128: c.i128 + 1, uns: c.uns + 1})
+        else if w == "__int64" then ci_norm_prim_cnt(r, {c with lng: c.lng + 2})
+        else if w == "__int32" then ci_norm_prim_cnt(r, {c with int_n: c.int_n + 1})
+        else if w == "__int16" then ci_norm_prim_cnt(r, {c with sht: c.sht + 1})
+        else if w == "__int8" then ci_norm_prim_cnt(r, {c with chr: c.chr + 1, sgn: if c.uns > 0 then c.sgn else c.sgn + 1})
+        else if w == "__builtin_va_list" then ci_norm_prim_cnt(r, {c with va: c.va + 1})
+        else ""
+
+fn ci_norm_prim(kws) =
+    ci_norm_prim_cnt(kws, {void_n: 0, chr: 0, sht: 0, int_n: 0, lng: 0, flt: 0, dbl: 0, sgn: 0, uns: 0, bool_n: 0, cpx: 0, f16: 0, f32: 0, f64: 0, f128: 0, f32x: 0, f64x: 0, i128: 0, va: 0})
+
+fn ci_is_builtin_typedef(name) =
+    name == "int8_t" or name == "uint8_t" or name == "int16_t" or name == "uint16_t" or
+    name == "int32_t" or name == "uint32_t" or name == "int64_t" or name == "uint64_t" or
+    name == "size_t" or name == "ssize_t" or name == "ptrdiff_t" or name == "intptr_t" or
+    name == "uintptr_t"
+
+fn ci_is_known_typedef_i(decls, name) =
+    ci_is_builtin_typedef(name) or ci_mhas(decls.tmap, name)
+
+fn ci_collect_prims(ts, acc) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Cons(t, r) =>
+            if t.kind == "id" and ci_is_prim_kw(t.text) then
+                ci_collect_prims(r, Cons(t.text, acc))
+            else {kws: ci_rev(acc), rest: ts1}
+        Nil => {kws: ci_rev(acc), rest: Nil}
+
+fn ci_skip_ptrs(ts, n) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Cons(t, r) => if t.text == "*" then ci_skip_ptrs(r, n + 1) else {ptrs: n, rest: ts1}
+        Nil => {ptrs: n, rest: Nil}
+
+fn ci_ty_prim(nm) = {kind: "prim", name: nm, elem: None, len: 0, ret: None, params: Nil, variadic: false, file: "", line: 0, col: 0}
+fn ci_ty_ptr(elem) = {kind: "ptr", name: "", elem: elem, len: 0, ret: None, params: Nil, variadic: false, file: elem.file, line: elem.line, col: elem.col}
+fn ci_ty_array(elem, n) = {kind: "array", name: "", elem: elem, len: n, ret: None, params: Nil, variadic: false, file: elem.file, line: elem.line, col: elem.col}
+fn ci_ty_fnptr(ret, ps, v) = {kind: "fnptr", name: "", elem: None, len: 0, ret: ret, params: ps, variadic: v, file: ret.file, line: ret.line, col: ret.col}
+fn ci_ty_tag(kind, tag) = {kind: kind, name: tag, elem: None, len: 0, ret: None, params: Nil, variadic: false, file: "", line: 0, col: 0}
+fn ci_ty_loc(ty, file, line, col) = {ty with file: file, line: line, col: col}
+fn ci_ty_err(ty, msg) = if ty.file != "" then ci_fmt_err(ty.file, ty.line, ty.col, msg) else msg
+
+fn ci_wrap_ptrs(ty, n) = if n <= 0 then ty else ci_wrap_ptrs(ci_ty_ptr(ty), n - 1)
+
+fn ci_take_until(ts, stop, acc) = match ts
+    Nil => {ok: false, items: Nil, rest: Nil}
+    Cons(t, r) =>
+        if t.text == stop then {ok: true, items: ci_rev(acc), rest: r}
+        else ci_take_until(r, stop, Cons(t, acc))
+
+fn ci_toks_text_go(ts, acc) = match ts
+    Nil        => ci_join_rev(acc)
+    Cons(t, r) => match r
+        Nil => ci_join_rev(Cons(t.text, acc))
+        _   => ci_toks_text_go(r, Cons(" ", Cons(t.text, acc)))
+
+fn ci_toks_text(ts) = ci_toks_text_go(ts, Nil)
+
+fn ci_parse_array_dims(ts, base_ty, decls, allow_empty) = match ci_skip_quals(ts)
+    Cons(t, r) =>
+        if t.text == "[" then
+            let ex = ci_take_until(r, "]", Nil) in
+            if not ex.ok then {ok: false, ty: base_ty, rest: Nil, err: ci_fmt_err(t.file, t.line, t.col, "unclosed '['")}
+            else
+                let dim_items = ci_skip_quals(ex.items) in
+                let dim_s = ci_toks_text(dim_items) in
+                if allow_empty then
+                    let rest = ci_parse_array_dims(ex.rest, base_ty, decls, true) in
+                    if not rest.ok then rest
+                    else {ok: true, ty: ci_ty_ptr(rest.ty), rest: rest.rest, err: ""}
+                else if dim_s == "" then
+                    let rest = ci_parse_array_dims(ex.rest, base_ty, decls, false) in
+                    if not rest.ok then rest
+                    else {ok: true, ty: ci_ty_array(rest.ty, 0), rest: rest.rest, err: ""}
+                else
+                    let ev = ci_eval_const_ctx(dim_s, decls.edmap, false, {defs: decls.edmap, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, decls, decls.abi) in
+                    if not ev.ok or ev.val < 0 then
+                        {ok: false, ty: base_ty, rest: Nil, err: ci_fmt_err(t.file, t.line, t.col, "invalid array dimension '" + dim_s + "'")}
+                    else
+                        let rest = ci_parse_array_dims(ex.rest, base_ty, decls, false) in
+                        if not rest.ok then rest
+                        else {ok: true, ty: ci_ty_array(rest.ty, ev.val), rest: rest.rest, err: ""}
+        else {ok: true, ty: base_ty, rest: ts, err: ""}
+    Nil => {ok: true, ty: base_ty, rest: Nil, err: ""}
+
+fn ci_parse_base_type_i(ts, decls) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Nil => {ok: false, ty: ci_ty_prim("void"), rest: Nil, decls: decls, err: "expected type specifier"}
+        Cons(t, r) =>
+            if t.text == "struct" or t.text == "union" then
+                ci_parse_agg_type(t, r, decls)
+            else if t.text == "enum" then
+                ci_parse_enum_type(t, ci_skip_quals(r), decls)
+            else if t.kind == "id" and ci_is_prim_kw(t.text) then
+                let cp = ci_collect_prims(ts1, Nil) in
+                let nm = ci_norm_prim(cp.kws) in
+                if nm == "" then {ok: false, ty: ci_ty_prim("void"), rest: Nil, decls: decls, err: ci_fmt_err(t.file, t.line, t.col, "invalid primitive type '" + ci_join_sp(cp.kws) + "'")}
+                else {ok: true, ty: ci_ty_loc(ci_ty_prim(nm), t.file, t.line, t.col), rest: cp.rest, decls: decls, err: ""}
+            else if t.kind == "id" and ci_is_known_typedef_i(decls, t.text) then
+                let ty0 = if ci_mhas(decls.tmap, t.text) then ci_mget(decls.tmap, t.text, ci_ty_prim("int")) else ci_ty_prim(t.text) in
+                {ok: true, ty: ci_ty_loc(ty0, t.file, t.line, t.col), rest: ci_skip_quals(r), decls: decls, err: ""}
+            else
+                {ok: false, ty: ci_ty_prim("void"), rest: Nil, decls: decls, err: ci_fmt_err(t.file, t.line, t.col, "unsupported or unknown type '" + t.text + "'")}
+
+fn ci_parse_agg_type(kw_tok, r0, decls0) =
+    let kind = kw_tok.text in
+    let aq0 = ci_skip_attrs_apply_decls(r0, decls0, 1) in
+    let r = aq0.rest in
+    let decls = aq0.decls in
+    let min_al = aq0.min_al in
+    let tag_res = match r
+        Cons(t, r2) => if t.kind == "id" then
+                let aq1 = ci_skip_attrs_apply_decls(r2, decls, min_al) in
+                {tag: t.text, rest: aq1.rest, decls: aq1.decls, min_al: aq1.min_al}
+            else {tag: "__anon_" + str(decls.anon_id), rest: r, decls: decls, min_al: min_al}
+        Nil => {tag: "__anon_" + str(decls.anon_id), rest: Nil, decls: decls, min_al: min_al} in
+    let decls1 = {tag_res.decls with anon_id: tag_res.decls.anon_id + 1} in
+    match tag_res.rest
+        Cons(t, r3) =>
+            if t.text == "{" then
+                let body = ci_parse_agg_fields(r3, Nil, decls1) in
+                if not body.ok then {ok: false, ty: ci_ty_loc(ci_ty_tag(kind, tag_res.tag), kw_tok.file, kw_tok.line, kw_tok.col), rest: Nil, decls: decls1, err: body.err}
+                else
+                    let def = {kind: kind, name: tag_res.tag, fields: body.fields, pack: decls1.pack_cur, min_align: tag_res.min_al, file: kw_tok.file, line: kw_tok.line, col: kw_tok.col} in
+                    let d2 = if kind == "struct" then {body.decls with smap: ci_mset(body.decls.smap, tag_res.tag, def)}
+                             else {body.decls with umap: ci_mset(body.decls.umap, tag_res.tag, def)} in
+                    {ok: true, ty: ci_ty_loc(ci_ty_tag(kind, tag_res.tag), kw_tok.file, kw_tok.line, kw_tok.col), rest: ci_skip_quals(body.rest), decls: d2, err: ""}
+            else
+                {ok: true, ty: ci_ty_loc(ci_ty_tag(kind, tag_res.tag), kw_tok.file, kw_tok.line, kw_tok.col), rest: ci_skip_quals(tag_res.rest), decls: tag_res.decls, err: ""}
+        Nil => {ok: true, ty: ci_ty_loc(ci_ty_tag(kind, tag_res.tag), kw_tok.file, kw_tok.line, kw_tok.col), rest: Nil, decls: tag_res.decls, err: ""}
+
+fn ci_parse_agg_field_rest(ts, base_ty, decls, acc) =
+    let d1 = ci_parse_decl_item(ts, base_ty, decls, true, false) in
+    if not d1.ok then {ok: false, fields: Nil, rest: Nil, decls: decls, err: d1.err}
+    else
+        let aq = ci_skip_quals(d1.rest) in
+        let f = {name: d1.name, ty: d1.ty, bit_width: d1.bit_width} in
+        let acc2 = Cons(f, acc) in
+        match aq
+            Cons(sep, sr) =>
+                if sep.text == "," then ci_parse_agg_field_rest(sr, base_ty, decls, acc2)
+                else if sep.text == ";" then {ok: true, fields: acc2, rest: sr, decls: decls, err: ""}
+                else {ok: false, fields: Nil, rest: Nil, decls: decls, err: ci_fmt_err(sep.file, sep.line, sep.col, "expected ',' or ';', got '" + sep.text + "'")}
+            Nil => {ok: false, fields: Nil, rest: Nil, decls: decls, err: "unexpected EOF, expected ';'"}
+
+fn ci_skip_static_assert(r, decls, kw_tok) =
+    match ci_skip_quals(r)
+        Cons(op, r2) =>
+            if op.text == "(" then
+                let bi = ci_skip_balanced_info(r2, "(", ")", 1, Nil) in
+                let ex = ci_take_sa_expr(bi.items, Nil) in
+                let ev = ci_eval_const_ctx(ci_toks_text(ex), decls.edmap, false, {defs: decls.edmap, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, decls, decls.abi) in
+                if ev.ok and ev.val == 0 then
+                    {ok: false, rest: Nil, err: ci_fmt_err(kw_tok.file, kw_tok.line, kw_tok.col, "static_assert failed")}
+                else
+                    match ci_skip_quals(bi.rest)
+                        Cons(sc, r3) => if sc.text == ";" then {ok: true, rest: r3, err: ""} else {ok: true, rest: bi.rest, err: ""}
+                        Nil => {ok: true, rest: Nil, err: ""}
+            else {ok: false, rest: Nil, err: ci_fmt_err(kw_tok.file, kw_tok.line, kw_tok.col, "expected '(' after static_assert")}
+        Nil => {ok: false, rest: Nil, err: ci_fmt_err(kw_tok.file, kw_tok.line, kw_tok.col, "expected '(' after static_assert")}
+
+fn ci_take_sa_expr(ts, acc) = match ts
+    Nil => ci_rev(acc)
+    Cons(t, r) => if t.text == "," then ci_rev(acc) else ci_take_sa_expr(r, Cons(t, acc))
+
+fn ci_parse_agg_fields(ts, acc, decls) =
+    let aq = ci_skip_attrs_apply_decls(ts, decls, 1) in
+    let ts1 = aq.rest in
+    let d_in = aq.decls in
+    match ts1
+        Nil => {ok: false, fields: Nil, rest: Nil, decls: d_in, err: "EOF: unclosed '{' in struct/union"}
+        Cons(t, r) =>
+            if t.text == "}" then {ok: true, fields: ci_rev(acc), rest: r, decls: d_in, err: ""}
+            else if t.text == ";" then ci_parse_agg_fields(r, acc, d_in)
+            else if t.kind == "id" and (t.text == "static_assert" or t.text == "_Static_assert") then
+                let sa = ci_skip_static_assert(r, d_in, t) in
+                if not sa.ok then {ok: false, fields: Nil, rest: Nil, decls: d_in, err: sa.err}
+                else ci_parse_agg_fields(sa.rest, acc, d_in)
+            else
+                let bt = ci_parse_base_type_i(ts1, d_in) in
+                if not bt.ok then {ok: false, fields: Nil, rest: Nil, decls: d_in, err: bt.err}
+                else
+                    match ci_skip_quals(bt.rest)
+                        Cons(nx, nr) =>
+                            if nx.text == ";" and (bt.ty.kind == "struct" or bt.ty.kind == "union") then
+                                let anon_f = {name: "", ty: bt.ty, bit_width: 0 - 1} in
+                                ci_parse_agg_fields(nr, Cons(anon_f, acc), bt.decls)
+                            else
+                                let fr = ci_parse_agg_field_rest(bt.rest, bt.ty, bt.decls, acc) in
+                                if not fr.ok then fr
+                                else ci_parse_agg_fields(fr.rest, fr.fields, fr.decls)
+                        Nil => {ok: false, fields: Nil, rest: Nil, decls: bt.decls, err: "EOF: unclosed '{' in struct/union"}
+
+fn ci_parse_enum_type(kw_tok, r, decls) =
+    let tag_res = match r
+        Cons(t, r2) => if t.kind == "id" then {tag: t.text, rest: ci_skip_quals(r2)} else {tag: "__anon_e_" + str(decls.anon_id), rest: r}
+        Nil => {tag: "__anon_e_" + str(decls.anon_id), rest: Nil} in
+    let d1 = {decls with anon_id: decls.anon_id + 1} in
+    match tag_res.rest
+        Cons(t, r3) =>
+            if t.text == "{" then
+                let body = ci_parse_enum_items(r3, 0, Nil, d1) in
+                if not body.ok then {ok: false, ty: ci_ty_prim("int"), rest: Nil, decls: d1, err: body.err}
+                else
+                    let ed = {name: tag_res.tag, items: body.items} in
+                    let d2 = {body.decls with emap: ci_mset(body.decls.emap, tag_res.tag, ed)} in
+                    {ok: true, ty: ci_ty_prim("enum"), rest: ci_skip_quals(body.rest), decls: d2, err: ""}
+            else {ok: true, ty: ci_ty_prim("enum"), rest: ci_skip_quals(tag_res.rest), decls: decls, err: ""}
+        Nil => {ok: true, ty: ci_ty_prim("enum"), rest: Nil, decls: decls, err: ""}
+
+fn ci_parse_enum_items(ts, next_v, acc, decls) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Nil => {ok: false, items: Nil, rest: Nil, decls: decls, err: "EOF: unclosed enum"}
+        Cons(t, r) =>
+            if t.text == "}" then {ok: true, items: ci_rev(acc), rest: r, decls: decls, err: ""}
+            else if t.kind != "id" then
+                {ok: false, items: Nil, rest: Nil, decls: decls, err: ci_fmt_err(t.file, t.line, t.col, "expected enum identifier")}
+            else
+                let r_q = ci_skip_quals(r) in
+                let evr = match r_q
+                    Cons(eq, r2) =>
+                        if eq.text == "=" then
+                            let ex = ci_take_enum_expr(r2, Nil) in
+                            let ev = ci_eval_const_ctx(ci_toks_text(ex.items), decls.edmap, false, {defs: decls.edmap, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, decls, decls.abi) in
+                            if not ev.ok then {ok: false, val: 0, rest: ex.rest, err: ci_fmt_err(eq.file, eq.line, eq.col, ev.err)}
+                            else {ok: true, val: ev.val, rest: ex.rest, err: ""}
+                        else {ok: true, val: next_v, rest: r_q, err: ""}
+                    Nil => {ok: true, val: next_v, rest: Nil, err: ""} in
+                if not evr.ok then {ok: false, items: Nil, rest: Nil, decls: decls, err: evr.err}
+                else
+                    let d2 = {decls with edmap: ci_mset(decls.edmap, t.text, ci_obj_macro(str(evr.val)))} in
+                    let acc2 = Cons({name: t.text, value: evr.val}, acc) in
+                    match evr.rest
+                        Cons(sep, r3) =>
+                            if sep.text == "," then ci_parse_enum_items(r3, evr.val + 1, acc2, d2)
+                            else if sep.text == "}" then {ok: true, items: ci_rev(acc2), rest: r3, decls: d2, err: ""}
+                            else {ok: false, items: Nil, rest: Nil, decls: d2, err: ci_fmt_err(sep.file, sep.line, sep.col, "expected ',' or '}' in enum")}
+                        Nil => {ok: false, items: Nil, rest: Nil, decls: d2, err: "EOF: unclosed enum"}
+
+fn ci_take_enum_expr(ts, acc) = match ts
+    Nil => {items: ci_rev(acc), rest: Nil}
+    Cons(t, r) =>
+        if t.text == "," or t.text == "}" then {items: ci_rev(acc), rest: ts}
+        else ci_take_enum_expr(r, Cons(t, acc))
+
+## Parse one declarator (pointers, function pointers, arrays, bitfields, attrs).
+fn ci_parse_decl_item(ts, base_ty, decls, allow_bf, is_param) =
+    let pr = ci_skip_ptrs(ts, 0) in
+    let pty = ci_wrap_ptrs(base_ty, pr.ptrs) in
+    match pr.rest
+        Nil => {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: "unexpected EOF in declarator"}
+        Cons(t, r) =>
+            if t.text == "(" then
+                let r_q = ci_skip_quals(r) in
+                match r_q
+                    Cons(st, r2) =>
+                        if st.text == "*" then
+                            let pr2 = ci_skip_ptrs(r2, 0) in
+                            let ret_ty = ci_wrap_ptrs(pty, pr2.ptrs) in
+                            let nm_r = match pr2.rest
+                                Cons(nm, r3) => if nm.kind == "id" then {name: nm.text, rest: ci_skip_quals(r3)} else {name: "", rest: pr2.rest}
+                                Nil => {name: "", rest: Nil} in
+                            let arr_in = ci_parse_array_dims(nm_r.rest, ret_ty, decls, false) in
+                            let cl = ci_expect(arr_in.rest, ")") in
+                            if not cl.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: cl.err}
+                            else
+                                let after_cl = ci_skip_quals(cl.rest) in
+                                match after_cl
+                                    Cons(op, r4) =>
+                                        if op.text == "(" then
+                                            let ps = ci_parse_fn_params(r4, decls, Nil) in
+                                            if not ps.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: ps.err}
+                                            else
+                                                let ft = ci_ty_fnptr(pty, ps.params, ps.variadic) in
+                                                let out_ty = if arr_in.ty.kind == "array" then ci_ty_array(ft, arr_in.ty.len) else ft in
+                                                {ok: true, name: nm_r.name, ty: out_ty, bit_width: 0 - 1, rest: ci_skip_quals(ps.rest), err: ""}
+                                        else
+                                            {ok: true, name: nm_r.name, ty: ci_ty_ptr(pty), bit_width: 0 - 1, rest: after_cl, err: ""}
+                                    Nil =>
+                                        {ok: true, name: nm_r.name, ty: ci_ty_ptr(pty), bit_width: 0 - 1, rest: Nil, err: ""}
+                        else if st.kind == "id" then
+                            let cl = ci_expect(ci_skip_quals(r2), ")") in
+                            if not cl.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: cl.err}
+                            else
+                                let after_cl = ci_skip_quals(cl.rest) in
+                                match after_cl
+                                    Cons(op, r4) =>
+                                        if op.text == "(" then
+                                            let ps = ci_parse_fn_params(r4, decls, Nil) in
+                                            if not ps.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: ps.err}
+                                            else
+                                                let ft = ci_ty_fnptr(pty, ps.params, ps.variadic) in
+                                                {ok: true, name: st.text, ty: ft, bit_width: 0 - 1, rest: ci_skip_quals(ps.rest), err: ""}
+                                        else
+                                            {ok: true, name: st.text, ty: pty, bit_width: 0 - 1, rest: after_cl, err: ""}
+                                    Nil => {ok: true, name: st.text, ty: pty, bit_width: 0 - 1, rest: Nil, err: ""}
+                        else
+                            {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: ci_fmt_err(st.file, st.line, st.col, "unsupported grouped declarator")}
+                    Nil => {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: "EOF: unclosed '('"}
+            else if allow_bf and t.text == ":" then
+                ci_parse_bitfield(r, "", pty, decls)
+            else if t.text == "[" then
+                let ar = ci_parse_array_dims(pr.rest, pty, decls, is_param) in
+                if not ar.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: ar.err}
+                else {ok: true, name: "", ty: ar.ty, bit_width: 0 - 1, rest: ci_skip_quals(ar.rest), err: ""}
+            else if t.kind == "id" then
+                let ar = ci_parse_array_dims(r, pty, decls, is_param) in
+                if not ar.ok then {ok: false, name: "", ty: pty, bit_width: 0 - 1, rest: Nil, err: ar.err}
+                else
+                    let rest_q = ci_skip_quals(ar.rest) in
+                    if allow_bf then
+                        match rest_q
+                            Cons(co, r2) => if co.text == ":" then ci_parse_bitfield(r2, t.text, ar.ty, decls)
+                                            else {ok: true, name: t.text, ty: ar.ty, bit_width: 0 - 1, rest: rest_q, err: ""}
+                            Nil => {ok: true, name: t.text, ty: ar.ty, bit_width: 0 - 1, rest: Nil, err: ""}
+                    else
+                        {ok: true, name: t.text, ty: ar.ty, bit_width: 0 - 1, rest: rest_q, err: ""}
+            else
+                {ok: true, name: "", ty: pty, bit_width: 0 - 1, rest: pr.rest, err: ""}
+
+fn ci_parse_bitfield(ts, name, ty, decls) =
+    if ty.kind != "prim" then
+        ci_bf_err(ts, "bitfield requires integer base type")
+    else
+        let max_b = ci_prim_bits(ty.name, decls.abi) in
+        if max_b <= 0 then ci_bf_err(ts, "bitfield requires integer type")
+        else
+            let ex = ci_take_bf_expr(ts, Nil) in
+            let ev = ci_eval_const_ctx(ci_toks_text(ex.items), decls.edmap, false, {defs: decls.edmap, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, decls, decls.abi) in
+            if not ev.ok then ci_bf_err(ts, ev.err)
+            else if ev.val < 0 or ev.val > max_b then ci_bf_err(ts, "bitfield width " + str(ev.val) + " out of range 0.." + str(max_b))
+            else if ev.val == 0 and name != "" then ci_bf_err(ts, "zero-width bitfield cannot be named")
+            else {ok: true, name: name, ty: ty, bit_width: ev.val, rest: ex.rest, err: ""}
+
+fn ci_bf_err(ts, msg) = match ts
+    Nil => {ok: false, name: "", ty: ci_ty_prim("int"), bit_width: 0 - 1, rest: Nil, err: "EOF: " + msg}
+    Cons(t, _) => {ok: false, name: "", ty: ci_ty_prim("int"), bit_width: 0 - 1, rest: Nil, err: ci_fmt_err(t.file, t.line, t.col, msg)}
+
+fn ci_take_bf_expr(ts, acc) = match ts
+    Nil => {items: ci_rev(acc), rest: Nil}
+    Cons(t, r) => if t.text == ";" or t.text == "," then {items: ci_rev(acc), rest: ts} else ci_take_bf_expr(r, Cons(t, acc))
+
+fn ci_parse_fn_params(ts, decls, acc) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Nil => {ok: false, params: Nil, variadic: false, rest: Nil, err: "EOF: unclosed parameter list"}
+        Cons(t, r) =>
+            if t.text == ")" then {ok: true, params: ci_rev(acc), variadic: false, rest: r, err: ""}
+            else if t.text == "void" and ci_is_rparen(r) then
+                match r
+                    Cons(_, r2) => {ok: true, params: Nil, variadic: false, rest: r2, err: ""}
+                    Nil => {ok: false, params: Nil, variadic: false, rest: Nil, err: "EOF: unclosed parameter list"}
+            else if t.text == "..." then
+                let cl = ci_expect(ci_skip_quals(r), ")") in
+                if not cl.ok then {ok: false, params: Nil, variadic: true, rest: Nil, err: cl.err}
+                else {ok: true, params: ci_rev(acc), variadic: true, rest: cl.rest, err: ""}
+            else
+                let bt = ci_parse_base_type_i(ts1, decls) in
+                if not bt.ok then {ok: false, params: Nil, variadic: false, rest: Nil, err: bt.err}
+                else
+                    let d = ci_parse_decl_item(bt.rest, bt.ty, bt.decls, false, true) in
+                    if not d.ok then {ok: false, params: Nil, variadic: false, rest: Nil, err: d.err}
+                    else
+                        let acc2 = Cons({name: d.name, ty: d.ty}, acc) in
+                        match ci_skip_quals(d.rest)
+                            Cons(sep, r2) =>
+                                if sep.text == "," then ci_parse_fn_params(r2, bt.decls, acc2)
+                                else if sep.text == ")" then {ok: true, params: ci_rev(acc2), variadic: false, rest: r2, err: ""}
+                                else {ok: false, params: Nil, variadic: false, rest: Nil, err: ci_fmt_err(sep.file, sep.line, sep.col, "expected ',' or ')' in parameter list")}
+                            Nil => {ok: false, params: Nil, variadic: false, rest: Nil, err: "EOF: unclosed parameter list"}
+
+fn ci_is_rparen(ts) = match ts
+    Cons(t, _) => t.text == ")"
+    Nil => false
+
+fn ci_decode_c_str_lp(s, i, end, acc) =
+    if i >= end then ci_join_rev(acc)
+    else if ord_at(s, i) == 92 and i + 1 < end then
+        let nx = ord_at(s, i + 1) in
+        let ch = if nx == 110 then "\n" else if nx == 114 then "\r" else if nx == 9 then "\t" else if nx == 48 then chr(0) else at(s, i + 1) in
+        ci_decode_c_str_lp(s, i + 2, end, Cons(ch, acc))
+    else
+        ci_decode_c_str_lp(s, i + 1, end, Cons(at(s, i), acc))
+
+fn ci_decode_c_str(raw) =
+    let s0 = ci_trim(raw) in
+    let n0 = count(s0) in
+    let s = if n0 >= 3 and (ord_at(s0, 0) == 76 or ord_at(s0, 0) == 117 or ord_at(s0, 0) == 85) and ord_at(s0, 1) == 34 then slice(s0, 1, n0)
+            else if n0 >= 4 and ord_at(s0, 0) == 117 and ord_at(s0, 1) == 56 and ord_at(s0, 2) == 34 then slice(s0, 2, n0)
+            else s0 in
+    let n = count(s) in
+    if n >= 2 and ord_at(s, 0) == 34 and ord_at(s, n - 1) == 34 then
+        {ok: true, val: ci_decode_c_str_lp(s, 1, n - 1, Nil)}
+    else
+        {ok: false, val: ""}
+
+fn ci_collect_str_lits(ts, acc) = match ts
+    Cons(t, r) =>
+        if t.kind == "str" then
+            let ds = ci_decode_c_str(t.text) in
+            ci_collect_str_lits(r, Cons(if ds.ok then ds.val else "", acc))
+        else {val: ci_join_rev(acc), rest: ts}
+    Nil => {val: ci_join_rev(acc), rest: Nil}
+
+## Parse trailing __attribute__((...)) and __asm__("sym") clauses interleaved.
+fn ci_parse_fn_suffix(ts, sym) =
+    let ts1 = ci_skip_quals(ts) in
+    match ts1
+        Cons(t, r) =>
+            if t.kind == "id" and ci_is_asm_kw(t.text) then
+                match r
+                    Cons(op, r2) =>
+                        if op.text == "(" then
+                            let bi = ci_skip_balanced_info(r2, "(", ")", 1, Nil) in
+                            let sl = ci_collect_str_lits(bi.items, Nil) in
+                            ci_parse_fn_suffix(bi.rest, sl.val)
+                        else {sym: sym, rest: r}
+                    Nil => {sym: sym, rest: Nil}
+            else {sym: sym, rest: ts1}
+        Nil => {sym: sym, rest: Nil}
+
+fn ci_parse_typedef_tail(ts, base_ty, decls, kw_tok) =
+    let d = ci_parse_decl_item(ts, base_ty, decls, false, false) in
+    if not d.ok then {ok: false, decls: decls, rest: Nil, err: d.err}
+    else if d.name == "" then {ok: false, decls: decls, rest: Nil, err: ci_fmt_err(kw_tok.file, kw_tok.line, kw_tok.col, "typedef missing name")}
+    else
+        let aq = ci_skip_attrs_quals_mode(d.rest, "") in
+        let ty0 = if aq.mode == "word" then ci_ty_loc(ci_ty_prim("long"), kw_tok.file, kw_tok.line, kw_tok.col) else d.ty in
+        match aq.rest
+            Cons(nx, r2) =>
+                if nx.text == "(" then
+                    let ps = ci_parse_fn_params(r2, decls, Nil) in
+                    if not ps.ok then {ok: false, decls: decls, rest: Nil, err: ps.err}
+                    else
+                        let ft = ci_ty_fnptr(ty0, ps.params, ps.variadic) in
+                        let d2 = {decls with tmap: ci_mset(decls.tmap, d.name, ft)} in
+                        let suf = ci_parse_fn_suffix(ps.rest, "") in
+                        match suf.rest
+                            Cons(sep, sr) =>
+                                if sep.text == "," then ci_parse_typedef_tail(sr, base_ty, d2, kw_tok)
+                                else if sep.text == ";" then {ok: true, decls: d2, rest: sr, err: ""}
+                                else {ok: false, decls: d2, rest: Nil, err: ci_fmt_err(sep.file, sep.line, sep.col, "expected ';' after typedef, got '" + sep.text + "'")}
+                            Nil => {ok: false, decls: d2, rest: Nil, err: "EOF: expected ';' after typedef"}
+                else
+                    let d2 = {decls with tmap: ci_mset(decls.tmap, d.name, ty0)} in
+                    if nx.text == "," then ci_parse_typedef_tail(r2, base_ty, d2, kw_tok)
+                    else if nx.text == ";" then {ok: true, decls: d2, rest: r2, err: ""}
+                    else {ok: false, decls: d2, rest: Nil, err: ci_fmt_err(nx.file, nx.line, nx.col, "expected ';' after typedef, got '" + nx.text + "'")}
+            Nil => {ok: false, decls: decls, rest: Nil, err: "EOF: expected ';' after typedef"}
+
+fn ci_fn_storage_flags(ts, is_st, is_in) = match ts
+    Cons(t, r) =>
+        if t.kind == "id" and t.text == "static" then ci_fn_storage_flags(r, true, is_in)
+        else if t.kind == "id" and (t.text == "inline" or t.text == "__inline" or t.text == "__inline__" or t.text == "__forceinline") then ci_fn_storage_flags(r, is_st, true)
+        else if t.kind == "id" and ci_is_qual(t.text) then ci_fn_storage_flags(r, is_st, is_in)
+        else if t.kind == "id" and ci_is_attr_kw(t.text) then
+            match r
+                Cons(op, r2) => if op.text == "(" then ci_fn_storage_flags(ci_skip_balanced(r2, "(", ")", 1), is_st, is_in) else {is_static: is_st, is_inline: is_in}
+                Nil => {is_static: is_st, is_inline: is_in}
+        else {is_static: is_st, is_inline: is_in}
+    Nil => {is_static: is_st, is_inline: is_in}
+
+fn ci_store_fn(decls, fn_d) =
+    if fn_d.name == "" then decls
+    else
+        let prev = ci_mget(decls.fmap, fn_d.name, None) in
+        if prev != None and prev.inline_err == "" and fn_d.inline_err != "" then
+            decls
+        else
+            let fns2 = if prev != None then decls.fnames else Cons(fn_d.name, decls.fnames) in
+            {decls with fmap: ci_mset(decls.fmap, fn_d.name, fn_d), fnames: fns2}
+
+fn ci_parse_var_or_fn_tail(ts, base_ty, decls, start_tok, flags) =
+    let d = ci_parse_decl_item(ts, base_ty, decls, false, false) in
+    if not d.ok then {ok: false, decls: decls, rest: Nil, err: d.err}
+    else
+        let suf0 = ci_parse_fn_suffix(d.rest, "") in
+        match suf0.rest
+            Cons(op, r3) =>
+                if op.text == "(" then
+                    let ps = ci_parse_fn_params(r3, decls, Nil) in
+                    if not ps.ok then {ok: false, decls: decls, rest: Nil, err: ps.err}
+                    else
+                        let suf = ci_parse_fn_suffix(ps.rest, "") in
+                        match suf.rest
+                            Cons(end_t, r4) =>
+                                if end_t.text == "{" then
+                                    let body_rest = ci_skip_balanced(r4, "{", "}", 1) in
+                                    if flags.is_static then
+                                        {ok: true, decls: decls, rest: body_rest, err: ""}
+                                    else if flags.is_inline then
+                                        let ierr = ci_fmt_err(start_tok.file, start_tok.line, start_tok.col, "inline function '" + d.name + "' cannot be called as an external C symbol") in
+                                        let fn_d = {name: d.name, ret: d.ty, params: ps.params, variadic: ps.variadic, symbol: suf.sym, inline_err: ierr, file: start_tok.file, line: start_tok.line, col: start_tok.col} in
+                                        {ok: true, decls: ci_store_fn(decls, fn_d), rest: body_rest, err: ""}
+                                    else
+                                        {ok: true, decls: decls, rest: body_rest, err: ""}
+                                else if end_t.text == ";" then
+                                    if flags.is_static then
+                                        {ok: true, decls: decls, rest: r4, err: ""}
+                                    else if flags.is_inline then
+                                        let ierr = ci_fmt_err(start_tok.file, start_tok.line, start_tok.col, "inline function '" + d.name + "' cannot be called as an external C symbol") in
+                                        let fn_d = {name: d.name, ret: d.ty, params: ps.params, variadic: ps.variadic, symbol: suf.sym, inline_err: ierr, file: start_tok.file, line: start_tok.line, col: start_tok.col} in
+                                        {ok: true, decls: ci_store_fn(decls, fn_d), rest: r4, err: ""}
+                                    else
+                                        let fn_d = {name: d.name, ret: d.ty, params: ps.params, variadic: ps.variadic, symbol: suf.sym, inline_err: "", file: start_tok.file, line: start_tok.line, col: start_tok.col} in
+                                        {ok: true, decls: ci_store_fn(decls, fn_d), rest: r4, err: ""}
+                                else
+                                    {ok: false, decls: decls, rest: Nil, err: ci_fmt_err(end_t.file, end_t.line, end_t.col, "expected ';' or '{', got '" + end_t.text + "'")}
+                            Nil => {ok: false, decls: decls, rest: Nil, err: "EOF: expected ';'"}
+                else if op.text == ";" then
+                    {ok: true, decls: decls, rest: r3, err: ""}
+                else if op.text == "," then
+                    ci_parse_var_or_fn_tail(r3, base_ty, decls, start_tok, flags)
+                else
+                    {ok: false, decls: decls, rest: Nil, err: ci_fmt_err(op.file, op.line, op.col, "expected '(' or ';' after declaration, got '" + op.text + "'")}
+            Nil => {ok: false, decls: decls, rest: Nil, err: "EOF: expected ';'"}
+
+fn ci_parse_top(ts0, decls0) =
+    let aq = ci_skip_attrs_apply_decls(ts0, decls0, 1) in
+    let ts1 = aq.rest in
+    let decls = aq.decls in
+    match ts1
+        Nil => {ok: true, decls: decls, err: ""}
+        Cons(t, r) =>
+            if t.text == ";" then ci_parse_top(r, decls)
+            else if t.text == "}" then ci_parse_top(r, decls)
+            else if t.kind == "id" and (t.text == "static_assert" or t.text == "_Static_assert") then
+                let sa = ci_skip_static_assert(r, decls, t) in
+                if not sa.ok then {ok: false, decls: decls, err: sa.err}
+                else ci_parse_top(sa.rest, decls)
+            else if t.kind == "id" and t.text == "extern" then
+                match r
+                    Cons(lit, r2) =>
+                        if lit.kind == "str" and lit.text == "\"C\"" then
+                            match r2
+                                Cons(ob, r3) => if ob.text == "{" then ci_parse_top(r3, decls) else ci_parse_top(r2, decls)
+                                Nil => {ok: true, decls: decls, err: ""}
+                        else ci_parse_top_decl(ts0, decls)
+                    Nil => {ok: false, decls: decls, err: "EOF: unexpected 'extern'"}
+            else
+                ci_parse_top_decl(ts0, decls)
+
+fn ci_parse_top_decl(ts, decls0) =
+    let flags = ci_fn_storage_flags(ts, false, false) in
+    let aq = ci_skip_attrs_apply_decls(ts, decls0, 1) in
+    let ts1 = aq.rest in
+    let decls = aq.decls in
+    match ts1
+        Nil => {ok: true, decls: decls, err: ""}
+        Cons(t, r) =>
+            if t.text == ";" then ci_parse_top(r, decls)
+            else if t.text == "}" then ci_parse_top(r, decls)
+            else if t.kind == "id" and (t.text == "static_assert" or t.text == "_Static_assert") then
+                let sa = ci_skip_static_assert(r, decls, t) in
+                if not sa.ok then {ok: false, decls: decls, err: sa.err}
+                else ci_parse_top(sa.rest, decls)
+            else if t.text == "typedef" then
+                let bt = ci_parse_base_type_i(r, decls) in
+                if not bt.ok then {ok: false, decls: decls, err: bt.err}
+                else
+                    let td = ci_parse_typedef_tail(bt.rest, bt.ty, bt.decls, t) in
+                    if not td.ok then {ok: false, decls: decls, err: td.err}
+                    else ci_parse_top(td.rest, td.decls)
+            else
+                let bt = ci_parse_base_type_i(ts1, decls) in
+                if not bt.ok then {ok: false, decls: decls, err: bt.err}
+                else
+                    match ci_skip_quals(bt.rest)
+                        Cons(nx, r2) =>
+                            if nx.text == ";" then ci_parse_top(r2, bt.decls)
+                            else
+                                let vf = ci_parse_var_or_fn_tail(bt.rest, bt.ty, bt.decls, t, flags) in
+                                if not vf.ok then {ok: false, decls: decls, err: vf.err}
+                                else ci_parse_top(vf.rest, vf.decls)
+                        Nil => {ok: false, decls: decls, err: "EOF: expected ';'"}
+
+fn ci_collect_funcs_ordered(rev_names, fmap, acc) = match rev_names
+    Nil        => acc
+    Cons(nm, r) =>
+        let f = ci_mget(fmap, nm, None) in
+        ci_collect_funcs_ordered(r, fmap, Cons(f, acc))
+
+## Preprocess and parse a C header fail-closed under `abi` ("sysv64" or "win64").
+## Returns `{ok, error, decls}`.
+fn ci_parse_abi(text, filename, opts, abi) =
+    let pp = ci_preprocess_abi(text, filename, opts, abi) in
+    if not pp.ok then {ok: false, error: pp.err, decls: None}
+    else
+        let lx = ci_lex_raw(pp.text, filename, 1, 1, Nil) in
+        if not lx.ok then {ok: false, error: lx.err, decls: None}
+        else
+            let d0 = {tmap: ci_mempty(), smap: ci_mempty(), umap: ci_mempty(), emap: ci_mempty(), edmap: ci_mempty(), fmap: ci_mempty(), fnames: Nil, anon_id: 0, abi: abi, pack_cur: 0, pack_stack: Nil} in
+            let pr = ci_parse_top(lx.toks, d0) in
+            if not pr.ok then {ok: false, error: pr.err, decls: None}
+            else
+                let d = pr.decls in
+                let funcs = ci_collect_funcs_ordered(d.fnames, d.fmap, Nil) in
+                let out_d = {
+                    typedefs: ci_mitems(d.tmap),
+                    structs: ci_mitems(d.smap),
+                    unions: ci_mitems(d.umap),
+                    enums: ci_mitems(d.emap),
+                    funcs: funcs,
+                    consts: pp.consts,
+                    enum_defs: ci_mitems(d.edmap),
+                    anon_id: d.anon_id,
+                    def_map: pp.def_map,
+                    smap: d.smap,
+                    umap: d.umap
+                } in
+                {ok: true, error: "", decls: out_d}
+
+## Preprocess and parse a C header fail-closed (SysV x86-64 defaults).
+## Returns `{ok, error, decls}`.
+fn ci_parse(text, filename, opts) = ci_parse_abi(text, filename, opts, "sysv64")
+
+## --- SysV x86-64 & Win64 ABI Layout Engine -----------------------------------
+
+fn ci_prim_info(nm, abi) =
+    if nm == "void" then {ok: true, size: 0, align: 1}
+    else if nm == "char" or nm == "schar" or nm == "uchar" or nm == "bool" or nm == "int8_t" or nm == "uint8_t" then {ok: true, size: 1, align: 1}
+    else if nm == "short" or nm == "ushort" or nm == "int16_t" or nm == "uint16_t" then {ok: true, size: 2, align: 2}
+    else if nm == "int" or nm == "uint" or nm == "float" or nm == "enum" or nm == "int32_t" or nm == "uint32_t" then {ok: true, size: 4, align: 4}
+    else if nm == "long" or nm == "ulong" then (if abi == "win64" then {ok: true, size: 4, align: 4} else {ok: true, size: 8, align: 8})
+    else if nm == "llong" or nm == "ullong" or nm == "double" or nm == "int64_t" or nm == "uint64_t" or nm == "size_t" or nm == "ssize_t" or nm == "ptrdiff_t" or nm == "intptr_t" or nm == "uintptr_t" then {ok: true, size: 8, align: 8}
+    else if nm == "ldouble" then (if abi == "win64" then {ok: true, size: 8, align: 8} else {ok: true, size: 16, align: 16})
+    else if nm == "f16" then {ok: true, size: 2, align: 2}
+    else if nm == "f32x" then {ok: true, size: 8, align: 8}
+    else if nm == "f64x" or nm == "f128" or nm == "int128" or nm == "uint128" then {ok: true, size: 16, align: 16}
+    else if nm == "va_list" then (if abi == "win64" then {ok: true, size: 8, align: 8} else {ok: true, size: 24, align: 8})
+    else {ok: false, size: 0, align: 1}
+
+fn ci_prim_bits(nm, abi) =
+    let p = ci_prim_info(nm, abi) in
+    if p.ok and nm != "float" and nm != "double" and nm != "ldouble" and nm != "void" and nm != "f16" and nm != "f32x" and nm != "f64x" and nm != "f128" and nm != "va_list" then p.size * 8 else 0
+
+fn ci_align_up(off, al) = if al <= 1 then off else (off + al - 1) / al * al
+
+fn ci_ty_str(ty) =
+    if ty.kind == "prim" then ty.name
+    else if ty.kind == "ptr" then ci_ty_str(ty.elem) + "*"
+    else if ty.kind == "array" then ci_ty_str(ty.elem) + "[" + str(ty.len) + "]"
+    else if ty.kind == "fnptr" then "fnptr"
+    else ty.kind + " " + ty.name
+
+fn ci_type_size_align_i(decls, ty, abi) =
+    if ty.kind == "ptr" or ty.kind == "fnptr" then {ok: true, size: 8, align: 8, err: ""}
+    else if ty.kind == "prim" then
+        let p = ci_prim_info(ty.name, abi) in
+        if p.ok then {ok: true, size: p.size, align: p.align, err: ""} else {ok: false, size: 0, align: 1, err: "unknown primitive '" + ty.name + "'"}
+    else if ty.kind == "array" then
+        let e = ci_type_size_align_i(decls, ty.elem, abi) in
+        if not e.ok then e else {ok: true, size: e.size * ty.len, align: e.align, err: ""}
+    else if ty.kind == "struct" then
+        let l = ci_layout_agg_i(decls.smap, decls.umap, "struct", ty.name, abi) in
+        if not l.ok then {ok: false, size: 0, align: 1, err: l.error} else {ok: true, size: l.size, align: l.align, err: ""}
+    else
+        let l = ci_layout_agg_i(decls.smap, decls.umap, "union", ty.name, abi) in
+        if not l.ok then {ok: false, size: 0, align: 1, err: l.error} else {ok: true, size: l.size, align: l.align, err: ""}
+
+fn ci_type_size_align(decls, ty, abi) =
+    let dm = {smap: ci_kv_to_map(decls.structs, ci_mempty()), umap: ci_kv_to_map(decls.unions, ci_mempty())} in
+    ci_type_size_align_i(dm, ty, abi)
+
+fn ci_eff_align(al, pack) =
+    if pack > 0 and pack < al then pack else al
+
+fn ci_layout_struct_fields_p(smap, umap, fields, abi, st, pack, min_al) = match fields
+    Nil =>
+        let flushed = if st.bf_unit > 0 then ci_align_up(st.bf_off + st.bf_unit, 1) else st.off in
+        let fal = if min_al > st.max_al then min_al else st.max_al in
+        let final_sz = ci_align_up(flushed, fal) in
+        {ok: true, error: "", size: final_sz, align: fal, fields: ci_rev(st.out)}
+    Cons(f, r) =>
+        let info = ci_type_size_align_i({smap: smap, umap: umap}, f.ty, abi) in
+        if not info.ok then {ok: false, error: info.err, size: 0, align: 1, fields: Nil}
+        else if f.bit_width >= 0 then
+            ci_layout_bf_step_p(smap, umap, f, r, abi, {st: st, info: info}, pack, min_al)
+        else
+            let ea = ci_eff_align(info.align, pack) in
+            let cur_off = if st.bf_unit > 0 then st.bf_off + st.bf_unit else st.off in
+            let foff = ci_align_up(cur_off, ea) in
+            let rec = {name: f.name, byte_offset: foff, bit_offset: 0, bit_width: 0 - 1, size: info.size, align: ea, type_str: ci_ty_str(f.ty)} in
+            let st2 = {off: foff + info.size, max_al: if ea > st.max_al then ea else st.max_al, bf_off: 0, bf_unit: 0, bf_bit: 0, out: Cons(rec, st.out)} in
+            ci_layout_struct_fields_p(smap, umap, r, abi, st2, pack, min_al)
+
+fn ci_layout_bf_step_p(smap, umap, f, r, abi, ctx, pack, min_al) =
+    let st = ctx.st in
+    let info = ctx.info in
+    let ea = ci_eff_align(info.align, pack) in
+    let max_al = if ea > st.max_al then ea else st.max_al in
+    if f.bit_width == 0 then
+        let cur_off = if st.bf_unit > 0 then st.bf_off + st.bf_unit else st.off in
+        let next_off = ci_align_up(cur_off, ea) in
+        let st2 = {off: next_off, max_al: max_al, bf_off: 0, bf_unit: 0, bf_bit: 0, out: st.out} in
+        ci_layout_struct_fields_p(smap, umap, r, abi, st2, pack, min_al)
+    else
+        let ubytes = info.size in
+        let ubits = ubytes * 8 in
+        if abi == "win64" then
+            let reuse = st.bf_unit == ubytes and st.bf_bit + f.bit_width <= ubits in
+            let base = if reuse then st.bf_off else ci_align_up(if st.bf_unit > 0 then st.bf_off + st.bf_unit else st.off, ea) in
+            let bo = if reuse then st.bf_bit else 0 in
+            let rec = {name: f.name, byte_offset: base, bit_offset: bo, bit_width: f.bit_width, size: ubytes, align: ea, type_str: ci_ty_str(f.ty)} in
+            let st2 = {off: base + ubytes, max_al: max_al, bf_off: base, bf_unit: ubytes, bf_bit: bo + f.bit_width, out: Cons(rec, st.out)} in
+            ci_layout_struct_fields_p(smap, umap, r, abi, st2, pack, min_al)
+        else
+            let cur_bit = if st.bf_unit > 0 then st.bf_off * 8 + st.bf_bit else st.off * 8 in
+            let u_start = (cur_bit / ubits) * ubits in
+            let place = if cur_bit + f.bit_width <= u_start + ubits then cur_bit else ci_align_up(cur_bit, ubits) in
+            let base_byte = (place / ubits) * ubytes in
+            let bit_in_unit = place - base_byte * 8 in
+            let next_bit = place + f.bit_width in
+            let end_byte = (next_bit + 7) / 8 in
+            let rec = {name: f.name, byte_offset: base_byte, bit_offset: bit_in_unit, bit_width: f.bit_width, size: ubytes, align: ea, type_str: ci_ty_str(f.ty)} in
+            let st2 = {off: end_byte, max_al: max_al, bf_off: base_byte, bf_unit: (if next_bit - base_byte * 8 > 0 then ubytes else 0), bf_bit: next_bit - base_byte * 8, out: Cons(rec, st.out)} in
+            ci_layout_struct_fields_p(smap, umap, r, abi, st2, pack, min_al)
+
+fn ci_layout_union_fields_p(smap, umap, fields, abi, max_sz, max_al, out, pack, min_al) = match fields
+    Nil =>
+        let fal = if min_al > max_al then min_al else max_al in
+        {ok: true, error: "", size: ci_align_up(max_sz, fal), align: fal, fields: ci_rev(out)}
+    Cons(f, r) =>
+        let info = ci_type_size_align_i({smap: smap, umap: umap}, f.ty, abi) in
+        if not info.ok then {ok: false, error: info.err, size: 0, align: 1, fields: Nil}
+        else
+            let ea = ci_eff_align(info.align, pack) in
+            let rec = {name: f.name, byte_offset: 0, bit_offset: 0, bit_width: f.bit_width, size: info.size, align: ea, type_str: ci_ty_str(f.ty)} in
+            ci_layout_union_fields_p(smap, umap, r, abi, if info.size > max_sz then info.size else max_sz, if ea > max_al then ea else max_al, Cons(rec, out), pack, min_al)
+
+fn ci_layout_agg_i(smap, umap, kind, name, abi) =
+    if kind == "struct" then
+        if not ci_mhas(smap, name) then {ok: false, error: "unknown struct '" + name + "'", size: 0, align: 1, fields: Nil}
+        else
+            let def = ci_mget(smap, name, None) in
+            ci_layout_struct_fields_p(smap, umap, def.fields, abi, {off: 0, max_al: 1, bf_off: 0, bf_unit: 0, bf_bit: 0, out: Nil}, def.pack, def.min_align)
+    else
+        if not ci_mhas(umap, name) then {ok: false, error: "unknown union '" + name + "'", size: 0, align: 1, fields: Nil}
+        else
+            let def = ci_mget(umap, name, None) in
+            ci_layout_union_fields_p(smap, umap, def.fields, abi, 0, 1, Nil, def.pack, def.min_align)
+
+fn ci_layout_agg(decls, kind, name, abi) =
+    ci_layout_agg_i(ci_kv_to_map(decls.structs, ci_mempty()), ci_kv_to_map(decls.unions, ci_mempty()), kind, name, abi)
+
+## Compute ABI layout (`size`, `align`, `fields`) for a named struct, union, or typedef.
+## `abi` must be `"sysv64"` or `"win64"`.
+fn ci_layout(decls, name, abi) =
+    if abi != "sysv64" and abi != "win64" then
+        {ok: false, error: "unsupported ABI '" + abi + "' (expected sysv64 or win64)", abi: abi, size: 0, align: 1, fields: Nil}
+    else
+        let smap = ci_kv_to_map(decls.structs, ci_mempty()) in
+        let umap = ci_kv_to_map(decls.unions, ci_mempty()) in
+        if ci_mhas(smap, name) then
+            let r = ci_layout_agg_i(smap, umap, "struct", name, abi) in
+            {ok: r.ok, error: r.error, abi: abi, size: r.size, align: r.align, fields: r.fields}
+        else if ci_mhas(umap, name) then
+            let r = ci_layout_agg_i(smap, umap, "union", name, abi) in
+            {ok: r.ok, error: r.error, abi: abi, size: r.size, align: r.align, fields: r.fields}
+        else if ci_kv_has(decls.typedefs, name) then
+            let ty = ci_kv_get(decls.typedefs, name, ci_ty_prim("void")) in
+            if ty.kind == "struct" or ty.kind == "union" then
+                let r = ci_layout_agg_i(smap, umap, ty.kind, ty.name, abi) in
+                {ok: r.ok, error: r.error, abi: abi, size: r.size, align: r.align, fields: r.fields}
+            else
+                let info = ci_type_size_align_i({smap: smap, umap: umap}, ty, abi) in
+                {ok: info.ok, error: info.err, abi: abi, size: info.size, align: info.align, fields: Nil}
+        else
+            {ok: false, error: "unknown type '" + name + "'", abi: abi, size: 0, align: 1, fields: Nil}
+
+fn ci_field_of(layout, name) = match layout.fields
+    Nil        => None
+    Cons(f, r) => if f.name == name then f else ci_field_of({layout with fields: r}, name)
+
+## --- Lume Type Mapping, ABI Passing Classification & Full Interface Extraction ---
+
+fn ci_check_abi(abi) = abi == "sysv64" or abi == "win64"
+
+fn ci_prim_lume_type(nm, abi) =
+    if nm == "void" then "unit"
+    else if nm == "bool" then "bool"
+    else if nm == "char" or nm == "schar" or nm == "int8_t" then "i8"
+    else if nm == "uchar" or nm == "uint8_t" then "u8"
+    else if nm == "short" or nm == "int16_t" then "i16"
+    else if nm == "ushort" or nm == "uint16_t" then "u16"
+    else if nm == "int" or nm == "enum" or nm == "int32_t" then "i32"
+    else if nm == "uint" or nm == "uint32_t" then "u32"
+    else if nm == "long" then (if abi == "win64" then "i32" else "i64")
+    else if nm == "ulong" then (if abi == "win64" then "u32" else "u64")
+    else if nm == "llong" or nm == "int64_t" then "i64"
+    else if nm == "ullong" or nm == "uint64_t" then "u64"
+    else if nm == "size_t" or nm == "uintptr_t" then "usize"
+    else if nm == "ssize_t" or nm == "ptrdiff_t" or nm == "intptr_t" then "isize"
+    else if nm == "float" then "f32"
+    else if nm == "double" then "f64"
+    else ""
+
+fn ci_lume_fields_ok_i(smap, umap, fields, abi, visited) = match fields
+    Nil        => {ok: true, error: ""}
+    Cons(f, r) =>
+        let chk = ci_lume_type_vis_i(smap, umap, f.ty, abi, visited) in
+        if not chk.ok then {ok: false, error: chk.error}
+        else ci_lume_fields_ok_i(smap, umap, r, abi, visited)
+
+fn ci_lume_params_str_i(smap, umap, params, abi, visited) = match params
+    Nil        => {ok: true, text: "", error: ""}
+    Cons(p, r) =>
+        let pt = ci_lume_type_vis_i(smap, umap, p.ty, abi, visited) in
+        if not pt.ok then {ok: false, text: "", error: pt.error}
+        else
+            let rest = ci_lume_params_str_i(smap, umap, r, abi, visited) in
+            if not rest.ok then rest
+            else {ok: true, text: if rest.text == "" then pt.lume_type else pt.lume_type + ", " + rest.text, error: ""}
+
+fn ci_lume_type_vis_i(smap, umap, ty, abi, visited) =
+    if ty.kind == "prim" then
+        if ty.name == "ldouble" then
+            {ok: false, lume_type: "", error: ci_ty_err(ty, "cannot represent C type 'long double' in Lume")}
+        else
+            let lt = ci_prim_lume_type(ty.name, abi) in
+            if lt != "" then {ok: true, lume_type: lt, error: ""}
+            else {ok: false, lume_type: "", error: ci_ty_err(ty, "cannot represent C primitive '" + ty.name + "' in Lume")}
+    else if ty.kind == "ptr" then
+        if ty.elem.kind == "prim" and ty.elem.name == "void" then
+            {ok: true, lume_type: "rawptr", error: ""}
+        else if ty.elem.kind == "struct" or ty.elem.kind == "union" then
+            {ok: true, lume_type: "ptr[" + ty.elem.name + "]", error: ""}
+        else
+            let inner = ci_lume_type_vis_i(smap, umap, ty.elem, abi, visited) in
+            if not inner.ok then inner
+            else {ok: true, lume_type: "ptr[" + inner.lume_type + "]", error: ""}
+    else if ty.kind == "array" then
+        let inner = ci_lume_type_vis_i(smap, umap, ty.elem, abi, visited) in
+        if not inner.ok then inner
+        else {ok: true, lume_type: "[" + inner.lume_type + "; " + str(ty.len) + "]", error: ""}
+    else if ty.kind == "struct" or ty.kind == "union" then
+        let has = if ty.kind == "struct" then ci_mhas(smap, ty.name) else ci_mhas(umap, ty.name) in
+        if not has then
+            {ok: false, lume_type: "", error: ci_ty_err(ty, "incomplete " + ty.kind + " '" + ty.name + "' cannot be used by value")}
+        else if ci_str_in(visited, ty.name) then
+            {ok: true, lume_type: ty.name, error: ""}
+        else
+            let def = if ty.kind == "struct" then ci_mget(smap, ty.name, None) else ci_mget(umap, ty.name, None) in
+            let chk = ci_lume_fields_ok_i(smap, umap, def.fields, abi, Cons(ty.name, visited)) in
+            if not chk.ok then {ok: false, lume_type: "", error: chk.error}
+            else {ok: true, lume_type: ty.name, error: ""}
+    else if ty.kind == "fnptr" then
+        let ret = ci_lume_type_vis_i(smap, umap, ty.ret, abi, visited) in
+        if not ret.ok then ret
+        else
+            let ps = ci_lume_params_str_i(smap, umap, ty.params, abi, visited) in
+            if not ps.ok then {ok: false, lume_type: "", error: ps.error}
+            else
+                let var_s = if ty.variadic then (if ps.text == "" then "..." else ", ...") else "" in
+                {ok: true, lume_type: "extern \"c\" fn(" + ps.text + var_s + ") -> " + ret.lume_type, error: ""}
+    else
+        {ok: false, lume_type: "", error: ci_ty_err(ty, "cannot represent C type kind '" + ty.kind + "' in Lume")}
+
+## Map a parsed C type `ty` to its Lume type string under `abi` ("sysv64" or "win64").
+## Returns `{ok, lume_type, error}` (error includes file:line:col and reason).
+fn ci_lume_type(decls, ty, abi) =
+    if not ci_check_abi(abi) then
+        {ok: false, lume_type: "", error: "unsupported ABI '" + abi + "' (expected sysv64 or win64)"}
+    else
+        ci_lume_type_vis_i(ci_kv_to_map(decls.structs, ci_mempty()), ci_kv_to_map(decls.unions, ci_mempty()), ty, abi, Nil)
+
+## --- ABI Passing Classification (SysV AMD64 §3.2.3 & Win64) ------------------
+
+fn ci_sysv_rank(cls) =
+    if cls == "MEMORY" then 3
+    else if cls == "INTEGER" then 2
+    else if cls == "SSE" then 1
+    else 0
+
+fn ci_sysv_merge(a, b) = if ci_sysv_rank(a) >= ci_sysv_rank(b) then a else b
+
+fn ci_eb_merge(eb, idx, cls) =
+    if idx == 0 then {eb0: ci_sysv_merge(eb.eb0, cls), eb1: eb.eb1}
+    else if idx == 1 then {eb0: eb.eb0, eb1: ci_sysv_merge(eb.eb1, cls)}
+    else eb
+
+fn ci_eb_merge_span(eb, start_b, end_b, cls) =
+    let e0 = if start_b <= 7 then ci_eb_merge(eb, 0, cls) else eb in
+    if end_b >= 8 and start_b <= 15 then ci_eb_merge(e0, 1, cls) else e0
+
+fn ci_sysv_classify_arr_i(smap, umap, elem, len, base_off, elem_sz, eb) =
+    if len <= 0 then eb
+    else
+        let eb2 = ci_sysv_classify_ty_i(smap, umap, elem, base_off, eb) in
+        ci_sysv_classify_arr_i(smap, umap, elem, len - 1, base_off + elem_sz, elem_sz, eb2)
+
+fn ci_sysv_classify_fields_i(smap, umap, fields, layouts, base_off, eb) = match fields
+    Nil        => eb
+    Cons(f, r) => match layouts
+        Nil         => eb
+        Cons(fl, lr) =>
+            let eb2 =
+                if fl.bit_width > 0 then
+                    let b_st = base_off + fl.byte_offset + fl.bit_offset / 8 in
+                    let b_en = base_off + fl.byte_offset + (fl.bit_offset + fl.bit_width - 1) / 8 in
+                    ci_eb_merge_span(eb, b_st, b_en, "INTEGER")
+                else if fl.bit_width == 0 then eb
+                else
+                    let f_off = base_off + fl.byte_offset in
+                    if fl.align > 1 and f_off % fl.align != 0 then
+                        ci_eb_merge_span(eb, f_off, f_off + fl.size - 1, "MEMORY")
+                    else
+                        ci_sysv_classify_ty_i(smap, umap, f.ty, f_off, eb) in
+            ci_sysv_classify_fields_i(smap, umap, r, lr, base_off, eb2)
+
+fn ci_sysv_classify_ty_i(smap, umap, ty, base_off, eb) =
+    if ty.kind == "ptr" or ty.kind == "fnptr" then
+        ci_eb_merge_span(eb, base_off, base_off + 7, "INTEGER")
+    else if ty.kind == "prim" then
+        let info = ci_prim_info(ty.name, "sysv64") in
+        let cls = if ty.name == "float" or ty.name == "double" then "SSE" else "INTEGER" in
+        if info.size <= 0 then eb
+        else ci_eb_merge_span(eb, base_off, base_off + info.size - 1, cls)
+    else if ty.kind == "array" then
+        let einfo = ci_type_size_align_i({smap: smap, umap: umap}, ty.elem, "sysv64") in
+        ci_sysv_classify_arr_i(smap, umap, ty.elem, ty.len, base_off, einfo.size, eb)
+    else if ty.kind == "struct" or ty.kind == "union" then
+        let def = if ty.kind == "struct" then ci_mget(smap, ty.name, None) else ci_mget(umap, ty.name, None) in
+        let lo = ci_layout_agg_i(smap, umap, ty.kind, ty.name, "sysv64") in
+        if not lo.ok then ci_eb_merge_span(eb, base_off, base_off, "MEMORY")
+        else ci_sysv_classify_fields_i(smap, umap, def.fields, lo.fields, base_off, eb)
+    else eb
+
+fn ci_pass_class_i(smap, umap, ty, abi) =
+    let lt = ci_lume_type_vis_i(smap, umap, ty, abi, Nil) in
+    if not lt.ok then
+        {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: lt.error}
+    else
+        let info = ci_type_size_align_i({smap: smap, umap: umap}, ty, abi) in
+        if not info.ok then
+            {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: ci_ty_err(ty, info.err)}
+        else if ty.kind == "prim" and ty.name == "void" then
+            {ok: true, abi: abi, mode: "void", size: 0, align: 1, classes: Nil, error: ""}
+        else if ty.kind == "prim" and (ty.name == "float" or ty.name == "double") then
+            {ok: true, abi: abi, mode: "reg", size: info.size, align: info.align, classes: ["SSE"], error: ""}
+        else if ty.kind == "prim" or ty.kind == "ptr" or ty.kind == "fnptr" then
+            {ok: true, abi: abi, mode: "reg", size: info.size, align: info.align, classes: ["INTEGER"], error: ""}
+        else if abi == "win64" then
+            if info.size == 1 or info.size == 2 or info.size == 4 or info.size == 8 then
+                {ok: true, abi: abi, mode: "reg", size: info.size, align: info.align, classes: ["INTEGER"], error: ""}
+            else
+                {ok: true, abi: abi, mode: "memory", size: info.size, align: info.align, classes: ["MEMORY"], error: ""}
+        else if info.size == 0 then
+            {ok: true, abi: abi, mode: "none", size: 0, align: info.align, classes: Nil, error: ""}
+        else if info.size > 16 then
+            {ok: true, abi: abi, mode: "memory", size: info.size, align: info.align, classes: ["MEMORY"], error: ""}
+        else
+            let eb = ci_sysv_classify_ty_i(smap, umap, ty, 0, {eb0: "NO_CLASS", eb1: "NO_CLASS"}) in
+            if eb.eb0 == "MEMORY" or eb.eb1 == "MEMORY" then
+                {ok: true, abi: abi, mode: "memory", size: info.size, align: info.align, classes: ["MEMORY"], error: ""}
+            else
+                let cls = if info.size <= 8 then [eb.eb0] else [eb.eb0, eb.eb1] in
+                {ok: true, abi: abi, mode: "reg", size: info.size, align: info.align, classes: cls, error: ""}
+
+## Classify how `ty` is passed by value under `abi` ("sysv64" or "win64").
+## Returns `{ok, abi, mode, size, align, classes, error}`.
+fn ci_pass_class(decls, ty, abi) =
+    if not ci_check_abi(abi) then
+        {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: "unsupported ABI '" + abi + "' (expected sysv64 or win64)"}
+    else
+        ci_pass_class_i(ci_kv_to_map(decls.structs, ci_mempty()), ci_kv_to_map(decls.unions, ci_mempty()), ty, abi)
+
+## --- Full Interface Extractor (`ci_interface`) -------------------------------
+
+fn ci_looks_non_const(s) =
+    let t = ci_trim(s) in
+    let n = count(t) in
+    if n == 0 then true
+    else if ci_has_sub(t, ";") or ci_has_sub(t, chr(123)) or ci_has_sub(t, chr(125)) then true
+    else if ci_has_sub(t, "__attribute__") or ci_has_sub(t, "__asm__") or ci_has_sub(t, "__extension__") then true
+    else if ci_has_sub(t, "##") or ci_has_sub(t, "extern") or ci_has_sub(t, "static") or ci_has_sub(t, "typedef") then true
+    else false
+
+fn ci_fast_int_const(s) =
+    let t = ci_trim(s) in
+    let n = count(t) in
+    if n == 0 then {ok: false, val: 0}
+    else if ord_at(t, 0) == 48 or ci_is_digit(ord_at(t, 0)) then
+        let st = ci_strip_int_suffix(t) in
+        if ci_all_int_chars(st, 0, count(st)) then ci_parse_c_int(t)
+        else {ok: false, val: 0}
+    else {ok: false, val: 0}
+
+fn ci_all_int_chars(s, i, n) =
+    if i >= n then n > 0
+    else
+        let c = ord_at(s, i) in
+        if ci_is_hex(c) or c == 120 or c == 88 or c == 98 or c == 66 then ci_all_int_chars(s, i + 1, n)
+        else false
+
+fn ci_extract_consts(consts, dmap, int_acc, str_acc) = match consts
+    Nil        => {int_consts: ci_rev(int_acc), str_consts: ci_rev(str_acc)}
+    Cons(c, r) =>
+        let fi = ci_fast_int_const(c.value) in
+        if fi.ok then
+            ci_extract_consts(r, dmap, Cons({name: c.name, value: fi.val}, int_acc), str_acc)
+        else
+            let cs = ci_decode_c_str(c.value) in
+            if cs.ok then
+                ci_extract_consts(r, dmap, int_acc, Cons({name: c.name, value: cs.val}, str_acc))
+            else if ci_looks_non_const(c.value) or ci_has_sub(c.value, "->") or ci_has_sub(c.value, "sizeof") or ci_has_sub(c.value, "_HRESULT_TYPEDEF_") then
+                ci_extract_consts(r, dmap, int_acc, str_acc)
+            else
+                let ev = ci_eval_const_ctx(c.value, ci_mdel(dmap, c.name), false, {defs: dmap, cur_dir: "", cur_dir_idx: 0 - 1, inc_map: ci_mempty(), inc_dirs: Nil}, None, "sysv64") in
+                if ev.ok then
+                    ci_extract_consts(r, dmap, Cons({name: c.name, value: ev.val}, int_acc), str_acc)
+                else
+                    ci_extract_consts(r, dmap, int_acc, str_acc)
+
+fn ci_iface_params(smap, umap, params, abi, acc, first_err) = match params
+    Nil        => {params: ci_rev(acc), err: first_err}
+    Cons(p, r) =>
+        let lt = ci_lume_type_vis_i(smap, umap, p.ty, abi, Nil) in
+        let pc = if not lt.ok then {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: lt.error}
+                 else ci_pass_class_i(smap, umap, p.ty, abi) in
+        let perr = if not lt.ok then lt.error else if not pc.ok then pc.error else "" in
+        let rec = {name: p.name, c_type: ci_ty_str(p.ty), lume_type: if lt.ok then lt.lume_type else "", pass: pc, error: perr} in
+        let next_err = if first_err != "" then first_err else perr in
+        ci_iface_params(smap, umap, r, abi, Cons(rec, acc), next_err)
+
+fn ci_iface_funcs(smap, umap, funcs, abi, acc) = match funcs
+    Nil        => ci_rev(acc)
+    Cons(f, r) =>
+        let rt = ci_lume_type_vis_i(smap, umap, f.ret, abi, Nil) in
+        let rpc = if not rt.ok then {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: rt.error}
+                  else ci_pass_class_i(smap, umap, f.ret, abi) in
+        let rerr = if f.inline_err != "" then f.inline_err else if not rt.ok then rt.error else if not rpc.ok then rpc.error else "" in
+        let ps = ci_iface_params(smap, umap, f.params, abi, Nil, "") in
+        let ferr = if rerr != "" then rerr else ps.err in
+        let rec = {name: f.name, symbol: f.symbol, params: ps.params, ret_c_type: ci_ty_str(f.ret), ret_lume_type: if rt.ok then rt.lume_type else "", ret_pass: rpc, variadic: f.variadic, file: f.file, line: f.line, col: f.col, error: ferr} in
+        ci_iface_funcs(smap, umap, r, abi, Cons(rec, acc))
+
+fn ci_iface_fields(smap, umap, fields, layouts, abi, acc, first_err) = match fields
+    Nil        => {fields: ci_rev(acc), err: first_err}
+    Cons(f, r) =>
+        let lt = ci_lume_type_vis_i(smap, umap, f.ty, abi, Nil) in
+        let ferr = if not lt.ok then lt.error else "" in
+        let next_err = if first_err != "" then first_err else ferr in
+        match layouts
+            Nil =>
+                let rec = {name: f.name, byte_offset: 0, bit_offset: 0, bit_width: f.bit_width, size: 0, align: 1, c_type: ci_ty_str(f.ty), lume_type: if lt.ok then lt.lume_type else "", error: ferr} in
+                ci_iface_fields(smap, umap, r, Nil, abi, Cons(rec, acc), next_err)
+            Cons(fl, lr) =>
+                let rec = {name: f.name, byte_offset: fl.byte_offset, bit_offset: fl.bit_offset, bit_width: fl.bit_width, size: fl.size, align: fl.align, c_type: fl.type_str, lume_type: if lt.ok then lt.lume_type else "", error: ferr} in
+                ci_iface_fields(smap, umap, r, lr, abi, Cons(rec, acc), next_err)
+
+fn ci_iface_aggs(smap, umap, kvs, kind, abi, acc) = match kvs
+    Nil        => ci_rev(acc)
+    Cons(kv, r) =>
+        let def = kv.v in
+        let lo = ci_layout_agg_i(smap, umap, kind, def.name, abi) in
+        let fl = ci_iface_fields(smap, umap, def.fields, if lo.ok then lo.fields else Nil, abi, Nil, "") in
+        let pc = if not lo.ok then {ok: false, abi: abi, mode: "error", size: 0, align: 1, classes: Nil, error: lo.error}
+                 else if fl.err != "" then {ok: false, abi: abi, mode: "error", size: lo.size, align: lo.align, classes: Nil, error: fl.err}
+                 else ci_pass_class_i(smap, umap, ci_ty_loc(ci_ty_tag(kind, def.name), def.file, def.line, def.col), abi) in
+        let aerr = if not lo.ok then lo.error else if fl.err != "" then fl.err else if not pc.ok then pc.error else "" in
+        let rec = {name: def.name, kind: kind, size: if lo.ok then lo.size else 0, align: if lo.ok then lo.align else 1, pass: pc, fields: fl.fields, file: def.file, line: def.line, col: def.col, error: aerr} in
+        ci_iface_aggs(smap, umap, r, kind, abi, Cons(rec, acc))
+
+fn ci_iface_enums(kvs, acc) = match kvs
+    Nil        => ci_rev(acc)
+    Cons(kv, r) => ci_iface_enums(r, Cons(kv.v, acc))
+
+## Extract the complete typed Lume interface from parsed C declarations under `abi`.
+## Unrepresentable types are reported lazily per declaration via each item's `error` field;
+## `ok: false` is reserved strictly for an unknown ABI or missing parsed declarations.
+## Returns `{ok, abi, funcs, structs, unions, enums, int_consts, str_consts, error}`.
+fn ci_interface(decls, abi) =
+    if not ci_check_abi(abi) then
+        {ok: false, abi: abi, funcs: Nil, structs: Nil, unions: Nil, enums: Nil, int_consts: Nil, str_consts: Nil, error: "unsupported ABI '" + abi + "' (expected sysv64 or win64)"}
+    else if decls == None then
+        {ok: false, abi: abi, funcs: Nil, structs: Nil, unions: Nil, enums: Nil, int_consts: Nil, str_consts: Nil, error: "missing parsed C declarations"}
+    else
+        let smap = decls.smap in
+        let umap = decls.umap in
+        let fs = ci_iface_funcs(smap, umap, decls.funcs, abi, Nil) in
+        let ss = ci_iface_aggs(smap, umap, decls.structs, "struct", abi, Nil) in
+        let us = ci_iface_aggs(smap, umap, decls.unions, "union", abi, Nil) in
+        let es = ci_iface_enums(decls.enums, Nil) in
+        let dmap = ci_consts_to_map(decls.consts, ci_mempty()) in
+        let cs = ci_extract_consts(decls.consts, dmap, Nil, Nil) in
+        {ok: true, abi: abi, funcs: fs, structs: ss, unions: us, enums: es, int_consts: cs.int_consts, str_consts: cs.str_consts, error: ""}
+
+fn ci_consts_to_map(consts, m) = match consts
+    Nil        => m
+    Cons(c, r) => ci_consts_to_map(r, ci_mset(m, c.name, ci_obj_macro(c.value)))
+
+## Optional host check: returns true if a `gcc` executable is available on PATH.
+fn ci_has_gcc() =
+    if os_platform() == "windows" then fs_path_exists("C:\\msys64\\mingw64\\bin\\gcc.exe") == 1 or fs_path_exists("C:\\msys64\\ucrt64\\bin\\gcc.exe") == 1
+    else fs_path_exists("/usr/bin/gcc") == 1 or fs_path_exists("/usr/local/bin/gcc") == 1
+
+## --- Unit tests (`lume test --own compiler/stage1/chdr.src`) -----------------
+
+fn ci_eq_str_list(a, b) = match a
+    Nil        => match b
+        Nil => true
+        _   => false
+    Cons(x, r) => match b
+        Nil        => false
+        Cons(y, s) => x == y and ci_eq_str_list(r, s)
+
+fn ci_find_named(xs, name) = match xs
+    Nil        => None
+    Cons(h, t) => if h.name == name then h else ci_find_named(t, name)
+
+fn test_ci_preprocessor_includes_macros_and_conditionals() =
+    let inc = "typedef long my_long_t;\n#define BASE 10\n" in
+    let hdr = "#pragma once\n" +
+              "#include \"base.h\"\n" +
+              "#define ADD(a, b) ((a) + (b))\n" +
+              "#define FLAG 1\n" +
+              "#if defined(FLAG) && (ADD(BASE, 5) == 15)\n" +
+              "struct Ok { my_long_t x; int arr[ADD(2, 3)]; };\n" +
+              "#elif 1\n" +
+              "struct Bad { char y; };\n" +
+              "#endif\n" +
+              "#ifdef FLAG\n" +
+              "#undef FLAG\n" +
+              "#endif\n" +
+              "#ifndef FLAG\n" +
+              "enum E { E0 = 1, E1, E2 = E1 << 2 };\n" +
+              "#endif\n" in
+    let opts = {inc_map: [{k: "base.h", v: inc}], inc_dirs: Nil, defines: Nil} in
+    let p = ci_parse(hdr, "main.h", opts) in
+    let ls = ci_layout(p.decls, "Ok", "sysv64") in
+    let lw = ci_layout(p.decls, "Ok", "win64") in
+    p.ok and ls.ok and lw.ok and
+    not ci_kv_has(p.decls.structs, "Bad") and
+    ci_kv_has(p.decls.enums, "E") and
+    ls.size == 32 and ls.align == 8 and (ci_field_of(ls, "arr")).byte_offset == 8 and
+    lw.size == 24 and lw.align == 4 and (ci_field_of(lw, "arr")).byte_offset == 4
+
+fn test_ci_declarations_typedef_union_fnptr_arrays_varargs() =
+    let hdr = "typedef int (*cmp_fn)(const void *, const void *);\n" +
+              "union U { char b[4]; int i; };\n" +
+              "struct Node { union U u; cmp_fn cb; int mat[2][3]; int (*hook)(int, ...); };\n" +
+              "int my_printf(const char *fmt, ...);\n" in
+    let p = ci_parse(hdr, "decl.h", ci_opts_default()) in
+    let lu = ci_layout(p.decls, "U", "sysv64") in
+    let ln = ci_layout(p.decls, "Node", "sysv64") in
+    let f0 = ci_nth(p.decls.funcs, 0, None) in
+    p.ok and lu.ok and lu.size == 4 and lu.align == 4 and
+    ln.ok and (ci_field_of(ln, "u")).byte_offset == 0 and
+    (ci_field_of(ln, "cb")).byte_offset == 8 and
+    (ci_field_of(ln, "mat")).byte_offset == 16 and (ci_field_of(ln, "mat")).size == 24 and
+    (ci_field_of(ln, "hook")).byte_offset == 40 and ln.size == 48 and
+    f0 != None and f0.name == "my_printf" and f0.variadic
+
+fn test_ci_abi_sysv64_vs_win64_layouts_and_bitfields() =
+    let hdr = "struct Mix { char c; long l; double d; };\n" +
+              "struct Bf { unsigned char a : 3; unsigned int b : 5; unsigned int : 0; unsigned int c : 4; };\n" +
+              "struct Ld { char c; long double x; };\n" in
+    let p = ci_parse(hdr, "abi.h", ci_opts_default()) in
+    let ms = ci_layout(p.decls, "Mix", "sysv64") in
+    let mw = ci_layout(p.decls, "Mix", "win64") in
+    let bs = ci_layout(p.decls, "Bf", "sysv64") in
+    let bw = ci_layout(p.decls, "Bf", "win64") in
+    let lds = ci_layout(p.decls, "Ld", "sysv64") in
+    let ldw = ci_layout(p.decls, "Ld", "win64") in
+    p.ok and
+    ms.size == 24 and (ci_field_of(ms, "l")).byte_offset == 8 and (ci_field_of(ms, "d")).byte_offset == 16 and
+    mw.size == 16 and (ci_field_of(mw, "l")).byte_offset == 4 and (ci_field_of(mw, "d")).byte_offset == 8 and
+    bs.size == 8 and (ci_field_of(bs, "b")).byte_offset == 0 and (ci_field_of(bs, "b")).bit_offset == 3 and (ci_field_of(bs, "c")).byte_offset == 4 and
+    bw.size == 12 and (ci_field_of(bw, "b")).byte_offset == 4 and (ci_field_of(bw, "b")).bit_offset == 0 and (ci_field_of(bw, "c")).byte_offset == 8 and
+    lds.size == 32 and lds.align == 16 and ldw.size == 16 and ldw.align == 8
+
+fn test_ci_fail_closed_file_line_col_errors() =
+    let e_cls = ci_parse("class Foo {};\n", "bad1.h", ci_opts_default()) in
+    let e_dir = ci_parse("#bogus 1\n", "bad2.h", ci_opts_default()) in
+    let e_unk = ci_parse("struct S {\n  NoSuchType x;\n};\n", "bad3.h", ci_opts_default()) in
+    let e_bf = ci_parse("struct S { int x : 33; };\n", "bad4.h", ci_opts_default()) in
+    let e_cmt = ci_parse("/* unclosed", "bad5.h", ci_opts_default()) in
+    let e_brc = ci_parse("struct S { int x;\n", "bad6.h", ci_opts_default()) in
+    let _l = fs_append_sync("/dev/stdout", "ci gcc_available=" + str(ci_has_gcc()) + "\n") in
+    not e_cls.ok and ci_has_sub(e_cls.error, "bad1.h:1:1:") and
+    not e_dir.ok and ci_has_sub(e_dir.error, "bad2.h:1:1:") and
+    not e_unk.ok and ci_has_sub(e_unk.error, "bad3.h:2:3:") and
+    not e_bf.ok and ci_has_sub(e_bf.error, "bad4.h:") and
+    not e_cmt.ok and ci_has_sub(e_cmt.error, "bad5.h:1:1:") and
+    not e_brc.ok
+
+fn test_ci_lume_type_mapping_sysv64_and_win64() =
+    let hdr = "struct Opaque;\n" +
+              "struct Box { int a; unsigned char b; size_t n; long l; unsigned long ul; };\n" +
+              "typedef int (*cb_t)(void *, const char *);\n" +
+              "void f_void(int a, unsigned char b, size_t n, long l, unsigned long ul, void *p, int *q, struct Opaque *op, double d, float f, cb_t cb);\n" +
+              "typedef int arr4_t[4];\n" in
+    let p = ci_parse(hdr, "types.h", ci_opts_default()) in
+    let fn0 = ci_nth(p.decls.funcs, 0, None) in
+    let ps = fn0.params in
+    let arr_ty = ci_kv_get(p.decls.typedefs, "arr4_t", ci_ty_prim("void")) in
+    let op_ty = ci_ty_loc(ci_ty_tag("struct", "Opaque"), "types.h", 1, 1) in
+    let r_void = ci_lume_type(p.decls, fn0.ret, "sysv64") in
+    let r_int = ci_lume_type(p.decls, (ci_nth(ps, 0, None)).ty, "sysv64") in
+    let r_uc = ci_lume_type(p.decls, (ci_nth(ps, 1, None)).ty, "sysv64") in
+    let r_sz = ci_lume_type(p.decls, (ci_nth(ps, 2, None)).ty, "sysv64") in
+    let r_ls = ci_lume_type(p.decls, (ci_nth(ps, 3, None)).ty, "sysv64") in
+    let r_lw = ci_lume_type(p.decls, (ci_nth(ps, 3, None)).ty, "win64") in
+    let r_uls = ci_lume_type(p.decls, (ci_nth(ps, 4, None)).ty, "sysv64") in
+    let r_ulw = ci_lume_type(p.decls, (ci_nth(ps, 4, None)).ty, "win64") in
+    let r_vp = ci_lume_type(p.decls, (ci_nth(ps, 5, None)).ty, "sysv64") in
+    let r_ip = ci_lume_type(p.decls, (ci_nth(ps, 6, None)).ty, "sysv64") in
+    let r_op = ci_lume_type(p.decls, op_ty, "sysv64") in
+    let r_opp = ci_lume_type(p.decls, (ci_nth(ps, 7, None)).ty, "sysv64") in
+    let r_d = ci_lume_type(p.decls, (ci_nth(ps, 8, None)).ty, "sysv64") in
+    let r_f = ci_lume_type(p.decls, (ci_nth(ps, 9, None)).ty, "sysv64") in
+    let r_cb = ci_lume_type(p.decls, (ci_nth(ps, 10, None)).ty, "sysv64") in
+    let r_arr = ci_lume_type(p.decls, arr_ty, "sysv64") in
+    p.ok and
+    r_void.ok and r_void.lume_type == "unit" and
+    r_int.ok and r_int.lume_type == "i32" and
+    r_uc.ok and r_uc.lume_type == "u8" and
+    r_sz.ok and r_sz.lume_type == "usize" and
+    r_ls.ok and r_ls.lume_type == "i64" and
+    r_lw.ok and r_lw.lume_type == "i32" and
+    r_uls.ok and r_uls.lume_type == "u64" and
+    r_ulw.ok and r_ulw.lume_type == "u32" and
+    r_vp.ok and r_vp.lume_type == "rawptr" and
+    r_ip.ok and r_ip.lume_type == "ptr[i32]" and
+    not r_op.ok and ci_has_sub(r_op.error, "types.h:1:1:") and
+    r_opp.ok and r_opp.lume_type == "ptr[Opaque]" and
+    r_d.ok and r_d.lume_type == "f64" and
+    r_f.ok and r_f.lume_type == "f32" and
+    r_cb.ok and r_cb.lume_type == "extern \"c\" fn(rawptr, ptr[i8]) -> i32" and
+    r_arr.ok and r_arr.lume_type == "[i32; 4]"
+
+fn test_ci_pass_class_sysv64_and_win64() =
+    let hdr = "struct PairF { float a; float b; };\n" +
+              "struct Vec2 { double x; double y; };\n" +
+              "struct Mixed { int a; double b; };\n" +
+              "struct Mix8 { int a; float b; };\n" +
+              "struct Three { char a; char b; char c; };\n" +
+              "struct Big { double a; double b; double c; };\n" +
+              "union U8 { double d; long long i; };\n" in
+    let p = ci_parse(hdr, "pass.h", ci_opts_default()) in
+    let pf_s = ci_pass_class(p.decls, ci_ty_tag("struct", "PairF"), "sysv64") in
+    let pf_w = ci_pass_class(p.decls, ci_ty_tag("struct", "PairF"), "win64") in
+    let v2_s = ci_pass_class(p.decls, ci_ty_tag("struct", "Vec2"), "sysv64") in
+    let v2_w = ci_pass_class(p.decls, ci_ty_tag("struct", "Vec2"), "win64") in
+    let mx_s = ci_pass_class(p.decls, ci_ty_tag("struct", "Mixed"), "sysv64") in
+    let mx_w = ci_pass_class(p.decls, ci_ty_tag("struct", "Mixed"), "win64") in
+    let m8_s = ci_pass_class(p.decls, ci_ty_tag("struct", "Mix8"), "sysv64") in
+    let t3_s = ci_pass_class(p.decls, ci_ty_tag("struct", "Three"), "sysv64") in
+    let t3_w = ci_pass_class(p.decls, ci_ty_tag("struct", "Three"), "win64") in
+    let bg_s = ci_pass_class(p.decls, ci_ty_tag("struct", "Big"), "sysv64") in
+    let bg_w = ci_pass_class(p.decls, ci_ty_tag("struct", "Big"), "win64") in
+    let u8_s = ci_pass_class(p.decls, ci_ty_tag("union", "U8"), "sysv64") in
+    let u8_w = ci_pass_class(p.decls, ci_ty_tag("union", "U8"), "win64") in
+    p.ok and
+    pf_s.ok and pf_s.mode == "reg" and ci_eq_str_list(pf_s.classes, ["SSE"]) and
+    pf_w.ok and pf_w.mode == "reg" and ci_eq_str_list(pf_w.classes, ["INTEGER"]) and
+    v2_s.ok and v2_s.mode == "reg" and ci_eq_str_list(v2_s.classes, ["SSE", "SSE"]) and
+    v2_w.ok and v2_w.mode == "memory" and ci_eq_str_list(v2_w.classes, ["MEMORY"]) and
+    mx_s.ok and mx_s.mode == "reg" and ci_eq_str_list(mx_s.classes, ["INTEGER", "SSE"]) and
+    mx_w.ok and mx_w.mode == "memory" and ci_eq_str_list(mx_w.classes, ["MEMORY"]) and
+    m8_s.ok and m8_s.mode == "reg" and ci_eq_str_list(m8_s.classes, ["INTEGER"]) and
+    t3_s.ok and t3_s.mode == "reg" and ci_eq_str_list(t3_s.classes, ["INTEGER"]) and
+    t3_w.ok and t3_w.mode == "memory" and ci_eq_str_list(t3_w.classes, ["MEMORY"]) and
+    bg_s.ok and bg_s.mode == "memory" and ci_eq_str_list(bg_s.classes, ["MEMORY"]) and
+    bg_w.ok and bg_w.mode == "memory" and ci_eq_str_list(bg_w.classes, ["MEMORY"]) and
+    u8_s.ok and u8_s.mode == "reg" and ci_eq_str_list(u8_s.classes, ["INTEGER"]) and
+    u8_w.ok and u8_w.mode == "reg" and ci_eq_str_list(u8_w.classes, ["INTEGER"])
+
+fn test_ci_interface_and_lazy_unrepresentable_refusal() =
+    let ok_hdr = "#define PORT 8080\n" +
+                 "#define FLAGS (1 << 3)\n" +
+                 "#define BANNER \"lume\\n\"\n" +
+                 "typedef long double unused_ld;\n" +
+                 "enum Mode { M_A = 1, M_B = 5 };\n" +
+                 "struct Flags { unsigned int a : 3; unsigned int b : 5; };\n" +
+                 "union Val { int i; float f; };\n" +
+                 "int api_log(const char *fmt, ...);\n" in
+    let p_ok = ci_parse(ok_hdr, "ok.h", ci_opts_default()) in
+    let ifs = ci_interface(p_ok.decls, "sysv64") in
+    let unused_ty = ci_kv_get(p_ok.decls.typedefs, "unused_ld", ci_ty_prim("void")) in
+    let bad_unused = ci_lume_type(p_ok.decls, unused_ty, "sysv64") in
+    let bad_fn_hdr = "int good(void);\n\nlong double bad_fn(int x);\n" in
+    let p_bf = ci_parse(bad_fn_hdr, "badfn.h", ci_opts_default()) in
+    let if_bf = ci_interface(p_bf.decls, "sysv64") in
+    let f_good = ci_find_named(if_bf.funcs, "good") in
+    let f_bad = ci_find_named(if_bf.funcs, "bad_fn") in
+    let bad_st_hdr = "struct Bad {\n  int a;\n  long double b;\n};\n" in
+    let p_bs = ci_parse(bad_st_hdr, "badst.h", ci_opts_default()) in
+    let if_bs = ci_interface(p_bs.decls, "sysv64") in
+    let s_bad = ci_find_named(if_bs.structs, "Bad") in
+    let pc_bs = ci_pass_class(p_bs.decls, ci_ty_tag("struct", "Bad"), "sysv64") in
+    let f_log = ci_find_named(ifs.funcs, "api_log") in
+    let c_port = ci_find_named(ifs.int_consts, "PORT") in
+    let c_flags = ci_find_named(ifs.int_consts, "FLAGS") in
+    let c_ban = ci_find_named(ifs.str_consts, "BANNER") in
+    let s_fl = ci_find_named(ifs.structs, "Flags") in
+    p_ok.ok and ifs.ok and
+    f_log != None and f_log.error == "" and f_log.variadic and f_log.ret_lume_type == "i32" and
+    c_port != None and c_port.value == 8080 and
+    c_flags != None and c_flags.value == 8 and
+    c_ban != None and c_ban.value == "lume\n" and
+    ci_len(ifs.enums) == 1 and
+    ci_len(ifs.unions) == 1 and
+    s_fl != None and s_fl.error == "" and s_fl.size == 4 and
+    not bad_unused.ok and ci_has_sub(bad_unused.error, "ok.h:4:") and ci_has_sub(bad_unused.error, "long double") and
+    p_bf.ok and if_bf.ok and f_good != None and f_good.error == "" and
+    f_bad != None and ci_has_sub(f_bad.error, "badfn.h:3:1:") and ci_has_sub(f_bad.error, "long double") and
+    p_bs.ok and if_bs.ok and s_bad != None and ci_has_sub(s_bad.error, "badst.h:3:3:") and ci_has_sub(s_bad.error, "long double") and
+    not pc_bs.ok and ci_has_sub(pc_bs.error, "badst.h:3:3:")
+
+fn ci_e1b_check_abi(abi) =
+    let hdr = "double sqrt(double x);\n" +
+              "long double sinl(long double x);\n" +
+              "struct Good { int a; double b; };\n" +
+              "struct Bad {\n  int a;\n  long double ld;\n};\n" +
+              "int use_bad_val(struct Bad b);\n" +
+              "int use_bad_ptr(struct Bad *p);\n" +
+              "struct Bad ret_bad_val(void);\n" +
+              "struct Bad *ret_bad_ptr(void);\n" in
+    let p = ci_parse(hdr, "math_test.h", ci_opts_default()) in
+    let ifs = ci_interface(p.decls, abi) in
+    let f_sqrt = ci_find_named(ifs.funcs, "sqrt") in
+    let f_sinl = ci_find_named(ifs.funcs, "sinl") in
+    let s_good = ci_find_named(ifs.structs, "Good") in
+    let s_bad = ci_find_named(ifs.structs, "Bad") in
+    let fld_a = ci_find_named(s_bad.fields, "a") in
+    let fld_ld = ci_find_named(s_bad.fields, "ld") in
+    let f_ubv = ci_find_named(ifs.funcs, "use_bad_val") in
+    let f_ubp = ci_find_named(ifs.funcs, "use_bad_ptr") in
+    let f_rbv = ci_find_named(ifs.funcs, "ret_bad_val") in
+    let f_rbp = ci_find_named(ifs.funcs, "ret_bad_ptr") in
+    let bad_abi = ci_interface(p.decls, "mips64") in
+    p.ok and ifs.ok and not bad_abi.ok and
+    f_sqrt != None and f_sqrt.error == "" and f_sqrt.ret_lume_type == "f64" and
+    f_sinl != None and ci_has_sub(f_sinl.error, "math_test.h:2:") and ci_has_sub(f_sinl.error, "long double") and
+    s_good != None and s_good.error == "" and
+    s_bad != None and ci_has_sub(s_bad.error, "math_test.h:6:3:") and ci_has_sub(s_bad.error, "long double") and
+    fld_a != None and fld_a.error == "" and
+    fld_ld != None and ci_has_sub(fld_ld.error, "math_test.h:6:3:") and
+    f_ubv != None and ci_has_sub(f_ubv.error, "long double") and
+    f_ubp != None and f_ubp.error == "" and
+    f_rbv != None and ci_has_sub(f_rbv.error, "long double") and
+    f_rbp != None and f_rbp.error == "" and f_rbp.ret_lume_type == "ptr[Bad]"
+
+fn test_ci_e1b_per_declaration_lazy_errors() =
+    ci_e1b_check_abi("sysv64") and ci_e1b_check_abi("win64")
+
+fn test_ci_gcc_sizeof_offsetof_if_available() =
+    let hdr = "struct AbiCheck { char c; long l; double d; short s; };\n" in
+    let p = ci_parse(hdr, "gcc_chk.h", ci_opts_default()) in
+    let abi = if os_platform() == "windows" then "win64" else "sysv64" in
+    let lo = ci_layout(p.decls, "AbiCheck", abi) in
+    if not ci_has_gcc() then
+        p.ok and lo.ok and
+        (if abi == "win64" then lo.size == 24 and (ci_field_of(lo, "l")).byte_offset == 4 and (ci_field_of(lo, "d")).byte_offset == 8 and (ci_field_of(lo, "s")).byte_offset == 16
+         else lo.size == 32 and (ci_field_of(lo, "l")).byte_offset == 8 and (ci_field_of(lo, "d")).byte_offset == 16 and (ci_field_of(lo, "s")).byte_offset == 24)
+    else
+        let gcc = if os_platform() == "windows" then (if fs_path_exists("C:\\msys64\\ucrt64\\bin\\gcc.exe") == 1 then "C:\\msys64\\ucrt64\\bin\\gcc.exe" else "C:\\msys64\\mingw64\\bin\\gcc.exe") else if fs_path_exists("/usr/bin/gcc") == 1 then "/usr/bin/gcc" else "/usr/local/bin/gcc" in
+        let src = "build/ci_gcc_" + str(os_getpid()) + ".c" in
+        let exe = "build/ci_gcc_" + str(os_getpid()) + (if os_platform() == "windows" then ".exe" else "") in
+        let code = "#include <stddef.h>\n#include <stdio.h>\n" + hdr +
+                   "int main(void){ printf(\"%zu %zu %zu %zu\", sizeof(struct AbiCheck), offsetof(struct AbiCheck, l), offsetof(struct AbiCheck, d), offsetof(struct AbiCheck, s)); return 0; }\n" in
+        let _w = fs_write_sync(src, code) in
+        let c = os_run_capture_limit(gcc, [src, "-o", exe], 4096, 15000) in
+        let r = if c.exit_code == 0 then os_run_capture_limit(exe, Nil, 4096, 5000) else {exit_code: 1, out: ""} in
+        let _r1 = fs_remove(src) in
+        let _r2 = fs_remove(exe) in
+        let want = str(lo.size) + " " + str((ci_field_of(lo, "l")).byte_offset) + " " + str((ci_field_of(lo, "d")).byte_offset) + " " + str((ci_field_of(lo, "s")).byte_offset) in
+        c.exit_code == 0 and r.exit_code == 0 and r.out == want
+
+## --- Stage 9 F0: one unit test per real Linux header construct ---------------
+
+## `linux` is a macro that says 1; the name between < and > is not a place for macros
+fn test_ci_include_name_is_no_macro() =
+    let o = {inc_map: [{k: "linux/limits.h", v: "#define SEEN 7\n"}], inc_dirs: Nil, defines: Nil} in
+    let p = ci_parse("#include <linux/limits.h>\nint f(int a);\n", "t.h", o) in
+    p.ok
+
+fn test_ci_f0_ternary_and_has_probes() =
+    let hdr = "#define _EMPTY_FLAG\n" +
+              "#define _ZERO_FLAG 0\n" +
+              "#if defined(__has_include) && __has_include(\"present.h\")\n" +
+              "#define INC_OK 1\n" +
+              "#endif\n" +
+              "#if defined(__has_include) && __has_include(\"missing.h\")\n" +
+              "#define INC_BAD 1\n" +
+              "#endif\n" +
+              "#if (defined __x86_64__ ? (1 + 1 == 2) : (1 / 0))\n" +
+              "#define TERN_OK 1\n" +
+              "#endif\n" +
+              "#if (0 ? (1 / 0) : 7) == 7\n" +
+              "#define TERN_SC 1\n" +
+              "#endif\n" +
+              "#if defined(__has_attribute) && !__has_attribute(nonnull)\n" +
+              "#define HA_OK 1\n" +
+              "#endif\n" +
+              "#if defined(_EMPTY_FLAG) && -_EMPTY_FLAG - -1 == -1\n" +
+              "#define EMPTY_OK 1\n" +
+              "#endif\n" +
+              "#if defined(_ZERO_FLAG) && -_ZERO_FLAG - -1 == 1\n" +
+              "#define ZERO_OK 1\n" +
+              "#endif\n" +
+              "int ok_all(void);\n" in
+    let opts = {inc_map: [{k: "present.h", v: ""}], inc_dirs: Nil, defines: Nil} in
+    let pp = ci_preprocess(hdr, "t.h", opts) in
+    let p = ci_parse(hdr, "t.h", opts) in
+    pp.ok and p.ok and
+    ci_kv_has(pp.defs, "INC_OK") and not ci_kv_has(pp.defs, "INC_BAD") and
+    ci_kv_has(pp.defs, "TERN_OK") and ci_kv_has(pp.defs, "TERN_SC") and
+    ci_kv_has(pp.defs, "HA_OK") and ci_kv_has(pp.defs, "EMPTY_OK") and
+    ci_kv_has(pp.defs, "ZERO_OK")
+
+fn test_ci_f0_variadic_stringify_paste_prescan() =
+    let hdr = "#define __STR(x) #x\n" +
+              "#define __CAT(a, b) a ## b\n" +
+              "#define __PREC(n, r) n ## f ## r\n" +
+              "#define __ASM(c) __ASM2(__USER_LABEL_PREFIX__, c)\n" +
+              "#define __ASM2(p, c) __STR(p) c\n" +
+              "#define REDIR(nm, proto, al) nm proto __asm__ (__ASM(#al))\n" +
+              "#define MK(a, ...) int a(int x, ##__VA_ARGS__);\n" +
+              "#define LABEL __CAT(pre_, fix)\n" +
+              "extern double __PREC(sq, )(double x);\n" +
+              "extern int REDIR(my_sscanf, (const char *s, const char *f, ...), __isoc99_sscanf);\n" +
+              "MK(v_empty)\n" +
+              "MK(v_one, int y)\n" +
+              "int LABEL(void);\n" in
+    let p = ci_parse(hdr, "mac.h", ci_opts_default()) in
+    let ifs = ci_interface(p.decls, "sysv64") in
+    let f_sq = ci_find_named(ifs.funcs, "sqf") in
+    let f_ss = ci_find_named(ifs.funcs, "my_sscanf") in
+    let f_ve = ci_find_named(ifs.funcs, "v_empty") in
+    let f_vo = ci_find_named(ifs.funcs, "v_one") in
+    let f_lb = ci_find_named(ifs.funcs, "pre_fix") in
+    p.ok and ifs.ok and
+    f_sq != None and f_sq.error == "" and
+    f_ss != None and f_ss.symbol == "__isoc99_sscanf" and f_ss.variadic and
+    f_ve != None and ci_len(f_ve.params) == 1 and
+    f_vo != None and ci_len(f_vo.params) == 2 and
+    f_lb != None
+
+fn test_ci_f0_predefined_abi_macros_and_include_next() =
+    let d1 = "build/ci_f0_d1_" + str(os_getpid()) in
+    let d2 = "build/ci_f0_d2_" + str(os_getpid()) in
+    let _m1 = fs_mkdir(d1) in
+    let _m2 = fs_mkdir(d2) in
+    let _w1 = fs_write_sync(d1 + "/nxt.h", "#define FIRST 1\n#include_next <nxt.h>\n") in
+    let _w2 = fs_write_sync(d2 + "/nxt.h", "#define SECOND 2\n") in
+    let hdr = "#include <nxt.h>\n" +
+              "#if defined(__x86_64__) && __SIZEOF_LONG__ == 8\n#define IS_SYSV 1\n#endif\n" +
+              "#if defined(_WIN64) && __SIZEOF_LONG__ == 4\n#define IS_WIN 1\n#endif\n" in
+    let opts = {inc_map: Nil, inc_dirs: [d1, d2], defines: Nil} in
+    let ps = ci_preprocess_abi(hdr, "main.h", opts, "sysv64") in
+    let pw = ci_preprocess_abi(hdr, "main.h", opts, "win64") in
+    let _r1 = fs_remove(d1 + "/nxt.h") in
+    let _r2 = fs_remove(d2 + "/nxt.h") in
+    let _r3 = fs_rmdir(d1) in
+    let _r4 = fs_rmdir(d2) in
+    ps.ok and pw.ok and
+    ci_mhas(ps.def_map, "FIRST") and ci_mhas(ps.def_map, "SECOND") and
+    ci_mhas(ps.def_map, "IS_SYSV") and not ci_mhas(ps.def_map, "IS_WIN") and
+    ci_mhas(pw.def_map, "IS_WIN") and not ci_mhas(pw.def_map, "IS_SYSV")
+
+fn test_ci_f0_attrs_asm_inline_fnptr_opaque_and_sizeof() =
+    let hdr = "__extension__ typedef long unsigned int my_sz_t;\n" +
+              "typedef long my_word_t __attribute__ ((__mode__ (__word__)));\n" +
+              "struct Opaque;\n" +
+              "typedef struct Opaque OPQ;\n" +
+              "typedef long cookie_fn_t (void *c, char *b, my_sz_t n);\n" +
+              "struct File {\n" +
+              "  char _pad[12 * sizeof (int) - 5 * sizeof (void *)];\n" +
+              "  cookie_fn_t *read;\n" +
+              "  OPQ *ctx;\n" +
+              "};\n" +
+              "static __inline unsigned int __bswap(unsigned int x) { return x; }\n" +
+              "extern int my_read (int fd, void *__restrict buf, my_sz_t n) __attribute__ ((__nothrow__));\n" +
+              "extern int my_exec (const char *p, char *const argv[]) __attribute__ ((__nonnull__ (1)));\n" +
+              "extern int orig_fn (const char *s);\n" +
+              "extern int orig_fn (const char *s) __asm__ (\"\" \"__alias_fn\") __attribute__ ((__nothrow__));\n" +
+              "extern _Float128 f128_fn (_Float128 x);\n" in
+    let p = ci_parse(hdr, "gnu.h", ci_opts_default()) in
+    let ifs = ci_interface(p.decls, "sysv64") in
+    let f_rd = ci_find_named(ifs.funcs, "my_read") in
+    let f_ex = ci_find_named(ifs.funcs, "my_exec") in
+    let f_or = ci_find_named(ifs.funcs, "orig_fn") in
+    let f_bs = ci_find_named(ifs.funcs, "__bswap") in
+    let f_f128 = ci_find_named(ifs.funcs, "f128_fn") in
+    let s_file = ci_find_named(ifs.structs, "File") in
+    let fld_pad = if s_file != None then ci_find_named(s_file.fields, "_pad") else None in
+    p.ok and ifs.ok and
+    f_rd != None and f_rd.error == "" and
+    f_ex != None and f_ex.error == "" and
+    f_or != None and f_or.symbol == "__alias_fn" and
+    f_bs == None and
+    f_f128 != None and f_f128.error != "" and
+    s_file != None and s_file.error == "" and
+    fld_pad != None and fld_pad.size == 8
+
+## --- Stage 10 G1: Windows SDK / MSVC constructs ------------------------------
+
+fn test_ci_g1_msvc_types_declspec_cc_pack_inline_assert() =
+    let hdr = "#if defined(_MSC_VER) && defined(_WIN64) && defined(_M_AMD64) && !defined(__STDC__)\n" +
+              "#define MSVC_OK 1\n" +
+              "#endif\n" +
+              "typedef unsigned __int64 my_size_t;\n" +
+              "typedef __int64 my_time64_t;\n" +
+              "typedef int (__cdecl *cmp_cb)(const void *, const void *);\n" +
+              "typedef void (MY_CB)(int);\n" +
+              "typedef MY_CB (*PMY_CB);\n" +
+              "__pragma(pack(push, 1))\n" +
+              "struct Packed { char a; __int64 b; };\n" +
+              "__pragma(pack(pop))\n" +
+              "struct __declspec(align(16)) Al16 { int x; };\n" +
+              "struct Flex { int n; char data[]; };\n" +
+              "#define BIG_UI64 0xffffffffffffffffui64\n" +
+              "#define WIDE_S L\"hello\"\n" +
+              "static_assert(sizeof(long) == 4, \"win64 long\");\n" +
+              "static_assert(__builtin_offsetof(struct Packed, b) == 1, \"packed\");\n" +
+              "typedef char _fo_chk[((__int64)&(((struct { char x; __int64 test; } *)0)->test) == 8) ? 1 : -1];\n" +
+              "__declspec(dllimport) unsigned long __stdcall WinFn(unsigned short *p, my_size_t n, cmp_cb cb);\n" +
+              "__inline int __cdecl my_printf(const char *fmt, ...) { return 0; }\n" +
+              "static __inline int __cdecl my_helper(int x) { return x; }\n" in
+    let p = ci_parse_abi(hdr, "msvc.h", ci_opts_default(), "win64") in
+    let ifs = if p.ok then ci_interface(p.decls, "win64") else {ok: false, error: p.error, funcs: Nil, structs: Nil, int_consts: Nil, str_consts: Nil} in
+    let lp = if p.ok then ci_layout(p.decls, "Packed", "win64") else {ok: false, size: 0, align: 0, fields: Nil} in
+    let la = if p.ok then ci_layout(p.decls, "Al16", "win64") else {ok: false, size: 0, align: 0, fields: Nil} in
+    let lf = if p.ok then ci_layout(p.decls, "Flex", "win64") else {ok: false, size: 0, align: 0, fields: Nil} in
+    let f_win = if ifs.ok then ci_find_named(ifs.funcs, "WinFn") else None in
+    let f_pr = if ifs.ok then ci_find_named(ifs.funcs, "my_printf") else None in
+    let f_hlp = if ifs.ok then ci_find_named(ifs.funcs, "my_helper") else None in
+    let c_w = if ifs.ok then ci_find_named(ifs.str_consts, "WIDE_S") else None in
+    let bad_sa = ci_parse_abi("static_assert(0, \"boom\");\n", "bad_sa.h", ci_opts_default(), "win64") in
+    p.ok and ifs.ok and not bad_sa.ok and
+    ci_mhas(p.decls.def_map, "MSVC_OK") and
+    lp.ok and lp.size == 9 and lp.align == 1 and
+    la.ok and la.size == 16 and la.align == 16 and
+    lf.ok and lf.size == 4 and
+    f_win != None and f_win.error == "" and f_win.ret_lume_type == "u32" and
+    f_pr != None and ci_has_sub(f_pr.error, "inline") and
+    f_hlp == None and
+    c_w != None and c_w.value == "hello"

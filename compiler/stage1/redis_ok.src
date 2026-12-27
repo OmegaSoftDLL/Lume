@@ -1,0 +1,185 @@
+## redis_ok.src -- std/redis and std/wire: answers of a server that is wrong, slow or gone, made here; and, with
+## LUME_TEST_REDIS=redis://127.0.0.1:6379/9, a real one (the test empties that database).
+use redis
+use wire
+use json
+use netctl
+use testing
+
+fn rt_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 500) + "\n  want: " + slice(want, 0, 500) + "\n") in false
+fn rt_show(v) = match v
+    RedisText(s)  => "'" + s + "'"
+    RedisInt(n)   => str(n)
+    RedisNone     => "none"
+    RedisList(xs) => "[" + rt_shows(xs) + "]"
+    RedisError(s) => "!" + s
+fn rt_shows(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => rt_show(h) + (if t == Nil then "" else " ") + rt_shows(t)
+fn rt_res(r) = if r.ok == 1 then rt_show(r.v) else "refused: " + r.err
+
+## a server of one connection: after each thing read it says the next text; then it ends the connection, or waits
+fn rt_says(fd, xs, hold) = match xs
+    Nil        => if hold then os_sleep_ms(3000) else 0
+    Cons(h, t) => let g = net_recv_some(fd, 65536) in if g.n <= 0 then 0 else let s = net_send_str(fd, h) in rt_says(fd, t, hold)
+fn rt_with(xs, hold, f) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let c = net_tcp_accept(l) in let s = rt_says(c, xs, hold) in let z = net_close(c) in os_exit(0))
+    else
+        let z = net_close(l) in
+        let out = f(port) in
+        let k = os_kill(pid, 9) in
+        let w = os_waitpid(pid) in
+        out
+fn rt_ask(xs, hold, ms) = rt_with(Cons("+PONG\r\n", xs), hold, fn(p) => let o = redis_open("redis://127.0.0.1:" + str(p), ms) in if o.ok != 1 then "not open: " + o.err else let r = redis_call(o.db, ["X"]) in let z = redis_close(o.db) in rt_res(r))
+fn rt_one(text, want) = rt_is(text, rt_ask([text], false, 2000), want)
+fn rt_wrong() = "refused: the server sent something that is not of its protocol"
+fn test_every_kind_of_answer() =
+    rt_one("+OK\r\n", "'OK'") and rt_one(":-42\r\n", "-42") and rt_one("$5\r\na\r\nbc\r\n", "'a\r\nbc'") and rt_one("$0\r\n\r\n", "''") and rt_one("$-1\r\n", "none") and rt_one("*-1\r\n", "none") and rt_one("_\r\n", "none") and
+    rt_one("*3\r\n:1\r\n*2\r\n+a\r\n$-1\r\n-ERR inside\r\n", "[1 ['a' none] !ERR inside]") and rt_one("%1\r\n+k\r\n:1\r\n", "['k' 1]") and rt_one("#t\r\n", "1") and rt_one(",3.25\r\n", "'3.25'") and rt_one("=7\r\ntxt:abc\r\n", "'abc'") and
+    rt_one("-ERR no such thing\r\n", "refused: ERR no such thing") and rt_one("!5\r\nERR x\r\n", "refused: ERR x") and rt_one(":9223372036854775807\r\n", "9223372036854775807")
+fn test_what_is_not_the_protocol() =
+    rt_one("HTTP/1.1 400 Bad Request\r\n", rt_wrong()) and rt_one("\r\n", rt_wrong()) and rt_one("$x\r\n", rt_wrong()) and rt_one("$-2\r\n", rt_wrong()) and rt_one("$99999999999999999999\r\n", rt_wrong()) and rt_one("$900000000\r\n", rt_wrong()) and
+    rt_one("$3\r\nabcd\r\n", rt_wrong()) and rt_one(":1x\r\n", rt_wrong()) and rt_one("$2\r\nab", "refused: the server ended the connection") and rt_one(rt_rep("*1\r\n", 60), rt_wrong()) and rt_one(rt_rep("a", 70000), "refused: the server sent a line without an end")
+fn rt_rep(s, n) = if n == 0 then "" else s + rt_rep(s, n - 1)
+fn test_silence_and_the_end() = rt_is("silence", rt_ask(Nil, true, 300), "refused: nothing came within 300 ms") and rt_is("the end", rt_ask(Nil, false, 2000), "refused: the server ended the connection")
+## after something wrong the connection is over: a later answer must not be taken for that of another command
+fn test_never_out_of_step() = rt_with(["+PONG\r\n", "$3\r\nabcd\r\n+LATE\r\n", "+LATE\r\n"], true, fn(p) =>
+    let o = redis_open("redis://127.0.0.1:" + str(p), 1000) in
+    let a = redis_call(o.db, ["A"]) in
+    let b = redis_call(o.db, ["B"]) in
+    a.ok == 0 and rt_is("later", rt_res(b), rt_wrong()))
+fn test_a_child_does_not_use_the_connection() = rt_with(["+PONG\r\n", "+ours\r\n"], true, fn(p) =>
+    let o = redis_open("redis://127.0.0.1:" + str(p), 1000) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = redis_call(o.db, ["A"]) in let z = os_exit(if r.err == "the connection belongs to the process that opened it" then 0 else 1) in false)
+    else
+        let w = os_waitpid_status(pid) in
+        w == 0 and rt_is("the parent", rt_res(redis_call(o.db, ["B"])), "'ours'"))
+fn rt_no(address) = let o = redis_open(address, 300) in if o.ok == 1 then "open" else o.err
+fn test_addresses() =
+    rt_is("scheme", rt_no("http://x"), "the address begins with redis:// or rediss://") and rt_is("base", rt_no("redis://127.0.0.1/x"), "the database of the address is a number, not 'x'") and
+    rt_is("clear", rt_no("redis://u:p@cache.example.com/0"), "cache.example.com is another computer: the address needs TLS, or tls=off to send the password and the data in the clear") and rt_is("port", rt_no("redis://127.0.0.1:70000"), "the host and the port of the address are not written host:port") and
+    rt_is("nobody", rt_no("redis://127.0.0.1:1"), "cannot connect to 127.0.0.1:1")
+fn rt_url(u) = u.scheme + "|" + u.user + "|" + u.password + "|" + u.host + "|" + str(u.port) + "|" + u.path + "|" + wire_option(u, "a") + "|" + wire_option(u, "b")
+fn test_wire_url() =
+    rt_is("all", rt_url(wire_url("amqp://us%40er:p%3a%2Fw@[::1]:5672/v%2Fh?a=1%262&b=x")), "amqp|us@er|p:/w|::1|5672|v/h|1&2|x") and rt_is("little", rt_url(wire_url("nats://h")), "nats|||h|0|||") and
+    rt_is("at", rt_url(wire_url("x://a@b:c@h")), "x|a@b|c|h|0|||") and (wire_url("h:1")).ok == 0 and (wire_url("x://h:")).ok == 0 and (wire_url("x://h:1a")).ok == 0 and (wire_url("x://[::1")).ok == 0 and (wire_url("x://h" + chr(0))).ok == 0
+
+## --- with a real server ---
+fn rt_server() = os_getenv("LUME_TEST_REDIS")
+fn rt_real(f) =
+    if rt_server() == "" then
+        skip_test("LUME_TEST_REDIS is not set")
+    else
+        let o = redis_open(rt_server(), 5000) in
+        if o.ok != 1 then
+            rt_is("open", o.err, "")
+        else
+            let e = redis_call(o.db, ["FLUSHDB"]) in
+            let out = f(o.db) in
+            let z = redis_close(o.db) in
+            out
+fn rt_all() = chr(0) + "\r\n$3\r\nabc" + chr(255) + "\{\}"
+fn test_real_commands() = rt_real(fn(d) =>
+    let a = redis_put(d, "k", rt_all(), 0) in
+    let b = redis_get(d, "k") in
+    let m = redis_get(d, "none") in
+    let h = redis_call(d, ["HSET", "h", "name", "Ana", "age", "42"]) in
+    let g = redis_call(d, ["HGETALL", "h"]) in
+    let w = redis_call(d, ["INCR", "h"]) in
+    let big = rt_big(22, "0123456789abcdef") in
+    let p = redis_put(d, "big", big, 60) in
+    a.ok == 1 and b.hit == 1 and b.value == rt_all() and m.ok == 1 and m.hit == 0 and rt_is("hash", rt_res(h) + rt_res(g), "2['name' 'Ana' 'age' '42']") and rt_is("wrong type", slice(w.err, 0, 9), "WRONGTYPE") and (redis_get(d, "big")).value == big)
+fn rt_big(n, s) = if n <= 4 then s else rt_big(n - 1, s + s)
+fn rt_sets(n) = if n == 0 then Nil else Cons(["SET", "n" + str(n), str(n * 3)], rt_sets(n - 1))
+fn rt_gets(n) = if n == 0 then Nil else Cons(["GET", "n" + str(n)], rt_gets(n - 1))
+fn rt_sum(vs, t) = match vs
+    Nil        => t
+    Cons(h, r) => rt_sum(r, t + redis_int(h))
+fn test_real_many_in_one_trip() = rt_real(fn(d) =>
+    let s = redis_many(d, rt_sets(2000)) in
+    let g = redis_many(d, rt_gets(2000)) in
+    let x = redis_many(d, [["SET", "a", "x"], ["INCR", "a"], ["GET", "a"]]) in
+    s.ok == 1 and rt_sum(g.vs, 0) == 6003000 and rt_is("one refused", rt_shows(x.vs), "'OK' !ERR value is not an integer or out of range 'x'"))
+fn test_real_transaction() = rt_real(fn(d) =>
+    let a = redis_all(d, [["INCR", "a"], ["INCR", "a"], ["GET", "a"]]) in
+    let b = redis_all(d, [["INCR", "a"], ["NOSUCH"], ["INCR", "a"]]) in
+    let c = redis_get(d, "a") in
+    rt_is("all", rt_shows(a.vs), "1 2 '2'") and b.ok == 0 and rt_is("why", slice(b.err, 0, 19), "ERR unknown command") and rt_is("none ran", c.value, "2"))
+fn rt_child(f) = let p = (unsafe os_fork()) in if p == 0 then (let o = redis_open(rt_server(), 5000) in let z = os_exit(if f(o.db) then 0 else 1) in 0) else p
+fn rt_waits(ps, ok) = match ps
+    Nil        => ok
+    Cons(h, t) => let w = os_waitpid_status(h) in rt_waits(t, ok and w == 0)
+fn rt_children(n, f) = if n == 0 then Nil else Cons(rt_child(f), rt_children(n - 1, f))
+## eight programs add to a number by reading and writing it: without the lock additions are lost
+fn rt_adds(d, n) =
+    if n == 0 then
+        true
+    else
+        let l = redis_lock(d, "sum", 10) in
+        if l.got == 0 then
+            let z = os_sleep_ms(1) in
+            rt_adds(d, n)
+        else
+            let v = toint((redis_get(d, "sum")).value) in
+            let p = redis_put(d, "sum", str(v + 1), 0) in
+            let u = redis_unlock(d, "sum", l.token) in
+            if u.got == 1 then rt_adds(d, n - 1) else false
+fn test_real_lock() = rt_real(fn(d) =>
+    let a = redis_lock(d, "x", 1) in
+    let b = redis_lock(d, "x", 1) in
+    let e = redis_extend(d, "x", a.token, 1) in
+    let n = redis_unlock(d, "x", a.token + 1) in
+    let w = os_sleep_ms(1300) in
+    let late = redis_extend(d, "x", a.token, 10) in
+    let c = redis_lock(d, "x", 1) in
+    let u = redis_unlock(d, "x", a.token) in
+    let z = redis_put(d, "sum", "0", 0) in
+    let ok = rt_waits(rt_children(8, fn(k) => rt_adds(k, 50)), true) in
+    a.got == 1 and b.ok == 1 and b.got == 0 and e.got == 1 and n.got == 0 and late.got == 0 and c.got == 1 and c.token > a.token and u.got == 0 and ok and rt_is("sum", (redis_get(d, "sum")).value, "400"))
+fn test_real_cache() = rt_real(fn(d) =>
+    let make = fn(k) => let c = redis_call(k, ["INCR", "made"]) in let z = os_sleep_ms(200) in {ok: 1, value: "the value", err: ""} in
+    let ok = rt_waits(rt_children(6, fn(k) => (redis_fetch(k, "page", 60, make)).value == "the value"), true) in
+    let bad = redis_fetch(d, "other", 60, fn(k) => {ok: 0, value: "", err: "no oven"}) in
+    let a = redis_count(d, "hits", 2, 1) in
+    let b = redis_count(d, "hits", 3, 60) in
+    let w = os_sleep_ms(1300) in
+    let c = redis_count(d, "hits", 1, 60) in
+    ok and rt_is("made", (redis_get(d, "made")).value, "1") and bad.err == "no oven" and (redis_get(d, "other")).hit == 0 and a.n == 2 and b.n == 5 and c.n == 1)
+fn rt_msgs(ms) = match ms
+    Nil        => ""
+    Cons(h, t) => h.channel + "=" + h.text + " " + rt_msgs(t)
+fn test_real_messages() = rt_real(fn(d) =>
+    let o = redis_open(rt_server(), 5000) in
+    let s = redis_subscribe(o.db, ["news", "other"]) in
+    let none = redis_wait(o.db, 50) in
+    let a = redis_publish(d, "news", "one\r\n$1") in
+    let b = redis_publish(d, "other", "two") in
+    let z = os_sleep_ms(50) in
+    let g = redis_wait(o.db, 2000) in
+    let c = redis_call(o.db, ["GET", "x"]) in
+    s.ok == 1 and none.ok == 1 and none.got == Nil and a.n == 1 and b.n == 1 and rt_is("messages", rt_msgs(g.got), "news=one\r\n$1 other=two ") and c.ok == 0)
+fn test_real_pool() = rt_real(fn(d) =>
+    let p = redis_pool(rt_server(), 2, 5000) in
+    let id = fn(k) => redis_int((redis_call(k, ["CLIENT", "ID"])).v) in
+    let a = redis_with(p, id) in
+    let b = redis_with(p, fn(k) => redis_with(p, id)) in
+    let full = redis_with(p, fn(x) => redis_with(p, fn(y) => redis_with(p, fn(z) => (redis_call(z, ["PING"])).err))) in
+    let k = redis_call(d, ["CLIENT", "KILL", "ID", str(a)]) in
+    let c = redis_with(p, id) in
+    let st = redis_sessions(p) in
+    let put = st.put in
+    let look = st.get in
+    let del = st.del in
+    let s = put("i1", "data", 60) in
+    let g = look("i1") in
+    let e = del("i1") in
+    let gone = look("i1") in
+    let z = redis_pool_close(p) in
+    a > 0 and b > 0 and b != a and c > 0 and c != a and rt_is("full", full, "every connection of the pool is in use") and g == "data" and gone == "")
+fn test_real_waiting_command() = rt_real(fn(d) => let t = os_monotonic_ns() in let r = redis_call_ms(d, ["BLPOP", "empty", "1"], 1000) in let ms = (os_monotonic_ns() - t) / 1000000 in r.ok == 1 and redis_hit(r.v) == 0 and ms >= 900 and ms < 4000)

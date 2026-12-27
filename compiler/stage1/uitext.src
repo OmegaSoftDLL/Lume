@@ -1,0 +1,796 @@
+## uitext.src -- where a person writes (`use std/uitext` with `std/uikit`): fields of one line, areas, the editor of a large text, a combo. Characters are what a
+## person sees as one (an accent, a family of emoji); marking by mouse (twice a word, three times a line) and keys, words, undo and redo, the clipboard, what an
+## input method composes.
+##
+##   ui_input(attrs, hint, value, fn(text) => msg)            a field of one line; ui_password the same with dots, never copied
+##   ui_area(attrs, hint, value, fn(text) => msg)             several lines, folded at the width; it grows with the text up to the ui_max_height of attrs
+##   ui_input_with(attrs, opts, value, f)                     opts = {ui_input_opts() with hint: "..", limit: 80 (characters), multi: 1, wrap: 1, password: 1, readonly: 1, mono: 1, lines: 3 (at least),
+##                                                            enter: 1 (with multi: enter goes to ui_submit, shift+enter makes the line)}
+##   ui_submit(msg)                                           an attribute: the key enter
+##   ui_editor(attrs, opts, doc, fn(doc) => msg)              a text of any size: doc = ui_doc(text), ui_doc_text(doc), ui_doc_lines(doc), ui_doc_line(doc, i), ui_doc_replace(doc, a, b, text)
+##   ui_combo(attrs, hint, options, value, fn(text) => msg)   a field with the texts that hold what was written; ui_search(attrs, hint, value, f)
+##   ui_number(attrs, v, lo, hi, step, fn(v) => msg)          only a number between two, arrows change it
+##   ui_edit(id, "copy" "cut" "paste" "undo" "redo" "all" "delete")     a command for the field with that ui_id: what a menu Edit sends
+## A document is a tree of pieces: a change copies the way to one piece of 2 KB at most, so undo keeps whole documents and costs little.
+use std/uikit
+use std/uirows
+use std/uiparts
+
+## --- documents: leaves {h: 0, s} and nodes {h, l, r}; both have n bytes, nl line ends, f bytes before the first of them, g after the last, m the longest line, k1 k2 q1 q2 a hash -----------
+fn tx_leaf(s: str) -> any = tx_scan(s, 0, count(s), 0, 0, 0, 0, 0, 1, 1, 0 - 1)
+fn tx_scan(s: str, i: int, n: int, nl: int, f: int, m: int, k1: int, k2: int, q1: int, q2: int, last: int) -> any
+    if i >= n
+        let g = n - last - 1
+        return {h: 0, n: n, nl: nl, f: if nl == 0 then n else f, g: g, m: ui_max(m, g), k1: k1, k2: k2, q1: q1, q2: q2, s: s, l: 0, r: 0}
+    let c = ord_at(s, i)
+    let a1 = (k1 * 257 + c + 1) % 2147483647
+    let a2 = (k2 * 1000003 + c + 1) % 2147483629
+    let b1 = q1 * 257 % 2147483647
+    let b2 = q2 * 1000003 % 2147483629
+    if c == 10 then tx_scan(s, i + 1, n, nl + 1, if nl == 0 then i else f, ui_max(m, i - last - 1), a1, a2, b1, b2, i) else tx_scan(s, i + 1, n, nl, f, m, a1, a2, b1, b2, last)
+fn tx_node(a: any, b: any) -> any = {h: ui_max(a.h, b.h) + 1, n: a.n + b.n, nl: a.nl + b.nl, f: if a.nl == 0 then a.n + b.f else a.f, g: if b.nl == 0 then a.g + b.n else b.g, m: ui_max(ui_max(a.m, b.m), a.g + b.f), k1: (a.k1 * b.q1 + b.k1) % 2147483647, k2: (a.k2 * b.q2 + b.k2) % 2147483629, q1: a.q1 * b.q1 % 2147483647, q2: a.q2 * b.q2 % 2147483629, s: "", l: a, r: b}
+fn tx_bal(l: any, r: any) -> any
+    if l.h > r.h + 1
+        return if l.l.h >= l.r.h then tx_node(l.l, tx_node(l.r, r)) else tx_node(tx_node(l.l, l.r.l), tx_node(l.r.r, r))
+    if r.h > l.h + 1
+        return if r.r.h >= r.l.h then tx_node(tx_node(l, r.l), r.r) else tx_node(tx_node(l, r.l.l), tx_node(r.l.r, r.r))
+    tx_node(l, r)
+fn tx_join(a: any, b: any) -> any
+    if a.n == 0
+        return b
+    if b.n == 0
+        return a
+    if a.h == 0 and b.h == 0 and a.n + b.n <= 1024
+        return tx_leaf(a.s + b.s)
+    if a.h > b.h + 1
+        return tx_bal(a.l, tx_join(a.r, b))
+    if b.h > a.h + 1
+        return tx_bal(tx_join(a, b.l), b.r)
+    tx_node(a, b)
+fn tx_build(s: str, a: int, b: int) -> any
+    if b - a <= 1024
+        return tx_leaf(slice(s, a, b))
+    let m = a + (b - a + 2047) / 2048 * 1024
+    let c = if m >= b then a + (b - a) / 2 else m
+    tx_node(tx_build(s, a, c), tx_build(s, c, b))
+fn tx_head(t: any, i: int) -> any = if i <= 0 then tx_leaf("") else if i >= t.n then t else if t.h == 0 then tx_leaf(slice(t.s, 0, i)) else if i <= t.l.n then tx_head(t.l, i) else tx_join(t.l, tx_head(t.r, i - t.l.n))
+fn tx_tail(t: any, i: int) -> any = if i <= 0 then t else if i >= t.n then tx_leaf("") else if t.h == 0 then tx_leaf(slice(t.s, i, t.n)) else if i >= t.l.n then tx_tail(t.r, i - t.l.n) else tx_join(tx_tail(t.l, i), t.r)
+## bytes a to b become s. A small change inside one leaf copies only the way to it
+fn tx_rep(t: any, a: int, b: int, s: str) -> any
+    if t.h == 0 and t.n + count(s) <= 2048
+        return tx_leaf(slice(t.s, 0, a) + s + slice(t.s, b, t.n))
+    if t.h > 0 and count(s) <= 1024
+        if b < t.l.n or b == t.l.n and a < b
+            let l = tx_rep(t.l, a, b, s)
+            return if l.n == 0 then t.r else tx_bal(l, t.r)
+        if a >= t.l.n
+            let r = tx_rep(t.r, a - t.l.n, b - t.l.n, s)
+            return if r.n == 0 then t.l else tx_bal(t.l, r)
+    tx_join(tx_join(tx_head(t, a), tx_build(s, 0, count(s))), tx_tail(t, b))
+fn tx_parts(t: any, a: int, b: int, acc: any) -> any
+    if a >= b or a >= t.n or b <= 0
+        return acc
+    if t.h == 0
+        return Cons(slice(t.s, ui_max(a, 0), ui_min(b, t.n)), acc)
+    tx_parts(t.l, a, ui_min(b, t.l.n), tx_parts(t.r, a - t.l.n, b - t.l.n, acc))
+fn tx_sub(t: any, a: int, b: int) -> str = str_join(tx_parts(t, a, b, Nil), "")
+## where line i begins
+fn tx_start(t: any, i: int) -> int
+    if i <= 0
+        return 0
+    if i > t.nl
+        return t.n
+    if t.h == 0
+        return tx_nth(t.s, 0, i)
+    if i <= t.l.nl then tx_start(t.l, i) else t.l.n + tx_start(t.r, i - t.l.nl)
+fn tx_nth(s: str, i: int, k: int) -> int = if k == 0 then i else let e = str_find(s, "\n", i) in if e < 0 then count(s) else tx_nth(s, e + 1, k - 1)
+## the line where byte o is
+fn tx_lineof(t: any, o: int) -> int
+    if o >= t.n
+        return t.nl
+    if o <= 0
+        return 0
+    if t.h == 0
+        return str_count_of(slice(t.s, 0, o), "\n")
+    if o < t.l.n then tx_lineof(t.l, o) else t.l.nl + tx_lineof(t.r, o - t.l.n)
+fn tx_end(t: any, i: int) -> int = if i >= t.nl then t.n else tx_start(t, i + 1) - 1
+fn tx_byte(t: any, o: int) -> int = if o < 0 or o >= t.n then 0 - 1 else if t.h == 0 then ord_at(t.s, o) else if o < t.l.n then tx_byte(t.l, o) else tx_byte(t.r, o - t.l.n)
+fn tx_same(a: any, b: any) -> bool = a.n == b.n and a.k1 == b.k1 and a.k2 == b.k2 and a.nl == b.nl
+## line ends are "\n" and nothing else of what does not show stays, but the tab
+fn tx_clean(s: str) -> str = if tx_isclean(s, 0, count(s)) then s else str_join(tx_cleaned(s, 0, 0, count(s), Nil), "")
+fn tx_isclean(s: str, i: int, n: int) -> bool = i >= n or (ord_at(s, i) >= 32 and ord_at(s, i) != 127 or ord_at(s, i) == 10 or ord_at(s, i) == 9) and tx_isclean(s, i + 1, n)
+fn tx_cleaned(s: str, a: int, i: int, n: int, acc: any) -> any
+    if i >= n
+        return ub_rev(Cons(slice(s, a, n), acc), Nil)
+    let c = ord_at(s, i)
+    if c >= 32 and c != 127 or c == 10 or c == 9
+        return tx_cleaned(s, a, i + 1, n, acc)
+    let nl = c == 13 and (i + 1 >= n or ord_at(s, ui_min(i + 1, n - 1)) != 10)
+    tx_cleaned(s, i + 1, i + 1, n, if nl then Cons("\n", Cons(slice(s, a, i), acc)) else Cons(slice(s, a, i), acc))
+fn ui_doc(s: str) -> any = let c = tx_clean(s) in {doc: tx_build(c, 0, count(c))}
+fn ui_doc_text(d: any) -> str = tx_sub(d.doc, 0, d.doc.n)
+fn ui_doc_lines(d: any) -> int = d.doc.nl + 1
+fn ui_doc_line(d: any, i: int) -> str = if i < 0 or i > d.doc.nl then "" else tx_sub(d.doc, tx_start(d.doc, i), tx_end(d.doc, i))
+fn ui_doc_bytes(d: any) -> int = d.doc.n
+fn ui_doc_replace(d: any, a0: int, b0: int, s: str) -> any
+    let a = ui_clamp(a0, 0, d.doc.n)
+    let b = ui_clamp(b0, a, d.doc.n)
+    {doc: tx_rep(d.doc, a, b, tx_clean(s))}
+
+## --- the state of a field: doc, a and c (bytes: where the mark began, the caret), gx (the x that up and down keep), undo and redo, und (what the last change was) ------------------------------
+fn ui_input_opts() -> any = {hint: "", limit: 0, multi: 0, wrap: 0, password: 0, readonly: 0, mono: 0, lines: 1, enter: 0, gutter: 0, indent: 0, marks: 0, tabs: 4}
+fn tx_new(t: any) -> any = {t: t, a: 0, c: 0, gx: 0 - 1, undo: Nil, redo: Nil, und: {k: "", o: 0, at_: 0}, down: 0, from: {a: 0, b: 0}, comp: "", cc: 0, act: 0, geo: cell({w: 0 - 1, rows: 0, t: tx_leaf("")}), lines: cell({name: "", t: tx_leaf(""), xs: ub_arr(1)})}
+fn tx_init(p: any) -> any = tx_new(tx_ofprops(p))
+fn tx_ofprops(p: any) -> any = if p.isdoc == 1 then p.v.doc else (ui_doc(p.v)).doc
+fn tx_shows(st: any, p: any) -> bool = if p.isdoc == 1 then tx_same(st.t, p.v.doc) else count(p.v) == st.t.n and tx_sub(st.t, 0, st.t.n) == p.v or not tx_isclean(p.v, 0, count(p.v)) and tx_same(st.t, tx_ofprops(p))
+fn tx_lang(m: any) -> str = if m == 0 then "" else m.name
+fn tx_optsame(a: any, b: any) -> bool = a.o.hint == b.o.hint and a.o.password == b.o.password and a.o.readonly == b.o.readonly and a.o.wrap == b.o.wrap and a.o.multi == b.o.multi and a.o.gutter == b.o.gutter and a.o.lines == b.o.lines and a.o.mono == b.o.mono and tx_lang(a.o.marks) == tx_lang(b.o.marks) and a.rev == b.rev
+## the program gave another text: it is a change as any other, that undo takes back
+fn tx_update(st: any, p: any) -> any
+    if tx_shows(st, p)
+        return st
+    let t = tx_ofprops(p)
+    {st with t: t, a: ui_min(st.a, t.n), c: tx_snap(t, ui_min(st.c, t.n)), undo: Cons({t: st.t, a: st.a, c: st.c}, st.undo), redo: Nil, und: {k: "", o: 0, at_: 0}, comp: ""}
+fn tx_snap(t: any, o: int) -> int
+    let i = tx_lineof(t, o)
+    let a = tx_start(t, i)
+    a + ui_gsnap(tx_sub(t, a, tx_end(t, i)), o - a)
+
+## --- where things are ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn tx_font(cx: any, p: any) -> any = if p.o.mono == 1 then {cx.font with mono: 1} else cx.font
+fn tx_m(cx: any, p: any, s: str) -> any = let g = cx.be.measure in g(tx_font(cx, p), s)
+fn tx_lh(cx: any, p: any) -> int = let m = tx_m(cx, p, "x") in m.asc + m.desc + (if p.o.multi == 1 then cx.font.size / 5 / 64 * 64 else 0)
+fn tx_digits(n: int) -> int = if n < 10 then 1 else 1 + tx_digits(n / 10)
+## the column of the numbers of the lines
+fn tx_gut(cx: any, p: any, st: any) -> int = if p.o.gutter == 0 then 0 else (tx_m(cx, p, "0")).w * (ui_max(3, tx_digits(st.t.nl + 1)) + 2)
+## what a person sees of the line: with what is being composed in it, dots for a password. {s, o: where its bytes begin, k: a place of the document to one of it}
+fn tx_disp(p: any, st: any, i: int) -> any
+    let a = tx_start(st.t, i)
+    let e = tx_end(st.t, i)
+    let s0 = tx_sub(st.t, a, if p.o.wrap == 0 and e - a > 10000 then a + 10000 else e)
+    let s1 = if st.comp != "" and st.c >= a and st.c <= e then (let k = ui_min(st.c - a, count(s0)) in slice(s0, 0, k) + st.comp + slice(s0, k, count(s0))) else s0
+    if p.o.password == 1 then str_join(tx_dotted(ui_glen(s1)), "") else s1
+fn tx_dotted(n: int) -> any = if n <= 0 then Nil else Cons("•", tx_dotted(n - 1))
+fn tx_todisp(p: any, st: any, i: int, o: int) -> int
+    let a = tx_start(st.t, i)
+    let d = o - a + (if st.comp != "" and o >= st.c and st.c >= a and st.c <= tx_end(st.t, i) then (if o == st.c then ui_min(st.cc, count(st.comp)) else count(st.comp)) else 0)
+    if p.o.password == 1 then ui_glen(slice(tx_sub(st.t, a, tx_end(st.t, i)), 0, o - a)) * 3 else if p.o.wrap == 0 then ui_min(d, 10000) else d
+fn tx_todoc(p: any, st: any, i: int, d: int) -> int
+    let a = tx_start(st.t, i)
+    if p.o.password == 1
+        return a + tx_gth(tx_sub(st.t, a, tx_end(st.t, i)), 0, d / 3)
+    let e = tx_end(st.t, i)
+    if st.comp == "" or st.c < a or st.c > e or a + d <= st.c
+        return ui_min(a + d, e)
+    ui_min(e, ui_max(st.c, a + d - count(st.comp)))
+fn tx_gth(s: str, i: int, k: int) -> int = if k <= 0 or i >= count(s) then i else tx_gth(s, ui_gnext(s, i), k - 1)
+## x of a place in a piece of text without line ends; a tab goes to the next multiple of 4 letters
+fn tx_tabw(cx: any, p: any) -> int = ui_max(64, (tx_m(cx, p, " ")).w * (if p.o.wrap == 1 then 1 else p.o.tabs))
+fn tx_xof(cx: any, p: any, s: str, o: int) -> int = tx_xgo(cx, p, s, 0, ui_min(o, count(s)), 0)
+fn tx_xgo(cx: any, p: any, s: str, a: int, o: int, x: int) -> int
+    let t = str_find(s, "\t", a)
+    if t < 0 or t >= o
+        let g = cx.be.caret
+        return x + g(tx_font(cx, p), slice(s, a, count(s)), o - a)
+    let w = tx_tabw(cx, p)
+    let y = x + (tx_m(cx, p, slice(s, a, t))).w
+    tx_xgo(cx, p, s, t + 1, o, (y / w + 1) * w)
+fn tx_oof(cx: any, p: any, s: str, x: int) -> int = tx_ogo(cx, p, s, 0, x, 0)
+fn tx_ogo(cx: any, p: any, s: str, a: int, x: int, at0: int) -> int
+    let t = str_find(s, "\t", a)
+    let e = if t < 0 then count(s) else t
+    let u = slice(s, a, e)
+    let y = at0 + (tx_m(cx, p, u)).w
+    let g = cx.be.hit
+    if t < 0 or x < y
+        return a + g(tx_font(cx, p), u, x - at0)
+    let w = tx_tabw(cx, p)
+    let z = (y / w + 1) * w
+    if x < (y + z) / 2 then t else tx_ogo(cx, p, s, t + 1, x, z)
+## the rows of a line that is folded: where each begins
+fn tx_folds(cx: any, p: any, s: str, w: int) -> any
+    if p.o.wrap == 0 or s == ""
+        return Nil
+    let g = cx.be.wrap
+    g(tx_font(cx, p), if str_find(s, "\t", 0) >= 0 then str_replace(s, "\t", " ") else s, uk_wide(w))
+fn tx_rowof(bs: any, o: int, r: int, a: int) -> any = match bs
+    Nil        => {r: r, a: a}
+    Cons(h, t) => if o >= h then tx_rowof(t, o, r + 1, h) else {r: r, a: a}
+fn tx_rowat(bs: any, r: int, a: int, n: int) -> any = match bs
+    Nil        => {a: a, b: n, last: true}
+    Cons(h, t) => if r <= 0 then {a: a, b: h, last: false} else tx_rowat(t, r - 1, h, n)
+## the heights of the lines at a width: worked out at once for a text of up to 2000 lines, else when a line is seen
+fn tx_geo(cx: any, p: any, st: any, w: int) -> any
+    let g = st.geo.get()
+    if g.w == w and tx_same(g.t, st.t) and (g.rows == 0) == false and g.f == cx.font.size
+        return g.rows
+    let lh = tx_lh(cx, p)
+    let old = g.w == w and uk_isfn(g.rows)
+    let n = st.t.nl + 1
+    let rs = if old then tx_splice(g, st.t, n) else {rows: ur_new(n, lh), a: 0, b: n}
+    let z = if n <= 2000 or rs.b - rs.a <= 200 then tx_fit(cx, p, st, w, rs.rows, rs.a, rs.b, lh) else 0
+    let y = st.geo.set({w: w, rows: rs.rows, t: st.t, f: cx.font.size})
+    rs.rows
+fn tx_fit(cx: any, p: any, st: any, w: int, rows: any, i: int, e: int, lh: int) -> int
+    if i >= e
+        return 0
+    let s = tx_disp(p, {st with comp: ""}, i)
+    let z = ur_set(rows, i, lh * (1 + ub_len(tx_folds(cx, p, s, w), 0)))
+    tx_fit(cx, p, st, w, rows, i + 1, e, lh)
+## the lines that both texts have at the beginning and at the end keep their heights: {rows, a, b}: a to b are to be worked out again
+fn tx_splice(g: any, t: any, n: int) -> any
+    let on = g.t.nl + 1
+    let a = tx_lineof(t, tx_prefix(g.t, t))
+    let suf = tx_suffix(g.t, t)
+    let c = ui_min(ui_min(t.nl - tx_lineof(t, t.n - suf), g.t.nl - tx_lineof(g.t, g.t.n - suf)), ui_min(on, n) - a - 1)
+    let keep = ui_max(c, 0)
+    {rows: ur_splice(g.rows, a, on - keep, n - keep, n), a: a, b: n - keep}
+## how many bytes two documents have in common at the beginning: whole parts are compared by their hash
+fn tx_prefix(a: any, b: any) -> int = tx_common(a, b, 0, ui_min(a.n, b.n), true)
+fn tx_suffix(a: any, b: any) -> int = tx_common(a, b, 0, ui_min(a.n, b.n), false)
+fn tx_common(a: any, b: any, lo: int, hi: int, front: bool) -> int
+    if hi - lo <= 0
+        return lo
+    let m = (lo + hi + 1) / 2
+    let x = if front then tx_hash(a, 0, m) else tx_hash(a, a.n - m, a.n)
+    let y = if front then tx_hash(b, 0, m) else tx_hash(b, b.n - m, b.n)
+    if x.k1 == y.k1 and x.k2 == y.k2 then tx_common(a, b, m, hi, front) else tx_common(a, b, lo, m - 1, front)
+fn tx_hash(t: any, a: int, b: int) -> any
+    if a <= 0 and b >= t.n
+        return t
+    if t.h == 0
+        return tx_leaf(slice(t.s, ui_max(a, 0), ui_min(b, t.n)))
+    if b <= t.l.n
+        return tx_hash(t.l, a, b)
+    if a >= t.l.n
+        return tx_hash(t.r, a - t.l.n, b - t.l.n)
+    let x = tx_hash(t.l, a, t.l.n)
+    let y = tx_hash(t.r, 0, b - t.l.n)
+    {k1: (x.k1 * y.q1 + y.k1) % 2147483647, k2: (x.k2 * y.q2 + y.k2) % 2147483629, q1: x.q1 * y.q1 % 2147483647, q2: x.q2 * y.q2 % 2147483629}
+fn tx_topof(cx: any, p: any, st: any, i: int) -> int = if p.o.wrap == 0 then i * tx_lh(cx, p) else ur_top(tx_geo(cx, p, st, tx_tw(cx, p, st)), i)
+fn tx_tw(cx: any, p: any, st: any) -> int = ui_max(64, cx.w - tx_gut(cx, p, st) - 128)
+## the place of a byte: {x, y, h, i: its line}
+fn tx_where(cx: any, p: any, st: any, o: int) -> any
+    let i = tx_lineof(st.t, o)
+    let s = tx_disp(p, st, i)
+    let d = tx_todisp(p, st, i, o)
+    let lh = tx_lh(cx, p)
+    let y = tx_topof(cx, p, st, i)
+    if p.o.wrap == 0
+        return {x: tx_gut(cx, p, st) + tx_xof(cx, p, s, d), y: y, h: lh, i: i}
+    let r = tx_rowof(tx_folds(cx, p, s, tx_tw(cx, p, st)), d, 0, 0)
+    {x: tx_gut(cx, p, st) + tx_xof(cx, p, slice(s, r.a, count(s)), d - r.a), y: y + r.r * lh, h: lh, i: i}
+fn tx_noeol(s: str, a: int, b: int, last: bool) -> int = if last or b <= a then b else if ord_at(s, b - 1) == 32 then b - 1 else ui_gprev(s, b)
+fn tx_at(cx: any, p: any, st: any, x0: int, y: int) -> int
+    let lh = tx_lh(cx, p)
+    let x = x0 - tx_gut(cx, p, st)
+    if p.o.wrap == 0
+        let i = ui_clamp(y / lh, 0, st.t.nl)
+        return if y < 0 and p.o.multi == 1 then 0 else tx_todoc(p, st, i, tx_oof(cx, p, tx_disp(p, st, i), x))
+    if y < 0
+        return 0
+    let w = tx_tw(cx, p, st)
+    let rs = tx_geo(cx, p, st, w)
+    if y >= ur_total(rs)
+        return st.t.n
+    let i = ur_at(rs, y)
+    let s = tx_disp(p, st, i)
+    let r = tx_rowat(tx_folds(cx, p, s, w), (y - ur_top(rs, i)) / lh, 0, count(s))
+    let e = tx_noeol(s, r.a, r.b, r.last)
+    tx_todoc(p, st, i, ui_min(e, r.a + tx_oof(cx, p, slice(s, r.a, r.b), x)))
+fn tx_measure(cx: any, p: any, st: any, w: int, h: int) -> any
+    let lh = tx_lh(cx, p)
+    let lo = lh * ui_max(1, p.o.lines)
+    if p.o.wrap == 0
+        let g = tx_gut(cx, p, st)
+        let tw = if st.t.nl == 0 then (tx_m(cx, p, tx_disp(p, st, 0))).w else ui_min(st.t.m, 10000) * (tx_m(cx, p, "0")).w
+        return {w: ui_max(g + tw + 192, if st.t.n == 0 then ui_min(w, (tx_m(cx, p, p.o.hint)).w + 192) else 0), h: ui_max(lo, (st.t.nl + 1) * lh)}
+    let ww = if w >= ui_inf() then ui_px(400) else w
+    let rs = tx_geo(cx, p, st, ui_max(64, ww - tx_gut(cx, p, st) - 128))
+    let extra = if st.comp == "" then 0 else lh * tx_more(cx, p, st, rs, ui_max(64, ww - tx_gut(cx, p, st) - 128), lh)
+    {w: ww, h: ui_max(lo, ur_total(rs) + extra)}
+fn tx_more(cx: any, p: any, st: any, rs: any, w: int, lh: int) -> int = let i = tx_lineof(st.t, st.c) in ui_max(0, 1 + ub_len(tx_folds(cx, p, tx_disp(p, st, i), w), 0) - ur_height(rs, i) / lh)
+
+## --- drawing ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn tx_draw(cx: any, p: any, st: any) -> any
+    let lh = tx_lh(cx, p)
+    let g = tx_gut(cx, p, st)
+    let v = cx.vis
+    let sel = {a: ui_min(st.a, st.c), b: ui_max(st.a, st.c)}
+    let w = tx_tw(cx, p, st)
+    let first = if p.o.wrap == 0 then ui_clamp(v.y / lh, 0, st.t.nl) else ur_at(tx_geo(cx, p, st, w), v.y)
+    let q = {cx: cx, p: p, st: st, lh: lh, g: g, w: w, sel: sel, end: v.y + v.h, gut: v.x < g, on: cx.focus and sel.a < sel.b}
+    let hint = if st.t.n == 0 and st.comp == "" and p.o.hint != "" then [dl_text(g, 0, lh, tk_muted(), p.o.hint, tx_font(cx, p))] else Nil
+    let xs = tx_lines(q, first, tx_topof(cx, p, st, first), hint)
+    if not cx.focus or p.o.readonly == 1 or (cx.now - st.act) / 530 % 2 == 1 and cx.reduced == 0
+        return ub_rev(xs, Nil)
+    let c = tx_where(cx, p, st, st.c)
+    ub_rev(Cons(dl_rect(c.x, c.y, 96, c.h, tk_text(), 0), xs), Nil)
+fn tx_lines(q: any, i: int, y: int, acc: any) -> any
+    if i > q.st.t.nl or y >= q.end
+        return acc
+    let s = tx_disp(q.p, q.st, i)
+    let bs = tx_folds(q.cx, q.p, s, q.w)
+    let k = 1 + ub_len(bs, 0)
+    let z = if q.p.o.wrap == 1 then tx_seenrow(q, i, k) else 0
+    let a = if q.gut and q.g > 0 then tx_number(q, i, y, acc) else acc
+    let b = tx_drawrows(q, i, s, tx_marksof(q, i, s), bs, 0, y, a)
+    tx_lines(q, i + 1, y + k * q.lh, b)
+## a line that is higher than it was taken for: the box asks for its size again
+fn tx_seenrow(q: any, i: int, k: int) -> int
+    if q.st.comp != ""
+        return 0
+    let d = ur_set(q.st.geo.get().rows, i, k * q.lh)
+    let g = q.cx.again
+    if d == 0 then 0 else g()
+fn tx_number(q: any, i: int, y: int, acc: any) -> any
+    let s = str(i + 1)
+    let one = (tx_m(q.cx, q.p, "0")).w
+    let on = q.cx.focus and tx_lineof(q.st.t, q.st.c) == i
+    Cons(dl_text(q.g - one * (count(s) + 1), y, q.lh, if on then tk_text() else tk_muted(), s, tx_font(q.cx, q.p)), acc)
+## o.marks is 0 or a language, {name, scan: fn(line, state) => {ms, st}}: ms [{a, b, c, w, bg}] in order, st what goes on in the next line (a comment of several
+## lines). The states of the lines are kept; after a change they are worked out again only until they are the ones of before
+fn tx_marksof(q: any, i: int, s: str) -> any
+    if q.p.o.marks == 0 or q.st.comp != "" or q.p.o.password == 1
+        return Nil
+    let f = q.p.o.marks.scan
+    f(s, tx_state(q.st, q.p.o.marks, i)).ms
+fn tx_state(st: any, lang: any, i: int) -> int
+    let k = st.lines.get()
+    let c = if k.name == lang.name and tx_same(k.t, st.t) then k else tx_states(st, lang, k)
+    let z = if k.name == lang.name and tx_same(k.t, st.t) then 0 else let y = st.lines.set(c) in 0
+    if c.xs[i] > 0 then c.xs[i] - 1 else tx_scanto(st, lang, c.xs, tx_known(c.xs, i), i)
+fn tx_known(xs: any, i: int) -> int = if i == 0 or xs[i] > 0 then i else tx_known(xs, i - 1)
+fn tx_scanto(st: any, lang: any, xs: any, j: int, i: int) -> int
+    let s = if xs[j] > 0 then xs[j] - 1 else 0
+    let z = ub_set(xs, j, s + 1)
+    if j >= i
+        return s
+    let f = lang.scan
+    let r = f(tx_sub(st.t, tx_start(st.t, j), tx_end(st.t, j)), s)
+    let y = ub_set(xs, j + 1, r.st + 1)
+    tx_scanto(st, lang, xs, j + 1, i)
+## the states as far as they are the same for the new text: those before the change, and those after it when the change ends in the same state
+fn tx_states(st: any, lang: any, k: any) -> any
+    let n = st.t.nl + 1
+    let xs = ub_arr(n + 1)
+    if k.name != lang.name
+        return {name: lang.name, t: st.t, xs: xs}
+    let on = k.t.nl + 1
+    let a = tx_lineof(st.t, tx_prefix(k.t, st.t))
+    let suf = tx_suffix(k.t, st.t)
+    let keep = ui_max(0, ui_min(ui_min(st.t.nl - tx_lineof(st.t, st.t.n - suf), k.t.nl - tx_lineof(k.t, k.t.n - suf)), ui_min(on, n) - a - 1))
+    let y = ub_copy(k.xs, xs, 0, a + 1)
+    let r = {name: lang.name, t: st.t, xs: xs}
+    if keep == 0 or xs[ui_max(0, a)] == 0 and a > 0 or n - keep - a > 2000
+        return r
+    let s = tx_scanto(st, lang, xs, a, n - keep)
+    let w = if k.xs[on - keep] == s + 1 then tx_movest(k.xs, xs, on - keep, on, n - on) else 0
+    r
+fn tx_movest(a: any, b: any, i: int, e: int, by: int) -> int = if i >= e then 0 else let z = ub_set(b, i + by, a[i]) in tx_movest(a, b, i + 1, e, by)
+fn tx_drawrows(q: any, i: int, s: str, ms: any, bs: any, a: int, y: int, acc: any) -> any
+    let b = match bs
+        Nil        => count(s)
+        Cons(h, t) => h
+    let x1 = tx_drawrow(q, i, s, ms, a, b, bs == Nil, y, acc)
+    match bs
+        Nil        => x1
+        Cons(h, t) => tx_drawrows(q, i, s, ms, t, h, y + q.lh, x1)
+fn tx_drawrow(q: any, i: int, s: str, ms: any, a: int, b: int, last: bool, y: int, acc: any) -> any
+    let row = slice(s, a, b)
+    let st = q.st
+    let o = tx_start(st.t, i)
+    let e = tx_end(st.t, i)
+    let mark = if q.on and q.sel.a <= e and q.sel.b >= o then tx_selrow(q, i, row, a, b, last, y, o, e, acc) else acc
+    let comp = if st.comp != "" and st.c >= o and st.c <= e then tx_comprow(q, row, st.c - o - a, y, mark) else mark
+    tx_runs(q, row, ms, a, 0, 0, y, comp)
+fn tx_comprow(q: any, row: str, k: int, y: int, acc: any) -> any
+    let a = ui_clamp(k, 0, count(row))
+    let b = ui_clamp(k + count(q.st.comp), 0, count(row))
+    if b <= a
+        return acc
+    let x0 = q.g + tx_xof(q.cx, q.p, row, a)
+    Cons(dl_line(x0, y + q.lh - 64, q.g + tx_xof(q.cx, q.p, row, b), y + q.lh - 64, tk_text(), 64), acc)
+fn tx_selrow(q: any, i: int, row: str, a: int, b: int, last: bool, y: int, o: int, e: int, acc: any) -> any
+    let sa = ui_clamp(tx_todisp(q.p, q.st, i, ui_max(q.sel.a, o)) - a, 0, b - a)
+    let sb = if q.sel.b > e then b - a else ui_clamp(tx_todisp(q.p, q.st, i, q.sel.b) - a, 0, b - a)
+    let more = if last and q.sel.b > e then q.lh / 3 else 0
+    if sb <= sa and more == 0
+        return acc
+    let x0 = tx_xof(q.cx, q.p, row, sa)
+    let x1 = tx_xof(q.cx, q.p, row, ui_max(sa, sb)) + more
+    Cons(dl_rect(q.g + x0, y, x1 - x0, q.lh, tk_select(), 0), acc)
+## the text of a row: a run for each colour and between tabs. ms: [{a, b, c, w (weight), bg}] in order, in bytes of the line; off: where the row begins in it
+fn tx_runs(q: any, row: str, ms: any, off: int, i: int, x: int, y: int, acc: any) -> any
+    let n = count(row)
+    if i >= n or x > q.cx.vis.x + q.cx.vis.w
+        return acc
+    match ms
+        Nil        => tx_run1(q, row, ms, off, i, n, x, y, 0, 0, 0, acc)
+        Cons(m, t) => if m.b <= off + i then tx_runs(q, row, t, off, i, x, y, acc) else if m.a > off + i then tx_run1(q, row, ms, off, i, ui_min(n, m.a - off), x, y, 0, 0, 0, acc) else tx_run1(q, row, ms, off, i, ui_min(n, m.b - off), x, y, m.c, m.w, m.bg, acc)
+fn tx_run1(q: any, row: str, ms: any, off: int, i: int, e0: int, x: int, y: int, c: int, wt: int, bg: int, acc: any) -> any
+    let t = str_find(row, "\t", i)
+    let e = if t >= 0 and t < e0 then t else e0
+    let s = slice(row, i, e)
+    let f0 = tx_font(q.cx, q.p)
+    let f = if wt == 0 then f0 else {f0 with weight: wt}
+    let g = q.cx.be.measure
+    let w = if s == "" then 0 else g(f, s).w
+    let b = if bg == 0 then acc else Cons(dl_rect(q.g + x, y, w, q.lh, bg, 0), acc)
+    let seen = x + w >= q.cx.vis.x - q.g and s != ""
+    let a = if seen then Cons(dl_text(q.g + x, y, q.lh, if c == 0 then q.cx.fg else c, s, f), b) else b
+    if t >= 0 and t == e
+        let tw = tx_tabw(q.cx, q.p)
+        return tx_runs(q, row, ms, off, e + 1, ((x + w) / tw + 1) * tw, y, a)
+    tx_runs(q, row, ms, off, e, x + w, y, a)
+
+## --- changes --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn tx_out(cx: any, p: any, st: any, ch: bool) -> any
+    let c = tx_where(cx, p, st, st.c)
+    let v = if not ch then Nil else [{on: "change", v: if p.isdoc == 1 then {doc: st.t} else tx_sub(st.t, 0, st.t.n)}]
+    {st: {st with act: cx.now}, eat: 1, out: v, lay: if ch then 1 else 0, see: {x: ui_max(0, c.x - 64), y: c.y, w: 256, h: c.h}}
+fn tx_go(cx: any, p: any, st: any, o: int, keep: bool) -> any = tx_out(cx, p, {st with c: o, a: if keep then st.a else o, gx: 0 - 1, und: {k: "", o: 0, at_: 0}}, false)
+fn tx_cutundo(us: any, n: int) -> any = match us
+    Nil        => Nil
+    Cons(h, t) => if n == 0 then Nil else Cons(h, tx_cutundo(t, n - 1))
+## a to b become s, k says what it was: what is typed in a row is one thing to undo, until a pause, a blank or a move
+fn tx_change(cx: any, p: any, st: any, a: int, b: int, s: str, k: str) -> any
+    if p.o.readonly == 1 or a == b and s == ""
+        return ui_yes(st)
+    let one = k != "" and st.und.k == k and st.und.o == (if k == "type" then a else b) and cx.now - st.und.at_ < 2000 and s != " " and s != "\n"
+    let u = if one then st.undo else Cons({t: st.t, a: st.a, c: st.c}, if ub_len(st.undo, 0) > 1000 then tx_cutundo(st.undo, 800) else st.undo)
+    let c = a + count(s)
+    tx_out(cx, p, {st with t: tx_rep(st.t, a, b, s), a: c, c: c, gx: 0 - 1, undo: u, redo: Nil, und: {k: k, o: if k == "type" then c else a, at_: cx.now}, comp: "", cc: 0}, true)
+fn tx_sela(st: any) -> int = ui_min(st.a, st.c)
+fn tx_selb(st: any) -> int = ui_max(st.a, st.c)
+## what may go in: one line in a field, and no more characters than the limit
+fn tx_allowed(p: any, st: any, s0: str) -> str
+    let s1 = tx_clean(s0)
+    let s = if p.o.multi == 1 then s1 else str_replace(str_replace(s1, "\n", " "), "\t", " ")
+    if p.o.limit <= 0
+        return s
+    let have = ui_glen(tx_sub(st.t, 0, tx_sela(st))) + ui_glen(tx_sub(st.t, tx_selb(st), st.t.n))
+    slice(s, 0, tx_gth(s, 0, ui_max(0, p.o.limit - have)))
+fn tx_insert(cx: any, p: any, st: any, s0: str, k: str) -> any = let s = tx_allowed(p, st, s0) in if s == "" and s0 != "" and st.a == st.c then ui_yes({st with comp: "", cc: 0}) else tx_change(cx, p, st, tx_sela(st), tx_selb(st), s, k)
+fn tx_undo(cx: any, p: any, st: any) -> any = match st.undo
+    Nil        => ui_yes(st)
+    Cons(h, t) => if p.o.readonly == 1 then ui_yes(st) else tx_out(cx, p, {st with t: h.t, a: h.a, c: h.c, undo: t, redo: Cons({t: st.t, a: st.a, c: st.c}, st.redo), und: {k: "", o: 0, at_: 0}, comp: ""}, true)
+fn tx_redo(cx: any, p: any, st: any) -> any = match st.redo
+    Nil        => ui_yes(st)
+    Cons(h, t) => if p.o.readonly == 1 then ui_yes(st) else tx_out(cx, p, {st with t: h.t, a: h.a, c: h.c, redo: t, undo: Cons({t: st.t, a: st.a, c: st.c}, st.undo), und: {k: "", o: 0, at_: 0}, comp: ""}, true)
+fn tx_copy(cx: any, p: any, st: any) -> bool
+    if st.a == st.c or p.o.password == 1
+        return false
+    let g = cx.be.clip_set
+    let z = g(tx_sub(st.t, tx_sela(st), tx_selb(st)))
+    true
+## the character, or the word, before or after a place; over the end of a line it is the line end
+fn tx_step(t: any, o: int, d: int, word: bool) -> int
+    let i = tx_lineof(t, o)
+    let a = tx_start(t, i)
+    let e = tx_end(t, i)
+    if d < 0 and o <= a
+        return ui_max(0, a - 1)
+    if d > 0 and o >= e
+        return ui_min(t.n, e + 1)
+    let s = tx_sub(t, a, e)
+    if d < 0 then a + (if word then ui_wprev(s, o - a) else ui_gprev(s, o - a)) else a + (if word then ui_wnext(s, o - a) else ui_gnext(s, o - a))
+fn tx_vert(cx: any, p: any, st: any, dy: int, keep: bool) -> any
+    let w = tx_where(cx, p, st, st.c)
+    let gx = if st.gx >= 0 then st.gx else w.x
+    let y = w.y + dy
+    let o = if y < 0 then 0 else if p.o.wrap == 0 and y >= (st.t.nl + 1) * w.h then st.t.n else tx_at(cx, p, st, gx, y + w.h / 2)
+    let r = tx_go(cx, p, st, o, keep)
+    {r with st: {r.st with gx: gx}}
+fn tx_home(cx: any, p: any, st: any, end: bool) -> int
+    let i = tx_lineof(st.t, st.c)
+    let a = tx_start(st.t, i)
+    let e = tx_end(st.t, i)
+    if p.o.wrap == 1
+        let s = tx_disp(p, st, i)
+        let bs = tx_folds(cx, p, s, tx_tw(cx, p, st))
+        let r = tx_rowof(bs, st.c - a, 0, 0)
+        let q = tx_rowat(bs, r.r, 0, count(s))
+        return if end then a + tx_noeol(s, q.a, q.b, q.last) else a + q.a
+    if end
+        return e
+    let f = a + tx_blanks(tx_sub(st.t, a, e), 0)
+    if st.c == f then a else f
+fn tx_blanks(s: str, i: int) -> int = if i < count(s) then (if ord_at(s, i) == 32 or ord_at(s, i) == 9 then tx_blanks(s, i + 1) else i) else i
+fn tx_word(st: any, o: int) -> any
+    let i = tx_lineof(st.t, o)
+    let a = tx_start(st.t, i)
+    let w = ui_word_at(tx_sub(st.t, a, tx_end(st.t, i)), o - a)
+    {a: a + w.a, b: a + w.b}
+fn tx_grain(p: any, st: any, o: int, k: int) -> any
+    if k >= 3
+        let i = tx_lineof(st.t, o)
+        return {a: tx_start(st.t, i), b: ui_min(st.t.n, tx_end(st.t, i) + 1)}
+    if k == 2 and p.o.password == 0 then tx_word(st, o) else {a: o, b: o}
+fn tx_press(cx: any, p: any, st: any, e: any) -> any
+    let o = tx_at(cx, p, st, e.x, e.y)
+    if e.b == 2 and o >= tx_sela(st) and o <= tx_selb(st) and st.a != st.c
+        return ui_yes(st)
+    let k = ui_clamp(e.clicks, 1, 3)
+    if e.mods % 2 == 1 and k == 1
+        return tx_out(cx, p, {st with c: o, down: 1, from: {a: st.a, b: st.a}, gx: 0 - 1, comp: ""}, false)
+    let g = tx_grain(p, st, o, k)
+    tx_out(cx, p, {st with a: g.a, c: g.b, down: if e.b == 1 then k else 0, from: g, gx: 0 - 1, comp: "", und: {k: "", o: 0, at_: 0}}, false)
+fn tx_drag(cx: any, p: any, st: any, e: any) -> any
+    let g = tx_grain(p, st, tx_at(cx, p, st, e.x, e.y), st.down)
+    let r = if g.a < st.from.a then {st with a: st.from.b, c: g.a} else {st with a: st.from.a, c: ui_max(g.b, st.from.b)}
+    tx_out(cx, p, {r with gx: 0 - 1}, false)
+fn tx_event(cx: any, p: any, st: any, e: any) -> any
+    let k = e.k
+    if k == "down" and (e.b == 1 or e.b == 2)
+        return tx_press(cx, p, st, e)
+    if k == "move"
+        return if st.down > 0 then tx_drag(cx, p, st, e) else ui_not(st)
+    if k == "up"
+        return ui_yes({st with down: 0})
+    if k == "char"
+        return if e.t == "" then ui_not(st) else tx_insert(cx, p, {st with comp: "", cc: 0}, e.t, "type")
+    if k == "ime"
+        return if p.o.readonly == 1 then ui_not(st) else tx_ime(cx, p, st, e)
+    if k == "imeend"
+        return if e.t == "" then {ui_yes({st with comp: "", cc: 0}) with lay: 1} else tx_insert(cx, p, {st with comp: "", cc: 0}, e.t, "type")
+    if k == "blur"
+        return ui_not({st with comp: "", down: 0, act: cx.now})
+    if k == "focus"
+        return ui_not({st with act: cx.now})
+    if k == "say"
+        return if e.b == 3 then tx_change(cx, p, st, 0, st.t.n, tx_allowed(p, {st with a: 0, c: st.t.n}, e.t), "") else ui_not(st)
+    if k == "do"
+        return tx_do(cx, p, st, e.t)
+    if k == "key" then tx_key(cx, p, st, e) else ui_not(st)
+## what is marked goes away when something begins to be composed over it
+fn tx_ime(cx: any, p: any, st: any, e: any) -> any
+    let s = tx_clean(e.t)
+    if st.a != st.c and s != ""
+        let r = tx_change(cx, p, st, tx_sela(st), tx_selb(st), "", "")
+        return {r with st: {r.st with comp: s, cc: ui_clamp(e.b, 0, count(s))}}
+    let n = {st with comp: s, cc: ui_clamp(e.b, 0, count(s))}
+    {tx_out(cx, p, n, false) with lay: 1}
+fn tx_do(cx: any, p: any, st: any, what: str) -> any
+    if what == "copy"
+        let z = tx_copy(cx, p, st)
+        return ui_yes(st)
+    if what == "cut"
+        return if tx_copy(cx, p, st) then tx_change(cx, p, st, tx_sela(st), tx_selb(st), "", "") else ui_yes(st)
+    if what == "paste"
+        let g = cx.be.clip_get
+        let s = g()
+        return if s == "" then ui_yes(st) else tx_insert(cx, p, st, s, "")
+    if what == "undo"
+        return tx_undo(cx, p, st)
+    if what == "redo"
+        return tx_redo(cx, p, st)
+    if what == "all"
+        return {ui_yes({st with a: 0, c: st.t.n, gx: 0 - 1}) with see: 0}
+    if what == "delete" then tx_change(cx, p, st, tx_sela(st), tx_selb(st), "", "") else ui_not(st)
+fn tx_key(cx: any, p: any, st: any, e: any) -> any
+    let k = e.t
+    let sh = e.mods % 2 == 1
+    let ct = bit_and(e.mods, 10) != 0
+    if bit_and(e.mods, 4) != 0
+        return ui_not(st)
+    if ct and count(k) == 1
+        let w = if k == "a" then "all" else if k == "c" then "copy" else if k == "x" then "cut" else if k == "v" then "paste" else if k == "z" then (if sh then "redo" else "undo") else if k == "y" then "redo" else ""
+        return if w == "" then ui_not(st) else tx_do(cx, p, st, w)
+    if k == "insert" and (sh or ct)
+        return tx_do(cx, p, st, if sh then "paste" else "copy")
+    if k == "delete" and sh
+        return tx_do(cx, p, st, "cut")
+    if k == "left" or k == "right"
+        let d = if k == "left" then 0 - 1 else 1
+        if st.a != st.c and not sh and not ct
+            return tx_go(cx, p, st, if d < 0 then tx_sela(st) else tx_selb(st), false)
+        return tx_go(cx, p, st, tx_step(st.t, st.c, d, ct and p.o.password == 0), sh)
+    if k == "home" or k == "end"
+        return tx_go(cx, p, st, if ct then (if k == "home" then 0 else st.t.n) else tx_home(cx, p, st, k == "end"), sh)
+    if k == "backspace" or k == "delete"
+        if st.a != st.c
+            return tx_change(cx, p, st, tx_sela(st), tx_selb(st), "", "")
+        let o = tx_step(st.t, st.c, if k == "delete" then 1 else 0 - 1, ct and p.o.password == 0)
+        return if k == "delete" then tx_change(cx, p, st, st.c, o, "", "") else tx_change(cx, p, st, o, st.c, "", "back")
+    if p.o.multi == 0
+        return ui_not(st)
+    if k == "up" or k == "down"
+        return if ct then ui_not(st) else tx_vert(cx, p, st, if k == "up" then 0 - tx_lh(cx, p) else tx_lh(cx, p), sh)
+    if k == "pageup" or k == "pagedown"
+        let d = ui_max(tx_lh(cx, p), cx.page - tx_lh(cx, p))
+        return tx_vert(cx, p, st, if k == "pageup" then 0 - d else d, sh)
+    if k == "enter"
+        if p.o.enter == 1 and not sh or ct or p.o.readonly == 1
+            return ui_not(st)
+        return tx_insert(cx, p, st, "\n" + (if p.o.indent == 1 then tx_lead(st) else ""), "")
+    if k == "tab" and p.o.indent == 1 and p.o.readonly == 0 and not ct
+        return tx_tabkey(cx, p, st, sh)
+    ui_not(st)
+## the blanks the line of the caret begins with
+fn tx_lead(st: any) -> str
+    let i = tx_lineof(st.t, tx_sela(st))
+    let a = tx_start(st.t, i)
+    let s = tx_sub(st.t, a, tx_sela(st))
+    slice(s, 0, tx_blanks(s, 0))
+fn tx_tabkey(cx: any, p: any, st: any, back: bool) -> any
+    let l0 = tx_lineof(st.t, tx_sela(st))
+    let l1 = tx_lineof(st.t, ui_max(tx_sela(st), tx_selb(st) - 1))
+    if not back and l0 == l1
+        return tx_insert(cx, p, st, "    ", "")
+    let a = tx_start(st.t, l0)
+    let b = tx_end(st.t, l1)
+    let s = str_join([tx_shift(l, back) for l in str_split(tx_sub(st.t, a, b), "\n")], "\n")
+    let r = tx_change(cx, p, st, a, b, s, "")
+    {r with st: {r.st with a: a, c: a + count(s)}}
+fn tx_shift(l: str, back: bool) -> str = if not back then (if l == "" then l else "    " + l) else if count(l) > 0 and ord_at(l, 0) == 9 then slice(l, 1, count(l)) else slice(l, ui_min(4, tx_spaces(l, 0)), count(l))
+fn tx_spaces(l: str, i: int) -> int = if i < count(l) then (if ord_at(l, i) == 32 then tx_spaces(l, i + 1) else i) else i
+fn tx_sem(p: any, st: any) -> any = {role: "edit", name: p.o.hint, value: if p.o.password == 1 then "" else tx_sub(st.t, 0, ui_min(st.t.n, 4096)), flags: (if p.o.password == 1 then 256 else 0) + (if p.o.readonly == 1 then 128 else 0)}
+fn tx_widget() -> any = {ui_widget("text") with focus: 1, init: tx_init, same: tx_optsame, keep: tx_shows, update: tx_update, measure: tx_measure, draw: tx_draw, event: tx_event, sem: tx_sem, cursor: fn(cx, p, st, x, y) => if x < tx_gut(cx, p, st) then "arrow" else "text", tick: fn(cx, p, st) => if cx.focus and cx.reduced == 0 and p.o.readonly == 0 then 530 else 0, caret: fn(cx, p, st) => tx_where(cx, p, st, st.c)}
+
+## --- the fields ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+## what is of the widget (name, focus, off) and what is of its box
+fn tx_mine(attrs: any, mine: bool) -> any = match attrs
+    Nil        => Nil
+    Cons(h, t) => match h
+        UiA(k, v) => if (k >= 50 and k <= 52) == mine or k == 52 then Cons(h, tx_mine(t, mine)) else tx_mine(t, mine)
+        _         => if mine then tx_mine(t, mine) else Cons(h, tx_mine(t, mine))
+fn tx_look() -> any = ui_attrs([ui_bg(tk_sunken()), ui_border(tk_border(), 1), ui_radius(6), ui_pad2(9, 6), ui_hover([ui_line_color(tk_muted())]), ui_within([ui_line_color(tk_accent())]), ui_no_bars(), ui_cursor("text")])
+fn tx_field(attrs: any, look: any, o: any, v: any, isdoc: int, rev: int, f: any) -> any
+    let w = ui_custom(tx_widget(), {o: o, v: v, isdoc: isdoc, rev: rev}, Cons(ui_grow(1), Cons(ui_focused(Nil), Cons(ui_on("change", fn(e) => f(e.v)), tx_mine(attrs, true)))))
+    let how = if o.wrap == 1 then ui_scrolls("y") else if o.multi == 1 then ui_scrolls("xy") else ui_scrolls("x")
+    if o.wrap == 1 then ui_col(ub_app([look, how], tx_mine(attrs, false)), [w]) else ui_row(ub_app([look, how], tx_mine(attrs, false)), [w])
+fn ui_input_with(attrs: any, o: any, v: str, f: any) -> any = tx_field(attrs, tx_look(), o, v, 0, 0, f)
+fn ui_input(attrs: any, hint: str, v: str, f: any) -> any = ui_input_with(attrs, {ui_input_opts() with hint: hint}, v, f)
+fn ui_password(attrs: any, hint: str, v: str, f: any) -> any = ui_input_with(attrs, {ui_input_opts() with hint: hint, password: 1}, v, f)
+fn ui_area(attrs: any, hint: str, v: str, f: any) -> any = ui_input_with(attrs, {ui_input_opts() with hint: hint, multi: 1, wrap: 1, lines: 3}, v, f)
+fn ui_submit(msg: any) -> any = ui_on_key(fn(e) => if e.t == "enter" and bit_and(e.mods, 5) == 0 then msg else ui_pass())
+fn ui_editor(attrs: any, o: any, d: any, f: any) -> any = tx_field(attrs, ui_attrs([ui_bg(tk_sunken())]), {o with multi: 1}, d, 1, 0, f)
+fn ui_edit(id: str, what: str) -> any = UiTell(id, "do", what)
+fn ui_search(attrs: any, hint: str, v: str, f: any) -> any = ui_row([ui_bg(tk_sunken()), ui_border(tk_border(), 1), ui_radius(6), ui_pad2(8, 4), ui_gap(6), ui_align("center"), ui_within([ui_line_color(tk_accent())]), ui_attrs(tx_mine(attrs, false)), ui_on_key(fn(e) => if e.t == "esc" and v != "" then f("") else ui_pass())], [ui_icon([ui_fg(tk_muted()), ui_width(16), ui_height(16), ui_shrink(0)], ui_ic("search")), tx_field(Cons(ui_grow(1), tx_mine(attrs, true)), ui_attrs([ui_no_bars(), ui_pad2(0, 2)]), {ui_input_opts() with hint: hint}, v, 0, 0, f), if v == "" then ui_none() else ui_icon_button([ui_pad(2), ui_click(f(""))], ui_ic("close"), "x")])
+
+fn tx_matches(os: any, v: str, n: int) -> any = match os
+    Nil        => Nil
+    Cons(h, t) => if n == 0 then Nil else if v == "" or str_find(ui_lower(h), v, 0) >= 0 then Cons(h, tx_matches(t, v, n - 1)) else tx_matches(t, v, n)
+fn ui_combo(attrs: any, hint: str, os: any, v: str, f: any) -> any = ui_local({open: false, hi: 0 - 1}, fn(st, me) => tx_combo(attrs, hint, os, v, f, st, me))
+fn tx_combo(attrs: any, hint: str, os: any, v: str, f: any, st: any, me: int) -> any
+    let xs = ub_of(tx_matches(os, ui_lower(v), 200))
+    let n = count(xs)
+    let shut = ui_set(me, {open: false, hi: 0 - 1})
+    let take = fn(i) => ui_batch([shut, f(xs[i])])
+    let key = fn(e) => if e.t == "down" or e.t == "up" then ui_batch([ui_set(me, {open: true, hi: if n == 0 then 0 - 1 else if e.t == "down" then (st.hi + 1) % n else (ui_max(st.hi, 0) + n - 1) % n}), ui_scroll_to("combo rows", ui_max(0, st.hi) * 28)]) else if e.t == "enter" and st.open and st.hi >= 0 and st.hi < n then take(st.hi) else if e.t == "esc" and st.open then shut else ui_pass()
+    let rows = [ui_row([ui_role("menuitem"), ui_selected(i == st.hi), ui_height(28), ui_shrink(0), ui_pad2(10, 5), ui_radius(4), ui_bg(if i == st.hi then tk_hover() else 1), ui_hover([ui_bg(tk_hover())]), ui_click(take(i))], [ui_label([ui_nowrap()], xs[i])]) for i in tx_upto(0, n)]
+    let list = if st.open and n > 0 then ui_layer("below", [ui_bg(tk_raised()), ui_border(tk_border(), 1), ui_radius(8), ui_shadow(12), ui_pad(4), ui_role("list"), ui_scrolls("y"), ui_max_height(240), ui_id("combo rows"), ui_close(shut)], rows) else ui_none()
+    ui_col([ui_on_key(key)], [ui_input(attrs, hint, v, fn(s) => ui_batch([f(s), ui_set(me, {open: true, hi: 0 - 1})])), list])
+fn tx_upto(i: int, n: int) -> any = if i >= n then Nil else Cons(i, tx_upto(i + 1, n))
+
+fn tx_num(s: str) -> any = if tx_isnum(s) then {ok: true, v: toint(s)} else {ok: false, v: 0}
+fn tx_isnum(s: str) -> bool = let n = count(s) in n > 0 and n < 17 and s != "-" and tx_digs(s, if ord_at(s, 0) == 45 then 1 else 0, n)
+fn tx_digs(s: str, i: int, n: int) -> bool = i >= n or ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and tx_digs(s, i + 1, n)
+## what is being written may be no number yet: the value changes when it is one, and what is shown is the value again when the field is left
+fn ui_number(attrs: any, v: int, lo: int, hi: int, step: int, f: any) -> any = ui_local({s: "", on: false}, fn(st, me) => tx_number_(attrs, v, lo, hi, step, f, st, me))
+fn tx_number_(attrs: any, v: int, lo: int, hi: int, step: int, f: any, st: any, me: int) -> any
+    let to = fn(w) => ui_batch([ui_set(me, {s: "", on: false}), f(ui_clamp(w, lo, ui_max(lo, hi)))])
+    let write = fn(s) => let n = tx_num(s) in if n.ok and n.v >= lo and n.v <= hi then ui_batch([ui_set(me, {s: s, on: true}), f(n.v)]) else ui_set(me, {s: s, on: true})
+    let key = fn(e) => if e.t == "up" then to(v + step) else if e.t == "down" then to(v - step) else if e.t == "enter" then to(v) else ui_pass()
+    ui_input(ub_app(attrs, [ui_on_key(key), ui_on("left", fn(e) => to(v))]), "", if st.on then st.s else str(v), write)
+
+## --- tests --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn tx_t_rnd(s: int) -> int = (s * 1103515245 + 12345) % 2147483648
+fn tx_t_str(s: int, n: int) -> str = if n <= 0 then "" else let a = tx_t_rnd(s) in (if a / 65536 % 9 == 0 then "\n" else chr(97 + a / 65536 % 26)) + tx_t_str(a, n - 1)
+fn tx_t_ok(t: any, s: str) -> bool = t.n == count(s) and tx_sub(t, 0, t.n) == s and tx_same(t, tx_build(s, 0, count(s))) and t.nl == str_count_of(s, "\n") and t.m == (tx_leaf(s)).m and tx_t_level(t)
+fn tx_t_level(t: any) -> bool = t.h == 0 or ui_abs(t.l.h - t.r.h) <= 2 and tx_t_level(t.l) and tx_t_level(t.r)
+fn tx_t_edits(t: any, s: str, r: int, k: int) -> bool
+    if k == 0
+        return tx_t_ok(t, s)
+    let a = tx_t_rnd(r)
+    let b = tx_t_rnd(a)
+    let x = a / 65536 % (count(s) + 1)
+    let y = ui_min(count(s), x + (if b % 7 == 0 then b / 65536 % 3000 else b / 65536 % 4))
+    let ins = tx_t_str(b, if b % 5 == 0 then 900 else b / 1024 % 6)
+    let t2 = tx_rep(t, x, y, ins)
+    let s2 = slice(s, 0, x) + ins + slice(s, y, count(s))
+    let l = tx_t_rnd(b) / 65536 % (t2.nl + 1)
+    tx_lineof(t2, tx_start(t2, l)) == l and tx_start(t2, l) == tx_nth(s2, 0, l) and (k % 20 != 0 or tx_t_ok(t2, s2)) and tx_t_edits(t2, s2, tx_t_rnd(b), k - 1)
+fn test_a_document_is_the_string_it_should_be() = let s = tx_t_str(3, 5000) in tx_t_edits(tx_build(s, 0, count(s)), s, 11, 300)
+fn test_common_parts_of_two_documents()
+    let a = (ui_doc("one\ntwo\nthree\nfour")).doc
+    let b = tx_rep(a, 4, 7, "2\n2b")
+    tx_prefix(a, b) == 4 and tx_suffix(a, b) == 11 and tx_prefix(a, a) == a.n
+fn tx_t(v: any, view: any) -> any = ui_test(300, 200, v, fn(s, m) => m, view)
+fn tx_t_line(v: str) -> any = ui_keys(tx_t(v, fn(s) => ui_input([ui_name("Name")], "your name", s, fn(x) => x)), "tab")
+fn tx_t_area(v: str) -> any = ui_keys(tx_t(v, fn(s) => ui_area([ui_name("Text"), ui_size(10), ui_width(80)], "", s, fn(x) => x)), "tab")
+fn tx_t_seq(app: any, ks: any) -> any = match ks
+    Nil        => app
+    Cons(h, t) => tx_t_seq(ui_keys(app, h), t)
+fn test_typing_and_deleting_whole_characters()
+    let app = ui_type(tx_t_line(""), "São é 👨‍👩‍👧!")
+    let a = ui_state(app)
+    let b = ui_state(tx_t_seq(app, ["backspace", "backspace"]))
+    let c = ui_state(tx_t_seq(app, ["home", "right", "delete"]))
+    a == "São é 👨‍👩‍👧!" and b == "São é " and c == "So é "
+fn test_words_marks_and_clipboard()
+    let app = tx_t_line("one two three")
+    let a = ui_state(tx_t_seq(app, ["end", "ctrl+shift+left", "ctrl+x"]))
+    let b = ui_state(tx_t_seq(app, ["home", "ctrl+v"]))
+    let c = ui_state(tx_t_seq(app, ["ctrl+a", "ctrl+c", "delete"]))
+    let d = ui_state(tx_t_seq(app, ["ctrl+v", "ctrl+backspace"]))
+    a == "one two " and b == "threeone two " and c == "" and d == "threeone "
+fn test_undo_and_redo_go_by_words()
+    let app = ui_type(tx_t_line(""), "ab cd")
+    let a = ui_state(ui_keys(app, "ctrl+z"))
+    let b = ui_state(ui_keys(app, "ctrl+z"))
+    let c = ui_state(tx_t_seq(app, ["ctrl+y", "ctrl+shift+z"]))
+    a == "ab" and b == "" and c == "ab cd"
+fn test_the_mouse_marks_words()
+    let app = tx_t_line("one two three")
+    let p = ui_where(app, "Name")
+    let x = p.x + 5 * 8
+    let e = uk_give(app, [{ui_ev("down") with x: ui_px(x), y: ui_px(p.y + 8), a: 1, b: 2}, {ui_ev("up") with x: ui_px(x), y: ui_px(p.y + 8), a: 1, b: 2}])
+    let a = ui_state(ui_type(e, "2"))
+    let b = ui_state(ui_type(ui_drag_to(app, p.x, p.y + 8, p.x + 34, p.y + 8), "x"))
+    a == "one 2 three" and b == "x2 three"
+fn test_what_is_composed_shows_and_then_counts()
+    let app = ui_type(tx_t_line(""), "a")
+    let b = uk_give(app, [{ui_ev("ime") with t: "~", a: 1}])
+    let seen = str_find(ui_shown(b), "\"a~\"", 0) >= 0 and ui_state(b) == "a"
+    let c = uk_give(b, [ui_ev("imeend"), {ui_ev("char") with t: "ã"}])
+    let i = ui_soft_ime(app.be)
+    seen and ui_state(c) == "aã" and i.x > ui_px(20)
+fn test_a_limit_counts_characters()
+    let app = ui_keys(tx_t("", fn(s) => ui_input_with(Nil, {ui_input_opts() with limit: 3}, s, fn(x) => x)), "tab")
+    let z = ui_soft_set_clip(app.be, "éà\nxyz")
+    ui_state(ui_keys(app, "ctrl+v")) == "éà " and ui_state(ui_type(app, "q")) == "éà "
+fn test_a_password_is_never_told()
+    let app = ui_type(ui_keys(tx_t("", fn(s) => ui_password([ui_name("Key")], "", s, fn(x) => x)), "tab"), "abc")
+    let a = tx_t_seq(app, ["ctrl+a", "ctrl+c"])
+    ui_state(app) == "abc" and ui_soft_clip(app.be) == "" and str_find(ui_shown(app), "\"•••\"", 0) >= 0 and ui_said(app) == "edit Key focus\n"
+## a program that refuses a letter: the field shows what the program has
+fn test_the_program_has_the_last_word()
+    let app = ui_keys(ui_test(300, 200, "", fn(s, m) => if tx_isnum(m) or m == "" then m else s, fn(s) => ui_input([ui_name("N")], "", s, fn(x) => x)), "tab")
+    let a = ui_type(app, "1a2")
+    ui_state(a) == "12" and ui_said(a) == "edit N = 12 focus\n"
+## 80 px wide with 9 of pad and border: 10 letters of 6 px
+fn test_an_area_folds_and_the_caret_goes_by_rows()
+    let app = tx_t_area("aaaa bbbb cccc\ndddd")
+    let a = ui_state(ui_type(tx_t_seq(app, ["ctrl+home", "right", "down"]), "X"))
+    let b = ui_state(ui_type(tx_t_seq(app, ["down", "down", "end"]), "Y"))
+    let c = ui_state(ui_type(tx_t_seq(app, ["ctrl+home", "end"]), "Z"))
+    a == "aaaa bbbb cXccc\ndddd" and b == "aaaa bbbb cXccc\nddddY" and c == "aaaa bbbbZ cXccc\nddddY"
+fn test_enter_sends_or_makes_a_line()
+    let app = ui_keys(ui_test(300, 200, {t: "", sent: ""}, fn(s, m) => if m == "send" then {t: "", sent: s.t} else {s with t: m}, fn(s) => ui_input_with([ui_submit("send")], {ui_input_opts() with multi: 1, wrap: 1, enter: 1}, s.t, fn(x) => x)), "tab")
+    let a = ui_type(ui_keys(ui_type(app, "one"), "shift+enter"), "two")
+    let b = ui_state(a)
+    let c = ui_state(ui_keys(a, "enter"))
+    b.t == "one\ntwo" and c.t == "" and c.sent == "one\ntwo"
+fn tx_t_lines(i: int, n: int) -> any = if i >= n then Nil else Cons("line number " + str(i), tx_t_lines(i + 1, n))
+fn test_a_large_text()
+    let app = ui_keys(tx_t(ui_doc(str_join(tx_t_lines(0, 60000), "\n")), fn(d) => ui_editor([ui_grow(1), ui_name("E")], {ui_input_opts() with mono: 1, gutter: 1, indent: 1}, d, fn(x) => x)), "tab")
+    let a = tx_t_seq(app, ["ctrl+end", "enter"])
+    let b = ui_type(a, "the end")
+    let c = ui_shown(b)
+    let d = ui_state(b)
+    let e = ui_state(tx_t_seq(b, ["shift+up", "tab"]))
+    ui_doc_lines(d) == 60001 and ui_doc_line(d, 60000) == "the end" and str_find(c, "\"60001\"", 0) > 0 and str_find(c, "\"line number 59999\"", 0) > 0 and ui_doc_line(e, 59999) == "    line number 59999" and ui_doc_line(e, 60000) == "    the end"
+fn test_a_large_text_that_folds()
+    let app = ui_keys(tx_t(ui_doc(str_join(tx_t_lines(0, 5000), " word word word word word\n")), fn(d) => ui_editor([ui_grow(1), ui_size(10)], {ui_input_opts() with wrap: 1}, d, fn(x) => x)), "tab")
+    let a = ui_type(ui_keys(app, "ctrl+end"), "!")
+    let b = ui_shown(a)
+    let c = ui_wheel(a, 20, 20, 0 - 3000)
+    str_find(b, "4999!", 0) > 0 and ui_doc_line(ui_state(a), 4999) == "line number 4999!"
+fn test_combo()
+    let app = ui_keys(tx_t("", fn(s) => ui_combo([ui_name("City")], "", ["São Paulo", "Santos", "Recife"], s, fn(x) => x)), "tab")
+    let a = ui_said(ui_type(app, "s"))
+    let b = ui_state(tx_t_seq(app, ["down", "down", "enter"]))
+    let c = ui_said(app)
+    str_find(a, "menuitem São Paulo\nmenuitem Santos\n", 0) > 0 and b == "Santos" and str_find(c, "menuitem", 0) < 0
+fn test_number()
+    let app = ui_keys(tx_t(5, fn(s) => ui_number([ui_name("N")], s, 0, 20, 5, fn(x) => x)), "tab")
+    let a = ui_state(ui_keys(app, "up"))
+    let b = ui_state(ui_type(ui_keys(app, "ctrl+a"), "77"))
+    let c = ui_said(ui_keys(app, "enter"))
+    a == 10 and b == 7 and c == "edit N = 7 focus\n"
+fn test_a_menu_edits_a_field()
+    let app = ui_test(300, 200, "abc", fn(s, m) => if m == "all" then ui_do(s, [ui_edit("f", "all"), ui_edit("f", "cut")]) else m, fn(s) => ui_col([ui_shortcut("f5", "all")], [ui_input([ui_id("f")], "", s, fn(x) => x)]))
+    let a = ui_keys(app, "f5")
+    ui_state(a) == "" and ui_soft_clip(app.be) == "abc"

@@ -1,0 +1,306 @@
+## rt_mont.src -- the product of Montgomery, what RSA and P-384 spend their time in, as a runtime routine written in Lume, compiled by
+## `lumec --raw` to machine words. Called from bignum (bn_mmb).
+##   crypto_mont_mul(out, a, b, m, minv) -> out, which holds a * b / 2^(30 k) mod m
+## A number is k limbs of 30 bits, the least significant first, each in 8 bytes of a buffer; m (odd) gives k, minv is -1 / m mod 2^30, a and b are
+## below m. out is another buffer, of k + 2 limbs or more; what follows its k limbs is zero at the end. No branch and no address depends on
+## the values. A sum of two products, a limb and a carry stays below 2^62.
+
+## a buffer of at least n bytes
+fn __rt_mo_buf(b, n) =
+    if bit_and(b, 7) != 0 or b == 0 then
+        1
+    else if load8(b) != 15 then
+        1
+    else if bit_shr(load64(b), 8) < n then
+        1
+    else
+        0
+fn crypto_mont_mul(out, a, b, m, minv_v) =
+    let minv = __rl_int(minv_v) in
+    let n = if __rt_mo_buf(m, 8) == 0 then bit_shl(bit_shr(load64(m), 11), 3) else 0 in
+    if n == 0 or out == a or out == b or out == m then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_mont_msg"))
+    else if __rt_mo_buf(a, n) + __rt_mo_buf(b, n) + __rt_mo_buf(out, n + 16) != 0 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_mont_msg"))
+    else
+        let t = out + 8 in
+        let mp = m + 8 in
+        let z = __rt_mo_zero(t, n + 16) in
+        let g = __rt_mo_rows(t, a + 8, b + 8, mp, minv, 0, n) in
+        let c = __rt_mo_less(t, mp, 0, n, 0) in
+        let s = __rt_mo_sub(t, mp, bit_xor(bit_shr(load64(t + n) + c, 63), 0 - 1), 0, n, 0) in
+        let e = store64(t + n, 0) in
+        out
+fn __rt_mo_zero(t, n) =
+    if n <= 0 then
+        0
+    else
+        let z = store64(t + n - 8, 0) in
+        __rt_mo_zero(t, n - 8)
+## t = (t + a_i b + u m) / 2^30 for each limb of a
+fn __rt_mo_rows(t, a, b, m, minv, i, n) =
+    if i >= n then
+        0
+    else
+        let x = load64(a + i) in
+        let u = bit_and((load64(t) + x * load64(b)) * minv, 1073741823) in
+        let c = __rt_mo_row(t, b, m, x, u, bit_shr(load64(t) + x * load64(b) + u * load64(m), 30), 8, n) in
+        let v = load64(t + n) + c in
+        let s0 = store64(t + n - 8, bit_and(v, 1073741823)) in
+        let s1 = store64(t + n, bit_shr(v, 30)) in
+        __rt_mo_rows(t, a, b, m, minv, i + 8, n)
+fn __rt_mo_row(t, b, m, x, u, c, j, n) =
+    if n - j >= 32 then
+        let p0 = load64(t + j) + x * load64(b + j) + u * load64(m + j) + c in
+        let s0 = store64(t + j - 8, bit_and(p0, 1073741823)) in
+        let p1 = load64(t + j + 8) + x * load64(b + j + 8) + u * load64(m + j + 8) + bit_shr(p0, 30) in
+        let s1 = store64(t + j, bit_and(p1, 1073741823)) in
+        let p2 = load64(t + j + 16) + x * load64(b + j + 16) + u * load64(m + j + 16) + bit_shr(p1, 30) in
+        let s2 = store64(t + j + 8, bit_and(p2, 1073741823)) in
+        let p3 = load64(t + j + 24) + x * load64(b + j + 24) + u * load64(m + j + 24) + bit_shr(p2, 30) in
+        let s3 = store64(t + j + 16, bit_and(p3, 1073741823)) in
+        __rt_mo_row(t, b, m, x, u, bit_shr(p3, 30), j + 32, n)
+    else if j >= n then
+        c
+    else
+        let p = load64(t + j) + x * load64(b + j) + u * load64(m + j) + c in
+        let s = store64(t + j - 8, bit_and(p, 1073741823)) in
+        __rt_mo_row(t, b, m, x, u, bit_shr(p, 30), j + 8, n)
+## the borrow of t - m: 0 or -1
+fn __rt_mo_less(t, m, j, n, c) = if j >= n then c else __rt_mo_less(t, m, j + 8, n, bit_shr(load64(t + j) - load64(m + j) + c, 30))
+## t = t - m where the mask k is all ones, t where it is zero
+fn __rt_mo_sub(t, m, k, j, n, c) =
+    if j >= n then
+        0
+    else
+        let v = load64(t + j) - bit_and(load64(m + j), k) + c in
+        let s = store64(t + j, bit_and(v, 1073741823)) in
+        __rt_mo_sub(t, m, k, j + 8, n, bit_shr(v, 30))
+
+## --- powers ------------------------------------------------------------------------------------------------------------------
+##   crypto_modexp(b, e, m) -> b^e mod m, as many bytes as m has; "" when m is even or below 3, or e is empty
+## All numbers are texts of bytes, the most significant first. Inside they are words of 64 bits, the least significant first, and a
+## product of words comes from mac64. Windows of 4 bits: each squares four times and multiplies once, by the entry of the table taken
+## by reading all 16 of them. Time and addresses depend on the sizes of b, e and m and on the number of bits of m, never on the rest.
+## The work area c: m, -1 / m mod 2^64, n (the bytes of a number, a multiple of 8), t, the high word of mac64, and three words for
+## short texts; then m at 64, t (n + 16 bytes), and the vectors: 0 R^2 mod m, 1 the result, 2 a piece of b, 3 the entry taken, 4 .. 19 the
+## table. It is wiped before the end
+
+fn __rt_me_v(c, k) = c + 80 + (2 + k) * load64(c + 16)
+## t = t + x b, from the byte j on, the carry in the word p
+fn __rt_me_row(t, b, x, j, p, n) =
+    if n - j >= 32 then
+        let s0 = store64(t + j, mac64(p, x, load64(b + j), load64(t + j))) in
+        let s1 = store64(t + j + 8, mac64(p, x, load64(b + j + 8), load64(t + j + 8))) in
+        let s2 = store64(t + j + 16, mac64(p, x, load64(b + j + 16), load64(t + j + 16))) in
+        let s3 = store64(t + j + 24, mac64(p, x, load64(b + j + 24), load64(t + j + 24))) in
+        __rt_me_row(t, b, x, j + 32, p, n)
+    else if j >= n then
+        0
+    else
+        let s = store64(t + j, mac64(p, x, load64(b + j), load64(t + j))) in
+        __rt_me_row(t, b, x, j + 8, p, n)
+## t = (t + u m) / 2^64, from the byte j on
+fn __rt_me_red(t, m, u, j, p, n) =
+    if n - j >= 32 then
+        let s0 = store64(t + j - 8, mac64(p, u, load64(m + j), load64(t + j))) in
+        let s1 = store64(t + j, mac64(p, u, load64(m + j + 8), load64(t + j + 8))) in
+        let s2 = store64(t + j + 8, mac64(p, u, load64(m + j + 16), load64(t + j + 16))) in
+        let s3 = store64(t + j + 16, mac64(p, u, load64(m + j + 24), load64(t + j + 24))) in
+        __rt_me_red(t, m, u, j + 32, p, n)
+    else if j >= n then
+        0
+    else
+        let s = store64(t + j - 8, mac64(p, u, load64(m + j), load64(t + j))) in
+        __rt_me_red(t, m, u, j + 8, p, n)
+fn __rt_me_rows(c, a, b, i, n) =
+    if i >= n then
+        0
+    else
+        let t = load64(c + 24) in
+        let p = c + 32 in
+        let z0 = store64(p, 0) in
+        let r0 = __rt_me_row(t, b, load64(a + i), 0, p, n) in
+        let s0 = store64(t + n, mac64(p, 0, 0, load64(t + n))) in
+        let s1 = store64(t + n + 8, load64(p)) in
+        let u = load64(t) * load64(c + 8) in
+        let z1 = store64(p, 0) in
+        let d = mac64(p, u, load64(load64(c)), load64(t)) in
+        let r1 = __rt_me_red(t, load64(c), u, 8, p, n) in
+        let s2 = store64(t + n - 8, mac64(p, 0, 0, load64(t + n))) in
+        let s3 = store64(t + n, load64(t + n + 8) + load64(p)) in
+        __rt_me_rows(c, a, b, i + 8, n)
+## o = t - m; the borrow, 0 or 1
+fn __rt_me_sub(o, t, m, j, n, br) =
+    if j >= n then
+        br
+    else
+        let a = load64(t + j) in
+        let b = load64(m + j) in
+        let d = a - b in
+        let e = d - br in
+        let b1 = bit_or(bit_and(bit_xor(a, 0 - 1), b), bit_and(bit_xor(bit_xor(a, b), 0 - 1), d)) in
+        let s = store64(o + j, e) in
+        __rt_me_sub(o, t, m, j + 8, n, bit_shru(bit_or(b1, bit_and(bit_xor(d, 0 - 1), e)), 63))
+## o = t where the mask k is all ones
+fn __rt_me_pick(o, t, k, j, n) =
+    if j >= n then
+        0
+    else
+        let x = load64(o + j) in
+        let s = store64(o + j, bit_xor(x, bit_and(bit_xor(x, load64(t + j)), k))) in
+        __rt_me_pick(o, t, k, j + 8, n)
+## o = t mod m, for t below 2 m (n bytes and a word)
+fn __rt_me_fin(c, o) =
+    let t = load64(c + 24) in
+    let n = load64(c + 16) in
+    let br = __rt_me_sub(o, t, load64(c), 0, n, 0) in
+    __rt_me_pick(o, t, 0 - bit_and(br, bit_xor(load64(t + n), 1)), 0, n)
+## o = a b / 2^(8 n) mod m, for a below 2^(8 n) and b below m
+fn __rt_me_mul(c, o, a, b) =
+    let n = load64(c + 16) in
+    let z = __rt_mo_zero(load64(c + 24), n + 16) in
+    let r = __rt_me_rows(c, a, b, 0, n) in
+    __rt_me_fin(c, o)
+fn __rt_me_sum(t, a, b, j, p, n) =
+    if j >= n then
+        0
+    else
+        let s = store64(t + j, mac64(p, 1, load64(a + j), load64(b + j))) in
+        __rt_me_sum(t, a, b, j + 8, p, n)
+## o = a + b mod m
+fn __rt_me_add(c, o, a, b) =
+    let t = load64(c + 24) in
+    let n = load64(c + 16) in
+    let z = store64(c + 32, 0) in
+    let r = __rt_me_sum(t, a, b, 0, c + 32, n) in
+    let h = store64(t + n, load64(c + 32)) in
+    __rt_me_fin(c, o)
+## bytes, the most significant first, to words and back
+fn __rt_me_in(o, s, len, i) =
+    if i >= len then
+        0
+    else
+        let x = store8(o + i, load8(s + len - 1 - i)) in
+        __rt_me_in(o, s, len, i + 1)
+fn __rt_me_copy(o, a, j, n) =
+    if j >= n then
+        0
+    else
+        let s = store64(o + j, load64(a + j)) in
+        __rt_me_copy(o, a, j + 8, n)
+fn __rt_me_total(s, i, len, acc) = if i >= len then acc else __rt_me_total(s, i + 1, len, acc + load8(s + i))
+## the bits of m
+fn __rt_me_bits(m, j) = if load64(m + j) != 0 then 8 * j + 64 - clz64(load64(m + j)) else __rt_me_bits(m, j - 8)
+fn __rt_me_dbl(c, o, k) =
+    if k <= 0 then
+        0
+    else
+        let a = __rt_me_add(c, o, o, o) in
+        __rt_me_dbl(c, o, k - 1)
+## o: 2^0 in the form of Montgomery becomes 2^x, by the bits of x from k down
+fn __rt_me_two(c, o, x, k) =
+    if k < 0 then
+        0
+    else
+        let q = __rt_me_mul(c, o, o, o) in
+        let d = __rt_me_dbl(c, o, bit_and(bit_shr(x, k), 1)) in
+        __rt_me_two(c, o, x, k - 1)
+fn __rt_me_inv(m, x, k) = if k <= 0 then 0 - x else __rt_me_inv(m, x * (2 - m * x), k - 1)
+## b mod m in the form of Montgomery: pieces of n bytes, the first the short one; r = r 2^(8 n) + piece
+fn __rt_me_base(c, s, off, len, part) =
+    if off >= len then
+        0
+    else
+        let n = load64(c + 16) in
+        let r = __rt_me_v(c, 1) in
+        let x = __rt_me_v(c, 2) in
+        let q = __rt_me_v(c, 0) in
+        let z = __rt_mo_zero(x, n) in
+        let i = __rt_me_in(x, s + off, part, 0) in
+        let a = __rt_me_mul(c, r, r, q) in
+        let b = __rt_me_mul(c, x, x, q) in
+        let d = __rt_me_add(c, r, r, x) in
+        __rt_me_base(c, s, off + part, len, n)
+fn __rt_me_table(c, k) =
+    if k >= 16 then
+        0
+    else
+        let x = __rt_me_mul(c, __rt_me_v(c, 4 + k), __rt_me_v(c, 3 + k), __rt_me_v(c, 5)) in
+        __rt_me_table(c, k + 1)
+fn __rt_me_or(o, a, k, j, n) =
+    if j >= n then
+        0
+    else
+        let s = store64(o + j, bit_or(load64(o + j), bit_and(load64(a + j), k))) in
+        __rt_me_or(o, a, k, j + 8, n)
+fn __rt_me_take(o, tb, w, i, n) =
+    if i >= 16 then
+        0
+    else
+        let s = __rt_me_or(o, tb, bit_shr(bit_xor(i, w) - 1, 63), 0, n) in
+        __rt_me_take(o, tb + n, w, i + 1, n)
+fn __rt_me_pow(c, e, i, k) =
+    if i >= k then
+        0
+    else
+        let r = __rt_me_v(c, 1) in
+        let o = __rt_me_v(c, 3) in
+        let n = load64(c + 16) in
+        let q0 = __rt_me_mul(c, r, r, r) in
+        let q1 = __rt_me_mul(c, r, r, r) in
+        let q2 = __rt_me_mul(c, r, r, r) in
+        let q3 = __rt_me_mul(c, r, r, r) in
+        let z = __rt_mo_zero(o, n) in
+        let w = bit_and(bit_shr(load8(e + bit_shr(i, 1)), 4 - 4 * bit_and(i, 1)), 15) in
+        let s = __rt_me_take(o, __rt_me_v(c, 4), w, 0, n) in
+        let p = __rt_me_mul(c, r, o, r) in
+        __rt_me_pow(c, e, i + 1, k)
+fn __rt_me_out(o, a, len, i) =
+    if i >= len then
+        0
+    else
+        let x = store8(o + i, load8(a + len - 1 - i)) in
+        __rt_me_out(o, a, len, i + 1)
+fn crypto_modexp(b, e, m) =
+    let bl = __rl_slen(b) in
+    let el = __rl_slen(e) in
+    let ml = __rl_slen(m) in
+    let n = bit_shl(bit_shr(ml + 7, 3), 3) in
+    let o = __rt_stralloc(ml) in
+    let w = __rt_stralloc(80 + 22 * n) in
+    let c = w + 8 in
+    let mp = __rl_sptr(m, c + 40) in
+    if ml < 1 or el < 1 then
+        2
+    else if bit_and(load8(mp + ml - 1), 1) == 0 or __rt_me_total(mp, 0, ml, 0) == 1 then
+        2
+    else
+        let z = __rt_mo_zero(c + 64, 16 + 22 * n) in
+        let h0 = store64(c, c + 64) in
+        let h2 = store64(c + 16, n) in
+        let h3 = store64(c + 24, c + 64 + n) in
+        let i0 = __rt_me_in(c + 64, mp, ml, 0) in
+        let h1 = store64(c + 8, __rt_me_inv(load64(c + 64), load64(c + 64), 5)) in
+        let one = __rt_me_v(c, 4) in
+        let bits = __rt_me_bits(c + 64, n - 8) in
+        let i1 = store8(one + bit_shr(bits - 1, 3), bit_shl(1, bit_and(bits - 1, 7))) in
+        let i2 = __rt_me_dbl(c, one, 8 * n - bits + 1) in
+        let i3 = __rt_me_copy(__rt_me_v(c, 0), one, 0, n) in
+        let i4 = __rt_me_two(c, __rt_me_v(c, 0), 8 * n, 63 - clz64(8 * n)) in
+        let pieces = (bl + n - 1) / n in
+        let i5 = __rt_me_base(c, __rl_sptr(b, c + 48), 0, bl, bl - (pieces - 1) * n) in
+        let i6 = __rt_me_copy(__rt_me_v(c, 5), __rt_me_v(c, 1), 0, n) in
+        let i7 = __rt_me_table(c, 2) in
+        let i8 = __rt_me_copy(__rt_me_v(c, 1), one, 0, n) in
+        let i9 = __rt_me_pow(c, __rl_sptr(e, c + 56), 0, 2 * el) in
+        let u = __rt_me_v(c, 2) in
+        let j0 = __rt_mo_zero(u, n) in
+        let j1 = store64(u, 1) in
+        let j2 = __rt_me_mul(c, __rt_me_v(c, 1), u, __rt_me_v(c, 1)) in
+        let j3 = __rt_me_out(o + 8, __rt_me_v(c, 1), ml, 0) in
+        let k = __rt_mo_zero(c, 80 + 22 * n) in
+        if ml > 7 then
+            o
+        else
+            __rl_mksl(o + 8, ml, ml, 0)

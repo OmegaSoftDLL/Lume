@@ -1,0 +1,394 @@
+## uicanvas.src -- a canvas of nodes and edges (`use std/uicanvas` with `std/uikit`): a graph, a plan, a flow, moved and seen at any zoom.
+##
+##   ui_canvas(attrs, nodes, edges, opts)    nodes [ui_cnode(id, x, y, w, h, title)] with x, y, w, h in pixels of the canvas; edges [ui_cedge(from, to, label)]
+##   opts = {ui_canvas_opts() with sel: ["a"], on: fn(e) => msg, map: 1, grid: 24}
+##     e.k is what happened: "select" (e.ids), "move" (e.ids moved by e.dx, e.dy: while dragged and with the arrows), "open" (e.id: double click or enter),
+##     "connect" (e.from, e.to: a line pulled from the dot on the right of a node to another), "edge" (e.i: a click on an edge), "delete" (e.ids), "view" (e.x, e.y, e.z)
+##   The canvas keeps where it looks and its zoom: the wheel moves it (shift: across), ctrl+wheel zooms where the pointer is, the middle button or alt+drag moves it,
+##   a drag on nothing selects what is in the box, a click on the small map goes there; keys: tab and shift+tab go from node to node, the arrows move what is selected
+##   (shift: by 1), enter opens, delete, ctrl+a selects all, f shows all, 0 the zoom of one, + and - zoom.
+##   ui_canvas_hit(nodes, x, y) the node at a place of the canvas ("" none)   ui_canvas_edge_at(nodes, edges, x, y, near) the edge near a place (-1 none)
+##   ui_canvas_points(a, b) the cubic between two nodes, as uidraw's curve takes it
+## A node may have a colour (ui_cnode_color), a second line (ui_cnode_note) and a shape: "box", "round", "pill", "diamond". Nodes and edges that are not seen are not drawn.
+use std/uikit
+
+fn ui_cnode(id: str, x: int, y: int, w: int, h: int, title: str) -> any = {id: id, x: ui_clamp(x, 0 - 1000000000, 1000000000), y: ui_clamp(y, 0 - 1000000000, 1000000000), w: ui_clamp(w, 8, 100000), h: ui_clamp(h, 8, 100000), title: title, note: "", color: 0, shape: "round"}
+fn ui_cnode_color(n: any, c: int) -> any = {n with color: c}
+fn ui_cnode_note(n: any, s: str) -> any = {n with note: s}
+fn ui_cnode_shape(n: any, s: str) -> any = {n with shape: s}
+fn ui_cedge(from: str, to: str, label: str) -> any = {from: from, to: to, label: label, color: 0, dash: 0}
+fn ui_cedge_color(e: any, c: int) -> any = {e with color: c}
+fn ui_cedge_dashed(e: any) -> any = {e with dash: 1}
+fn ui_canvas_opts() -> any = {sel: Nil, on: fn(e) => ui_ignore(), map: 1, grid: 24, x: 0, y: 0, zoom: 1000}
+fn cv_ev(k: str) -> any = {k: k, ids: Nil, id: "", dx: 0, dy: 0, from: "", to: "", i: 0 - 1, x: 0, y: 0, z: 0}
+
+## --- places -----------------------------------------------------------------------------------------------------------------------------------------------------------
+fn cv_find(xs: any, id: str) -> any = match xs
+    Nil        => 0
+    Cons(h, t) => if h.id == id then h else cv_find(t, id)
+fn cv_has(xs: any, id: str) -> bool = match xs
+    Nil        => false
+    Cons(h, t) => h == id or cv_has(t, id)
+## a table of the nodes by name, so that an edge finds its two ends at once
+fn cv_hash(s: str, i: int, h: int) -> int = if i >= count(s) or i > 64 then h else cv_hash(s, i + 1, (h * 31 + ord_at(s, i)) % 1000003)
+fn cv_tab(xs: any) -> any
+    let n = ui_max(16, ub_len(xs, 0) * 2)
+    let a = ub_arr(n)
+    let z = cv_tabput(xs, a, n)
+    {a: a, n: n}
+fn cv_tabput(xs: any, a: any, n: int) -> int = match xs
+    Nil        => 0
+    Cons(h, t) => let k = cv_hash(h.id, 0, 7) % n in let z = ub_set(a, k, Cons(h, if a[k] == 0 then Nil else a[k])) in cv_tabput(t, a, n)
+fn cv_get(tb: any, id: str) -> any = let b = tb.a[cv_hash(id, 0, 7) % tb.n] in if b == 0 then 0 else cv_find(b, id)
+fn cv_in(n: any, x: int, y: int) -> bool = x >= n.x and y >= n.y and x < n.x + n.w and y < n.y + n.h
+## the last one is on top
+fn ui_canvas_hit(nodes: any, x: int, y: int) -> str = cv_hitgo(nodes, x, y, "")
+fn cv_hitgo(xs: any, x: int, y: int, best: str) -> str = match xs
+    Nil        => best
+    Cons(h, t) => cv_hitgo(t, x, y, if cv_in(h, x, y) then h.id else best)
+## the cubic from the right of a to the left of b; it bends more when b is behind a
+fn ui_canvas_points(a: any, b: any) -> any
+    let x0 = a.x + a.w
+    let y0 = a.y + a.h / 2
+    let x1 = b.x
+    let y1 = b.y + b.h / 2
+    let d = ui_max(40, ui_min(400, ui_abs(x1 - x0) / 2 + (if x1 < x0 then ui_abs(y1 - y0) / 2 + 60 else 0)))
+    [x0, y0, x0 + d, y0, x1 - d, y1, x1, y1]
+fn cv_at(p: any, t: int) -> any
+    let u = 1000 - t
+    let a = u * u / 1000 * u / 1000
+    let b = 3 * u * u / 1000 * t / 1000
+    let c = 3 * u * t / 1000 * t / 1000
+    let d = t * t / 1000 * t / 1000
+    {x: (a * p[0] + b * p[2] + c * p[4] + d * p[6]) / 1000, y: (a * p[1] + b * p[3] + c * p[5] + d * p[7]) / 1000}
+fn cv_near(p: any, x: int, y: int, t: int, best: int) -> int
+    if t > 1000
+        return best
+    let q = cv_at(p, t)
+    let dx = ui_clamp(q.x - x, 0 - 100000, 100000)
+    let dy = ui_clamp(q.y - y, 0 - 100000, 100000)
+    cv_near(p, x, y, t + 25, ui_min(best, dx * dx + dy * dy))
+fn ui_canvas_edge_at(nodes: any, edges: any, x: int, y: int, near: int) -> int = cv_edgego(cv_tab(nodes), nodes, edges, x, y, near * near, 0, 0 - 1)
+fn cv_edgego(a: any, nodes: any, es: any, x: int, y: int, n2: int, i: int, best: int) -> int = match es
+    Nil        => best
+    Cons(h, t) => let f = cv_get(a, h.from) in let g = cv_get(a, h.to) in cv_edgego(a, nodes, t, x, y, n2, i + 1, if uk_isfn(f) and uk_isfn(g) and cv_near(ui_canvas_points(f, g), x, y, 0, 1000000000000) <= n2 then i else best)
+fn cv_bounds(xs: any, b: any) -> any = match xs
+    Nil        => b
+    Cons(h, t) => cv_bounds(t, if b == 0 then {x0: h.x, y0: h.y, x1: h.x + h.w, y1: h.y + h.h} else {x0: ui_min(b.x0, h.x), y0: ui_min(b.y0, h.y), x1: ui_max(b.x1, h.x + h.w), y1: ui_max(b.y1, h.y + h.h)})
+fn cv_inbox(xs: any, x0: int, y0: int, x1: int, y1: int, acc: any) -> any = match xs
+    Nil        => ub_rev(acc, Nil)
+    Cons(h, t) => cv_inbox(t, x0, y0, x1, y1, if h.x < x1 and h.x + h.w > x0 and h.y < y1 and h.y + h.h > y0 then Cons(h.id, acc) else acc)
+fn cv_ids(xs: any) -> any = [n.id for n in xs]
+
+## --- where the canvas looks: v = {x, y, z}, x and y the place of the canvas at the top left corner in 1/64 pixel, z the zoom in 1/1000 ---------------------------------
+fn cv_zoom(z: int) -> int = ui_clamp(z, 100, 4000)
+## from the screen (1/64 inside the widget) to the canvas (pixels) and back
+fn cv_wx(v: any, sx: int) -> int = (v.x + sx * 1000 / v.z) / 64
+fn cv_wy(v: any, sy: int) -> int = (v.y + sy * 1000 / v.z) / 64
+fn cv_sx(v: any, wx: int) -> int = (ui_clamp(wx, 0 - 1000000000, 1000000000) * 64 - v.x) * v.z / 1000
+fn cv_sy(v: any, wy: int) -> int = (ui_clamp(wy, 0 - 1000000000, 1000000000) * 64 - v.y) * v.z / 1000
+## zoom to z keeping the place under (sx, sy) where it is
+fn cv_zoomat(v: any, z0: int, sx: int, sy: int) -> any
+    let z = cv_zoom(z0)
+    let px = v.x + sx * 1000 / v.z
+    let py = v.y + sy * 1000 / v.z
+    {x: px - sx * 1000 / z, y: py - sy * 1000 / z, z: z}
+fn cv_fit(nodes: any, w: int, h: int) -> any
+    let b = cv_bounds(nodes, 0)
+    if b == 0
+        return {x: 0, y: 0, z: 1000}
+    let bw = ui_max(b.x1 - b.x0 + 80, 1)
+    let bh = ui_max(b.y1 - b.y0 + 80, 1)
+    let z = cv_zoom(ui_min(w / 64 * 1000 / bw, h / 64 * 1000 / bh))
+    {x: (b.x0 - 40) * 64 - (w * 1000 / z - bw * 64) / 2, y: (b.y0 - 40) * 64 - (h * 1000 / z - bh * 64) / 2, z: z}
+
+## --- the widget: st = {v, drag, sel, ax, ay, bx, by, from, fit, k}; drag 0 none, 1 nodes, 2 box, 3 view, 4 a line from a node, 5 the small map --------------------------
+fn cv_init(p: any) -> any = {v: {x: p.o.x * 64, y: p.o.y * 64, z: cv_zoom(p.o.zoom)}, drag: 0, ax: 0, ay: 0, bx: 0, by: 0, from: "", lx: 0, ly: 0, fit: 0, mv: 0}
+fn cv_map(cx: any, p: any) -> any
+    let w = ui_min(cx.w / 4, ui_px(180))
+    let h = ui_min(cx.h / 4, ui_px(120))
+    {x: cx.w - w - ui_px(10), y: cx.h - h - ui_px(10), w: w, h: h}
+## the small map: everything and the box that is seen
+fn cv_mapwhole(p: any, st: any, cx: any) -> any
+    let b0 = cv_bounds(p.nodes, 0)
+    let vx0 = st.v.x / 64
+    let vy0 = st.v.y / 64
+    let vx1 = vx0 + cx.w * 1000 / st.v.z / 64
+    let vy1 = vy0 + cx.h * 1000 / st.v.z / 64
+    if b0 == 0 then {x0: vx0, y0: vy0, x1: vx1, y1: vy1} else {x0: ui_min(b0.x0, vx0), y0: ui_min(b0.y0, vy0), x1: ui_max(b0.x1, vx1), y1: ui_max(b0.y1, vy1)}
+fn cv_mapscale(m: any, b: any) -> int = ui_max(1, ui_min(m.w * 1000 / ui_max(b.x1 - b.x0, 1), m.h * 1000 / ui_max(b.y1 - b.y0, 1)))
+fn cv_draw(cx: any, p: any, st: any) -> any
+    let v = st.v
+    let x0 = cv_wx(v, 0)
+    let y0 = cv_wy(v, 0)
+    let x1 = cv_wx(v, cx.w) + 1
+    let y1 = cv_wy(v, cx.h) + 1
+    let seen = [n for n in p.nodes if n.x < x1 and n.x + n.w > x0 and n.y < y1 and n.y + n.h > y0]
+    let back = Cons(dl_rect(0, 0, cx.w, cx.h, tk_sunken(), 0), cv_grid(p, v, cx))
+    let inner = ub_app(cv_edges({nodes: p.nodes, tb: cv_tab(p.nodes)}, v, p.edges, x0, y0, x1, y1, 0, Nil), ub_app(cv_nodes(p, st, seen, cx), cv_pulled(p, st, v)))
+    let world = ub_app([dl_clip(0, 0, cx.w, cx.h, 0), dl_push(0 - v.x * v.z / 1000, 0 - v.y * v.z / 1000, v.z)], ub_app(inner, [dl_pop(), dl_unclip()]))
+    let boxsel = if st.drag == 2 then [dl_rect(ui_min(st.ax, st.bx), ui_min(st.ay, st.by), ui_abs(st.bx - st.ax), ui_abs(st.by - st.ay), ui_alpha(tk_accent(), 40), 0), dl_border(ui_min(st.ax, st.bx), ui_min(st.ay, st.by), ui_abs(st.bx - st.ax), ui_abs(st.by - st.ay), tk_accent(), 0, 64)] else Nil
+    let ring = if cx.focus then [dl_border(0, 0, cx.w, cx.h, tk_focus(), 0, 128)] else Nil
+    ub_app(back, ub_app(world, ub_app(boxsel, ub_app(if p.o.map == 1 then cv_mapdraw(cx, p, st) else Nil, ring))))
+## dots every grid pixels, while they are not too close
+fn cv_grid(p: any, v: any, cx: any) -> any
+    let g = p.o.grid
+    if g <= 0 or g * v.z / 1000 < 8
+        return Nil
+    let step = g * 64 * v.z / 1000
+    let ox = 0 - ((v.x % (g * 64)) + g * 64) % (g * 64) * v.z / 1000
+    let oy = 0 - ((v.y % (g * 64)) + g * 64) % (g * 64) * v.z / 1000
+    cv_dots(ox, oy, step, cx.w, cx.h, ox, Nil, 0)
+fn cv_dots(x: int, y: int, step: int, w: int, h: int, ox: int, acc: any, n: int) -> any
+    if y > h or n > 20000
+        return acc
+    if x > w
+        return cv_dots(ox, y + step, step, w, h, ox, acc, n)
+    cv_dots(x + step, y, step, w, h, ox, Cons(dl_rect(x - 64, y - 64, 128, 128, tk_border(), 64), acc), n + 1)
+fn cv_edges(p: any, v: any, es: any, x0: int, y0: int, x1: int, y1: int, i: int, acc: any) -> any = match es
+    Nil        => acc
+    Cons(h, t) => cv_edges(p, v, t, x0, y0, x1, y1, i + 1, cv_edge(p, h, x0, y0, x1, y1, acc))
+fn cv_edge(p: any, e: any, x0: int, y0: int, x1: int, y1: int, acc: any) -> any
+    let a = cv_get(p.tb, e.from)
+    let b = cv_get(p.tb, e.to)
+    if not uk_isfn(a) or not uk_isfn(b)
+        return acc
+    let q = ui_canvas_points(a, b)
+    let bx0 = ui_min(ui_min(q[0], q[2]), ui_min(q[4], q[6]))
+    let bx1 = ui_max(ui_max(q[0], q[2]), ui_max(q[4], q[6]))
+    let by0 = ui_min(q[1], q[7]) - 10
+    let by1 = ui_max(q[1], q[7]) + 10
+    if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1
+        return acc
+    let c = if e.color == 0 then tk_muted() else e.color
+    let pts = [k * 64 for k in q]
+    let arrow = dl_path([q[6] * 64, q[7] * 64, q[6] * 64 - 640, q[7] * 64 - 352, q[6] * 64 - 640, q[7] * 64 + 352], c, 0)
+    let mid = cv_at(q, 500)
+    let label = if e.label == "" then Nil else [dl_rect(mid.x * 64 - count(e.label) * 224 - 256, mid.y * 64 - 640, count(e.label) * 448 + 512, 1280, tk_surface(), 384), dl_text(mid.x * 64 - count(e.label) * 224, mid.y * 64 - 576, 1152, tk_muted(), e.label, ui_font("", 11, 400, 0, 0))]
+    let line = if e.dash == 1 then cv_dashcurve(q, c, 0, acc) else Cons(dl_curve(pts, c, 128), acc)
+    ub_app(label, Cons(arrow, line))
+fn cv_dashcurve(q: any, c: int, t: int, acc: any) -> any
+    if t >= 1000
+        return acc
+    let a = cv_at(q, t)
+    let b = cv_at(q, t + 25)
+    cv_dashcurve(q, c, t + 50, Cons(dl_line(a.x * 64, a.y * 64, b.x * 64, b.y * 64, c, 128), acc))
+fn cv_nodes(p: any, st: any, xs: any, cx: any) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => ub_app(cv_node(p, st, h, cx), cv_nodes(p, st, t, cx))
+fn cv_node(p: any, st: any, n: any, cx: any) -> any
+    let x = n.x * 64
+    let y = n.y * 64
+    let w = n.w * 64
+    let h = n.h * 64
+    let sel = cv_has(p.sel, n.id)
+    let focus = cx.focus and p.sel != Nil and n.id == ub_nth(p.sel, 0, "")
+    let r = if n.shape == "box" then 128 else if n.shape == "pill" then h / 2 else 512
+    let body = if n.shape == "diamond" then [dl_path([x + w / 2, y, x + w, y + h / 2, x + w / 2, y + h, x, y + h / 2], tk_raised(), 0), dl_path([x + w / 2, y, x + w, y + h / 2, x + w / 2, y + h, x, y + h / 2, x + w / 2, y], if sel then tk_accent() else tk_border(), if sel then 128 else 64)] else [dl_shadow(x, y, w, h, tk_shadow(), 640, r), dl_rect(x, y, w, h, tk_raised(), r), dl_border(x, y, w, h, if sel then tk_accent() else tk_border(), r, if sel then 128 else 64)]
+    let stripe = if n.color == 0 or n.shape == "diamond" then Nil else [dl_rect(x + 64, y + 64, 256, h - 128, n.color, 128)]
+    let tf = ui_font("", 13, 600, 0, 0)
+    let title = [dl_clip(x, y, w, h, r), dl_text(x + 768, y + (if n.note == "" then h / 2 - 576 else h / 2 - 1152), 1152, tk_text(), n.title, tf)]
+    let note = if n.note == "" then Nil else [dl_text(x + 768, y + h / 2 + 64, 1024, tk_muted(), n.note, ui_font("", 11, 400, 0, 0))]
+    let ports = [dl_rect(x - 256, y + h / 2 - 256, 512, 512, tk_border(), 256), dl_rect(x + w - 256, y + h / 2 - 256, 512, 512, if sel then tk_accent() else tk_muted(), 256)]
+    let ring = if focus then [dl_border(x - 192, y - 192, w + 384, h + 384, tk_focus(), r + 192, 128)] else Nil
+    ub_app(body, ub_app(stripe, ub_app(title, ub_app(note, Cons(dl_unclip(), ub_app(ports, ring))))))
+fn cv_pulled(p: any, st: any, v: any) -> any
+    if st.drag != 4
+        return Nil
+    let a = cv_find(p.nodes, st.from)
+    if not uk_isfn(a)
+        return Nil
+    let tx = cv_wx(v, st.bx)
+    let ty = cv_wy(v, st.by)
+    [dl_curve([k * 64 for k in ui_canvas_points(a, ui_cnode("", tx, ty - 4, 8, 8, ""))], tk_accent(), 128)]
+fn cv_mapdraw(cx: any, p: any, st: any) -> any
+    let m = cv_map(cx, p)
+    let b = cv_mapwhole(p, st, cx)
+    let s = cv_mapscale(m, b)
+    let f = fn(wx) => m.x + (wx - b.x0) * s / 1000
+    let g = fn(wy) => m.y + (wy - b.y0) * s / 1000
+    let vx0 = st.v.x / 64
+    let vy0 = st.v.y / 64
+    let vw = cx.w * 1000 / st.v.z / 64
+    let vh = cx.h * 1000 / st.v.z / 64
+    let ns = cv_mapnodes(p.nodes, p.sel, f, g, s, 0, Nil)
+    ub_app([dl_shadow(m.x, m.y, m.w, m.h, tk_shadow(), 640, 384), dl_rect(m.x, m.y, m.w, m.h, tk_surface(), 384), dl_clip(m.x, m.y, m.w, m.h, 384)], ub_app(ns, [dl_border(f(vx0), g(vy0), ui_max(64, vw * s / 1000), ui_max(64, vh * s / 1000), tk_accent(), 64, 64), dl_unclip(), dl_border(m.x, m.y, m.w, m.h, tk_border(), 384, 64)]))
+fn cv_mapnodes(xs: any, sel: any, f: any, g: any, s: int, k: int, acc: any) -> any = match xs
+    Nil        => acc
+    Cons(h, t) => if k > 5000 then acc else cv_mapnodes(t, sel, f, g, s, k + 1, Cons(dl_rect(f(h.x), g(h.y), ui_max(64, h.w * s / 1000), ui_max(64, h.h * s / 1000), if cv_has(sel, h.id) then tk_accent() else tk_muted(), 32), acc))
+
+## --- what a person does ------------------------------------------------------------------------------------------------------------------------------------------------
+fn cv_tell(st: any, p: any, e: any) -> any = ui_out(st, "canvas", e)
+fn cv_view(st: any, v: any) -> any = cv_tell({st with v: v}, 0, {cv_ev("view") with x: v.x / 64, y: v.y / 64, z: v.z})
+fn cv_onmap(cx: any, p: any, x: int, y: int) -> bool = p.o.map == 1 and (let m = cv_map(cx, p) in x >= m.x and y >= m.y and x < m.x + m.w and y < m.y + m.h)
+## the small map: the place clicked comes to the middle
+fn cv_mapgo(cx: any, p: any, st: any, x: int, y: int) -> any
+    let m = cv_map(cx, p)
+    let b = cv_mapwhole(p, st, cx)
+    let s = cv_mapscale(m, b)
+    let wx = b.x0 + (x - m.x) * 1000 / s
+    let wy = b.y0 + (y - m.y) * 1000 / s
+    {st.v with x: wx * 64 - cx.w * 1000 / st.v.z / 2, y: wy * 64 - cx.h * 1000 / st.v.z / 2}
+## a port is the dot on the right of a node, a little larger than it looks
+fn cv_port(p: any, v: any, x: int, y: int) -> str = cv_portgo(p.nodes, cv_wx(v, x), cv_wy(v, y), 8 * 1000 / v.z + 4, "")
+fn cv_portgo(xs: any, x: int, y: int, r: int, best: str) -> str = match xs
+    Nil        => best
+    Cons(h, t) => cv_portgo(t, x, y, r, if ui_abs(x - (h.x + h.w)) <= r and ui_abs(y - (h.y + h.h / 2)) <= r then h.id else best)
+fn cv_event(cx: any, p: any, st: any, e: any) -> any
+    let k = e.k
+    let v = st.v
+    if k == "down" and (e.b == 2 or e.b == 1 and bit_and(e.mods, 4) > 0)
+        return ui_yes({st with drag: 3, ax: e.x, ay: e.y, lx: v.x, ly: v.y})
+    if k == "down" and e.b == 1
+        return cv_press(cx, p, st, e)
+    if k == "move"
+        return cv_move(cx, p, st, e)
+    if k == "up"
+        return cv_release(cx, p, st, e)
+    if k == "wheel" or k == "scroll"
+        let ctrl = bit_and(e.mods, 2) > 0
+        if ctrl
+            return cv_view(st, cv_zoomat(v, v.z * (if e.dy < 0 then 1150 else 870) / 1000, e.x, e.y))
+        let sh = bit_and(e.mods, 1) > 0
+        return cv_view(st, {v with x: v.x + (if sh then e.dy else e.dx) * 1000 / v.z, y: v.y + (if sh then 0 else e.dy) * 1000 / v.z})
+    if k == "key"
+        return cv_key(cx, p, st, e)
+    ui_not(st)
+fn cv_press(cx: any, p: any, st: any, e: any) -> any
+    let v = st.v
+    if cv_onmap(cx, p, e.x, e.y)
+        return cv_view({st with drag: 5}, cv_mapgo(cx, p, st, e.x, e.y))
+    let port = cv_port(p, v, e.x, e.y)
+    if port != ""
+        return ui_yes({st with drag: 4, from: port, bx: e.x, by: e.y})
+    let id = ui_canvas_hit(p.nodes, cv_wx(v, e.x), cv_wy(v, e.y))
+    let sh = bit_and(e.mods, 1) > 0 or bit_and(e.mods, 2) > 0
+    if id == ""
+        let ed = ui_canvas_edge_at(p.nodes, p.edges, cv_wx(v, e.x), cv_wy(v, e.y), 6 * 1000 / v.z + 2)
+        if ed >= 0
+            return cv_tell(st, p, {cv_ev("edge") with i: ed})
+        let s2 = {st with drag: 2, ax: e.x, ay: e.y, bx: e.x, by: e.y}
+        return if sh or p.sel == Nil then ui_yes(s2) else cv_tell(s2, p, cv_ev("select"))
+    if e.clicks >= 2
+        return cv_tell(st, p, {cv_ev("open") with id: id})
+    let s3 = {st with drag: 1, ax: cv_wx(v, e.x), ay: cv_wy(v, e.y), mv: 0}
+    if sh
+        return cv_tell(s3, p, {cv_ev("select") with ids: if cv_has(p.sel, id) then [i for i in p.sel if i != id] else ub_app(p.sel, [id])})
+    if cv_has(p.sel, id) then ui_yes(s3) else cv_tell(s3, p, {cv_ev("select") with ids: [id]})
+fn cv_move(cx: any, p: any, st: any, e: any) -> any
+    let v = st.v
+    if st.drag == 3
+        return cv_view(st, {v with x: st.lx - (e.x - st.ax) * 1000 / v.z, y: st.ly - (e.y - st.ay) * 1000 / v.z})
+    if st.drag == 5
+        return cv_view(st, cv_mapgo(cx, p, st, e.x, e.y))
+    if st.drag == 2 or st.drag == 4
+        return ui_yes({st with bx: e.x, by: e.y})
+    if st.drag != 1
+        return ui_not(st)
+    let wx = cv_wx(v, e.x)
+    let wy = cv_wy(v, e.y)
+    let dx = wx - st.ax
+    let dy = wy - st.ay
+    if dx == 0 and dy == 0 then ui_yes(st) else cv_tell({st with ax: wx, ay: wy, mv: 1}, p, {cv_ev("move") with ids: p.sel, dx: dx, dy: dy})
+fn cv_release(cx: any, p: any, st: any, e: any) -> any
+    let v = st.v
+    let s2 = {st with drag: 0}
+    if st.drag == 2
+        let ids = cv_inbox(p.nodes, cv_wx(v, ui_min(st.ax, st.bx)), cv_wy(v, ui_min(st.ay, st.by)), cv_wx(v, ui_max(st.ax, st.bx)), cv_wy(v, ui_max(st.ay, st.by)), Nil)
+        let all = if bit_and(e.mods, 1) > 0 or bit_and(e.mods, 2) > 0 then ub_app(p.sel, [i for i in ids if not cv_has(p.sel, i)]) else ids
+        return if ui_abs(st.bx - st.ax) < 192 and ui_abs(st.by - st.ay) < 192 then ui_yes(s2) else cv_tell(s2, p, {cv_ev("select") with ids: all})
+    if st.drag == 4
+        let to = ui_canvas_hit(p.nodes, cv_wx(v, e.x), cv_wy(v, e.y))
+        return if to == "" or to == st.from then ui_yes(s2) else cv_tell(s2, p, {cv_ev("connect") with from: st.from, to: to})
+    ui_yes(s2)
+fn cv_key(cx: any, p: any, st: any, e: any) -> any
+    let k = e.t
+    let v = st.v
+    let ctrl = bit_and(e.mods, 2) > 0
+    let sh = bit_and(e.mods, 1) > 0
+    if k == "tab" and p.nodes != Nil
+        let ids = ub_of(cv_ids(p.nodes))
+        let i = cv_index(ids, ub_nth(p.sel, 0, ""), 0)
+        let n = count(ids)
+        let j = if i < 0 then (if sh then n - 1 else 0) else (i + (if sh then n - 1 else 1)) % n
+        let nd = cv_find(p.nodes, ids[j])
+        return cv_tell({st with v: cv_show(v, nd, cx)}, p, {cv_ev("select") with ids: [ids[j]]})
+    if (k == "left" or k == "right" or k == "up" or k == "down") and p.sel != Nil
+        let d = if sh then 1 else 10
+        return cv_tell(st, p, {cv_ev("move") with ids: p.sel, dx: if k == "left" then 0 - d else if k == "right" then d else 0, dy: if k == "up" then 0 - d else if k == "down" then d else 0})
+    if k == "enter" and p.sel != Nil
+        return cv_tell(st, p, {cv_ev("open") with id: ub_nth(p.sel, 0, "")})
+    if (k == "delete" or k == "backspace") and p.sel != Nil
+        return cv_tell(st, p, {cv_ev("delete") with ids: p.sel})
+    if ctrl and k == "a"
+        return cv_tell(st, p, {cv_ev("select") with ids: cv_ids(p.nodes)})
+    if k == "escape" and p.sel != Nil
+        return cv_tell(st, p, cv_ev("select"))
+    if k == "f"
+        return cv_view(st, cv_fit(p.nodes, cx.w, cx.h))
+    if k == "0"
+        return cv_view(st, cv_zoomat(v, 1000, cx.w / 2, cx.h / 2))
+    if k == "+" or k == "="
+        return cv_view(st, cv_zoomat(v, v.z * 1250 / 1000, cx.w / 2, cx.h / 2))
+    if k == "-" then cv_view(st, cv_zoomat(v, v.z * 800 / 1000, cx.w / 2, cx.h / 2)) else ui_not(st)
+fn cv_index(a: any, id: str, i: int) -> int = if i >= count(a) then 0 - 1 else if a[i] == id then i else cv_index(a, id, i + 1)
+## the view moves only as much as is needed to see the node
+fn cv_show(v: any, n: any, cx: any) -> any
+    if not uk_isfn(n)
+        return v
+    let w = cx.w * 1000 / v.z
+    let h = cx.h * 1000 / v.z
+    let x = if n.x * 64 < v.x then n.x * 64 - 1280 else if (n.x + n.w) * 64 > v.x + w then (n.x + n.w) * 64 - w + 1280 else v.x
+    let y = if n.y * 64 < v.y then n.y * 64 - 1280 else if (n.y + n.h) * 64 > v.y + h then (n.y + n.h) * 64 - h + 1280 else v.y
+    {v with x: x, y: y}
+fn cv_sem(p: any, st: any) -> any = {role: "group", name: "canvas", value: str(ub_len(p.nodes, 0)) + " nodes, " + str(ub_len(p.edges, 0)) + " edges" + (if p.sel == Nil then "" else ", selected " + str_join(p.sel, " ")), flags: 0}
+fn cv_widget() -> any = {ui_widget("canvas") with focus: 1, init: cv_init, measure: fn(cx, p, st, w, h) => {w: ui_min(w, ui_px(600)), h: ui_min(h, ui_px(400))}, draw: cv_draw, event: cv_event, sem: cv_sem, cursor: fn(cx, p, st, x, y) => if st.drag == 3 then "move" else if cv_port(p, st.v, x, y) != "" then "cross" else if ui_canvas_hit(p.nodes, cv_wx(st.v, x), cv_wy(st.v, y)) != "" then "hand" else "arrow"}
+fn ui_canvas(attrs: any, nodes: any, edges: any, o: any) -> any
+    let f = o.on
+    ui_custom(cv_widget(), {nodes: nodes, edges: edges, sel: o.sel, o: {map: o.map, grid: o.grid, x: o.x, y: o.y, zoom: o.zoom}}, ub_app(attrs, [ui_on("canvas", fn(e) => f(e.v))]))
+## what the program does with what it is told, for the usual canvas: select, move, connect, delete. A program with rules of its own does it itself
+fn ui_canvas_apply(g: any, e: any) -> any
+    if e.k == "select"
+        return {g with sel: e.ids}
+    if e.k == "move"
+        return {g with nodes: [if cv_has(e.ids, n.id) then {n with x: n.x + e.dx, y: n.y + e.dy} else n for n in g.nodes]}
+    if e.k == "connect"
+        return if cv_hasedge(g.edges, e.from, e.to) then g else {g with edges: ub_app(g.edges, [ui_cedge(e.from, e.to, "")])}
+    if e.k == "delete" then {g with nodes: [n for n in g.nodes if not cv_has(e.ids, n.id)], edges: [x for x in g.edges if not cv_has(e.ids, x.from) and not cv_has(e.ids, x.to)], sel: Nil} else g
+fn cv_hasedge(es: any, a: str, b: str) -> bool = match es
+    Nil        => false
+    Cons(h, t) => h.from == a and h.to == b or cv_hasedge(t, a, b)
+
+## --- tests -----------------------------------------------------------------------------------------------------------------------------------------------------------
+fn cv_t_g() -> any = {nodes: [ui_cnode("a", 20, 20, 120, 50, "Start"), ui_cnode_note(ui_cnode("b", 260, 120, 120, 60, "Work"), "2 steps"), ui_cnode("c", 500, 20, 100, 50, "End")], edges: [ui_cedge("a", "b", "go"), ui_cedge("b", "c", "")], sel: Nil}
+fn cv_t_app(g: any) -> any = ui_test(700, 400, g, fn(g, e) => ui_canvas_apply(g, e), fn(g) => ui_canvas([ui_grow(1), ui_autofocus()], g.nodes, g.edges, {ui_canvas_opts() with sel: g.sel, map: 0, on: fn(e) => e}))
+fn cv_t_note(s: str) -> bool = let z = emit("    " + s + "\n") in false
+fn test_hits() = ui_canvas_hit((cv_t_g()).nodes, 30, 30) == "a" and ui_canvas_hit((cv_t_g()).nodes, 10, 10) == "" and ui_canvas_edge_at((cv_t_g()).nodes, (cv_t_g()).edges, 200, 95, 6) == 0 and ui_canvas_edge_at((cv_t_g()).nodes, (cv_t_g()).edges, 200, 300, 6) == 0 - 1
+fn test_select_move_connect()
+    let app = cv_t_app(cv_t_g())
+    let a = ui_click_at(app, 50, 40)
+    let s1 = (ui_state(a)).sel
+    let b = ui_drag_to(a, 50, 40, 90, 60)
+    let n1 = cv_find((ui_state(b)).nodes, "a")
+    let c = ui_drag_to(b, 180, 65, 520, 40)
+    let e1 = ub_len((ui_state(c)).edges, 0)
+    let d = ui_keys(ui_keys(c, "tab"), "right")
+    let n2 = cv_find((ui_state(d)).nodes, "b")
+    let f = ui_drag_to(d, 5, 5, 400, 300)
+    let s2 = (ui_state(f)).sel
+    let g = ui_keys(f, "delete")
+    (s1 == ["a"] or cv_t_note("s1")) and (n1.x == 60 and n1.y == 40 or cv_t_note("n1 " + str(n1.x) + " " + str(n1.y))) and (e1 == 3 or cv_t_note("e1 " + str(e1))) and (n2.x == 270 or cv_t_note("n2 " + str(n2.x))) and (s2 == ["a", "b"] or cv_t_note("s2 " + str_join(s2, ","))) and ub_len((ui_state(g)).nodes, 0) == 1
+fn test_zoom_keeps_the_place_under_the_pointer()
+    let v = {x: 640, y: 1280, z: 1000}
+    let w = cv_zoomat(v, 2000, 6400, 3200)
+    cv_wx(v, 6400) == cv_wx(w, 6400) and cv_wy(v, 3200) == cv_wy(w, 3200) and w.z == 2000 and (cv_zoomat(v, 99999, 0, 0)).z == 4000
+fn test_what_is_said() = let s = ui_said(cv_t_app(cv_t_g())) in s == "group canvas = 3 nodes, 2 edges focus\n" or cv_t_note(s)
+fn test_many_nodes()
+    let ns = [ui_cnode(str(i), i % 100 * 150, i / 100 * 90, 120, 50, "n" + str(i)) for i in cv_t_ints(0, 5000)]
+    let es = [ui_cedge(str(i), str(i + 1), "") for i in cv_t_ints(0, 4999)]
+    let t0 = os_monotonic_ns()
+    let app = ui_test(800, 600, 0, fn(s, m) => s, fn(s) => ui_canvas([ui_grow(1)], ns, es, ui_canvas_opts()))
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = emit("    5000 nodes and 4999 edges, first picture: " + str(ms) + " ms\n")
+    app.quit.get() == 0
+fn cv_t_ints(a: int, b: int) -> any = if a >= b then Nil else Cons(a, cv_t_ints(a + 1, b))

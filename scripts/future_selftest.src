@@ -1,0 +1,168 @@
+## The programs of examples/future run from their source, with a server of this program that speaks the protocol of a model and waits before it answers.
+## LUME_BIN names the driver, LUME_EXAMPLES the folder of the programs.
+use std/netctl
+use std/process
+use std/json
+use std/io
+use std/dataset
+use std/mnist
+
+fn driver() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn examples() -> str = let e = os_getenv("LUME_EXAMPLES") in if e == "" then "examples/future" else e
+fn scratch() -> str = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "/tmp/lume_future_selftest" else e
+fn at_of(s: str, p: str, i: int) -> int = if i + count(p) > count(s) then -1 else if slice(s, i, i + count(p)) == p then i else at_of(s, p, i + 1)
+fn all_of(c: int, acc: str) -> str
+    let i = at_of(acc, "\r\n\r\n", 0)
+    let n = at_of(acc.lower(), "content-length: ", 0)
+    if i >= 0 and n >= 0 and count(acc) >= i + 4 + toint(slice(acc, n + 16, at_of(acc, "\r\n", n)))
+        return acc
+    let r = net_recv_some(c, 65536)
+    if r.n <= 0 then acc else all_of(c, acc + r.data)
+fn answer(q: str) -> str =
+    if q.contains("Extract the invoice") then "\{\"number\":\"INV-7\",\"total\":30.50,\"items\":[\{\"desc\":\"paper\",\"amount\":10.25\},\{\"desc\":\"ink\",\"amount\":20.25\}]\}"
+    else if q.contains("Choose the next tool") then (if q.contains("gave") then "\{\"answer\":\{\"Done\":\{\"answer\":\"reconciled INV-7\"\}\}\}" else "\{\"answer\":\{\"Use\":\{\"tool\":\"lookup\",\"args\":\"INV-7\"\}\}\}")
+    else (if q.contains("invoices") then "invoices read" else if q.contains("bank") then "feed reconciled" else if q.contains("overdue") then "one overdue" else "report drafted")
+fn serve(l: int) -> int
+    let c = net_tcp_accept(l)
+    if (unsafe os_fork()) == 0
+        let q = all_of(c, "")
+        if os_getenv("LUME_SELFTEST_SHOW") != "" then eprint(q + "\n") else 0
+        let z = os_sleep_ms(300)
+        let b = json_write(jv_obj([jv_field("choices", jv_arr([jv_obj([jv_field("message", jv_obj([jv_field("content", jv_str(answer(q)))]))])]))]))
+        let y = net_send_str(c, "HTTP/1.1 200 OK\r\nContent-Length: {count(b)}\r\nConnection: close\r\n\r\n" + b)
+        os_exit(0)
+    let y = net_close(c)
+    serve(l)
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+fn ran(name: str) -> any
+    let rc = os_run_capture(driver(), ["run", examples() + "/" + name], scratch() + "/out", scratch() + "/err")
+    (rc, fs_read_file(scratch() + "/out") + fs_read_file(scratch() + "/err"))
+## the kernel: the image is built, and where there is a QEMU it starts and two keys are pressed on its keyboard
+fn qemu() -> str
+    for d in ["/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+        if fs_path_exists(d + "qemu-system-x86_64") == 1
+            return d + "qemu-system-x86_64"
+    ""
+fn waits(f: str, part: str, n: int) -> bool
+    for i in 0..n
+        if fs_path_exists(f) == 1 and fs_read_file(f).contains(part)
+            return true
+        os_sleep_ms(100)
+    false
+fn kernel_runs(img: str) -> any
+    let out = scratch() + "/serial"
+    let l = net_tcp_listen_addr("127.0.0.1", 0)
+    let port = net_local_port(l)
+    net_close(l)
+    fs_write_sync(out, "")
+    let pid = (unsafe os_fork())
+    if pid == 0
+        let z = os_run_capture(qemu(), ["-drive", "format=raw,file=" + img, "-serial", "file:" + out, "-display", "none", "-no-reboot", "-monitor", "tcp:127.0.0.1:{port},server,nowait"], scratch() + "/qout", scratch() + "/qerr")
+        os_exit(0)
+    let up = waits(out, "holds 42", 300)
+    let c = net_tcp_connect_addr_timeout("127.0.0.1", port, 5000)
+    net_send_str(c, "sendkey a\n")
+    let a = waits(out, "key 158\n", 50)
+    net_send_str(c, "sendkey b\n")
+    let b = waits(out, "key 176\n", 50)
+    net_send_str(c, "quit\n")
+    os_waitpid(pid)
+    net_close(c)
+    let s = fs_read_file(out)
+    (up and a and b and s.contains("lume-os: hello from Lume\n") and s.contains("key 30\n") and s.contains("key 48\n"), s + fs_read_file(scratch() + "/qerr"))
+## a kernel with an interrupt handler that keeps a value of shared parts across mem.settle (tests/kernel/settle_irq.lume):
+## the settle had no place when the IDT took entry 2 of the page directory, and it copied a shared part once per path
+## the same with an rc and weak references to it (settle_weak.lume): each names the new place, or nothing when the rc was not kept
+fn settle_kernel() -> int = settles("settle_irq", "a_kernel_settles_with_interrupts", "settled 30 times, depth 24 22 21\n") + settles("settle_weak", "a_kernel_settles_with_weak_references", "weak 40: the long text of number 1; none; none; none; the long text of number 4; the long text of number 6; 0\n")
+fn settles(file: str, name: str, line: str) -> int
+    let img = scratch() + "/{file}.kernel"
+    let rc = os_run_capture(driver(), ["build", examples() + "/../../tests/kernel/{file}.lume", "-o", img], scratch() + "/out", scratch() + "/err")
+    let bad = told("{file}_is_built", rc == 0 and count(fs_read_file(img)) > 1024, fs_read_file(scratch() + "/err"))
+    if bad > 0 then return bad
+    if qemu() == ""
+        print "  skipped {name}: this machine has no qemu-system-x86_64"
+        print "  not run tests/kernel/{file}.lume (its image was built, not started: no qemu-system-x86_64 on this machine)"
+        return 0
+    let out = scratch() + "/serial2"
+    let l = net_tcp_listen_addr("127.0.0.1", 0)
+    let port = net_local_port(l)
+    net_close(l)
+    fs_write_sync(out, "")
+    let pid = (unsafe os_fork())
+    if pid == 0
+        let z = os_run_capture(qemu(), ["-drive", "format=raw,file=" + img, "-serial", "file:" + out, "-display", "none", "-no-reboot", "-monitor", "tcp:127.0.0.1:{port},server,nowait"], scratch() + "/qout2", scratch() + "/qerr2")
+        os_exit(0)
+    let up = waits(out, line, 600)
+    let c = net_tcp_connect_addr_timeout("127.0.0.1", port, 5000)
+    net_send_str(c, "quit\n")
+    os_waitpid(pid)
+    net_close(c)
+    if up
+        print "  ran tests/kernel/{file}.lume"
+    told(name, up, fs_read_file(out) + fs_read_file(scratch() + "/qerr2"))
+
+fn kernel() -> int
+    let img = scratch() + "/hello.kernel"
+    let rc = os_run_capture(driver(), ["build", examples() + "/14_kernel_freestanding.lume", "-o", img], scratch() + "/out", scratch() + "/err")
+    let b = fs_read_file(img)
+    let bad = told("a_kernel_is_built", rc == 0 and count(b) > 1024 and count(b) <= 833 * 512 and ord_at(b, 510) == 85 and ord_at(b, 511) == 170, fs_read_file(scratch() + "/err"))
+    if bad > 0 then return bad
+    if qemu() == ""
+        print "  skipped a_kernel_runs: this machine has no qemu-system-x86_64"
+        return 0
+    let (ok, s) = kernel_runs(img)
+    told("a_kernel_runs", ok, s)
+## pictures a small model can learn: the digit d is a bright square at a place of its own, over some noise
+fn pictures(n: int, seed: int) -> any
+    let b = buf_new(n * 784)
+    let l = buf_new(n)
+    for i in 0..n
+        let d = (i * 7 + seed) % 10
+        buf_set(l, i, d)
+        for k in 0..784
+            let (r, c) = (k / 28, k % 28)
+            let on = r / 5 == d / 5 * 2 + 1 and c / 5 == d % 5
+            buf_set(b, i * 784 + k, if on then 200 + (i + k) % 50 else (i * 31 + k * 17 + seed) % 40)
+    (b, l)
+fn write_digits(d: str) -> any
+    fs_mkdir(d)
+    let (a, b) = pictures(1500, 1)
+    let (x, y) = pictures(400, 5)
+    mni_write_buf_file(d + "/train-images-idx3-ubyte.gz", ds_write_idx_u8_gz([1500, 28, 28], a))
+    mni_write_buf_file(d + "/train-labels-idx1-ubyte.gz", ds_write_idx_u8_gz([1500], b))
+    mni_write_buf_file(d + "/t10k-images-idx3-ubyte", ds_write_idx_u8([400, 28, 28], x))
+    mni_write_buf_file(d + "/t10k-labels-idx1-ubyte", ds_write_idx_u8([400], y))
+fn main()
+    let d = scratch()
+    fs_mkdir(d)
+    let l = net_tcp_listen_addr("127.0.0.1", 0)
+    let port = net_local_port(l)
+    let pid = (unsafe os_fork())
+    if pid == 0
+        let z = serve(l)
+        os_exit(0)
+    net_close(l)
+    os_setenv("LUME_LLM_URL", "http://127.0.0.1:{port}")
+    let (r5, s5) = ran("15_multi_agent.lume")
+    var bad = kernel()
+    bad += settle_kernel()
+    bad += told("many_agents", r5 == 0 and s5.contains("task 1: invoices read") and s5.contains("task 4: report drafted") and s5.contains("done: 4 tasks") and s5.contains("[agent-3]") and s5.contains("[agent-0]"), s5)
+    fs_write_sync("invoice.txt", "INV-7 paper 10.25 ink 20.25 total 30.50")
+    let (r3, s3) = ran("13_llm_agent.lume")
+    fs_remove("invoice.txt")
+    bad += told("an_agent", r3 == 0 and s3.contains("INV-7: 30.50") and s3.contains("reconciled INV-7"), s3)
+    os_kill(pid, 9)
+    os_waitpid(pid)
+    let (r1, s1) = ran("11_concurrency.lume")
+    bad += told("concurrency", r1 == 0 and s1.contains("got "), s1)
+    write_digits(d + "/digits")
+    os_setenv("LUME_MNIST_DIR", d + "/digits")
+    let (r2, s2) = ran("12_model_training.lume")
+    bad += told("a_model_learns", r2 == 0 and s2.contains("epoch 4: acc 1.000") and fs_path_exists("mlp.safetensors") == 1 and fs_path_exists("mlp.onnx") == 1, s2)
+    fs_remove("mlp.safetensors")
+    fs_remove("mlp.onnx")
+    print (if bad == 0 then "FUTURE SELFTEST: OK" else "FUTURE SELFTEST: FAILED")
+    os_exit(if bad == 0 then 0 else 1)
+main()

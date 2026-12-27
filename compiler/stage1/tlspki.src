@@ -4,15 +4,34 @@
 ##   pki_sha256(s) / pki_sha384(s) / pki_sha512(s)        raw digests
 ##   rsa_verify_pkcs1(n, e, hash, msg, sig)                hash "sha256" | "sha384" | "sha512"; n, e big-endian bytes
 ##   rsa_verify_pss(n, e, hash, msg, sig)                  salt length = digest length (what TLS 1.3 uses)
+##   rsa_private(der)                                      -> {ok, err, n, e, ..}: an RSA private key, RSAPrivateKey of PKCS #1
+##                                                          ("RSA PRIVATE KEY"); 2048 bits or more, its numbers checked
+##   rsa_sign_pss(key, hash, msg)                          a signature of count(key.n) bytes, salt as long as the digest;
+##                                                          "" when it cannot be made. In constant time, by the Chinese
+##                                                          remainder theorem; each is checked with the public key first
+##   rsa_encrypt_oaep(n, e, msg, label, hash, mgf)         RSAES-OAEP (RFC 8017 7.1); hash and mgf "sha1" | "sha256" | "sha384" |
+##                                                          "sha512"; "" when the message does not fit or the key is not one
+##   rsa_decrypt_oaep(key, c, label, hash, mgf)            -> {ok, plain}, key from rsa_private. One answer for every failure, and
+##                                                          the work does not depend on which it was (Manger, 2001)
 ##   ecdsa_verify(curve, pub, hash, msg, sig)              curve "p256" | "p384"; pub 04|X|Y; sig DER SEQUENCE{r, s}
 ##   x509_parse(der)                                       -> {ok, err, tbs, sigalg, sig, issuer, subject, nb, na, key,
-##                                                             ca, dns}
-##   x509_verify_chain(chain, anchors, host, now)          chain: DER certificates, leaf first; anchors: DER roots;
+##                                                             ca, dns, ips}  dns: the dNSName names, ips: the
+##                                                             iPAddress names (4 or 16 bytes each)
+##   x509_verify_for(chain, anchors, host, now, purpose)   the same for pki_client_auth(), host "" for a client\n##   x509_verify_chain(chain, anchors, host, now)          chain: DER certificates, leaf first; anchors: DER roots;
 ##                                                          -> "" when valid, else the reason
+##                                                          a host written as an address is checked against the
+##                                                          iPAddress names only
+##   x509_verify_path(chain, anchors, host, now, purpose)   -> {err, links}: the same with each certificate {c} and its authority {i}: std/crl
 ##   pki_pem_certs(text)                                    the DER certificates of a PEM bundle
+##   pki_identity(cert, key)                                -> {ok, err, certs, leaf, kind, d, rsa}: a certificate and its key
+##   pki_private_key(text)                                  -> {kind, d, rsa, err}: the key of a PEM file, EC P-256 or RSA
+##   pki_pem_body(text, name)                               the bytes of the first block "-----BEGIN name-----", "" if none
 use lcrypto_tls
 use bignum
 use datetime
+use hash (hash_raw)
+use netctl
+use pq
 
 ## --- digests --------------------------------------------------------------------------------------------------------
 fn pki_sha256(s) = lcs_sha256(s)
@@ -103,23 +122,157 @@ fn pki_pss2(hash, msg, em, emlen, hl, topbits) =
             let salt = slice(db, ps + 1, count(db)) in
             pki_hash(hash, pki_zeros(8) + pki_hash(hash, msg) + salt) == h
 
+## --- an RSA private key (RFC 8017 A.1.2) and signatures with it ------------------------------------------------------
+## The private operation: m1 = c^dp mod p and m2 = c^dq mod q by crypto_modexp (fixed windows, the table read whole), then
+## h = (m1 - m2) qinv mod p with products of Montgomery and a subtraction whose borrow is added back, never tested; the
+## signature is m2 + h q. A signature that the public key does not open is never given: a fault in the middle of the
+## work would otherwise tell p (the attack of Boneh, DeMillo and Lipton)
+fn rk_bad(err) = {ok: false, err: err, n: "", e: "", nl: Nil, p: Nil, q: Nil, dp: "", dq: "", qi: buf_new(8), pb: "", qb: "", cp: rk_c0(), even: true}
+fn rk_c0() = bn_mont_buf(bn_small(3))
+fn rk_int(s, ks, i) = bn_from_bytes(der_body(s, der_nth(ks, i)))
+fn rk_ints(ks, i) = if i >= 9 then true else (der_nth(ks, i)).tag == 2 and rk_ints(ks, i + 1)
+fn rsa_private(der) =
+    let q0 = der_at(der, 0) in
+    let ks = (if der == "" or q0.tag != 48 or q0.end != count(der) then Nil else der_kids(der, q0.start, q0.end)) in
+    if der_len_list(ks) < 9 or not rk_ints(ks, 0) or not bn_is_zero(rk_int(der, ks, 0)) then
+        rk_bad("not an RSA private key of two primes (RSAPrivateKey, version 0)")
+    else
+        rk_load(rk_int(der, ks, 1), rk_int(der, ks, 2), rk_int(der, ks, 4), rk_int(der, ks, 5), {dp: rk_int(der, ks, 6), dq: rk_int(der, ks, 7), qi: rk_int(der, ks, 8)})
+fn rk_odd(x) = bn_bit(x, 0) == 1
+fn rk_load(n, e, p, q, x) =
+    if bn_bits(n) < 2048 then
+        rk_bad("an RSA key of fewer than 2048 bits")
+    else if not rk_odd(p) or not rk_odd(q) or bn_bits(p) < 512 or bn_bits(q) < 512 or bn_cmp(bn_mul(p, q), n) != 0 then
+        rk_bad("the primes of the key do not make its modulus")
+    else if bn_cmp(x.dp, p) >= 0 or bn_cmp(x.dq, q) >= 0 or bn_cmp(x.qi, p) >= 0 or bn_is_zero(x.qi) or bn_bits(e) < 2 or not rk_odd(e) then
+        rk_bad("the numbers of the key do not belong together")
+    else
+        let cp = bn_mont_buf(p) in
+        {ok: true, err: "", n: bn_to_bytes(n, (bn_bits(n) + 7) / 8), e: bn_to_bytes(e, (bn_bits(e) + 7) / 8), nl: n, p: p, q: q, pb: bn_bytes(p), qb: bn_bytes(q), dp: bn_to_bytes(x.dp, (bn_bits(p) + 7) / 8), dq: bn_to_bytes(x.dq, (bn_bits(q) + 7) / 8), qi: bn_fw(x.qi, cp.k), cp: cp, even: bn_bits(q) <= bn_bits(p)}
+## m^d mod n for m, bytes, below n
+fn rk_sp1(k, m) =
+    let ck = k.cp.k in
+    let m1 = bn_fw(bn_from_bytes(crypto_modexp(m, k.dp, k.pb)), ck) in
+    let m2 = bn_from_bytes(crypto_modexp(m, k.dq, k.qb)) in
+    let m2p = (if k.even then bn_ctsubm(bn_fw(m2, ck), k.cp.mb, k.cp) else bn_fw(bn_from_bytes(crypto_modexp(bn_to_bytes(m2, count(k.qb)), pki_byte(1), k.pb)), ck)) in
+    let h = bn_mmb(bn_mmb(bn_ctsubm(m1, m2p, k.cp), k.cp.r2b, k.cp), k.qi, k.cp) in
+    bn_add(m2, bn_mul(bn_towlist(h, ck), k.q))
+## EMSA-PSS-ENCODE (RFC 8017 9.1.1)
+fn rk_pss(hash, msg, salt, embits) =
+    let hl = pki_hlen(hash) in
+    let emlen = (embits + 7) / 8 in
+    let h = pki_hash(hash, pki_zeros(8) + pki_hash(hash, msg) + salt) in
+    let mdb = pki_xor(pki_zeros(emlen - count(salt) - hl - 2) + pki_byte(1) + salt, pki_mgf1(hash, h, emlen - hl - 1)) in
+    pki_byte(bit_and(ord_at(mdb, 0), bit_shr(255, 8 * emlen - embits))) + slice(mdb, 1, count(mdb)) + h + pki_byte(188)
+fn rsa_sign_pss(k, hash, msg) =
+    let r = lct_random_bytes_checked(pki_hlen(hash)) in
+    if not k.ok or r.ok != 1 then
+        ""
+    else
+        let m = rk_pss(hash, msg, lcs_l2s(r.bytes), bn_bits(k.nl) - 1) in
+        let s = rk_sp1(k, m) in
+        let sig = bn_to_bytes(s, count(k.n)) in
+        if bn_cmp(s, k.nl) >= 0 or bn_cmp(bn_from_bytes(crypto_modexp(sig, k.e, k.n)), bn_from_bytes(m)) != 0 then "" else sig
+## RSASSA-PKCS1-v1_5 (RFC 8017 8.2.1) with "sha256", "sha384" or "sha512", for what still asks for it (XML signatures). "" when the key
+## cannot sign, or when the signature is not one the public key opens
+fn rsa_sign_pkcs1(k, hash, msg) =
+    if not k.ok then
+        ""
+    else
+        let t = pki_digestinfo(hash) + pki_hash(hash, msg) in
+        let m = pki_zeros(1) + pki_byte(1) + pki_ffs(count(k.n) - count(t) - 3) + pki_zeros(1) + t in
+        let sig = bn_to_bytes(rk_sp1(k, m), count(k.n)) in
+        if rsa_verify_pkcs1(k.n, k.e, hash, msg, sig) then sig else ""
+
+## --- RSAES-OAEP (RFC 8017 7.1) ----------------------------------------------------------------------------------------
+## The private operation as above, but its answer is what must not be told: whether its first byte is zero is all Manger needs. So from the two halves on
+## every number has a fixed width: h q is a Montgomery product modulo n (h q + m2 is below n, so it is that sum itself), and the bytes are taken from
+## the limbs by place. What is read of the answer is read whole, and one bit says at the end whether it was right
+## the k limbs of 30 bits of big-endian bytes, in a time of their count alone
+fn rk_lbgo(s, i, k, j, v, sh, o) =
+    if j >= k then
+        o
+    else if sh >= 30 or i < 0 then
+        rk_lbgo(s, i, k, j + 1, bit_shr(v, 30), if sh >= 30 then sh - 30 else 0, bn_lbset(o, j, bit_and(v, 1073741823)))
+    else
+        rk_lbgo(s, i - 1, k, j, bit_or(v, bit_shl(ord_at(s, i), sh)), sh + 8, o)
+fn rk_lb(s, k) = rk_lbgo(s, count(s) - 1, k, 0, 0, 0, bn_lbnew(k + 2))
+## the n big-endian bytes of a number of k limbs (k + 1 limbs can be read)
+fn rk_outgo(b, k, n, i, o) =
+    if i >= n then
+        o
+    else
+        let j = 8 * i / 30 in
+        let r = 8 * i - 30 * j in
+        let v = (if j >= k then 0 else bit_or(bit_shr(bn_lbget(b, j), r), bit_shl(bn_lbget(b, j + 1), 30 - r))) in
+        rk_outgo(b, k, n, i + 1, buf_set(o, n - 1 - i, bit_and(v, 255)))
+fn rk_dec(k, c) =
+    let ck = k.cp.k in
+    let cn = bn_mont_buf(k.nl) in
+    let m2 = crypto_modexp(c, k.dq, k.qb) in
+    let m2p = (if k.even then bn_ctsubm(rk_lb(m2, ck), k.cp.mb, k.cp) else rk_lb(crypto_modexp(m2, pki_byte(1), k.pb), ck)) in
+    let h = bn_mmb(bn_mmb(bn_ctsubm(rk_lb(crypto_modexp(c, k.dp, k.pb), ck), m2p, k.cp), k.cp.r2b, k.cp), k.qi, k.cp) in
+    let hq = bn_mmb(bn_lbcopy(bn_lbnew(cn.k + 2), h, ck, 0), bn_mmb(bn_fw(k.q, cn.k), cn.r2b, cn), cn) in
+    let m = bn_ctaddgo(bn_lbnew(cn.k + 2), hq, rk_lb(m2, cn.k), 1, cn.k, 0, 0) in
+    buf_to_str(rk_outgo(m, cn.k, count(k.n), 0, buf_new(count(k.n))), 0, count(k.n))
+fn pki_ohl(hash) = if hash == "sha1" then 20 else if hash == "sha256" or hash == "sha384" or hash == "sha512" then pki_hlen(hash) else 0
+fn pki_oh(hash, s) = if hash == "sha1" then hash_raw("sha1", s) else pki_hash(hash, s)
+fn pki_omgfgo(hash, seed, len, c, acc) = if count(acc) >= len then slice(acc, 0, len) else pki_omgfgo(hash, seed, len, c + 1, acc + pki_oh(hash, seed + pki_be32(c)))
+fn pki_omgf(hash, seed, len) = pki_omgfgo(hash, seed, len, 0, "")
+## one byte of the block, all of it secret: look is 1 until the byte 1 that ends the zeros, at is where that was, bad stays 0 while all is right
+fn ct_oaep_at(at, look, b, i) = at + look * ct_eq(b, 1) * i
+fn ct_oaep_bad(bad, look, b) = bit_or(bad, look * (1 - ct_eq(b, 1)) * (1 - ct_eq(b, 0)))
+fn ct_oaep_look(look, b) = look * (1 - ct_eq(b, 1))
+fn pki_oscan(db, n, i, look, at, bad) = if i >= n then {at: at, bad: bit_or(bad, look)} else let b = ord_at(db, i) in pki_oscan(db, n, i + 1, ct_oaep_look(look, b), ct_oaep_at(at, look, b, i), ct_oaep_bad(bad, look, b))
+fn pki_odiff(a, b, n, i, acc) = if i >= n then acc else pki_odiff(a, b, n, i + 1, bit_or(acc, bit_xor(ord_at(a, i), ord_at(b, i))))
+fn rsa_no_plain() = {ok: false, plain: ""}
+fn rsa_decrypt_oaep(k, c, label, hash, mgf) =
+    let hl = pki_ohl(hash) in
+    let n = count(k.n) in
+    if not k.ok or hl == 0 or pki_ohl(mgf) == 0 or n < 2 * hl + 2 or count(c) != n or bn_cmp(bn_from_bytes(c), k.nl) >= 0 then
+        rsa_no_plain()
+    else
+        let em = rk_dec(k, c) in
+        let good = crypto_modexp(em, k.e, k.n) == c in
+        let mdb = slice(em, hl + 1, n) in
+        let seed = pki_xor(slice(em, 1, hl + 1), pki_omgf(mgf, mdb, hl)) in
+        let db = pki_xor(mdb, pki_omgf(mgf, seed, n - hl - 1)) in
+        let r = pki_oscan(db, n - hl - 1, hl, 1, 0, bit_or(ord_at(em, 0), pki_odiff(db, pki_oh(hash, label), hl, 0, 0))) in
+        if r.bad != 0 or not good then rsa_no_plain() else {ok: true, plain: slice(db, r.at + 1, n - hl - 1)}
+fn rsa_encrypt_oaep(n0, e, msg, label, hash, mgf) =
+    let hl = pki_ohl(hash) in
+    let n = pki_strip0(n0) in
+    let k = count(n) in
+    let r = lct_random_bytes_checked(if hl == 0 then 20 else hl) in
+    if hl == 0 or pki_ohl(mgf) == 0 or k < 256 or k > 1024 or count(msg) > k - 2 * hl - 2 or r.ok != 1 then
+        ""
+    else
+        let seed = lcs_l2s(r.bytes) in
+        let db = pki_xor(pki_oh(hash, label) + pki_zeros(k - count(msg) - 2 * hl - 2) + pki_byte(1) + msg, pki_omgf(mgf, seed, k - hl - 1)) in
+        rsa_em(n, e, pki_zeros(1) + pki_xor(seed, pki_omgf(mgf, db, hl)) + db)
+
 ## --- ECDSA on short Weierstrass curves with a = -3 (Jacobian coordinates, Montgomery field) ------------------------
 fn ec_curve(name) =
     if name == "p256" then
         {p: bn_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"), n: bn_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"), b: bn_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"), gx: bn_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"), gy: bn_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"), len: 32}
     else
         {p: bn_from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"), n: bn_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"), b: bn_from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"), gx: bn_from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"), gy: bn_from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"), len: 48}
-## field ops on Montgomery forms (lists padded to the modulus length)
-fn fe_add(a, b, f) = let s = bn_add(a, b) in if bn_cmp(s, f.m) >= 0 then bn_sub(s, f.m) else s
-fn fe_sub(a, b, f) = if bn_cmp(a, b) >= 0 then bn_sub(a, b) else bn_sub(bn_add(a, f.m), b)
-fn fe_mul(a, b, f) = bn_mm(a, b, f)
+## field ops on Montgomery forms: buffers of f.k limbs of 30 bits (bn_mont_buf), one more limb in a new one
+fn fe_addgo(a, b, o, k, j, c) = if j >= k then o else let v = bn_lbget(a, j) + bn_lbget(b, j) + c in fe_addgo(a, b, bn_lbset(o, j, bit_and(v, 1073741823)), k, j + 1, bit_shr(v, 30))
+## o + b, in place
+fn fe_addto(o, b, k, j, c) = if j >= k then o else let v = bn_lbget(o, j) + bn_lbget(b, j) + c in fe_addto(bn_lbset(o, j, bit_and(v, 1073741823)), b, k, j + 1, bit_shr(v, 30))
+fn fe_subgo(a, b, o, k, j, c) = if j >= k then c else let v = bn_lbget(a, j) - bn_lbget(b, j) + c in let z = bn_lbset(o, j, bit_and(v, 1073741823)) in fe_subgo(a, b, o, k, j + 1, bit_shr(v, 30))
+fn fe_add(a, b, f) = let s = fe_addgo(a, b, bn_lbnew(f.k + 1), f.k, 0, 0) in if bn_lbcmpm(s, f.mb, f.k, f.k - 1) >= 0 then bn_lbsubm(s, f.mb, f.k, 0, 0) else s
+fn fe_sub(a, b, f) = let o = bn_lbnew(f.k + 1) in if fe_subgo(a, b, o, f.k, 0, 0) < 0 then fe_addto(o, f.mb, f.k, 0, 0) else o
+fn fe_mul(a, b, f) = bn_mmb(a, b, f)
+fn fe_zero(a, k) = k == 0 or (bn_lbget(a, k - 1) == 0 and fe_zero(a, k - 1))
 ## point {x, y, z} in Jacobian coordinates, z = 0 at infinity
-fn ec_inf() = {x: bn_small(0), y: bn_small(0), z: bn_small(0)}
-fn ec_isinf(q) = bn_is_zero(q.z)
+fn ec_inf(f) = let z = bn_lbnew(f.k + 1) in {x: z, y: z, z: z}
+fn ec_isinf(q, f) = fe_zero(q.z, f.k)
 ## doubling with a = -3: dbl-2001-b
 fn ec_dbl(q, f) =
-    if ec_isinf(q) or bn_is_zero(q.y) then
-        ec_inf()
+    if ec_isinf(q, f) or fe_zero(q.y, f.k) then
+        ec_inf(f)
     else
         let d = fe_mul(q.z, q.z, f) in
         let g = fe_mul(q.y, q.y, f) in
@@ -135,9 +288,9 @@ fn ec_dbl(q, f) =
         {x: x3, y: fe_sub(fe_mul(al, fe_sub(b4, x3, f), f), g8, f), z: z3}
 ## addition: add-2007-bl
 fn ec_add(p, q, f) =
-    if ec_isinf(p) then
+    if ec_isinf(p, f) then
         q
-    else if ec_isinf(q) then
+    else if ec_isinf(q, f) then
         p
     else
         let z1z1 = fe_mul(p.z, p.z, f) in
@@ -146,8 +299,8 @@ fn ec_add(p, q, f) =
         let u2 = fe_mul(q.x, z1z1, f) in
         let s1 = fe_mul(fe_mul(p.y, q.z, f), z2z2, f) in
         let s2 = fe_mul(fe_mul(q.y, p.z, f), z1z1, f) in
-        if bn_cmp(u1, u2) == 0 then
-            (if bn_cmp(s1, s2) == 0 then ec_dbl(p, f) else ec_inf())
+        if bn_lbcmpm(u1, u2, f.k, f.k - 1) == 0 then
+            (if bn_lbcmpm(s1, s2, f.k, f.k - 1) == 0 then ec_dbl(p, f) else ec_inf(f))
         else
             ec_add2(p, q, f, z1z1, z2z2, u1, u2, s1, s2)
 fn ec_add2(p, q, f, z1z1, z2z2, u1, u2, s1, s2) =
@@ -173,9 +326,9 @@ fn ec_twin(g, q, gq, u1, u2, i, acc, f) =
         let a = bn_bit(u1, i) in
         let b = bn_bit(u2, i) in
         ec_twin(g, q, gq, u1, u2, i - 1, if a == 1 and b == 1 then ec_add(d, gq, f) else if a == 1 then ec_add(d, g, f) else if b == 1 then ec_add(d, q, f) else d, f)
-fn ec_aff(x, y, f) = {x: bn_tomont(x, f), y: bn_tomont(y, f), z: bn_tomont(bn_small(1), f)}
+fn ec_aff(x, y, f) = {x: bn_tomont_buf(x, f), y: bn_tomont_buf(y, f), z: bn_tomont_buf(bn_small(1), f)}
 ## the affine x of a Jacobian point: X / Z^2
-fn ec_x(q, f, p) = let zi = bn_invmod(bn_frommont(q.z, f), p) in bn_mod(bn_mul(bn_frommont(q.x, f), bn_mul(zi, zi)), p)
+fn ec_x(q, f, p) = let zi = bn_invmod(bn_frommont_buf(q.z, f), p) in bn_mod(bn_mul(bn_frommont_buf(q.x, f), bn_mul(zi, zi)), p)
 fn ec_oncurve(x, y, c) = bn_cmp(bn_mod(bn_mul(y, y), c.p), bn_mod(bn_sub(bn_add(bn_add(bn_mul(x, bn_mul(x, x)), c.b), bn_mul(bn_small(3), c.p)), bn_mul(bn_small(3), x)), c.p)) == 0
 ## DER SEQUENCE { INTEGER r, INTEGER s }
 fn ec_sigrs(sig) =
@@ -199,6 +352,8 @@ fn ecdsa_verify(curve, pub, hash, msg, sig) =
         let qy = bn_from_bytes(slice(pub, 1 + c.len, 1 + 2 * c.len)) in
         if bn_is_zero(rs.r) or bn_is_zero(rs.s) or bn_cmp(rs.r, c.n) >= 0 or bn_cmp(rs.s, c.n) >= 0 or bn_cmp(qx, c.p) >= 0 or bn_cmp(qy, c.p) >= 0 or ec_oncurve(qx, qy, c) == false then
             false
+        else if curve == "p256" then
+            crypto_p256_verify(slice(pub, 1, 65), bn_to_bytes(bn_from_bytes(slice(pki_hash(hash, msg), 0, 32)), 32), bn_to_bytes(rs.r, 32) + bn_to_bytes(rs.s, 32)) == 1
         else
             ec_verify2(c, qx, qy, rs, pki_hash(hash, msg))
 fn ec_verify2(c, qx, qy, rs, h) =
@@ -207,11 +362,11 @@ fn ec_verify2(c, qx, qy, rs, h) =
     let w = bn_invmod(rs.s, c.n) in
     let u1 = bn_mod(bn_mul(e, w), c.n) in
     let u2 = bn_mod(bn_mul(rs.r, w), c.n) in
-    let f = bn_mont(c.p) in
+    let f = bn_mont_buf(c.p) in
     let g = ec_aff(c.gx, c.gy, f) in
     let q = ec_aff(qx, qy, f) in
-    let x = ec_twin(g, q, ec_add(g, q, f), u1, u2, c.len * 8 - 1, ec_inf(), f) in
-    if ec_isinf(x) then
+    let x = ec_twin(g, q, ec_add(g, q, f), u1, u2, c.len * 8 - 1, ec_inf(f), f) in
+    if ec_isinf(x, f) then
         false
     else
         bn_cmp(bn_mod(ec_x(x, f, c.p), c.n), rs.r) == 0
@@ -255,7 +410,7 @@ fn der_len_list(xs) = match xs
 
 ## --- X.509 ------------------------------------------------------------------------------------------------------------
 fn oid_hex(s, e) = lcs_hex(der_body(s, e))
-fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, dns: Nil}
+fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil}
 fn x509_sigalg(h) =
     if h == "2a864886f70d01010b" then
         "rsa-sha256"
@@ -269,8 +424,15 @@ fn x509_sigalg(h) =
         "ecdsa-sha384"
     else if h == "2a8648ce3d040304" then
         "ecdsa-sha512"
+    else if pki_dsaoid(h) != 0 then
+        "mldsa" + str(pki_dsaoid(h))
     else
         "unsupported"
+## ML-DSA (RFC 9881): one identifier for the key and for the signature, with no parameters; the context of a signature is empty.
+## 0: the identifier is not one of the three sets
+fn pki_dsaoid(h) = if h == "608648016503040311" then 44 else if h == "608648016503040312" then 65 else if h == "608648016503040313" then 87 else 0
+## the set a kind of key names ("mldsa65": 65), 0 for a key of another kind
+fn pki_dsaset(kind) = if kind == "mldsa44" then 44 else if kind == "mldsa65" then 65 else if kind == "mldsa87" then 87 else 0
 ## time: UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ
 fn x509_d2(s, i) = (ord_at(s, i) - 48) * 10 + ord_at(s, i + 1) - 48
 fn x509_time(s, e) =
@@ -286,33 +448,81 @@ fn x509_key(s, spki) =
     let ks = der_kids(s, spki.start, spki.end) in
     let alg = der_nth(ks, 0) in
     let bits = der_nth(ks, 1) in
-    let aks = der_kids(s, alg.start, alg.end) in
-    let oid = oid_hex(s, der_nth(aks, 0)) in
-    let kb = slice(s, bits.start + 1, bits.end) in
-    if oid == "2a864886f70d010101" then
-        x509_rsakey(kb)
-    else if oid == "2a8648ce3d0201" then
-        {kind: "ec", n: "", e: "", curve: if oid_hex(s, der_nth(aks, 1)) == "2a8648ce3d030107" then "p256" else if oid_hex(s, der_nth(aks, 1)) == "2b81040022" then "p384" else "unsupported", pub: kb}
-    else
+    if spki.tag != 48 or der_len_list(ks) < 2 or alg.tag != 48 or bits.tag != 3 or bits.end <= bits.start or ord_at(s, bits.start) != 0 then
         {kind: "unsupported", n: "", e: "", curve: "", pub: ""}
+    else
+        let aks = der_kids(s, alg.start, alg.end) in
+        let oid = oid_hex(s, der_nth(aks, 0)) in
+        let kb = slice(s, bits.start + 1, bits.end) in
+        if oid == "2a864886f70d010101" then
+            x509_rsakey(kb)
+        else if pki_dsaoid(oid) != 0 then
+            (let p = pki_dsaoid(oid) in {kind: if der_len_list(aks) == 1 and count(kb) == (mldsa_sizes(p)).pk then "mldsa" + str(p) else "unsupported", n: "", e: "", curve: "", pub: kb})
+        else if oid == "2a8648ce3d0201" then
+            {kind: "ec", n: "", e: "", curve: if oid_hex(s, der_nth(aks, 1)) == "2a8648ce3d030107" then "p256" else if oid_hex(s, der_nth(aks, 1)) == "2b81040022" then "p384" else "unsupported", pub: kb}
+        else
+            {kind: "unsupported", n: "", e: "", curve: "", pub: ""}
 fn x509_rsakey(kb) =
     let sq = der_at(kb, 0) in
     let n = der_at(kb, sq.start) in
     let e = der_at(kb, n.end) in
     {kind: "rsa", n: pki_strip0(der_body(kb, n)), e: der_body(kb, e), curve: "", pub: ""}
-## extensions: basicConstraints CA flag and the subjectAltName dNSName entries
+## extensions: basicConstraints (CA + pathLenConstraint), keyUsage (keyCertSign), SAN, EKU; reject duplicate OIDs and unknown critical extensions (RFC 5280 4.2)
+fn x509_seen(oid, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == oid or x509_seen(oid, t)
+fn x509_uint(s, e) = x509_uint_go(s, e.start, e.end, 0)
+fn x509_uint_go(s, i, end, acc) = if i >= end then acc else if acc > 1000000 then acc else x509_uint_go(s, i + 1, end, acc * 256 + ord_at(s, i))
+fn x509_bc(s, v) =
+    let sq = der_at(s, v.start) in
+    if sq.tag != 48 then
+        {ca: false, pathlen: 0 - 1}
+    else
+        let ks = der_kids(s, sq.start, sq.end) in
+        let k0 = der_nth(ks, 0) in
+        let ca = k0.tag == 1 and k0.end > k0.start and ord_at(s, k0.start) != 0 and k0.end <= sq.end in
+        let k1 = der_nth(ks, 1) in
+        let pl = (if ca and der_len_list(ks) >= 2 and k1.tag == 2 and k1.end > k1.start and ord_at(s, k1.start) < 128 then x509_uint(s, k1) else 0 - 1) in
+        {ca: ca, pathlen: pl}
+fn x509_ku_certsign(s, v) =
+    let bs = der_at(s, v.start) in
+    bs.tag == 3 and bs.end > bs.start + 1 and bit_and(ord_at(s, bs.start + 1), 4) != 0
 fn x509_exts(s, ext, acc) = match ext
     Nil        => acc
-    Cons(h, t) => x509_exts(s, t, x509_ext1(s, der_kids(s, h.start, h.end), acc))
+    Cons(h, t) => if acc.err != "" then acc else x509_exts(s, t, x509_ext1(s, der_kids(s, h.start, h.end), acc))
 fn x509_ext1(s, ks, acc) =
-    let oid = oid_hex(s, der_nth(ks, 0)) in
-    let v = der_nth(ks, der_len_list(ks) - 1) in
-    if oid == "551d13" then
-        {ca: x509_ca(s, v), dns: acc.dns}
-    else if oid == "551d11" then
-        {ca: acc.ca, dns: x509_san(s, v)}
+    let ln = der_len_list(ks) in
+    let oe = der_nth(ks, 0) in
+    let oid = oid_hex(s, oe) in
+    let ce = (if ln == 3 then der_nth(ks, 1) else {tag: 0 - 1, start: 0, end: 0, at: 0}) in
+    let crit = ln == 3 and ce.tag == 1 and ce.end > ce.start and ord_at(s, ce.start) != 0 in
+    let v = der_nth(ks, ln - 1) in
+    if (ln != 2 and ln != 3) or oe.tag != 6 or (ln == 3 and ce.tag != 1) or v.tag != 4 then
+        {acc with err: "malformed X.509 extension"}
+    else if x509_seen(oid, acc.seen) then
+        {acc with err: "duplicate X.509 extension"}
     else
-        acc
+        let s2 = Cons(oid, acc.seen) in
+        if oid == "551d13" then
+            let bc = x509_bc(s, v) in
+            {acc with ca: bc.ca, pathlen: bc.pathlen, seen: s2}
+        else if oid == "551d11" then
+            {acc with dns: x509_san(s, v), ips: x509_san_ips(s, v), seen: s2}
+        else if oid == "551d25" then
+            {acc with eku: x509_eku(s, v), seen: s2}
+        else if oid == "551d0f" then
+            {acc with has_ku: true, ku_certsign: x509_ku_certsign(s, v), seen: s2}
+        else if crit and oid == x509_acme() then
+            {acc with seen: Cons(oid + "!", s2)}
+        else if crit then
+            {acc with err: "unsupported critical extension " + oid}
+        else
+            {acc with seen: s2}
+## the purposes of the key (extended key usage, RFC 5280 4.2.1.12): the OIDs in hexadecimal; Nil when the certificate names none
+fn x509_eku(s, v) = let sq = der_at(s, v.start) in let xs = x509_oids(s, der_kids(s, sq.start, sq.end)) in if xs == Nil then ["none"] else xs
+fn x509_oids(s, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.tag == 6 then Cons(lcs_hex(der_body(s, h)), x509_oids(s, t)) else x509_oids(s, t)
 fn x509_ca(s, v) =
     let sq = der_at(s, v.start) in
     let k = der_at(s, sq.start) in
@@ -321,6 +531,11 @@ fn x509_san(s, v) = let sq = der_at(s, v.start) in x509_names(s, der_kids(s, sq.
 fn x509_names(s, ks) = match ks
     Nil        => Nil
     Cons(h, t) => if h.tag == 130 then Cons(ht_lc(der_body(s, h)), x509_names(s, t)) else x509_names(s, t)
+## the iPAddress names (tag 7 of GeneralName): the 4 or 16 bytes of each address
+fn x509_san_ips(s, v) = let sq = der_at(s, v.start) in x509_ips(s, der_kids(s, sq.start, sq.end))
+fn x509_ips(s, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.tag == 135 and (h.end - h.start == 4 or h.end - h.start == 16) then Cons(der_body(s, h), x509_ips(s, t)) else x509_ips(s, t)
 fn ht_lc(s) = pki_lc(s, 0, "")
 fn pki_lc(s, i, acc) =
     if i >= count(s) then
@@ -328,7 +543,11 @@ fn pki_lc(s, i, acc) =
     else
         let c = at(s, i) in
         pki_lc(s, i + 1, acc + (if c >= "A" and c <= "Z" then chr(ord(c) + 32) else c))
-fn x509_parse(der) =
+## the proof of ACME (RFC 8737) carries an extension that nobody else may take for his: x509_own reads such a certificate, ok with the reason in err;
+## x509_parse, which looks at the certificates of others, refuses it
+fn x509_acme() = "2b0601050507011f"
+fn x509_parse(der) = let c = x509_own(der) in if c.ok == 1 and c.err != "" then x509_bad(c.err) else c
+fn x509_own(der) =
     let c = der_at(der, 0) in
     if c.tag != 48 or c.end != count(der) then
         x509_bad("not a DER certificate")
@@ -344,22 +563,34 @@ fn x509_parse(der) =
 fn x509_parse2(der, tbs, sa, sg) =
     let ks0 = der_kids(der, tbs.start, tbs.end) in
     let ks = if (der_nth(ks0, 0)).tag == 160 then x509_drop1(ks0) else ks0 in
+    let tbs_sa = der_nth(ks, 1) in
     let issuer = der_nth(ks, 2) in
     let val = der_nth(ks, 3) in
     let subj = der_nth(ks, 4) in
     let spki = der_nth(ks, 5) in
     let vk = der_kids(der, val.start, val.end) in
-    let ex = x509_extlist(der, ks) in
-    let sak = der_kids(der, sa.start, sa.end) in
-    {ok: 1, err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, dns: ex.dns}
+    if der_len_list(ks) < 6 or der_len_list(vk) != 2 or sa.tag != 48 or tbs_sa.tag != 48 or val.tag != 48 or spki.tag != 48 or sg.end <= sg.start or ord_at(der, sg.start) != 0 then
+        x509_bad("malformed certificate")
+    else if slice(der, tbs_sa.at, tbs_sa.end) != slice(der, sa.at, sa.end) then
+        x509_bad("signature algorithm mismatch")
+    else
+        let ex = x509_extlist(der, ks) in
+        if ex.err != "" then
+            x509_bad(ex.err)
+        else
+            let sak = der_kids(der, sa.start, sa.end) in
+            {ok: 1, err: if x509_seen(x509_acme() + "!", ex.seen) then "unsupported critical extension " + x509_acme() else "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, pathlen: ex.pathlen, has_ku: ex.has_ku, ku_certsign: ex.ku_certsign, dns: ex.dns, ips: ex.ips, eku: ex.eku}
 fn x509_drop1(xs) = match xs
     Nil        => Nil
     Cons(h, t) => t
 fn x509_extlist(der, ks) = match ks
-    Nil        => {ca: false, dns: Nil}
+    Nil        => {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: ""}
     Cons(h, t) => if h.tag == 163 then
             let sq = der_at(der, h.start) in
-            x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, dns: Nil})
+            if sq.tag != 48 then
+                {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: "malformed extensions"}
+            else
+                x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: ""})
         else
             x509_extlist(der, t)
 ## a signature made by key over data with the certificate's algorithm name
@@ -368,68 +599,218 @@ fn pki_sigcheck(key, alg, data, sig) =
         key.kind == "rsa" and rsa_verify_pkcs1(key.n, key.e, slice(alg, 4, 10), data, sig)
     else if alg == "ecdsa-sha256" or alg == "ecdsa-sha384" or alg == "ecdsa-sha512" then
         key.kind == "ec" and key.curve != "unsupported" and ecdsa_verify(key.curve, key.pub, "sha" + slice(alg, 9, 12), data, sig)
+    else if pki_dsaset(alg) != 0 then
+        key.kind == alg and mldsa_verify(pki_dsaset(alg), key.pub, data, "", sig)
     else
         false
 
+## the text between the lines of a PEM block, undone; "" when there is none
+fn pki_pem_body(t, name) =
+    let a = pki_find(t, "-----BEGIN " + name + "-----", 0) in
+    let b = (if a < 0 then 0 - 1 else pki_find(t, "-----END " + name + "-----", a)) in
+    if b < 0 then "" else pki_b64(slice(t, a + count(name) + 16, b))
+## --- a private key in PEM: EC P-256 ("PRIVATE KEY", "EC PRIVATE KEY") or RSA ("PRIVATE KEY", "RSA PRIVATE KEY")
+## or ML-DSA ("PRIVATE KEY", RFC 9881: the seed, the whole key, or both, which must then agree)
+## pki_private_key(text) -> {kind: "ec" and d (32 bytes), "mldsa44" | "mldsa65" | "mldsa87" and d (the whole key), or "rsa" and rsa (rsa_private)}; kind "" when the text holds no key that can be
+## used, err then says why if it is known
+fn pki_private_key(text) =
+    let p8 = pki_pem_body(text, "PRIVATE KEY") in
+    let p1 = pki_pem_body(text, "RSA PRIVATE KEY") in
+    if p8 != "" then pkk_pkcs8(p8) else if p1 != "" then pkk_rsa(p1) else pkk_ec(pkk_sec1(pki_pem_body(text, "EC PRIVATE KEY"), true))
+fn pkk_ec(d) = {kind: if d == "" then "" else "ec", d: d, rsa: rk_bad(""), err: ""}
+fn pkk_rsa(der) = let k = rsa_private(der) in {kind: if k.ok then "rsa" else "", d: "", rsa: k, err: k.err}
+fn pkk_isrsa(s, e) = lcs_hex(der_body(s, e)) == "2a864886f70d010101"
+fn pkk_kids(s) = let q = der_at(s, 0) in if s == "" or q.tag != 48 then Nil else der_kids(s, q.start, q.end)
+fn pkk_isp256(s, e) = lcs_hex(der_body(s, e)) == "2a8648ce3d030107"
+fn pkk_pkcs8(s) =
+    let ks = pkk_kids(s) in
+    if der_len_list(ks) < 3 then
+        pkk_ec("")
+    else
+        let alg = der_nth(ks, 1) in
+        let oct = der_nth(ks, 2) in
+        let as2 = der_kids(s, alg.start, alg.end) in
+        if oct.tag != 4 or as2 == Nil then
+            pkk_ec("")
+        else if pkk_isrsa(s, der_nth(as2, 0)) then
+            pkk_rsa(der_body(s, oct))
+        else if pki_dsaoid(lcs_hex(der_body(s, der_nth(as2, 0)))) != 0 then
+            pkk_dsa(pki_dsaoid(lcs_hex(der_body(s, der_nth(as2, 0)))), der_body(s, oct))
+        else if der_len_list(as2) != 2 or not pkk_isp256(s, der_nth(as2, 1)) then
+            pkk_ec("")
+        else
+            pkk_ec(pkk_sec1(der_body(s, oct), false))
+## the three forms of an ML-DSA key: [0] the seed, an OCTET STRING with the whole key, a SEQUENCE of both
+fn pkk_dsa(p, s) =
+    let e = der_at(s, 0) in
+    let both = (if e.tag == 48 then der_kids(s, e.start, e.end) else Nil) in
+    let seed = (if e.tag == 128 then der_body(s, e) else if der_len_list(both) == 2 and (der_nth(both, 0)).tag == 4 then der_body(s, der_nth(both, 0)) else "") in
+    let whole = (if e.tag == 4 then der_body(s, e) else if der_len_list(both) == 2 and (der_nth(both, 1)).tag == 4 then der_body(s, der_nth(both, 1)) else "") in
+    let made = (if count(seed) == 32 then (mldsa_from_seed(p, seed)).sk else "") in
+    if e.end != count(s) or made == "" and count(whole) != (mldsa_sizes(p)).sk or e.tag == 48 and (made == "" or lcs_ct_diff(pki_same_len(made, whole), whole, 0, 0) != 0) then
+        {kind: "", d: "", rsa: rk_bad(""), err: "it is not an ML-DSA-" + str(p) + " key of RFC 9881"}
+    else
+        {kind: "mldsa" + str(p), d: if made != "" then made else whole, rsa: rk_bad(""), err: ""}
+fn pki_same_len(a, b) = if count(a) == count(b) then a else pki_zeros(count(b))
+## alone the key must name its curve; inside PKCS #8 the name is outside
+fn pkk_sec1(s, alone) =
+    let ks = pkk_kids(s) in
+    if der_len_list(ks) < 2 then
+        ""
+    else
+        let k = der_nth(ks, 1) in
+        let c = (if der_len_list(ks) > 2 then der_nth(ks, 2) else k) in
+        if k.tag != 4 or k.end - k.start != 32 or alone and (c.tag != 160 or not pkk_isp256(s, der_at(s, c.start))) then "" else der_body(s, k)
+
+## --- a certificate and its key, for either side of TLS
+## pki_identity(cert, key) -> {ok, err, certs, leaf, kind, d, rsa, staple, until} (the last two: tlsd_staple of std/tlsd): the chain (texts of PEM files) and its key, EC P-256, ML-DSA or RSA; the key must be
+## that of the first certificate, and an ML-DSA or RSA key must make a signature it opens
+fn pki_noid(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: "", kind: "", rsa: rk_bad(""), staple: "", until: 0}
+fn pki_identity(cert, key) = pki_identity2(cert, key, false)
+## the certificate of a proof of ACME with its key: `acme` alone reads it, from its own folder
+fn pki_proof(cert, key) = pki_identity2(cert, key, true)
+fn pki_identity2(cert, key, proof) =
+    let cs = pki_pem_certs(cert) in
+    if cs == Nil then
+        pki_noid("no certificate in the text: a PEM file is expected")
+    else
+        let leaf = (if proof then x509_own(cs[0]) else x509_parse(cs[0])) in
+        let k = pki_private_key(key) in
+        if leaf.ok != 1 then
+            pki_noid("the certificate cannot be read: " + leaf.err)
+        else if leaf.key.kind == "rsa" then
+            pkk_rsaid(cs, leaf, k)
+        else if pki_dsaset(leaf.key.kind) != 0 then
+            pkk_dsaid(cs, leaf, k)
+        else if leaf.key.kind != "ec" or leaf.key.curve != "p256" then
+            pki_noid("the certificate must be of an EC P-256 key, of an ML-DSA key or of an RSA key")
+        else if k.kind != "ec" then
+            pki_noid("the key cannot be read: the EC P-256 key of the certificate in PEM is expected")
+        else if lcs_p256_public(k.d) != leaf.key.pub then
+            pki_noid("the key is not that of the certificate")
+        else
+            {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: "ec", rsa: rk_bad(""), staple: "", until: 0}
+fn pkk_dsaid(cs, leaf, k) =
+    if k.kind == "" or pki_dsaset(k.kind) == 0 then
+        pki_noid(if k.err != "" then "the key: " + k.err else "the key cannot be read: the ML-DSA key of the certificate in PEM is expected")
+    else if k.kind != leaf.key.kind or not mldsa_verify(pki_dsaset(k.kind), leaf.key.pub, "lume", "", mldsa_sign(pki_dsaset(k.kind), k.d, "lume", "")) then
+        pki_noid("the key is not that of the certificate")
+    else
+        {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: k.kind, rsa: rk_bad(""), staple: "", until: 0}
+## the signature of TLS 1.3 an identity makes: its number (RFC 8446 4.2.3; 0x0904 to 0x0906 are ML-DSA), its bit in what the other side takes
+## (1 ECDSA P-256, 2 RSA-PSS with SHA-256, 4, 8, 16 ML-DSA-44, 65, 87), and the signature itself ("" when it cannot be made)
+fn pki_scheme(kind) = if kind == "ec" then 1027 else if kind == "rsa" then 2052 else if kind == "mldsa44" then 2308 else if kind == "mldsa65" then 2309 else if kind == "mldsa87" then 2310 else 0
+fn pki_schemebit(kind) = if kind == "ec" then 1 else if kind == "rsa" then 2 else if kind == "mldsa44" then 4 else if kind == "mldsa65" then 8 else if kind == "mldsa87" then 16 else 0
+fn pki_idsign(id, what) = if id.kind == "rsa" then rsa_sign_pss(id.rsa, "sha256", what) else if id.kind == "ec" then lcs_p256_sign(id.d, what) else if pki_dsaset(id.kind) != 0 then mldsa_sign(pki_dsaset(id.kind), id.d, what, "") else ""
+## the ML-DSA signature with the number alg of TLS, checked under a key of that same set
+fn pki_dsacheck(key, alg, what, sig) = alg >= 2308 and alg <= 2310 and pki_scheme(key.kind) == alg and mldsa_verify(pki_dsaset(key.kind), key.pub, what, "", sig)
+fn pkk_rsaid(cs, leaf, k) =
+    if k.kind != "rsa" then
+        pki_noid(if k.err != "" then "the key: " + k.err else "the key cannot be read: the RSA key of the certificate in PEM is expected")
+    else if bn_cmp(bn_from_bytes(k.rsa.n), bn_from_bytes(leaf.key.n)) != 0 or bn_cmp(bn_from_bytes(k.rsa.e), bn_from_bytes(leaf.key.e)) != 0 then
+        pki_noid("the key is not that of the certificate")
+    else if not rsa_verify_pss(leaf.key.n, leaf.key.e, "sha256", "lume", rsa_sign_pss(k.rsa, "sha256", "lume")) then
+        pki_noid("the key does not make signatures its certificate opens")
+    else
+        {ok: 1, err: "", certs: cs, leaf: leaf, d: "", kind: "rsa", rsa: k.rsa, staple: "", until: 0}
+
 ## --- names and chains -------------------------------------------------------------------------------------------------
-## a host matches a dNSName exactly or through one leading wildcard label (*.example.org matches a.example.org only)
+## a host matches a dNSName exactly or through one leading wildcard label (*.example.org matches a.example.org only; no TLD wildcards)
 fn pki_dot(s, i) = if i >= count(s) then 0 - 1 else if at(s, i) == "." then i else pki_dot(s, i + 1)
+fn pki_has_star(s, i) = if i >= count(s) then false else at(s, i) == "*" or pki_has_star(s, i + 1)
 fn pki_hostmatch(host, name) =
-    if name == host then
+    if host == "" or pki_has_star(host, 0) then
+        false
+    else if name == host then
         true
     else if count(name) > 2 and slice(name, 0, 2) == "*." then
+        let suf = slice(name, 2, count(name)) in
+        let nd = pki_dot(suf, 0) in
         let d = pki_dot(host, 0) in
-        d > 0 and slice(host, d, count(host)) == slice(name, 1, count(name))
+        nd > 0 and nd < count(suf) - 1 and not pki_has_star(suf, 0) and d > 0 and slice(host, d, count(host)) == slice(name, 1, count(name))
     else
         false
 fn pki_anyhost(host, ns) = match ns
     Nil        => false
     Cons(h, t) => if pki_hostmatch(host, h) then true else pki_anyhost(host, t)
-fn pki_timeok(c, now) = c.nb >= 0 and c.na >= 0 and now >= c.nb and now <= c.na
-## the anchor (parsed) whose subject is the issuer and whose key checks the signature
-fn pki_anchor(c, anchors) = match anchors
+## a host written as an address (1.2.3.4, ::1) is checked against the iPAddress names only, byte for byte, and never
+## against a dNSName (RFC 9110, 4.3.4): "" when host is not an address
+fn pki_ip_cat(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pki_ip_cat(t, acc + pki_byte(h))
+fn pki_host_ip(host) = pki_ip_cat((if nc_has(host, ":") then nc_v6(host) else nc_v4(host)), "")
+fn pki_anyip(ip, xs) = match xs
     Nil        => false
+    Cons(h, t) => if h == ip then true else pki_anyip(ip, t)
+fn pki_names_host(leaf, host) = let ip = pki_host_ip(host) in if ip != "" then pki_anyip(ip, leaf.ips) else pki_anyhost(ht_lc(host), leaf.dns)
+fn pki_timeok(c, now) = c.nb >= 0 and c.na >= 0 and now >= c.nb and now <= c.na
+## the anchor (parsed) whose subject is the issuer, is a valid CA for this depth/purpose, and whose key checks the signature
+fn pki_ca_ok(pa, depth, purpose) = pa.ca and (pa.pathlen < 0 or depth <= pa.pathlen) and (not pa.has_ku or pa.ku_certsign) and (pa.eku == Nil or pki_for(pa.eku, purpose))
+fn pki_anchor(c, anchors, now, depth, purpose) = pki_anchor_of(c, anchors, now, depth, purpose) != Nil
+fn pki_anchor_of(c, anchors, now, depth, purpose) = match anchors
+    Nil        => Nil
     Cons(a, t) => let pa = x509_parse(a) in
-        if pa.ok == 1 and pa.subject == c.issuer and pki_sigcheck(pa.key, c.sigalg, c.tbs, c.sig) then
-            true
+        if pa.ok == 1 and pki_timeok(pa, now) and pki_ca_ok(pa, depth, purpose) and pa.subject == c.issuer and pki_sigcheck(pa.key, c.sigalg, c.tbs, c.sig) then
+            [pa]
         else
-            pki_anchor(c, t)
+            pki_anchor_of(c, t, now, depth, purpose)
 fn pki_isanchor(der, anchors) = match anchors
     Nil        => false
     Cons(a, t) => if a == der then true else pki_isanchor(der, t)
-fn x509_verify_chain(chain, anchors, host, now) = match chain
-    Nil               => "empty certificate chain"
+fn x509_verify_chain(chain, anchors, host, now) = x509_verify_for(chain, anchors, host, now, pki_server_auth())
+## the same for a purpose: pki_server_auth() or pki_client_auth(); a leaf that names its purposes must name that one (or any). host "":
+## no name is asked for (the certificate of a client)
+fn pki_server_auth() = "2b06010505070301"
+fn pki_client_auth() = "2b06010505070302"
+fn pki_for(eku, p) = match eku
+    Nil        => false
+    Cons(h, t) => h == p or h == "551d2500" or pki_for(t, p)
+fn x509_verify_for(chain, anchors, host, now, purpose) = (x509_verify_path(chain, anchors, host, now, purpose)).err
+## -> {err, links}: err is what x509_verify_for says; links, when it is "": [{c, i}], each certificate c below the anchor, the leaf first, and the authority i
+## whose signature on it was checked, both as x509_parse gives them, for who asks more of them (std/crl, std/ocsp). It answers them and takes no function to
+## ask: what a function given here does would count as done by every program that speaks HTTPS (ledger 815)
+fn pki_nopath(err) = {err: err, links: Nil}
+fn pki_link(c, i, r) = if r.err != "" then r else {err: "", links: Cons({c: c, i: i}, r.links)}
+fn x509_verify_path(chain, anchors, host, now, purpose) = match chain
+    Nil               => pki_nopath("empty certificate chain")
     Cons(leafd, rest) => let leaf = x509_parse(leafd) in
         if leaf.ok == 0 then
-            "leaf: " + leaf.err
-        else if pki_anyhost(ht_lc(host), leaf.dns) == false then
-            "the certificate is not for " + host
+            pki_nopath("leaf: " + leaf.err)
+        else if host != "" and pki_names_host(leaf, host) == false then
+            pki_nopath("the certificate is not for " + host)
+        else if leaf.eku != Nil and not pki_for(leaf.eku, purpose) then
+            pki_nopath("the certificate is not for this use (its extended key usage)")
         else
-            pki_walk(leaf, leafd, rest, anchors, now, 0)
-fn pki_walk(c, der, rest, anchors, now, depth) =
+            pki_walk(leaf, leafd, rest, anchors, now, 0, purpose)
+fn pki_walk(c, der, rest, anchors, now, depth, purpose) =
     if depth > 6 then
-        "chain too long"
+        pki_nopath("chain too long")
     else if pki_timeok(c, now) == false then
-        "certificate outside its validity period"
+        pki_nopath("certificate outside its validity period")
     else if pki_isanchor(der, anchors) then
-        ""
-    else if pki_anchor(c, anchors) then
-        ""
+        pki_nopath("")
     else
-        pki_next(c, rest, anchors, now, depth)
-fn pki_next(c, rest, anchors, now, depth) = match rest
-    Nil         => "no trusted root for the chain"
+        let a = pki_anchor_of(c, anchors, now, depth, purpose) in
+        if a != Nil then pki_link(c, a[0], pki_nopath("")) else pki_next(c, rest, anchors, now, depth, purpose)
+fn pki_next(c, rest, anchors, now, depth, purpose) = match rest
+    Nil         => pki_nopath("no trusted root for the chain")
     Cons(nd, t) => let n = x509_parse(nd) in
         if n.ok == 0 then
-            "intermediate: " + n.err
+            pki_nopath("intermediate: " + n.err)
         else if n.subject != c.issuer then
-            "chain out of order"
+            pki_nopath("chain out of order")
         else if n.ca == false then
-            "intermediate is not a CA"
+            pki_nopath("intermediate is not a CA")
+        else if n.pathlen >= 0 and depth > n.pathlen then
+            pki_nopath("intermediate path length constraint exceeded")
+        else if n.has_ku and not n.ku_certsign then
+            pki_nopath("intermediate key usage does not permit certificate signing")
+        else if n.eku != Nil and not pki_for(n.eku, purpose) then
+            pki_nopath("intermediate extended key usage does not permit this use")
         else if pki_sigcheck(n.key, c.sigalg, c.tbs, c.sig) == false then
-            "bad certificate signature (" + c.sigalg + ")"
+            pki_nopath("bad certificate signature (" + c.sigalg + ")")
         else
-            pki_walk(n, nd, t, anchors, now, depth + 1)
+            pki_link(c, n, pki_walk(n, nd, t, anchors, now, depth + 1, purpose))
 
 ## --- PEM ----------------------------------------------------------------------------------------------------------------
 fn pki_b64v(c) =

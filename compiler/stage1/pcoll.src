@@ -1,0 +1,747 @@
+## pcoll.src -- persistent 32-way branching vectors and hash-array-mapped-trie (HAMT) maps.
+## Pure Lume implementation (ledger item 237): updates never mutate previous versions and
+## unchanged 32-way subtrees are shared structurally across versions.
+##
+## Every public function carries the `pc_` prefix without colliding with `lproof_cache.src`.
+
+use std/arena
+
+## Internal 32-way tree nodes: a 32-slot node is split into 4 quadrants of 8 slots
+## (bits 4..3 select the quadrant 0..3, bits 2..0 select the slot 0..7).
+## Sparse HAMT quadrants use `PcOne` to save memory when a quadrant holds one entry.
+type PcNode =
+    PcNil
+    | PcOne(idx: int, v: any)
+    | PcOct(a0: any, a1: any, a2: any, a3: any, a4: any, a5: any, a6: any, a7: any)
+    | PcN32(q0: any, q1: any, q2: any, q3: any)
+    | PcLeaf(h: int, k: any, v: any)
+    | PcColl(h: int, kvs: any)
+    | PcMiss
+
+## --- Quadrant (8-slot) and 32-way node helpers ---
+
+fn pc_q_get(q, k) = match q
+    PcNil            => PcNil
+    PcOne(i, v)      => if i == k then v else PcNil
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        if k < 4 then
+            if k < 2 then (if k == 0 then a0 else a1) else (if k == 2 then a2 else a3)
+        else
+            if k < 6 then (if k == 4 then a4 else a5) else (if k == 6 then a6 else a7)
+    _                => PcNil
+
+fn pc_oct_set(a0, a1, a2, a3, a4, a5, a6, a7, k, v) =
+    if k < 4 then
+        if k < 2 then
+            if k == 0 then PcOct(v, a1, a2, a3, a4, a5, a6, a7)
+            else PcOct(a0, v, a2, a3, a4, a5, a6, a7)
+        else
+            if k == 2 then PcOct(a0, a1, v, a3, a4, a5, a6, a7)
+            else PcOct(a0, a1, a2, v, a4, a5, a6, a7)
+    else
+        if k < 6 then
+            if k == 4 then PcOct(a0, a1, a2, a3, v, a5, a6, a7)
+            else PcOct(a0, a1, a2, a3, a4, v, a6, a7)
+        else
+            if k == 6 then PcOct(a0, a1, a2, a3, a4, a5, v, a7)
+            else PcOct(a0, a1, a2, a3, a4, a5, a6, v)
+
+fn pc_oct_empty(a0, a1, a2, a3, a4, a5, a6, a7) =
+    match a0
+        PcNil => match a1
+            PcNil => match a2
+                PcNil => match a3
+                    PcNil => match a4
+                        PcNil => match a5
+                            PcNil => match a6
+                                PcNil => match a7
+                                    PcNil => 1
+                                    _     => 0
+                                _ => 0
+                            _ => 0
+                        _ => 0
+                    _ => 0
+                _ => 0
+            _ => 0
+        _ => 0
+
+fn pc_q_is_nil(q) = match q
+    PcNil => 1
+    _     => 0
+
+fn pc_q_set(q, k, v) = match q
+    PcNil       => if pc_q_is_nil(v) == 1 then PcNil else PcOne(k, v)
+    PcOne(i, o) =>
+        if i == k then
+            (if pc_q_is_nil(v) == 1 then PcNil else PcOne(k, v))
+        else if pc_q_is_nil(v) == 1 then q
+        else
+            let base = pc_oct_set(PcNil, PcNil, PcNil, PcNil, PcNil, PcNil, PcNil, PcNil, i, o) in
+            match base
+                PcOct(a0, a1, a2, a3, a4, a5, a6, a7) => pc_oct_set(a0, a1, a2, a3, a4, a5, a6, a7, k, v)
+                _ => PcNil
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        let r = pc_oct_set(a0, a1, a2, a3, a4, a5, a6, a7, k, v) in
+        if pc_q_is_nil(v) == 1 then
+            match r
+                PcOct(b0, b1, b2, b3, b4, b5, b6, b7) =>
+                    if pc_oct_empty(b0, b1, b2, b3, b4, b5, b6, b7) == 1 then PcNil else r
+                _ => r
+        else r
+    _ => q
+
+fn pc_q_single(q) = match q
+    PcNil       => PcNil
+    PcOne(i, v) => v
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        let c = (if pc_q_is_nil(a0) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a1) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a2) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a3) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a4) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a5) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a6) == 0 then 1 else 0) +
+                (if pc_q_is_nil(a7) == 0 then 1 else 0) in
+        if c != 1 then PcMiss
+        else if pc_q_is_nil(a0) == 0 then a0
+        else if pc_q_is_nil(a1) == 0 then a1
+        else if pc_q_is_nil(a2) == 0 then a2
+        else if pc_q_is_nil(a3) == 0 then a3
+        else if pc_q_is_nil(a4) == 0 then a4
+        else if pc_q_is_nil(a5) == 0 then a5
+        else if pc_q_is_nil(a6) == 0 then a6
+        else a7
+    _ => PcMiss
+
+fn pc_n32_empty() = PcN32(PcNil, PcNil, PcNil, PcNil)
+
+fn pc_n32_get(node, slot) = match node
+    PcN32(q0, q1, q2, q3) =>
+        let qi = bit_and(bit_shr(slot, 3), 3) in
+        let ki = bit_and(slot, 7) in
+        let q = if qi < 2 then (if qi == 0 then q0 else q1) else (if qi == 2 then q2 else q3) in
+        pc_q_get(q, ki)
+    _ => PcNil
+
+fn pc_n32_set(node, slot, v) = match node
+    PcN32(q0, q1, q2, q3) =>
+        let qi = bit_and(bit_shr(slot, 3), 3) in
+        let ki = bit_and(slot, 7) in
+        if qi < 2 then
+            if qi == 0 then PcN32(pc_q_set(q0, ki, v), q1, q2, q3)
+            else PcN32(q0, pc_q_set(q1, ki, v), q2, q3)
+        else
+            if qi == 2 then PcN32(q0, q1, pc_q_set(q2, ki, v), q3)
+            else PcN32(q0, q1, q2, pc_q_set(q3, ki, v))
+    _ => pc_n32_set(pc_n32_empty(), slot, v)
+
+fn pc_n32_is_empty(node) = match node
+    PcN32(q0, q1, q2, q3) =>
+        if pc_q_is_nil(q0) == 1 and pc_q_is_nil(q1) == 1 and pc_q_is_nil(q2) == 1 and pc_q_is_nil(q3) == 1 then 1 else 0
+    PcNil => 1
+    _     => 0
+
+fn pc_n32_single_leaf(node) = match node
+    PcN32(q0, q1, q2, q3) =>
+        let c = (if pc_q_is_nil(q0) == 0 then 1 else 0) +
+                (if pc_q_is_nil(q1) == 0 then 1 else 0) +
+                (if pc_q_is_nil(q2) == 0 then 1 else 0) +
+                (if pc_q_is_nil(q3) == 0 then 1 else 0) in
+        if c != 1 then PcMiss
+        else
+            let q = if pc_q_is_nil(q0) == 0 then q0 else if pc_q_is_nil(q1) == 0 then q1 else if pc_q_is_nil(q2) == 0 then q2 else q3 in
+            let s = pc_q_single(q) in
+            match s
+                PcLeaf(h, k, v) => s
+                PcColl(h, kvs)  => s
+                _               => PcMiss
+    _ => PcMiss
+
+## --- Persistent 32-way Vector ---
+
+fn pc_vec_tailoff(n) = if n < 32 then 0 else bit_and(n - 1, 0 - 32)
+
+fn pc_vec_new_path(shift, node) =
+    if shift == 0 then node
+    else pc_vec_new_path(shift - 5, pc_n32_set(pc_n32_empty(), 0, node))
+
+fn pc_vec_push_tail(len, shift, parent, tailnode) =
+    let sub = bit_and(bit_shr(len - 1, shift), 31) in
+    let child = if shift == 5 then tailnode
+        else
+            let existing = pc_n32_get(parent, sub) in
+            if pc_q_is_nil(existing) == 1 then pc_vec_new_path(shift - 5, tailnode)
+            else pc_vec_push_tail(len, shift - 5, existing, tailnode)
+    in
+    pc_n32_set(parent, sub, child)
+
+fn pc_vec_pop_tail(len, shift, node) =
+    let sub = bit_and(bit_shr(len - 2, shift), 31) in
+    if shift > 5 then
+        let nc = pc_vec_pop_tail(len, shift - 5, pc_n32_get(node, sub)) in
+        if pc_q_is_nil(nc) == 1 and sub == 0 then PcNil
+        else pc_n32_set(node, sub, nc)
+    else if sub == 0 then PcNil
+    else pc_n32_set(node, sub, PcNil)
+
+fn pc_vec_node_for(root, shift, tail, tailoff, idx) =
+    if idx >= tailoff then tail
+    else pc_vec_descend(root, shift, idx)
+
+fn pc_vec_descend(node, shift, idx) =
+    if shift <= 0 then node
+    else pc_vec_descend(pc_n32_get(node, bit_and(bit_shr(idx, shift), 31)), shift - 5, idx)
+
+fn pc_vec_do_set(node, shift, idx, val) =
+    if shift == 0 then pc_n32_set(node, bit_and(idx, 31), val)
+    else
+        let sub = bit_and(bit_shr(idx, shift), 31) in
+        pc_n32_set(node, sub, pc_vec_do_set(pc_n32_get(node, sub), shift - 5, idx, val))
+
+## Returns an empty persistent 32-way vector.
+fn pc_vec_new() = {len: 0, shift: 5, root: pc_n32_empty(), tail: pc_n32_empty()}
+
+## Returns the number of elements in a persistent vector.
+fn pc_vec_len(v) = v.len
+
+## Returns the element at `idx`, or `dflt` when `idx` is out of bounds.
+fn pc_vec_get_or(v, idx, dflt) =
+    if idx < 0 or idx >= v.len then dflt
+    else
+        let leaf = pc_vec_node_for(v.root, v.shift, v.tail, pc_vec_tailoff(v.len), idx) in
+        pc_n32_get(leaf, bit_and(idx, 31))
+
+## Returns the element at `idx`. Fails with `ctfail` when `idx` is out of bounds.
+fn pc_vec_get(v, idx) =
+    if idx < 0 or idx >= v.len then ctfail("pcoll: vector index out of bounds: " + str(idx))
+    else
+        let leaf = pc_vec_node_for(v.root, v.shift, v.tail, pc_vec_tailoff(v.len), idx) in
+        pc_n32_get(leaf, bit_and(idx, 31))
+
+## Returns a new persistent vector with `idx` replaced by `val`, sharing unchanged subtrees.
+fn pc_vec_set(v, idx, val) =
+    if idx < 0 or idx >= v.len then ctfail("pcoll: vector index out of bounds: " + str(idx))
+    else
+        let toff = pc_vec_tailoff(v.len) in
+        if idx >= toff then
+            {len: v.len, shift: v.shift, root: v.root, tail: pc_n32_set(v.tail, bit_and(idx, 31), val)}
+        else
+            {len: v.len, shift: v.shift, root: pc_vec_do_set(v.root, v.shift, idx, val), tail: v.tail}
+
+## Returns a new persistent vector with `val` appended at the end.
+fn pc_vec_push(v, val) =
+    let n = v.len in
+    let tlen = n - pc_vec_tailoff(n) in
+    if tlen < 32 then
+        {len: n + 1, shift: v.shift, root: v.root, tail: pc_n32_set(v.tail, tlen, val)}
+    else
+        let ntail = pc_n32_set(pc_n32_empty(), 0, val) in
+        let over = bit_shr(n, 5) > bit_shl(1, v.shift) in
+        if over then
+            let nroot = pc_n32_set(pc_n32_set(pc_n32_empty(), 0, v.root), 1, pc_vec_new_path(v.shift, v.tail)) in
+            {len: n + 1, shift: v.shift + 5, root: nroot, tail: ntail}
+        else
+            {len: n + 1, shift: v.shift, root: pc_vec_push_tail(n, v.shift, v.root, v.tail), tail: ntail}
+
+## Returns a new persistent vector with the last element removed. Fails on empty vector.
+fn pc_vec_pop(v) =
+    let n = v.len in
+    if n <= 0 then ctfail("pcoll: cannot pop from an empty vector")
+    else if n == 1 then pc_vec_new()
+    else
+        let toff = pc_vec_tailoff(n) in
+        if n - toff > 1 then
+            {len: n - 1, shift: v.shift, root: v.root, tail: pc_n32_set(v.tail, n - toff - 1, PcNil)}
+        else
+            let newtail = pc_vec_descend(v.root, v.shift, n - 2) in
+            let nr0 = pc_vec_pop_tail(n, v.shift, v.root) in
+            let nr = if pc_q_is_nil(nr0) == 1 then pc_n32_empty() else nr0 in
+            if v.shift > 5 and pc_q_is_nil(pc_n32_get(nr, 1)) == 1 then
+                {len: n - 1, shift: v.shift - 5, root: pc_n32_get(nr, 0), tail: newtail}
+            else
+                {len: n - 1, shift: v.shift, root: nr, tail: newtail}
+
+fn pc_vec_to_list_lp(v, i, acc) =
+    if i < 0 then acc
+    else pc_vec_to_list_lp(v, i - 1, Cons(pc_vec_get(v, i), acc))
+
+## Converts a persistent vector to a Lume list in index order (tail-recursive).
+fn pc_vec_to_list(v) = pc_vec_to_list_lp(v, v.len - 1, Nil)
+
+fn pc_vec_from_list_lp(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pc_vec_from_list_lp(t, pc_vec_push(acc, h))
+
+## Builds a persistent vector from a Lume list (tail-recursive).
+fn pc_vec_from_list(xs) = pc_vec_from_list_lp(xs, pc_vec_new())
+
+fn pc_vec_each_q(q, f, acc) = match q
+    PcNil       => acc
+    PcOne(i, v) => let _ = f(v) in acc + 1
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        let c0 = if pc_q_is_nil(a0) == 0 then (let _ = f(a0) in 1) else 0 in
+        let c1 = if pc_q_is_nil(a1) == 0 then (let _ = f(a1) in 1) else 0 in
+        let c2 = if pc_q_is_nil(a2) == 0 then (let _ = f(a2) in 1) else 0 in
+        let c3 = if pc_q_is_nil(a3) == 0 then (let _ = f(a3) in 1) else 0 in
+        let c4 = if pc_q_is_nil(a4) == 0 then (let _ = f(a4) in 1) else 0 in
+        let c5 = if pc_q_is_nil(a5) == 0 then (let _ = f(a5) in 1) else 0 in
+        let c6 = if pc_q_is_nil(a6) == 0 then (let _ = f(a6) in 1) else 0 in
+        let c7 = if pc_q_is_nil(a7) == 0 then (let _ = f(a7) in 1) else 0 in
+        acc + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+    _ => acc
+
+fn pc_vec_each_lp(v, i, n, f) =
+    if i >= n then n
+    else
+        let _ = f(pc_vec_get(v, i)) in
+        pc_vec_each_lp(v, i + 1, n, f)
+
+## Calls `f(elem)` for every element of `v` in index order and returns the element count.
+fn pc_vec_each(v, f) = pc_vec_each_lp(v, 0, v.len, f)
+
+fn pc_vec_eq_lp(a, b, i, n) =
+    if i >= n then true
+    else if pc_vec_get(a, i) != pc_vec_get(b, i) then false
+    else pc_vec_eq_lp(a, b, i + 1, n)
+
+## Returns `true` when two persistent vectors have the same length and equal elements.
+fn pc_vec_eq(a, b) =
+    if a.len != b.len then false
+    else pc_vec_eq_lp(a, b, 0, a.len)
+
+## --- Persistent 32-way Map (HAMT) ---
+
+## 64-bit splitmix64 mixer for integer keys (masked to non-negative 62 bits for safe shifts).
+fn pc_hash_int(x) =
+    let z0 = (x +% 0) in
+    let z1 = (bit_xor(z0, bit_shr(z0, 30))) *% (0 - 4658895280553007687) in
+    let z2 = (bit_xor(z1, bit_shr(z1, 27))) *% (0 - 7723592293110705685) in
+    bit_and(bit_xor(z2, bit_shr(z2, 31)), 4611686018427387903)
+
+## FNV-1a 64-bit hash over string bytes (masked to non-negative 62 bits).
+fn pc_hash_str_lp(s, i, n, h) =
+    if i >= n then bit_and(h, 4611686018427387903)
+    else
+        let h1 = bit_xor(h, ord_at(s, i)) *% 1099511628211 in
+        pc_hash_str_lp(s, i + 1, n, h1)
+
+fn pc_hash_str(s) = pc_hash_str_lp(s, 0, count(s), 0 - 3750763034362895579)
+
+## Computes a stable non-negative 62-bit hash for any key using its runtime kind
+## (`0` int/bool/char, `1` str, `5` f64 normalized so -0.0 == +0.0, fallback `str(k)`).
+fn pc_hash_key(k: any) -> int =
+    let kind = __lume_kind(k) in
+    if kind == 0 then
+        if k == true then pc_hash_int(1)
+        else if k == false then pc_hash_int(0)
+        else pc_hash_int(k)
+    else if kind == 1 then pc_hash_str(k)
+    else if kind == 5 then pc_hash_int(f64_bits(if k == 0.0 then 0.0 else k))
+    else pc_hash_str(str(k))
+
+fn pc_coll_find(kvs, k) = match kvs
+    Nil        => PcMiss
+    Cons(p, t) => if p.k == k then p.v else pc_coll_find(t, k)
+
+fn pc_coll_set_lp(kvs, k, v, acc, found) = match kvs
+    Nil        =>
+        if found == 1 then {kvs: acc, added: 0}
+        else {kvs: Cons({k: k, v: v}, acc), added: 1}
+    Cons(p, t) =>
+        if p.k == k then pc_coll_set_lp(t, k, v, Cons({k: k, v: v}, acc), 1)
+        else pc_coll_set_lp(t, k, v, Cons(p, acc), found)
+
+fn pc_coll_del_lp(kvs, k, acc, removed) = match kvs
+    Nil        => {kvs: acc, removed: removed}
+    Cons(p, t) =>
+        if p.k == k then pc_coll_del_lp(t, k, acc, 1)
+        else pc_coll_del_lp(t, k, Cons(p, acc), removed)
+
+fn pc_hamt_get(node, h, k, shift) = match node
+    PcNil => PcMiss
+    PcLeaf(lh, lk, lv) => if lh == h and lk == k then lv else PcMiss
+    PcColl(lh, kvs)    => if lh == h then pc_coll_find(kvs, k) else PcMiss
+    PcN32(q0, q1, q2, q3) =>
+        let slot = bit_and(bit_shr(h, shift), 31) in
+        pc_hamt_get(pc_n32_get(node, slot), h, k, shift + 5)
+    _ => PcMiss
+
+fn pc_hamt_merge(h1, n1, h2, k2, v2, shift) =
+    if shift >= 60 then
+        let kvs1 = match n1
+            PcLeaf(_, lk, lv) => [{k: lk, v: lv}]
+            PcColl(_, xs)     => xs
+            _                 => Nil
+        in
+        PcColl(h1, Cons({k: k2, v: v2}, kvs1))
+    else
+        let s1 = bit_and(bit_shr(h1, shift), 31) in
+        let s2 = bit_and(bit_shr(h2, shift), 31) in
+        if s1 == s2 then
+            pc_n32_set(pc_n32_empty(), s1, pc_hamt_merge(h1, n1, h2, k2, v2, shift + 5))
+        else
+            pc_n32_set(pc_n32_set(pc_n32_empty(), s1, n1), s2, PcLeaf(h2, k2, v2))
+
+fn pc_hamt_set(node, h, k, v, shift) = match node
+    PcNil => {node: PcLeaf(h, k, v), added: 1}
+    PcLeaf(lh, lk, lv) =>
+        if lh == h and lk == k then {node: PcLeaf(h, k, v), added: 0}
+        else if lh == h then {node: PcColl(h, [{k: k, v: v}, {k: lk, v: lv}]), added: 1}
+        else {node: pc_hamt_merge(lh, node, h, k, v, shift), added: 1}
+    PcColl(lh, kvs) =>
+        if lh == h then
+            let r = pc_coll_set_lp(kvs, k, v, Nil, 0) in
+            {node: PcColl(lh, r.kvs), added: r.added}
+        else
+            {node: pc_hamt_merge(lh, node, h, k, v, shift), added: 1}
+    PcN32(q0, q1, q2, q3) =>
+        let slot = bit_and(bit_shr(h, shift), 31) in
+        let sub = pc_n32_get(node, slot) in
+        let r = pc_hamt_set(sub, h, k, v, shift + 5) in
+        {node: pc_n32_set(node, slot, r.node), added: r.added}
+    _ => {node: PcLeaf(h, k, v), added: 1}
+
+fn pc_hamt_del(node, h, k, shift) = match node
+    PcNil => {node: PcNil, removed: 0}
+    PcLeaf(lh, lk, lv) =>
+        if lh == h and lk == k then {node: PcNil, removed: 1}
+        else {node: node, removed: 0}
+    PcColl(lh, kvs) =>
+        if lh != h then {node: node, removed: 0}
+        else
+            let r = pc_coll_del_lp(kvs, k, Nil, 0) in
+            if r.removed == 0 then {node: node, removed: 0}
+            else match r.kvs
+                Nil          => {node: PcNil, removed: 1}
+                Cons(p, Nil) => {node: PcLeaf(lh, p.k, p.v), removed: 1}
+                _            => {node: PcColl(lh, r.kvs), removed: 1}
+    PcN32(q0, q1, q2, q3) =>
+        let slot = bit_and(bit_shr(h, shift), 31) in
+        let sub = pc_n32_get(node, slot) in
+        let r = pc_hamt_del(sub, h, k, shift + 5) in
+        if r.removed == 0 then {node: node, removed: 0}
+        else
+            let nn = pc_n32_set(node, slot, r.node) in
+            if pc_n32_is_empty(nn) == 1 then {node: PcNil, removed: 1}
+            else
+                let sg = pc_n32_single_leaf(nn) in
+                match sg
+                    PcMiss => {node: nn, removed: 1}
+                    _      => {node: sg, removed: 1}
+    _ => {node: node, removed: 0}
+
+## Returns an empty persistent 32-way HAMT map.
+fn pc_map_new() = {len: 0, root: PcNil}
+
+## Returns the number of entries in a persistent map.
+fn pc_map_len(m) = m.len
+
+## Returns `true` if `key` is present in `m` under an explicit hash `h`.
+fn pc_map_has_h(m: any, h: int, key: any) -> bool =
+    match pc_hamt_get(m.root, h, key, 0)
+        PcMiss => false
+        _      => true
+
+## Returns `true` if `key` is present in `m`.
+fn pc_map_has(m: any, key: any) -> bool = pc_map_has_h(m, pc_hash_key(key), key)
+
+## Returns the value stored under `key`, or `dflt` if `key` is absent.
+fn pc_map_get_or(m: any, key: any, dflt: any) -> any =
+    let h = pc_hash_key(key) in
+    let r = pc_hamt_get(m.root, h, key, 0) in
+    match r
+        PcMiss => dflt
+        _      => r
+
+## Returns the value stored under `key` with an explicit hash `h`. Fails with `ctfail` if absent.
+fn pc_map_get_h(m: any, h: int, key: any) -> any =
+    let r = pc_hamt_get(m.root, h, key, 0) in
+    match r
+        PcMiss => ctfail("pcoll: map key not found")
+        _      => r
+
+## Returns the value stored under `key`. Fails with `ctfail` if `key` is absent.
+fn pc_map_get(m: any, key: any) -> any = pc_map_get_h(m, pc_hash_key(key), key)
+
+## Inserts or updates `key -> val` with an explicit hash (useful for deterministic collision tests).
+fn pc_map_set_h(m: any, h: int, key: any, val: any) =
+    let r = pc_hamt_set(m.root, h, key, val, 0) in
+    {len: m.len + r.added, root: r.node}
+
+## Returns a new persistent map with `key -> val`, sharing unchanged 32-way subtrees.
+fn pc_map_set(m: any, key: any, val: any) = pc_map_set_h(m, pc_hash_key(key), key, val)
+
+## Deletes `key` with an explicit hash.
+fn pc_map_del_h(m: any, h: int, key: any) =
+    let r = pc_hamt_del(m.root, h, key, 0) in
+    {len: m.len - r.removed, root: r.node}
+
+## Returns a new persistent map without `key`.
+fn pc_map_del(m: any, key: any) = pc_map_del_h(m, pc_hash_key(key), key)
+
+fn pc_hamt_tolist_coll(kvs, acc) = match kvs
+    Nil        => acc
+    Cons(p, t) => pc_hamt_tolist_coll(t, Cons(p, acc))
+
+fn pc_hamt_tolist_q(q, acc) = match q
+    PcNil       => acc
+    PcOne(i, v) => pc_hamt_tolist(v, acc)
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        let r0 = pc_hamt_tolist(a0, acc) in
+        let r1 = pc_hamt_tolist(a1, r0) in
+        let r2 = pc_hamt_tolist(a2, r1) in
+        let r3 = pc_hamt_tolist(a3, r2) in
+        let r4 = pc_hamt_tolist(a4, r3) in
+        let r5 = pc_hamt_tolist(a5, r4) in
+        let r6 = pc_hamt_tolist(a6, r5) in
+        pc_hamt_tolist(a7, r6)
+    _ => acc
+
+fn pc_hamt_tolist(node, acc) = match node
+    PcNil              => acc
+    PcLeaf(h, k, v)    => Cons({k: k, v: v}, acc)
+    PcColl(h, kvs)     => pc_hamt_tolist_coll(kvs, acc)
+    PcN32(q0, q1, q2, q3) =>
+        let r0 = pc_hamt_tolist_q(q0, acc) in
+        let r1 = pc_hamt_tolist_q(q1, r0) in
+        let r2 = pc_hamt_tolist_q(q2, r1) in
+        pc_hamt_tolist_q(q3, r2)
+    _ => acc
+
+## Converts a persistent map to a list of `{k, v}` records.
+fn pc_map_to_list(m) = pc_hamt_tolist(m.root, Nil)
+
+fn pc_map_from_list_lp(xs, acc) = match xs
+    Nil        => acc
+    Cons(p, t) => pc_map_from_list_lp(t, pc_map_set(acc, p.k, p.v))
+
+## Builds a persistent map from a list of `{k, v}` records (tail-recursive).
+fn pc_map_from_list(xs) = pc_map_from_list_lp(xs, pc_map_new())
+
+fn pc_hamt_each_coll(kvs, f, acc) = match kvs
+    Nil        => acc
+    Cons(p, t) => let _ = f(p.k, p.v) in pc_hamt_each_coll(t, f, acc + 1)
+
+fn pc_hamt_each_q(q, f, acc) = match q
+    PcNil       => acc
+    PcOne(i, v) => pc_hamt_each(v, f, acc)
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        let r0 = pc_hamt_each(a0, f, acc) in
+        let r1 = pc_hamt_each(a1, f, r0) in
+        let r2 = pc_hamt_each(a2, f, r1) in
+        let r3 = pc_hamt_each(a3, f, r2) in
+        let r4 = pc_hamt_each(a4, f, r3) in
+        let r5 = pc_hamt_each(a5, f, r4) in
+        let r6 = pc_hamt_each(a6, f, r5) in
+        pc_hamt_each(a7, f, r6)
+    _ => acc
+
+fn pc_hamt_each(node, f, acc) = match node
+    PcNil              => acc
+    PcLeaf(h, k, v)    => let _ = f(k, v) in acc + 1
+    PcColl(h, kvs)     => pc_hamt_each_coll(kvs, f, acc)
+    PcN32(q0, q1, q2, q3) =>
+        let r0 = pc_hamt_each_q(q0, f, acc) in
+        let r1 = pc_hamt_each_q(q1, f, r0) in
+        let r2 = pc_hamt_each_q(q2, f, r1) in
+        pc_hamt_each_q(q3, f, r2)
+    _ => acc
+
+## Calls `f(key, val)` for every entry in `m` and returns the entry count.
+fn pc_map_each(m, f) = pc_hamt_each(m.root, f, 0)
+
+fn pc_map_eq_coll(kvs, b) = match kvs
+    Nil        => true
+    Cons(p, t) =>
+        match pc_hamt_get(b.root, pc_hash_key(p.k), p.k, 0)
+            PcMiss => false
+            bv     => if bv == p.v then pc_map_eq_coll(t, b) else false
+
+fn pc_map_eq_q(q, b) = match q
+    PcNil       => true
+    PcOne(i, v) => pc_map_eq_node(v, b)
+    PcOct(a0, a1, a2, a3, a4, a5, a6, a7) =>
+        pc_map_eq_node(a0, b) and pc_map_eq_node(a1, b) and pc_map_eq_node(a2, b) and pc_map_eq_node(a3, b) and
+        pc_map_eq_node(a4, b) and pc_map_eq_node(a5, b) and pc_map_eq_node(a6, b) and pc_map_eq_node(a7, b)
+    _ => true
+
+fn pc_map_eq_node(node, b) = match node
+    PcNil              => true
+    PcLeaf(h, k, v)    =>
+        match pc_hamt_get(b.root, h, k, 0)
+            PcMiss => false
+            bv     => bv == v
+    PcColl(h, kvs)     => pc_map_eq_coll(kvs, b)
+    PcN32(q0, q1, q2, q3) =>
+        pc_map_eq_q(q0, b) and pc_map_eq_q(q1, b) and pc_map_eq_q(q2, b) and pc_map_eq_q(q3, b)
+    _ => true
+
+## Returns `true` when two persistent maps contain the exact same key-value entries.
+fn pc_map_eq(a, b) =
+    if a.len != b.len then false
+    else pc_map_eq_node(a.root, b)
+
+## --- Self-contained tests and 1,000,000-item benchmark ---
+
+fn pc_t_log(s) = fs_append_sync("/dev/stdout", s + "\n")
+
+fn pc_t_push_n(v, i, n) =
+    if i >= n then v
+    else pc_t_push_n(pc_vec_push(v, i), i + 1, n)
+
+fn pc_t_pop_n(v, n) =
+    if n <= 0 then v
+    else pc_t_pop_n(pc_vec_pop(v), n - 1)
+
+fn pc_t_map_n(m, i, n) =
+    if i >= n then m
+    else pc_t_map_n(pc_map_set(m, i, i * 3 + 1), i + 1, n)
+
+fn pc_t_vec_variants(base, i, n, acc) =
+    if i >= n then acc
+    else
+        let v = pc_vec_set(base, i * 97 % base.len, 0 - i) in
+        pc_t_vec_variants(base, i + 1, n, Cons(v, acc))
+
+fn pc_t_map_variants(base, i, n, acc) =
+    if i >= n then acc
+    else
+        let m = pc_map_set(base, i * 97 % base.len, 0 - i) in
+        pc_t_map_variants(base, i + 1, n, Cons(m, acc))
+
+fn pc_t_check_variants_v(vs, base, i) = match vs
+    Nil        => true
+    Cons(v, t) =>
+        let ok = pc_vec_len(v) == pc_vec_len(base) and pc_vec_get(v, 0) >= 0 - 1000000 in
+        if ok then pc_t_check_variants_v(t, base, i + 1) else false
+
+fn pc_t_check_variants_m(ms, base) = match ms
+    Nil        => true
+    Cons(m, t) =>
+        if pc_map_len(m) == pc_map_len(base) then pc_t_check_variants_m(t, base) else false
+
+fn test_pc_vec_crud_and_persistence() =
+    let v0 = pc_vec_new() in
+    let e_pop = if (unsafe __lume_try_begin()) == 0 then (let _ = pc_vec_pop(v0) in let _e = __lume_try_end() in false) else true in
+    let e_oob = if (unsafe __lume_try_begin()) == 0 then (let _ = pc_vec_get(v0, 0) in let _e = __lume_try_end() in false) else true in
+    let v1 = pc_t_push_n(v0, 0, 3000) in
+    let v2 = pc_vec_set(v1, 0, 9999) in
+    let v3 = pc_vec_set(v2, 1025, 7777) in
+    let v4 = pc_t_pop_n(v3, 2968) in
+    let fl = pc_vec_from_list([10, 20, 30, 40]) in
+    let tl = pc_vec_to_list(fl) in
+    let cnt = pc_vec_each(fl, fn(x) => x) in
+    let e_set = if (unsafe __lume_try_begin()) == 0 then (let _ = pc_vec_set(fl, 4, 99) in let _e = __lume_try_end() in false) else true in
+    e_pop and e_oob and e_set and
+    pc_vec_len(v0) == 0 and
+    pc_vec_len(v1) == 3000 and pc_vec_get(v1, 0) == 0 and pc_vec_get(v1, 1025) == 1025 and pc_vec_get(v1, 2999) == 2999 and
+    pc_vec_get(v2, 0) == 9999 and pc_vec_get(v1, 0) == 0 and
+    pc_vec_get(v3, 1025) == 7777 and pc_vec_get(v2, 1025) == 1025 and
+    pc_vec_len(v4) == 32 and pc_vec_get(v4, 0) == 9999 and pc_vec_get(v4, 31) == 31 and
+    pc_vec_get_or(v4, 32, 0 - 1) == 0 - 1 and
+    tl == [10, 20, 30, 40] and cnt == 4 and
+    pc_vec_eq(fl, pc_vec_from_list([10, 20, 30, 40])) and
+    not pc_vec_eq(fl, pc_vec_set(fl, 2, 99))
+
+fn test_pc_map_crud_and_persistence() =
+    let m0 = pc_map_new() in
+    let e_miss = if (unsafe __lume_try_begin()) == 0 then (let _ = pc_map_get(m0, "x") in let _e = __lume_try_end() in false) else true in
+    let m1 = pc_map_set(pc_map_set(pc_map_set(m0, "alpha", 1), "beta", 2), "gamma", 3) in
+    let m2 = pc_map_set(m1, "beta", 20) in
+    let m3 = pc_map_del(m2, "alpha") in
+    let m_empty = pc_map_del(pc_map_del(m3, "beta"), "gamma") in
+    let c1 = pc_map_set_h(pc_map_set_h(pc_map_set_h(m0, 42, "k1", 10), 42, "k2", 20), 42, "k3", 30) in
+    let c2 = pc_map_set_h(c1, 42, "k2", 200) in
+    let c3 = pc_map_del_h(c2, 42, "k1") in
+    let big = pc_t_map_n(m0, 0, 2000) in
+    let big2 = pc_map_del(big, 1234) in
+    let cnt = pc_map_each(m1, fn(k, v) => v) in
+    let fl = pc_map_from_list([{k: "a", v: 1}, {k: "b", v: 2}]) in
+    e_miss and
+    pc_map_len(m0) == 0 and pc_map_len(m1) == 3 and pc_map_len(m2) == 3 and pc_map_len(m3) == 2 and pc_map_len(m_empty) == 0 and
+    pc_map_get(m1, "beta") == 2 and pc_map_get(m2, "beta") == 20 and
+    pc_map_has(m1, "alpha") and not pc_map_has(m3, "alpha") and
+    pc_map_get_or(m3, "alpha", 0 - 1) == 0 - 1 and
+    pc_map_len(c1) == 3 and pc_map_get_h(c1, 42, "k2") == 20 and pc_map_get_h(c2, 42, "k2") == 200 and
+    pc_map_len(c3) == 2 and not pc_map_has_h(c3, 42, "k1") and pc_map_get_h(c3, 42, "k3") == 30 and
+    pc_map_len(big) == 2000 and pc_map_len(big2) == 1999 and
+    pc_map_get(big, 1234) == 3703 and not pc_map_has(big2, 1234) and
+    cnt == 3 and
+    pc_map_eq(m1, pc_map_from_list(pc_map_to_list(m1))) and
+    not pc_map_eq(m1, m2) and
+    pc_map_eq(fl, pc_map_set(pc_map_set(m0, "b", 2), "a", 1))
+
+fn test_pc_structural_sharing_heap_stats() =
+    let _g0 = gc_collect() in
+    let hs0 = heap_stats() in
+    let vbase = pc_t_push_n(pc_vec_new(), 0, 50000) in
+    let mbase = pc_t_map_n(pc_map_new(), 0, 20000) in
+    let _g1 = gc_collect() in
+    let hs1 = heap_stats() in
+    let base_bytes = hs1.used - hs0.used in
+    let vvars = pc_t_vec_variants(vbase, 0, 50, Nil) in
+    let mvars = pc_t_map_variants(mbase, 0, 50, Nil) in
+    let _g2 = gc_collect() in
+    let hs2 = heap_stats() in
+    let delta_bytes = hs2.used - hs1.used in
+    let ok_v = pc_t_check_variants_v(vvars, vbase, 0) in
+    let ok_m = pc_t_check_variants_m(mvars, mbase) in
+    let _l = pc_t_log("  pcoll sharing: base_bytes=" + str(base_bytes) + " 100_variants_delta=" + str(delta_bytes)) in
+    ok_v and ok_m and base_bytes > 0 and delta_bytes * 20 < base_bytes
+
+fn pc_t_check_vec_samples(v, i, n) =
+    if i >= n then true
+    else if pc_vec_get(v, i) != i then false
+    else pc_t_check_vec_samples(v, i + 7919, n)
+
+fn pc_t_check_map_samples(m, i, n) =
+    if i >= n then true
+    else if pc_map_get(m, i) != i * 3 + 1 then false
+    else pc_t_check_map_samples(m, i + 7919, n)
+
+fn test_pc_bench_1m_items() =
+    let n = 1000000 in
+    let t0 = os_monotonic_ns() / 1000000 in
+    let v = pc_t_push_n(pc_vec_new(), 0, n) in
+    let t1 = os_monotonic_ns() / 1000000 in
+    let v_ok = pc_t_check_vec_samples(v, 0, n) in
+    let t2 = os_monotonic_ns() / 1000000 in
+    let _gv = gc_collect() in
+    let hsv0 = heap_stats() in
+    let v2 = pc_vec_set(v, 500000, 0 - 1) in
+    let hsv1 = heap_stats() in
+    let tm0 = os_monotonic_ns() / 1000000 in
+    let m = pc_t_map_n(pc_map_new(), 0, n) in
+    let tm1 = os_monotonic_ns() / 1000000 in
+    let m_ok = pc_t_check_map_samples(m, 0, n) in
+    let tm2 = os_monotonic_ns() / 1000000 in
+    let _gm = gc_collect() in
+    let hsm0 = heap_stats() in
+    let m2 = pc_map_set(m, 500000, 0 - 9) in
+    let hsm1 = heap_stats() in
+    let _l = pc_t_log("  pcoll 1M vec: build_ms=" + str(t1 - t0) + " sample_ms=" + str(t2 - t1) + " set_delta_b=" + str(hsv1.used - hsv0.used)) in
+    let _l2 = pc_t_log("  pcoll 1M map: build_ms=" + str(tm1 - tm0) + " sample_ms=" + str(tm2 - tm1) + " set_delta_b=" + str(hsm1.used - hsm0.used)) in
+    v_ok and m_ok and
+    pc_vec_len(v) == n and pc_vec_get(v, 500000) == 500000 and pc_vec_get(v2, 500000) == 0 - 1 and
+    pc_map_len(m) == n and pc_map_get(m, 500000) == 1500001 and pc_map_get(m2, 500000) == 0 - 9
+
+fn test_pc_hash_key_by_runtime_kind() =
+    let h_int = pc_hash_key(12345) in
+    let h_str = pc_hash_key("12345") in
+    let h_pz = pc_hash_key(f64("0.0")) in
+    let h_nz = pc_hash_key(f64("-0.0")) in
+    let h_f1 = pc_hash_key(f64("3.5")) in
+    let m0 = pc_map_new() in
+    let m1 = pc_map_set(pc_map_set(pc_map_set(pc_map_set(m0, 42, "int42"), "42", "str42"), f64("0.0"), "zero"), f64("1.5"), "one_half") in
+    h_int == pc_hash_int(12345) and
+    h_str == pc_hash_str("12345") and
+    h_int != h_str and
+    __lume_kind(f64("3.5")) == 5 and
+    __lume_kind(3.5) == 4 and
+    h_pz == h_nz and
+    h_f1 == pc_hash_int(f64_bits(f64("3.5"))) and
+    pc_map_get(m1, 42) == "int42" and
+    pc_map_get(m1, "42") == "str42" and
+    pc_map_get(m1, f64("-0.0")) == "zero" and
+    pc_map_get(m1, f64("1.5")) == "one_half" and
+    pc_map_len(m1) == 4

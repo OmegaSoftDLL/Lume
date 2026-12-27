@@ -1,0 +1,316 @@
+## llm.src -- `std/llm`: functions whose work a language model does, with an answer that is checked.
+##
+##   use std/llm
+##   type Invoice = record
+##       number: str
+##       total: f64
+##   extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
+##       """Extract the invoice fields from the text. Dates ISO-8601."""
+##       ensures result.total >= 0.0
+##   fn main() ! llm.Error / {llm}
+##       with llm.handler = llm.local("qwen3-8b", budget: 2.00)
+##           let inv = extract("Invoice 7, total 12.50")?
+##
+## The text under the signature is the instruction; the parameters go to the model as JSON; the type of the answer is the JSON schema it has to keep to.
+## An answer that does not read as that type, or for which an `ensures` does not hold, is sent back with the reason, `retries` times; after that the function
+## answers BadAnswer. So what the program gets is always of its type and keeps to its contract; whether it is true is another matter.
+##
+## Who answers, in the block under `with llm.handler = ..`:
+##   local(model, ..)       a server on this computer that speaks /v1/chat/completions (Ollama, llama.cpp, vLLM, LM Studio): at LUME_LLM_URL, or at
+##                          http://127.0.0.1:11434
+##   openai(model, key, ..) the same protocol at another address, with a key
+##   claude(model, key, ..) the Messages API
+##   replay(answers)        the texts of a list, one after another: for the tests of a program
+##   recorded(file, ask: h)  the answers kept in a file; a question that is not there goes to h, when there is one, and its answer is kept
+##   custom(f)              f(request) -> str ! str, where request is {system, messages: [{role, text}], schema}
+##
+## `test llm extract with "cases/*.txt" expect result.total > 0.0` is a test: the function gets the text of each file, `result` is its answer, `text` and `file`
+## say of what. More parameters: `test llm extract(text, 2026) with ..`; a list of texts may stand for the files. The answers are kept beside the cases, in
+## NAME.answers.json, so the test asks nobody and says the same each time. LUME_TEST_LLM=local:MODEL (or openai:MODEL with OPENAI_API_KEY, claude:MODEL with
+## ANTHROPIC_API_KEY) asks that model again and keeps what it says.
+## `budget` is in the money of the prices given with it (per million of tokens), `tokens` a limit of tokens; with either reached a call answers OverBudget.
+use std/json
+use std/serde
+use std/http
+use std/fs_sha256_file
+
+type Error__llm = enum NoHandler(why: str) | Unreachable(why: str) | Refused(why: str) | BadAnswer(why: str) | OverBudget(why: str)
+
+## for an agent: what it may use, and what it decides to do next
+@derive(Serde)
+type Tool = record
+    name: str
+    about: str
+    args: str = ""
+@derive(Serde)
+type Plan = enum Use(tool: str, args: str) | Done(answer: str)
+
+type Handler = record
+    name: str
+    ask: any
+    budget: f64
+    tokens: int
+    price_in: f64
+    price_out: f64
+    retries: int
+    used: any
+
+const lm_now = __lume_cell_new(0)
+
+## what was used: {calls, tokens_in, tokens_out, spent}
+pub fn usage(h: Handler) -> any / {alloc} = h.used.get()
+fn lm_make(name: str, ask: any, budget: f64, tokens: int, price_in: f64, price_out: f64, retries: int) -> Handler = Handler(name, ask, budget, tokens, price_in, price_out, retries, cell({calls: 0, tokens_in: 0, tokens_out: 0, spent: f64(0)}))
+
+pub fn local(model: str, budget: f64 = 0.0, tokens: int = 0, retries: int = 2, url: str = "", ms: int = 300000, price_in: f64 = 0.0, price_out: f64 = 0.0) -> Handler / {llm, alloc} = lm_make(model, |r| lm_chat(r, model, lm_url(url), "", ms), budget, tokens, price_in, price_out, retries)
+pub fn openai(model: str, key: str, budget: f64 = 0.0, tokens: int = 0, retries: int = 2, url: str = "https://api.openai.com", ms: int = 300000, price_in: f64 = 0.0, price_out: f64 = 0.0) -> Handler / {llm, alloc} = lm_make(model, |r| lm_chat(r, model, url, key, ms), budget, tokens, price_in, price_out, retries)
+pub fn claude(model: str, key: str, budget: f64 = 0.0, tokens: int = 0, retries: int = 2, url: str = "https://api.anthropic.com", ms: int = 300000, price_in: f64 = 0.0, price_out: f64 = 0.0, max_tokens: int = 16000, version: str = "2023-06-01") -> Handler / {llm, alloc} = lm_make(model, |r| lm_messages(r, model, url, key, ms, max_tokens, version), budget, tokens, price_in, price_out, retries)
+pub fn replay(answers: [str], retries: int = 2) -> Handler / {llm, alloc}
+    let left = __lume_cell_new(answers)
+    lm_make("replay", |r| lm_next(left), 0.0, 0, 0.0, 0.0, retries)
+pub fn custom(f: any, retries: int = 2) -> Handler / {llm, alloc} = lm_make("custom", |r| lm_own(f, r), 0.0, 0, 0.0, 0.0, retries)
+## `fresh`: ask again for what is kept too
+pub fn recorded(file: str, ask: any = None, retries: int = 2, fresh: bool = false) -> Handler / {llm, alloc, io, fs}
+    let kept = cell(None)
+    lm_make(if __lume_kind(ask) == 3 then ask.name else "recorded", |r| lm_recall(file, kept, ask, r, fresh), 0.0, 0, 0.0, 0.0, retries)
+fn lm_kept(file: str) -> any
+    if not fs_path_exists(file)
+        return jv_obj([])
+    let p = json_parse(fs_read_file(file))
+    if not p.ok or json_kind(p.value) != "obj" then ctfail("lume: llm: " + file + " is no file of answers\n")
+    p.value
+fn lm_key(r: any) -> str = lc_sha256(r.system + "\n" + r.messages.map(|m| m.role + ": " + m.text).join("\n"))
+fn lm_recall(file: str, kept: any, ask: any, r: any, fresh: bool) -> any
+    let k = lm_key(r)
+    let old = if __lume_kind(kept.get()) == 3 then kept.get() else lm_kept(file)
+    if not fresh and json_has(old, k)
+        return lm_good(json_str(json_get(json_get(old, k), "answer")), 0, 0)
+    if __lume_kind(ask) != 3
+        return lm_bad("Refused", "no answer to this question is kept in " + file + " (LUME_TEST_LLM=local:MODEL asks a model and keeps it)")
+    let f = ask.ask
+    let a = f(r)
+    if a.ok
+        kept.set(json_set(old, k, jv_obj([jv_field("model", jv_str(ask.name)), jv_field("question", jv_str(r.messages[0].text)), jv_field("answer", jv_str(a.text))])))
+        if fs_write_sync(file, json_pretty(kept.get()) + "\n") != 1 then ctfail("lume: llm: " + file + " cannot be written\n")
+    a
+
+## --- `test llm NAME with FILES expect E` ---------------------------------------------------------------------------------------------------------------
+pub fn llm_cases(name: str, from: any, f: any, holds: any, asks: str) -> bool / {llm, alloc, time, fs, sys, net, io}
+    let files = __lume_kind(from) == 1
+    let cs = if files then lm_glob(from) else lm_given(from, 1)
+    if count(cs) == 0
+        let z = lm_say(name + ": " + str(from) + " names no case")
+        return false
+    let h = if __lume_kind(__lume_cell_get(lm_now)) != 0 then __lume_cell_get(lm_now) else lm_judge(lm_dir(if files then from else "") + name + ".answers.json")
+    let was = llm_use(h)
+    let bad = lm_case(name, cs, f, holds, asks, 0)
+    let z = llm_end(was)
+    bad == 0
+fn lm_case(name: str, cs: any, f: any, holds: any, asks: str, bad: int) -> int = match cs
+    Nil        => bad
+    Cons(c, t) => (let why = lm_judged(f(c.text), holds, c, asks) in let z = (if why == "" then 0 else lm_say(name + ", " + c.file + ": " + why)) in lm_case(name, t, f, holds, asks, if why == "" then bad else bad + 1))
+fn lm_judged(r: any, holds: any, c: any, asks: str) -> str = match r
+    Err(e) => str(e)
+    Ok(v)  => if holds(v, c.text, c.file) then "" else "expected " + asks + ", and the answer is " + str(v)
+    v      => if holds(v, c.text, c.file) then "" else "expected " + asks + ", and the answer is " + str(v)
+fn lm_say(s: str) -> int = os_fd_write(1, "    " + s + "\n")
+fn lm_judge(file: str) -> Handler
+    let e = os_getenv("LUME_TEST_LLM")
+    if e == ""
+        return recorded(file)
+    let i = lm_at(e, ":", 0)
+    let kind = if i < 0 then e else slice(e, 0, i)
+    let model = if i < 0 then "" else slice(e, i + 1, count(e))
+    if model == "" or kind != "local" and kind != "openai" and kind != "claude" then ctfail("lume: llm: LUME_TEST_LLM is local:MODEL, openai:MODEL or claude:MODEL, not " + e + "\n")
+    recorded(file, ask: if kind == "local" then local(model) else if kind == "openai" then openai(model, lm_secret("OPENAI_API_KEY")) else claude(model, lm_secret("ANTHROPIC_API_KEY")), fresh: true)
+fn lm_secret(n: str) -> str = let v = os_getenv(n) in if v == "" then ctfail("lume: llm: " + n + " is not set\n") else v
+fn lm_given(xs: any, i: int) -> any = match xs
+    Nil        => []
+    Cons(h, t) => Cons({file: "case " + str(i), text: h}, lm_given(t, i + 1))
+fn lm_dir(p: str) -> str = let i = lm_last(p, "/", count(p) - 1) in if i < 0 then "" else slice(p, 0, i + 1)
+## a file, or the files of a folder whose name fits: one `*` stands for any part of it
+fn lm_glob(p: str) -> any
+    let d = lm_dir(p)
+    let n = slice(p, count(d), count(p))
+    let i = lm_at(n, "*", 0)
+    if i < 0
+        return if fs_path_exists(p) then [{file: p, text: fs_read_file(p)}] else []
+    let a = slice(n, 0, i)
+    let b = slice(n, i + 1, count(n))
+    if lm_at(b, "*", 0) >= 0 then ctfail("lume: llm: one `*` in the name of the files, not two: " + p + "\n")
+    fs_read_dir(if d == "" then "." else d).split("\n").filter(|f| count(f) >= count(a) + count(b) and f != "" and lm_pre(f, a) and slice(f, count(f) - count(b), count(f)) == b and lm_at(f, ".answers.json", 0) < 0).sort_by(|f| f).map(|f| {file: d + f, text: fs_read_file(d + f)})
+fn lm_next(left: any) -> any = match __lume_cell_get(left)
+    Nil        => lm_bad("Refused", "the answers of replay(..) are used up")
+    Cons(h, t) => let z = __lume_cell_set(left, t) in lm_good(h, 0, 0)
+fn lm_own(f: any, r: any) -> any = match f(r)
+    Ok(s)  => lm_good(s, 0, 0)
+    Err(e) => lm_bad("Refused", str(e))
+    a      => lm_good(str(a), 0, 0)
+fn lm_good(text: str, tin: int, tout: int) -> any = {ok: true, text: text, tin: tin, tout: tout, kind: "", why: ""}
+fn lm_bad(kind: str, why: str) -> any = {ok: false, text: "", tin: 0, tout: 0, kind: kind, why: why}
+fn lm_url(u: str) -> str = if u != "" then u else let e = os_getenv("LUME_LLM_URL") in if e != "" then e else "http://127.0.0.1:11434"
+
+## --- `with llm.handler = h`: h until the end of the block, then the one before it -----------------------------------------------------------------------
+type LlmScope = record
+    was: any
+pub fn llm_end(s: LlmScope) -> int / {llm, alloc} = let z = __lume_cell_set(lm_now, s.was) in 0
+pub fn llm_use(h: any) -> LlmScope / {llm, alloc}
+    let was = __lume_cell_get(lm_now)
+    if __lume_isty(h, ",name,ask,budget,tokens,price_in,price_out,retries,used,") != 1 then ctfail("lume: llm: `with llm.handler = ..` wants llm.local(..), llm.openai(..), llm.claude(..), llm.replay(..) or llm.custom(..), not " + str(h) + "\n")
+    let z = __lume_cell_set(lm_now, h)
+    LlmScope(was: was)
+
+## --- a call --------------------------------------------------------------------------------------------------------------------------------------------
+## schema: of the answer; read: a value of JSON -> T ! str; holds: what `ensures` asks of the T, asks: the same as it is written
+pub fn llm_run(name: str, doc: str, args: any, schema: any, rd: any, holds: any, asks: str) -> any / {llm, alloc, time, fs, sys, net, io}
+    let h = __lume_cell_get(lm_now)
+    if __lume_kind(h) == 0
+        return Err(NoHandler("'" + name + "' was called outside of a `with llm.handler = ..`"))
+    let plain = json_str(json_get(schema, "type")) == "string"
+    let boxed = not plain and json_str(json_get(schema, "type")) != "object"
+    let sch = if plain then jv_null() else if boxed then lm_box(schema) else schema
+    let sys = lm_trim(doc) + (if plain then "" else "\nAnswer with JSON only, of this schema:\n" + json_write(sch)) + (if asks == "" then "" else "\nOf the answer this must hold: " + asks)
+    let ask = [{role: "user", text: json_write(jv_obj(args))}]
+    lm_try(h, name, {system: sys, messages: ask, schema: sch}, rd, holds, asks, plain, boxed, 0)
+fn lm_box(s: any) -> any
+    let ds = json_get(s, "$defs")
+    let b = sd_sobj([sd_sfld("answer", json_remove(s, "$defs"), true)])
+    if json_kind(ds) == "obj" then json_set(b, "$defs", ds) else b
+fn lm_try(h: Handler, name: str, r: any, rd: any, holds: any, asks: str, plain: bool, boxed: bool, n: int) -> any
+    let u = h.used.get()
+    if h.budget > 0.0 and u.spent >= h.budget
+        return Err(OverBudget(h.name + ": " + str(u.spent) + " of " + str(h.budget) + " is spent"))
+    if h.tokens > 0 and u.tokens_in + u.tokens_out >= h.tokens
+        return Err(OverBudget(h.name + ": " + str(u.tokens_in + u.tokens_out) + " of " + str(h.tokens) + " tokens are used"))
+    let ask = h.ask
+    let a = ask(r)
+    let z = h.used.set({calls: u.calls + 1, tokens_in: u.tokens_in + a.tin, tokens_out: u.tokens_out + a.tout, spent: u.spent + (f64(a.tin) * h.price_in + f64(a.tout) * h.price_out) / 1000000.0})
+    if not a.ok
+        return Err(if a.kind == "Refused" then Refused(a.why) else if a.kind == "BadAnswer" then BadAnswer(a.why) else Unreachable(a.why))
+    let v = lm_read(a.text, rd, plain, boxed)
+    let why = match v
+        Err(e) => str(e)
+        Ok(x)  => if holds(x) then "" else "this does not hold: " + asks
+    if why == ""
+        return v
+    if n >= h.retries
+        return Err(BadAnswer(name + ": " + why + " (after " + str(n + 1) + (if n == 0 then " answer" else " answers") + " of " + h.name + ")"))
+    let more = r.messages.concat([{role: "assistant", text: a.text}, {role: "user", text: "That answer cannot be used: " + why + ". Answer again, with all of it."}])
+    lm_try(h, name, {system: r.system, messages: more, schema: r.schema}, rd, holds, asks, plain, boxed, n + 1)
+fn lm_read(text: str, rd: any, plain: bool, boxed: bool) -> any
+    if plain
+        return rd(sd_root(jv_str(lm_trim(text))))
+    let p = json_parse(lm_fence(lm_trim(text)))
+    if not p.ok
+        return Err("it is not JSON: " + str(p.err))
+    if boxed then rd(sd_fld(sd_root(p.value), "answer")) else rd(sd_root(p.value))
+## JSON between ``` marks, or after the thoughts of a model that writes them down
+fn lm_fence(s: str) -> str
+    let t = if lm_pre(s, "<think>") then lm_trim(lm_from(s, "</think>", 8)) else s
+    if not lm_pre(t, "```") then t
+    else let b = lm_from(t, "\n", 1) in let e = lm_last(b, "```", count(b) - 3) in lm_trim(if e < 0 then b else slice(b, 0, e))
+fn lm_pre(s: str, p: str) -> bool = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn lm_from(s: str, p: str, n: int) -> str = let i = lm_at(s, p, 0) in if i < 0 then s else slice(s, i + n, count(s))
+fn lm_at(s: str, p: str, i: int) -> int = if i + count(p) > count(s) then -1 else if slice(s, i, i + count(p)) == p then i else lm_at(s, p, i + 1)
+fn lm_last(s: str, p: str, i: int) -> int = if i < 0 then -1 else if slice(s, i, i + count(p)) == p then i else lm_last(s, p, i - 1)
+fn lm_trim(s: str) -> str = lm_tr(s, 0, count(s))
+fn lm_tr(s: str, a: int, b: int) -> str = if a < b and lm_ws(ord_at(s, a)) then lm_tr(s, a + 1, b) else if a < b and lm_ws(ord_at(s, b - 1)) then lm_tr(s, a, b - 1) else slice(s, a, b)
+fn lm_ws(c: int) -> bool = c == 32 or c == 10 or c == 13 or c == 9
+
+## --- the two protocols -----------------------------------------------------------------------------------------------------------------------------------
+fn lm_msgs(ms: any) -> any = [jv_obj([jv_field("role", jv_str(m.role)), jv_field("content", jv_str(m.text))]) for m in ms]
+fn lm_post(url: str, hs: any, body: any, ms: int) -> any
+    let r = http_request("POST", url, hs, json_write(body), ms)
+    if r.ok != 1
+        return {ok: false, v: jv_null(), kind: "Unreachable", why: url + ": " + str(r.err)}
+    let p = json_parse(r.body)
+    let told = if p.ok then lm_told(p.value) else ""
+    if r.status < 200 or r.status > 299
+        return {ok: false, v: jv_null(), kind: if r.status == 429 or r.status >= 500 then "Unreachable" else "Refused", why: url + ": status " + str(r.status) + (if told == "" then "" else ": " + told)}
+    if not p.ok
+        return {ok: false, v: jv_null(), kind: "Unreachable", why: url + ": the answer is not JSON: " + str(p.err)}
+    {ok: true, v: p.value, kind: "", why: ""}
+fn lm_told(v: any) -> str = let e = json_get(v, "error") in if json_kind(e) == "str" then json_str(e) else json_str(json_get(e, "message"))
+fn lm_head(hs: any) -> any = [{k: "Content-Type", v: "application/json"}].concat(hs)
+fn lm_chat(r: any, model: str, url: str, key: str, ms: int) -> any
+    let fmt = if json_kind(r.schema) != "obj" then [] else [jv_field("response_format", jv_obj([jv_field("type", jv_str("json_schema")), jv_field("json_schema", jv_obj([jv_field("name", jv_str("answer")), jv_field("strict", jv_bool(lm_fits(r.schema, true))), jv_field("schema", r.schema)]))]))]
+    let body = jv_obj([jv_field("model", jv_str(model)), jv_field("stream", jv_bool(false)), jv_field("messages", jv_arr(lm_msgs([{role: "system", text: r.system}].concat(r.messages))))].concat(fmt))
+    let a = lm_post(url + "/v1/chat/completions", lm_head(if key == "" then [] else [{k: "Authorization", v: "Bearer " + key}]), body, ms)
+    if not a.ok
+        return lm_bad(a.kind, a.why)
+    let c = json_at(json_get(a.v, "choices"), 0)
+    let m = json_get(c, "message")
+    let no = json_str(json_get(m, "refusal"))
+    let u = json_get(a.v, "usage")
+    if no != ""
+        return lm_bad("Refused", model + ": " + no)
+    if json_kind(json_get(m, "content")) != "str"
+        return lm_bad("Unreachable", url + ": the answer has no choices[0].message.content")
+    if json_str(json_get(c, "finish_reason")) == "length"
+        return lm_bad("BadAnswer", model + ": the answer was cut at the limit of tokens")
+    lm_good(json_str(json_get(m, "content")), json_int(json_get(u, "prompt_tokens")), json_int(json_get(u, "completion_tokens")))
+fn lm_messages(r: any, model: str, url: str, key: str, ms: int, most: int, version: str) -> any
+    let fmt = if json_kind(r.schema) != "obj" or not lm_fits(r.schema, false) then [] else [jv_field("output_config", jv_obj([jv_field("format", jv_obj([jv_field("type", jv_str("json_schema")), jv_field("schema", r.schema)]))]))]
+    let body = jv_obj([jv_field("model", jv_str(model)), jv_field("max_tokens", jv_int(most)), jv_field("system", jv_str(r.system)), jv_field("messages", jv_arr(lm_msgs(r.messages)))].concat(fmt))
+    let a = lm_post(url + "/v1/messages", lm_head([{k: "x-api-key", v: key}, {k: "anthropic-version", v: version}]), body, ms)
+    if not a.ok
+        return lm_bad(a.kind, a.why)
+    let why = json_str(json_get(a.v, "stop_reason"))
+    let u = json_get(a.v, "usage")
+    if why == "refusal"
+        return lm_bad("Refused", model + " refused to answer")
+    if why == "max_tokens"
+        return lm_bad("BadAnswer", model + ": the answer was cut at max_tokens, " + str(most))
+    let text = lm_texts(json_get(a.v, "content"), 0, "")
+    if text == "" then lm_bad("Unreachable", url + ": the answer has no text") else lm_good(text, json_int(json_get(u, "input_tokens")), json_int(json_get(u, "output_tokens")))
+fn lm_texts(c: any, i: int, acc: str) -> str = if i >= json_len(c) then acc else lm_texts(c, i + 1, acc + (if json_str(json_get(json_at(c, i), "type")) == "text" then json_str(json_get(json_at(c, i), "text")) else ""))
+## Whether the service takes the schema as a rule for its words: not with a tuple, a map or a type that holds itself (then it is in the instruction only); `all`:
+## nor with a member that may be missing
+fn lm_fits(s: any, all: bool) -> bool = lm_fit(s, all) and not lm_loops(s)
+fn lm_fit(v: any, all: bool) -> bool
+    if json_kind(v) == "arr"
+        return lm_fitl(v, 0, all)
+    if json_kind(v) != "obj"
+        return true
+    if json_has(v, "prefixItems") or json_kind(json_get(v, "additionalProperties")) == "obj" or json_len(v) == 0
+        return false
+    if all and json_kind(json_get(v, "properties")) == "obj" and json_kind(json_get(v, "required")) == "arr" and json_len(json_get(v, "properties")) != json_len(json_get(v, "required"))
+        return false
+    lm_fitk(v, json_keys(v), all)
+fn lm_fitl(v: any, i: int, all: bool) -> bool = i >= json_len(v) or lm_fit(json_at(v, i), all) and lm_fitl(v, i + 1, all)
+fn lm_fitk(v: any, ks: any, all: bool) -> bool = match ks
+    Nil        => true
+    Cons(k, t) => (k == "required" or k == "enum" or k == "properties" and json_len(json_get(v, k)) == 0 or lm_fit(json_get(v, k), all)) and lm_fitk(v, t, all)
+## a type of `$defs` that is reached from itself
+fn lm_loops(s: any) -> bool
+    let ds = json_get(s, "$defs")
+    json_kind(ds) == "obj" and json_keys(ds).any(|k| lm_reach(ds, json_write(json_get(ds, k)), k, [k]))
+fn lm_reach(ds: any, text: str, k: str, seen: any) -> bool = json_keys(ds).any(|n| lm_at(text, "\"#/$defs/" + n + "\"", 0) >= 0 and (n == k or not seen.contains(n) and lm_reach(ds, json_write(json_get(ds, n)), k, seen.concat([n]))))
+## the answer of an `extern llm fn` whose type has no error: there is nobody to tell, and the program stops
+pub fn llm_must(r: any) -> any = match r
+    Ok(v)  => v
+    Err(e) => ctfail("lume: llm: " + str(e) + "\n")
+fn test_llm_must() =
+    let good = llm_must(Ok(7)) in
+    let t = (unsafe __lume_try_begin()) in
+    let said = (if t != 0 then __lume_try_msg() else str(llm_must(Err("no answer")))) in
+    let z = __lume_try_end() in
+    good == 7 and said == "lume: llm: no answer\n"
+## two tries: an answer that is no number, then one that is
+fn lm_ask_len(t: str) -> any = llm_run("len", "How long is the text.", [jv_field("text", jv_str(t))], jv_obj([jv_field("type", jv_str("integer"))]), |v| Ok(json_int(v.j)), |n| n >= 0, "result >= 0")
+fn lm_said(r: any) -> str = match r
+    Ok(v)  => "ok " + str(v)
+    Err(e) => "err " + str(e)
+fn test_llm_run() =
+    let h = replay(["\{\"answer\":4\}"]) in
+    let s = llm_use(h) in
+    let a = lm_said(lm_ask_len("four")) in
+    let b = lm_said(lm_ask_len("four")) in
+    let z = llm_end(s) in
+    a == "ok 4" and slice(b, 0, 3) == "err" and usage(h).calls >= 1 and slice(lm_said(lm_ask_len("x")), 0, 3) == "err"
+fn test_llm_cases() =
+    let s = llm_use(custom(|r| Ok("\{\"answer\":4\}"))) in
+    let a = llm_cases("len", ["four", "five"], lm_ask_len, |v, t, f| v == count(t), "result == text.len()") in
+    let b = llm_cases("len", ["seven"], lm_ask_len, |v, t, f| v == count(t), "result == text.len()") in
+    let z = llm_end(s) in
+    a and not b
+fn test_the_handlers() = local("m").name == "m" and openai("g", "k", budget: 2.0).budget == 2.0 and claude("c", "k").tokens == 0 and recorded("none.json").name == "recorded"

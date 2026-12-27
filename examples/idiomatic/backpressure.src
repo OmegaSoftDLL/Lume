@@ -1,0 +1,77 @@
+## backpressure.src -- a source faster than the work: what waits has a limit, and what happens at the limit is a decision of the program.
+##   lume test examples/idiomatic/backpressure.src     lume run examples/idiomatic/backpressure.src
+## The shape to copy: the places of `std/lane` are the queue. `lane_slot` answers a place or says that there is none; then either the source
+## waits for a result (nothing is lost, the source slows down) or the piece is left out (the source goes on, the loss is counted). There is no
+## third way in which memory grows until the machine stops. The compiler refuses a path that forgets a place ([O0004]).
+use std/lane
+
+## how many of `offered` pieces a source that does not wait can lose at most, with that many places
+fn bp_lost_most(offered: int, places: int) -> int
+    requires offered >= 0 and places >= 1
+    ensures result >= 0 and result <= offered
+    = if offered <= places then 0 else offered - places
+
+## the work: the sum of the bytes of a piece, slowly
+fn bp_sum(b, i, acc) = if i >= buf_len(b) then acc else bp_sum(b, i + 1, acc + buf_get(b, i))
+fn bp_work(a) = let z = os_sleep_ms(5) in bp_sum(a, 0, 0)
+fn bp_open(places) = lane_open({lane_options(256) with slots: places}, fn(job, a, b) => bp_work(a))
+fn bp_fill(b, i, v) = if i >= buf_len(b) then 0 else let z = buf_set(b, i, v) in bp_fill(b, i + 1, v)
+
+## one piece offered: 1 when a place took it, 0 when every place is in use
+fn bp_offer(l, n) =
+    let s = lane_slot(l) in
+    if s.k < 0 then
+        lane_free(l, own s)
+    else
+        let z = bp_fill(lane_in(l, s), 0, n % 256) in
+        let y = lane_send(l, own s, n) in
+        1
+## one result taken, waiting for it: {n: 1, sum} or {n: 0, sum: 0} when nothing came
+fn bp_take(l) =
+    let d = lane_next(l, 10000) in
+    let r = (if d.k >= 0 and d.ok == 1 then {n: 1, sum: d.r} else {n: 0, sum: 0}) in
+    let z = lane_free(l, own d) in
+    r
+
+## every piece is worked on: when there is no place the source takes a result first, which gives one back
+fn bp_wait_for_room(l, n, i, done, sum) =
+    if i >= n then
+        bp_rest(l, {done: done, sum: sum, lost: 0})
+    else if bp_offer(l, i) == 1 then
+        bp_wait_for_room(l, n, i + 1, done, sum)
+    else
+        let r = bp_take(l) in
+        if r.n == 0 then
+            {done: done, sum: sum, lost: n - i}
+        else
+            bp_wait_for_room(l, n, i, done + 1, sum + r.sum)
+## the source never waits: a piece that finds no place is left out and counted
+fn bp_leave_out(l, n, i, lost) =
+    if i >= n then
+        bp_rest(l, {done: 0, sum: 0, lost: lost})
+    else
+        bp_leave_out(l, n, i + 1, lost + 1 - bp_offer(l, i))
+## what is still being worked on
+fn bp_rest(l, t) =
+    if lane_busy(l) == 0 then
+        t
+    else
+        let r = bp_take(l) in
+        if r.n == 0 then
+            t
+        else
+            bp_rest(l, {done: t.done + 1, sum: t.sum + r.sum, lost: t.lost})
+fn bp_run(places, f) = let l = bp_open(places) in let t = f(l) in let z = lane_close(l) in t
+
+## 0 + 1 + .. + 39, each 256 times
+fn test_nothing_is_lost_when_the_source_waits() =
+    let t = bp_run(3, fn(l) => bp_wait_for_room(l, 40, 0, 0, 0)) in
+    t.done == 40 and t.lost == 0 and t.sum == 780 * 256
+## what was not done was counted, and at least the places there are were used
+fn test_what_is_left_out_is_counted() =
+    let t = bp_run(3, fn(l) => bp_leave_out(l, 40, 0, 0)) in
+    t.done + t.lost == 40 and t.done >= 3 and t.lost <= bp_lost_most(40, 3)
+
+fn bp_tell(what, t) = what + ": " + str(t.done) + " done, " + str(t.lost) + " left out"
+print bp_tell("the source waits", bp_run(3, fn(l) => bp_wait_for_room(l, 40, 0, 0, 0)))
+print bp_tell("the source goes on", bp_run(3, fn(l) => bp_leave_out(l, 40, 0, 0)))

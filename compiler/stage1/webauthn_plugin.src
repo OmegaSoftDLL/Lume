@@ -1,0 +1,442 @@
+## webauthn_plugin.src -- a passkey plugin authenticator for Windows 11 (`use std/webauthn_plugin`): the machine shows
+## an authenticator of yours in every WebAuthn dialog (browsers, Windows sign-in to sites, webauthn.dll callers) and
+## hands your program each request, so the answer can come from somewhere else (a security key plugged into another
+## computer, reached over your own session). Windows' plugin API of webauthn.dll, no driver, no foreign library.
+##
+## What Windows asks of the program (Windows 11 25H2):
+##   - package identity: the executable runs from an MSIX or a sparse package ("packaging with external location")
+##     whose manifest declares the class as a COM server (`com:ExeServer` + `com:Class Id`). Without it
+##     webauthn_plugin_register answers hr 0x80073D54;
+##   - Windows 11 24H2 / 25H2 with the November 2025 update or later (build .6725); webauthn_plugin_supported() says;
+##   - the user turns the authenticator on once: Settings > Accounts > Passkeys > Advanced options;
+##   - measured once: hr 0x80090029 from a packaged program inside a Remote Desktop session on build 26300 (which of
+##     the session, the build or the loose registration caused it is not isolated).
+##
+## Two programs, because Windows itself starts the plugin when a dialog needs it:
+##   the PLUGIN (packaged, started by Windows as the COM server of the class):
+##     webauthn_plugin_serve(clsid, pipe_name, idle_ms) -> {ok, err, calls}
+##         registers the class and answers IPluginAuthenticator: every MakeCredential / GetAssertion / CancelOperation
+##         goes to the named pipe as one request and the pipe's answer goes back to Windows. Returns after idle_ms
+##         without a call (0 = never). Call it from the program's main thread.
+##   the AGENT (any process of the machine, the one that owns the session to the other computer):
+##     webauthn_plugin_next(pipe_name, sddl, timeout_ms) -> {ok, err, h, kind, transaction, signature, request}
+##         waits for one request. kind is "make", "get" or "cancel"; request is the CTAP2 CBOR message Windows built
+##         (byte string); transaction the 16-byte id; signature Windows' signature over the request (checked with the
+##         key of webauthn_plugin_op_public_key). sddl is the pipe's access list ("" = the creator's default).
+##     webauthn_plugin_reply(req, hr, response) -> 1/0
+##         answers it: hr 0 with the CTAP2 CBOR response, or an HRESULT (webauthn_plugin_hr_cancelled() ...) and "".
+## Registration (run by a packaged program, once):
+##   webauthn_plugin_supported() -> 1/0
+##   webauthn_plugin_info(aaguid) -> byte string     a CTAP2 authenticatorGetInfo answer (FIDO_2_0 + FIDO_2_1, resident
+##                                                   keys, user presence and verification) for a 16-byte aaguid
+##   webauthn_plugin_register(clsid, name, rp_id, info) -> {ok, err, hr, op_public_key}
+##   webauthn_plugin_state(clsid) -> "enabled" | "disabled" | "absent" | "unsupported"
+##   webauthn_plugin_op_public_key(clsid) -> byte string ("" when the class is not registered)
+##   webauthn_plugin_remove(clsid) -> {ok, err, hr}
+##   webauthn_plugin_verify(op_public_key, request, signature) -> 1/0
+##       Windows signs every request with the operation key it gave at registration (an ECDSA key, P-384 on the
+##       machines measured; the key is Windows' ECC public blob). 1 when the signature (raw r|s or DER) over
+##       SHA-256 of the request is that key's. Checked by Windows' own bcrypt.dll.
+##   webauthn_plugin_add_credential(clsid, cred_id, rp_id, rp_name, user_id, user_name, display_name) -> {ok, err, hr}
+##       tells Windows a credential the authenticator holds, so it is offered when a site names no credential
+##   webauthn_plugin_remove_all_credentials(clsid) -> {ok, err, hr}
+##   webauthn_plugin_manifest(m) -> str     the AppxManifest.xml of the plugin's package. m = {name, publisher, version,
+##       display, app_exe, alias, plugin_exe, clsid, logo}: identity name ("Vendor.Product"), publisher as in the
+##       signing certificate ("CN=..."), version "1.0.0.0", the application's executable and the command name that
+##       starts it WITH the package's identity ("myapp-passkeys.exe", "" for none: registering needs that identity),
+##       the executable that calls webauthn_plugin_serve (it may be the same file), a PNG beside them. The package
+##       is the folder with this file, the executable and the logo; `Add-AppxPackage -Register AppxManifest.xml` takes
+##       it on a machine in Developer Mode, a signed MSIX of the same folder on any machine. "" when a value is empty
+##       or holds a character XML would need escaped.
+## clsid is the class id as text, "4C544955-4556-4A43-4C55-4D4550524232" (braces allowed). Binary values are byte
+## strings. Everything answers ok 0 / "unsupported" outside Windows.
+use winsys
+use lcrypto_tls
+
+fn wp_dll() = "webauthn.dll"
+fn wp_hexd() = "0123456789abcdef"
+fn wp_hex(b, i, n, acc) = if i >= n then acc else let v = buf_get(b, i) in wp_hex(b, i + 1, n, acc + at(wp_hexd(), v / 16) + at(wp_hexd(), v % 16))
+fn wp_hex_str(s) = let b = buf_from_str(s) in wp_hex(b, 0, count(s), "")
+fn wp_hv(c) = let o = ord(c) in if o >= 48 and o <= 57 then o - 48 else if o >= 97 and o <= 102 then o - 87 else if o >= 65 and o <= 70 then o - 55 else 0 - 1
+fn wp_hex_ok(s, i) = if i >= count(s) then 1 else if wp_hv(at(s, i)) < 0 then 0 else wp_hex_ok(s, i + 1)
+fn wp_unhex_go(s, i, n, b) = if i >= n then b else wp_unhex_go(s, i + 1, n, buf_set(b, i, wp_hv(at(s, 2 * i)) * 16 + wp_hv(at(s, 2 * i + 1))))
+fn wp_unhex(s) = let n = count(s) / 2 in buf_to_str(wp_unhex_go(s, 0, n, buf_new(n)), 0, n)
+## the k-th field of a line of fields separated by one space
+fn wp_field_end(s, i) = if i >= count(s) or at(s, i) == " " or at(s, i) == chr(10) or at(s, i) == chr(13) then i else wp_field_end(s, i + 1)
+fn wp_field(s, k, i) = let e = wp_field_end(s, i) in if k == 0 then slice(s, i, e) else if e >= count(s) or at(s, e) != " " then "" else wp_field(s, k - 1, e + 1)
+
+## --- class ids -------------------------------------------------------------------------------------------------------
+fn wp_strip(s, i, acc) = if i >= count(s) then acc else let c = at(s, i) in wp_strip(s, i + 1, if c == "-" or c == "{{" or c == "}}" or c == " " then acc else acc + c)
+fn wp_g(h, i) = wp_hv(at(h, 2 * i)) * 16 + wp_hv(at(h, 2 * i + 1))
+fn wp_guid_tail(h, b, i) = if i >= 16 then b else wp_guid_tail(h, buf_set(b, i, wp_g(h, i)), i + 1)
+fn wp_guid_of(h) = let b = buf_new(16) in let b0 = buf_set(buf_set(buf_set(buf_set(b, 0, wp_g(h, 3)), 1, wp_g(h, 2)), 2, wp_g(h, 1)), 3, wp_g(h, 0)) in let b1 = buf_set(buf_set(b0, 4, wp_g(h, 5)), 5, wp_g(h, 4)) in let b2 = buf_set(buf_set(b1, 6, wp_g(h, 7)), 7, wp_g(h, 6)) in wp_guid_tail(h, b2, 8)
+## the 16 bytes of a class id written as text; an empty buffer when the text is not 32 hex digits
+fn wp_guid(text) = let h = wp_strip(text, 0, "") in if count(h) != 32 or wp_hex_ok(h, 0) == 0 then buf_new(0) else wp_guid_of(h)
+fn wp_iid_unknown() = wp_guid("00000000-0000-0000-C000-000000000046")
+fn wp_iid_factory() = wp_guid("00000001-0000-0000-C000-000000000046")
+fn wp_iid_plugin() = wp_guid("d26bcf6f-b54c-43ff-9f06-d5bf148625f7")
+
+## --- results ---------------------------------------------------------------------------------------------------------
+fn webauthn_plugin_hr_cancelled() = 2148073511
+fn webauthn_plugin_hr_not_found() = 2148073489
+fn webauthn_plugin_hr_fail() = 2147500037
+fn wp_hr_text(hr) = if hr == 0 then "" else if hr == 2147958100 then "the program has no package identity: it must run from an MSIX or sparse package that declares the class" else if hr == 2148073513 then "not supported here (a Remote Desktop session, or a Windows build without the plugin API)" else if hr == 2148073489 then "the class is not a registered plugin authenticator" else if hr == 2147942405 then "access denied" else "webauthn.dll answered hr " + str(hr)
+fn wp_res(hr) = {ok: (if hr == 0 then 1 else 0), err: wp_hr_text(hr), hr: hr}
+fn wp_absent() = {ok: 0, err: "the plugin API of webauthn.dll is not on this system", hr: 2148073513}
+fn webauthn_plugin_supported() = if ws_win() == 0 then 0 else if ws_fn(wp_dll(), "WebAuthNPluginAddAuthenticator") > 0 then 1 else 0
+
+## --- registration ----------------------------------------------------------------------------------------------------
+fn wp_cbor_text(s) = chr(96 + count(s)) + s
+fn webauthn_plugin_info(aaguid) = if count(aaguid) != 16 then "" else chr(164) + chr(1) + chr(130) + wp_cbor_text("FIDO_2_0") + wp_cbor_text("FIDO_2_1") + chr(3) + chr(80) + aaguid + chr(4) + chr(163) + wp_cbor_text("rk") + chr(245) + wp_cbor_text("up") + chr(245) + wp_cbor_text("uv") + chr(245) + chr(9) + chr(129) + wp_cbor_text("internal")
+fn wp_reg_fail(err, hr) = {ok: 0, err: err, hr: hr, op_public_key: ""}
+fn wp_take_key(pr) = let p = ws_u64(pr, 0) in if p == 0 then "" else let n = ws_u32((unsafe ws_copyx(p, 4)), 0) in let k = (if n == 0 or n > 4096 then "" else buf_to_str((unsafe ws_copyx(ws_rd64(p + 8), n)), 0, n)) in let f = (unsafe ws_call(wp_dll(), "WebAuthNPluginFreeAddAuthenticatorResponse", ws_l1(p))) in k
+fn webauthn_plugin_register(clsid, name, rp_id, info) =
+    let g = wp_guid(clsid) in
+    if webauthn_plugin_supported() == 0 then wp_reg_fail((wp_absent()).err, (wp_absent()).hr) else
+    if buf_len(g) != 16 then wp_reg_fail("the class id is not 32 hexadecimal digits", 2147942487) else
+    if count(name) == 0 or count(rp_id) == 0 or count(info) == 0 then wp_reg_fail("name, rp_id and info are required", 2147942487) else
+        let wn = ws_wstr(name) in
+        let wr = ws_wstr(rp_id) in
+        let bi = buf_from_str(info) in
+        let o = buf_new(72) in
+        let na = buf_addr(wn) in
+        let ga = buf_addr(g) in
+        let ra = buf_addr(wr) in
+        let ia = buf_addr(bi) in
+        let o0 = buf_set_u64le(o, 0, na) in
+        let o1 = buf_set_u64le(o, 8, ga) in
+        let o2 = buf_set_u64le(o, 16, ra) in
+        let o3 = buf_set_u64le(o, 40, count(info)) in
+        let o4 = buf_set_u64le(o, 48, ia) in
+        let pr = buf_new(8) in
+        let oa = buf_addr(o) in
+        let pa = buf_addr(pr) in
+        let hr = (unsafe ws_call(wp_dll(), "WebAuthNPluginAddAuthenticator", ws_l2(oa, pa))) in
+        if hr != 0 then wp_reg_fail(wp_hr_text(hr), hr) else {ok: 1, err: "", hr: 0, op_public_key: wp_take_key(pr)}
+fn wp_state_of(g) = let st = buf_new(8) in let ga = buf_addr(g) in let sa = buf_addr(st) in let hr = (unsafe ws_call(wp_dll(), "WebAuthNPluginGetAuthenticatorState", ws_l2(ga, sa))) in if hr != 0 then "absent" else if ws_u32(st, 0) == 1 then "enabled" else "disabled"
+fn webauthn_plugin_state(clsid) = let g = wp_guid(clsid) in if webauthn_plugin_supported() == 0 then "unsupported" else if buf_len(g) != 16 then "absent" else wp_state_of(g)
+fn wp_simple(clsid, name) = let g = wp_guid(clsid) in if webauthn_plugin_supported() == 0 then wp_absent() else if buf_len(g) != 16 then {ok: 0, err: "the class id is not 32 hexadecimal digits", hr: 2147942487} else let ga = buf_addr(g) in wp_res((unsafe ws_call(wp_dll(), name, ws_l1(ga))))
+fn webauthn_plugin_remove(clsid) = wp_simple(clsid, "WebAuthNPluginRemoveAuthenticator")
+fn webauthn_plugin_remove_all_credentials(clsid) = wp_simple(clsid, "WebAuthNPluginAuthenticatorRemoveAllCredentials")
+fn wp_key_of(g) = let pn = buf_new(8) in let pk = buf_new(8) in let ga = buf_addr(g) in let na = buf_addr(pn) in let ka = buf_addr(pk) in let hr = (unsafe ws_call(wp_dll(), "WebAuthNPluginGetOperationSigningPublicKey", ws_l3(ga, na, ka))) in let n = ws_u32(pn, 0) in let p = ws_u64(pk, 0) in if hr != 0 or p == 0 or n == 0 or n > 4096 then "" else let k = buf_to_str((unsafe ws_copyx(p, n)), 0, n) in let f = (unsafe ws_call(wp_dll(), "WebAuthNPluginFreePublicKeyResponse", ws_l1(p))) in k
+fn webauthn_plugin_op_public_key(clsid) = let g = wp_guid(clsid) in if webauthn_plugin_supported() == 0 or buf_len(g) != 16 then "" else wp_key_of(g)
+## WEBAUTHN_PLUGIN_CREDENTIAL_DETAILS: id (count, pointer), rp id, rp name, user id (count, pointer), user name, display
+fn webauthn_plugin_add_credential(clsid, cred_id, rp_id, rp_name, user_id, user_name, display_name) =
+    let g = wp_guid(clsid) in
+    if webauthn_plugin_supported() == 0 then wp_absent() else
+    if buf_len(g) != 16 or count(cred_id) == 0 or count(rp_id) == 0 or count(user_id) == 0 then {ok: 0, err: "class id, credential id, rp_id and user_id are required", hr: 2147942487} else
+        let bc = buf_from_str(cred_id) in
+        let bu = buf_from_str(user_id) in
+        let wr = ws_wstr(rp_id) in
+        let wn = ws_wstr(rp_name) in
+        let wu = ws_wstr(user_name) in
+        let wd = ws_wstr(display_name) in
+        let ca = buf_addr(bc) in
+        let ua = buf_addr(bu) in
+        let ra = buf_addr(wr) in
+        let na = buf_addr(wn) in
+        let ya = buf_addr(wu) in
+        let da = buf_addr(wd) in
+        let d = buf_new(64) in
+        let d0 = buf_set_u64le(d, 0, count(cred_id)) in
+        let d1 = buf_set_u64le(d, 8, ca) in
+        let d2 = buf_set_u64le(d, 16, ra) in
+        let d3 = buf_set_u64le(d, 24, na) in
+        let d4 = buf_set_u64le(d, 32, count(user_id)) in
+        let d5 = buf_set_u64le(d, 40, ua) in
+        let d6 = buf_set_u64le(d, 48, ya) in
+        let d7 = buf_set_u64le(d, 56, da) in
+        let ga = buf_addr(g) in
+        let dd = buf_addr(d) in
+        wp_res((unsafe ws_call(wp_dll(), "WebAuthNPluginAuthenticatorAddCredentials", ws_l3(ga, 1, dd))))
+
+## --- the operation signature ------------------------------------------------------------------------------------------
+## the blob: magic ECS1 / ECS3 / ECS5 (P-256 / P-384 / P-521), the coordinate size, then x and y
+fn wp_alg_of(key) = if count(key) < 8 or slice(key, 0, 3) != "ECS" then "" else let c = at(key, 3) in let n = ord(at(key, 4)) in if c == "1" and n == 32 then "ECDSA_P256" else if c == "3" and n == 48 then "ECDSA_P384" else if c == "5" and n == 66 then "ECDSA_P521" else ""
+## a DER ECDSA signature as r | s of n bytes each ("" when it is not one)
+fn wp_der_len(s, i) = if i >= count(s) then {ok: 0, n: 0, next: 0} else let b = ord(at(s, i)) in if b < 128 then {ok: 1, n: b, next: i + 1} else if b == 129 and i + 1 < count(s) then {ok: 1, n: ord(at(s, i + 1)), next: i + 2} else {ok: 0, n: 0, next: 0}
+fn wp_der_fix(v, n) = if count(v) > n then (if ord(at(v, 0)) == 0 then wp_der_fix(slice(v, 1, count(v)), n) else "") else if count(v) < n then wp_der_fix(chr(0) + v, n) else v
+fn wp_der_int(s, i, n) = if i >= count(s) or ord(at(s, i)) != 2 then {ok: 0, v: "", next: 0} else let l = wp_der_len(s, i + 1) in if l.ok == 0 or l.n == 0 or l.next + l.n > count(s) then {ok: 0, v: "", next: 0} else let v = wp_der_fix(slice(s, l.next, l.next + l.n), n) in if v == "" then {ok: 0, v: "", next: 0} else {ok: 1, v: v, next: l.next + l.n}
+fn wp_der_rs(sig, n) = if count(sig) < 8 or ord(at(sig, 0)) != 48 then "" else let l = wp_der_len(sig, 1) in if l.ok == 0 or l.next + l.n != count(sig) then "" else let r = wp_der_int(sig, l.next, n) in if r.ok == 0 then "" else let t = wp_der_int(sig, r.next, n) in if t.ok == 0 or t.next != count(sig) then "" else r.v + t.v
+fn wp_verify_hash(key, hash, sig) = let alg = wp_alg_of(key) in if ws_win() == false or alg == "" then 0 else
+    let n = ord(at(key, 4)) in
+    let rs = (if count(sig) == 2 * n then sig else wp_der_rs(sig, n)) in
+    if rs == "" or count(key) != 8 + 2 * n then 0 else
+        let an = ws_wstr(alg) in
+        let bn = ws_wstr("ECCPUBLICBLOB") in
+        let ha = buf_new(8) in
+        let hk = buf_new(8) in
+        let kb = buf_from_str(key) in
+        let hb = buf_from_str(hash) in
+        let sb = buf_from_str(rs) in
+        let ana = buf_addr(an) in
+        let bna = buf_addr(bn) in
+        let haa = buf_addr(ha) in
+        let hka = buf_addr(hk) in
+        let kba = buf_addr(kb) in
+        let hba = buf_addr(hb) in
+        let sba = buf_addr(sb) in
+        if (unsafe ws_call("bcrypt.dll", "BCryptOpenAlgorithmProvider", ws_l4(haa, ana, 0, 0))) != 0 then 0 else
+            let i = (unsafe ws_call("bcrypt.dll", "BCryptImportKeyPair", ws_l7(buf_get_u64le(ha, 0), 0, bna, hka, kba, count(key), 0))) in
+            let v = (if i != 0 then 1 else (unsafe ws_call("bcrypt.dll", "BCryptVerifySignature", ws_l7(buf_get_u64le(hk, 0), 0, hba, count(hash), sba, count(rs), 0)))) in
+            let d = (if i != 0 then 0 else (unsafe ws_call("bcrypt.dll", "BCryptDestroyKey", ws_l1(buf_get_u64le(hk, 0))))) in
+            let c = (unsafe ws_call("bcrypt.dll", "BCryptCloseAlgorithmProvider", ws_l2(buf_get_u64le(ha, 0), 0))) in
+            if i == 0 and v == 0 then 1 else 0
+fn webauthn_plugin_verify(op_public_key, request, signature) = wp_verify_hash(op_public_key, lcs_sha256(request), signature)
+
+## --- the package ----------------------------------------------------------------------------------------------------
+fn wp_xml_ok(s, i) = if count(s) == 0 then 0 else if i >= count(s) then 1 else let c = at(s, i) in if c == "<" or c == ">" or c == "&" or c == chr(34) or ord(c) < 32 then 0 else wp_xml_ok(s, i + 1)
+fn wp_q() = chr(34)
+fn wp_attr(name, value) = " " + name + "=" + wp_q() + value + wp_q()
+fn wp_guid_text(g, i, acc) = if i >= 16 then acc else let k = (if i < 4 then 3 - i else if i < 6 then 9 - i else if i < 8 then 13 - i else i) in let v = buf_get(g, k) in wp_guid_text(g, i + 1, acc + (if i == 4 or i == 6 or i == 8 or i == 10 then "-" else "") + at("0123456789ABCDEF", v / 16) + at("0123456789ABCDEF", v % 16))
+fn webauthn_plugin_manifest(m) =
+    let g = wp_guid(m.clsid) in
+    if buf_len(g) != 16 or wp_xml_ok(m.name, 0) == 0 or wp_xml_ok(m.publisher, 0) == 0 or wp_xml_ok(m.version, 0) == 0 or wp_xml_ok(m.display, 0) == 0 or wp_xml_ok(m.plugin_exe, 0) == 0 or wp_xml_ok(m.app_exe, 0) == 0 or (count(m.alias) > 0 and wp_xml_ok(m.alias, 0) == 0) or wp_xml_ok(m.logo, 0) == 0 then "" else
+        let ns = "http://schemas.microsoft.com/appx/manifest/" in
+        "<?xml version=" + wp_q() + "1.0" + wp_q() + " encoding=" + wp_q() + "utf-8" + wp_q() + "?>" + chr(10) +
+        "<Package" + wp_attr("xmlns", ns + "foundation/windows10") + wp_attr("xmlns:uap", ns + "uap/windows10") + wp_attr("xmlns:uap3", ns + "uap/windows10/3") + wp_attr("xmlns:desktop", ns + "desktop/windows10") + wp_attr("xmlns:com", ns + "com/windows10") + wp_attr("xmlns:rescap", ns + "foundation/windows10/restrictedcapabilities") + wp_attr("IgnorableNamespaces", "uap uap3 desktop rescap com") + ">" + chr(10) +
+        "  <Identity" + wp_attr("Name", m.name) + wp_attr("Publisher", m.publisher) + wp_attr("Version", m.version) + wp_attr("ProcessorArchitecture", "x64") + "/>" + chr(10) +
+        "  <Properties><DisplayName>" + m.display + "</DisplayName><PublisherDisplayName>" + m.display + "</PublisherDisplayName><Logo>" + m.logo + "</Logo></Properties>" + chr(10) +
+        "  <Dependencies><TargetDeviceFamily" + wp_attr("Name", "Windows.Desktop") + wp_attr("MinVersion", "10.0.19041.0") + wp_attr("MaxVersionTested", "10.0.26100.0") + "/></Dependencies>" + chr(10) +
+        "  <Resources><Resource" + wp_attr("Language", "en-us") + "/></Resources>" + chr(10) +
+        "  <Applications>" + chr(10) +
+        "    <Application" + wp_attr("Id", "App") + wp_attr("Executable", m.app_exe) + wp_attr("EntryPoint", "Windows.FullTrustApplication") + ">" + chr(10) +
+        "      <uap:VisualElements" + wp_attr("DisplayName", m.display) + wp_attr("Description", m.display) + wp_attr("BackgroundColor", "transparent") + wp_attr("Square150x150Logo", m.logo) + wp_attr("Square44x44Logo", m.logo) + wp_attr("AppListEntry", "none") + "/>" + chr(10) +
+        "      <Extensions>" + chr(10) +
+        "        <com:Extension" + wp_attr("Category", "windows.comServer") + "><com:ComServer><com:ExeServer" + wp_attr("Executable", m.plugin_exe) + wp_attr("DisplayName", m.display) + "><com:Class" + wp_attr("Id", wp_guid_text(g, 0, "")) + wp_attr("DisplayName", m.display) + "/></com:ExeServer></com:ComServer></com:Extension>" + chr(10) +
+        (if count(m.alias) == 0 then "" else "        <uap3:Extension" + wp_attr("Category", "windows.appExecutionAlias") + wp_attr("Executable", m.app_exe) + wp_attr("EntryPoint", "Windows.FullTrustApplication") + "><uap3:AppExecutionAlias><desktop:ExecutionAlias" + wp_attr("Alias", m.alias) + "/></uap3:AppExecutionAlias></uap3:Extension>" + chr(10)) +
+        "      </Extensions>" + chr(10) +
+        "    </Application>" + chr(10) +
+        "  </Applications>" + chr(10) +
+        "  <Capabilities><rescap:Capability" + wp_attr("Name", "runFullTrust") + "/></Capabilities>" + chr(10) +
+        "</Package>" + chr(10)
+
+## --- memory the system owns (COM objects live outside the Lume heap) ---------------------------------------------------
+fn wp_alloc(n) = (unsafe ws_callq("ole32.dll", "CoTaskMemAlloc", ws_l1(n)))
+unsafe fn wp_poke(addr, b) = let ba = buf_addr(b) in ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(addr, ba, buf_len(b)))
+unsafe fn wp_poke64(addr, v) = wp_poke(addr, buf_set_u64le(buf_new(8), 0, v))
+unsafe fn wp_poke32(addr, v) = wp_poke(addr, ws_put32(buf_new(4), 0, v))
+fn wp_same(a, b, i) = if i >= 16 then 1 else if buf_get(a, i) != buf_get(b, i) then 0 else wp_same(a, b, i + 1)
+## the address of one of this program's own exported functions
+fn wp_self(name) = let me = (unsafe ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0))) in let nm = buf_from_str(name + chr(0)) in let na = buf_addr(nm) in (unsafe ws_callq("kernel32.dll", "GetProcAddress", ws_l2(me, na)))
+unsafe fn wp_cstr_at(addr) = if addr == 0 then "" else let n = ws_call("kernel32.dll", "lstrlenA", ws_l1(addr)) in if n <= 0 or n > 1024 then "" else buf_to_str(ws_copyx(addr, n), 0, n)
+
+## --- the pipe between the plugin and the agent -------------------------------------------------------------------------
+## One request per connection, text: "<kind> <transaction> <signature> <request>" + newline, each value in hexadecimal
+## ("-" for an empty one); the answer is "<hr> <response>" + newline.
+fn wp_hx_or_dash(s) = if count(s) == 0 then "-" else wp_hex_str(s)
+fn wp_un_or_dash(s) = if s == "-" or wp_hex_ok(s, 0) == 0 or count(s) % 2 != 0 then "" else wp_unhex(s)
+fn wp_send(h, s, deadline) = if count(s) == 0 then 1 else let w = pipe_write_some(h, s) in if w < 0 then 0 else if w == 0 then (if ws_now_ms() >= deadline then 0 else let z = os_sleep_ms(5) in wp_send(h, s, deadline)) else wp_send(h, slice(s, w, count(s)), deadline)
+fn wp_has_nl(s) = count(s) > 0 and at(s, count(s) - 1) == chr(10)
+fn wp_recv(h, acc, deadline) = if wp_has_nl(acc) then acc else if count(acc) > 4194304 then "" else let r = pipe_read_some(h, 65536) in if r.n > 0 then wp_recv(h, acc + r.data, deadline) else if r.n == 0 - 2 then (if ws_now_ms() >= deadline then "" else let z = os_sleep_ms(10) in wp_recv(h, acc, deadline)) else ""
+## the plugin's side of one request: the HRESULT and the response bytes
+fn wp_ask(pipe_name, line, wait_ms) =
+    let c = pipe_client_open(pipe_name, 5000) in
+    if c.ok != 1 then {hr: webauthn_plugin_hr_fail(), data: ""} else
+        let s = wp_send(c.h, line + chr(10), ws_now_ms() + 5000) in
+        let a = (if s == 1 then wp_recv(c.h, "", ws_now_ms() + wait_ms) else "") in
+        let z = pipe_close(c.h) in
+        if count(a) == 0 then {hr: webauthn_plugin_hr_cancelled(), data: ""} else {hr: toint(wp_field(a, 0, 0)), data: wp_un_or_dash(wp_field(a, 1, 0))}
+fn wp_next_fail(err) = {ok: 0, err: err, h: 0 - 1, kind: "", transaction: "", signature: "", request: ""}
+fn webauthn_plugin_next(pipe_name, sddl, timeout_ms) =
+    if ws_win() == 0 then wp_next_fail("not windows") else
+        let s = pipe_server_create(pipe_name, sddl) in
+        if s.ok != 1 then wp_next_fail(s.err) else
+            let a = pipe_server_accept(s.h, timeout_ms) in
+            if a.ok != 1 then (let z = pipe_close(s.h) in wp_next_fail("no request")) else
+                let line = wp_recv(s.h, "", ws_now_ms() + 10000) in
+                let kind = wp_field(line, 0, 0) in
+                if kind != "make" and kind != "get" and kind != "cancel" then (let z = pipe_close(s.h) in wp_next_fail("malformed request")) else
+                    {ok: 1, err: "", h: s.h, kind: kind, transaction: wp_un_or_dash(wp_field(line, 1, 0)), signature: wp_un_or_dash(wp_field(line, 2, 0)), request: wp_un_or_dash(wp_field(line, 3, 0))}
+fn webauthn_plugin_reply(req, hr, response) = if req.ok != 1 then 0 else let s = wp_send(req.h, str(hr) + " " + wp_hx_or_dash(response) + chr(10), ws_now_ms() + 5000) in let f = (unsafe ws_call("kernel32.dll", "FlushFileBuffers", ws_l1(ws_handle_of(req.h)))) in let z = pipe_close(req.h) in s
+
+## --- the COM server: what Windows calls ------------------------------------------------------------------------------
+## An object is a block of system memory: the method table, a call counter, a second value (the factory: its object;
+## the object: the pipe name) and the interface id it answers besides IUnknown.
+fn wp_noiface() = 2147500034
+pub extern "c" fn lume_wap_qi(this: int, riid: int, ppv: int) -> int / {io, sys} =
+    let want = (unsafe ws_copyx(riid, 16)) in
+    let mine = (unsafe ws_copyx(this + 24, 16)) in
+    if wp_same(want, wp_iid_unknown(), 0) == 1 or wp_same(want, mine, 0) == 1 then let z = (unsafe wp_poke64(ppv, this)) in 0 else let z = (unsafe wp_poke64(ppv, 0)) in wp_noiface()
+pub extern "c" fn lume_wap_addref(this: int) -> int = 2
+pub extern "c" fn lume_wap_release(this: int) -> int = 1
+pub extern "c" fn lume_wap_create(this: int, outer: int, riid: int, ppv: int) -> int / {io, sys} =
+    if outer != 0 then let z = (unsafe wp_poke64(ppv, 0)) in 2147746064 else lume_wap_qi((unsafe ws_rd64(this + 16)), riid, ppv)
+pub extern "c" fn lume_wap_lock(this: int, flock: int) -> int = 0
+## WEBAUTHN_PLUGIN_OPERATION_REQUEST: window 0, transaction 8, signature count 24 and pointer 32, type 40, request count
+## 44 and pointer 48. The response is a count and a pointer to memory of CoTaskMemAlloc.
+unsafe fn wp_bytes_at(addr, n) = if addr == 0 or n == 0 or n > 4194304 then "" else buf_to_str(ws_copyx(addr, n), 0, n)
+unsafe fn wp_count_call(this) = wp_poke64(this + 8, ws_rd64(this + 8) + 1)
+unsafe fn wp_operation(this, kind, req, resp) =
+    let c = wp_count_call(this) in
+    let tx = wp_bytes_at(req + 8, 16) in
+    let sg = wp_bytes_at(ws_rd64(req + 32), ws_u32(ws_copyx(req + 24, 4), 0)) in
+    let rq = wp_bytes_at(ws_rd64(req + 48), ws_u32(ws_copyx(req + 44, 4), 0)) in
+    let a = wp_ask(wp_cstr_at(ws_rd64(this + 16)), kind + " " + wp_hx_or_dash(tx) + " " + wp_hx_or_dash(sg) + " " + wp_hx_or_dash(rq), 300000) in
+    if a.hr != 0 then a.hr else
+        let out = buf_from_str(a.data) in
+        let n = count(a.data) in
+        let p = wp_alloc(if n == 0 then 1 else n) in
+        if p == 0 then 2147942414 else let z0 = wp_poke(p, out) in let z1 = wp_poke32(resp, n) in let z2 = wp_poke64(resp + 8, p) in 0
+pub extern "c" fn lume_wap_make(this: int, req: int, resp: int) -> int / {io, sys, time} = (unsafe wp_operation(this, "make", req, resp))
+pub extern "c" fn lume_wap_get(this: int, req: int, resp: int) -> int / {io, sys, time} = (unsafe wp_operation(this, "get", req, resp))
+## WEBAUTHN_PLUGIN_CANCEL_OPERATION_REQUEST: transaction 0, signature count 16 and pointer 24
+pub extern "c" fn lume_wap_cancel(this: int, req: int) -> int / {io, sys, time} =
+    let c = (unsafe wp_count_call(this)) in
+    let tx = (unsafe wp_bytes_at(req, 16)) in
+    let sg = (unsafe wp_bytes_at(ws_rd64(req + 24), ws_u32(ws_copyx(req + 16, 4), 0))) in
+    let a = wp_ask((unsafe wp_cstr_at(ws_rd64(this + 16))), "cancel " + wp_hx_or_dash(tx) + " " + wp_hx_or_dash(sg) + " -", 5000) in
+    0
+pub extern "c" fn lume_wap_lock_status(this: int, pstatus: int) -> int / {io, sys} = let z = (unsafe wp_poke32(pstatus, 1)) in 0
+fn wp_vtbl(names, p, i) = match names
+    Nil        => p
+    Cons(h, t) => let f = wp_self(h) in if f == 0 then 0 else let z = (unsafe wp_poke64(p + 8 * i, f)) in wp_vtbl(t, p, i + 1)
+unsafe fn wp_object(vt, second, iid) = let p = wp_alloc(40) in if p == 0 or vt == 0 then 0 else let z0 = wp_poke64(p, vt) in let z1 = wp_poke64(p + 8, 0) in let z2 = wp_poke64(p + 16, second) in let z3 = wp_poke(p + 24, iid) in p
+fn wp_cstr_new(s) = let p = wp_alloc(count(s) + 1) in if p == 0 then 0 else let z = (unsafe wp_poke(p, buf_from_str(s + chr(0)))) in p
+fn wp_drain(msg) = let ma = buf_addr(msg) in if (unsafe ws_call("user32.dll", "PeekMessageW", ws_l5(ma, 0, 0, 0, 1))) == 0 then 0 else let d = (unsafe ws_call("user32.dll", "DispatchMessageW", ws_l1(ma))) in wp_drain(msg)
+## serves until no call came for idle_ms (0: for ever); the calls arrive on this thread, inside the dispatch
+fn wp_pump(msg, obj, seen, last, idle_ms) =
+    let w = (unsafe ws_call("user32.dll", "MsgWaitForMultipleObjects", ws_l5(0, 0, 0, 100, 1279))) in
+    let d = wp_drain(msg) in
+    let now = ws_now_ms() in
+    let calls = (unsafe ws_rd64(obj + 8)) in
+    let last2 = if calls != seen then now else last in
+    if idle_ms > 0 and now - last2 >= idle_ms then calls else wp_pump(msg, obj, calls, last2, idle_ms)
+fn wp_serve_fail(err) = {ok: 0, err: err, calls: 0}
+fn webauthn_plugin_serve(clsid, pipe_name, idle_ms) =
+    let g = wp_guid(clsid) in
+    if ws_win() == 0 then wp_serve_fail("not windows") else
+    if buf_len(g) != 16 then wp_serve_fail("the class id is not 32 hexadecimal digits") else
+    if count(pipe_name) == 0 or count(pipe_name) > 200 then wp_serve_fail("the pipe name is empty or too long") else
+        let hi = win_com_start() in
+        let vo = wp_vtbl(["lume_wap_qi", "lume_wap_addref", "lume_wap_release", "lume_wap_make", "lume_wap_get", "lume_wap_cancel", "lume_wap_lock_status"], wp_alloc(56), 0) in
+        let vf = wp_vtbl(["lume_wap_qi", "lume_wap_addref", "lume_wap_release", "lume_wap_create", "lume_wap_lock"], wp_alloc(40), 0) in
+        let obj = (unsafe wp_object(vo, wp_cstr_new(pipe_name), wp_iid_plugin())) in
+        let fac = (unsafe wp_object(vf, obj, wp_iid_factory())) in
+        if obj == 0 or fac == 0 then wp_serve_fail("the program does not export its COM methods (build it with this toolchain as an executable)") else
+            let ck = buf_new(8) in
+            let ga = buf_addr(g) in
+            let ka = buf_addr(ck) in
+            let hr = (unsafe ws_call("ole32.dll", "CoRegisterClassObject", ws_l5(ga, fac, 4, 1, ka))) in
+            if hr != 0 then wp_serve_fail("CoRegisterClassObject answered hr " + str(hr)) else
+                let calls = wp_pump(buf_new(64), obj, 0, ws_now_ms(), idle_ms) in
+                let rv = (unsafe ws_call("ole32.dll", "CoRevokeClassObject", ws_l1(ws_u32(ck, 0)))) in
+                {ok: 1, err: "", calls: calls}
+
+## --- tests -----------------------------------------------------------------------------------------------------------
+fn wp_t_clsid() = "4C544955-4556-4A43-4C55-4D4550524233"
+fn test_class_id_bytes() = let g = wp_guid("{{d26bcf6f-b54c-43ff-9f06-d5bf148625f7}}") in buf_len(g) == 16 and buf_get(g, 0) == 111 and buf_get(g, 3) == 210 and buf_get(g, 4) == 76 and buf_get(g, 5) == 181 and buf_get(g, 6) == 255 and buf_get(g, 7) == 67 and buf_get(g, 8) == 159 and buf_get(g, 15) == 247 and buf_len(wp_guid("d26bcf6f")) == 0 and buf_len(wp_guid("z26bcf6f-b54c-43ff-9f06-d5bf148625f7")) == 0
+fn test_hex_round_trip() = let s = chr(0) + chr(255) + "a" + chr(10) + chr(128) in wp_hex_str(s) == "00ff610a80" and wp_unhex("00ff610a80") == s and wp_un_or_dash("-") == "" and wp_un_or_dash("0g") == "" and wp_hx_or_dash("") == "-"
+fn test_line_fields() = let l = "make 0102 - a1b2" + chr(10) in wp_field(l, 0, 0) == "make" and wp_field(l, 1, 0) == "0102" and wp_field(l, 2, 0) == "-" and wp_field(l, 3, 0) == "a1b2" and wp_field(l, 4, 0) == ""
+fn test_info_is_ctap_get_info() = let i = webauthn_plugin_info("0123456789abcdef") in count(i) == 64 and ord(at(i, 0)) == 164 and slice(i, 4, 12) == "FIDO_2_0" and slice(i, 23, 39) == "0123456789abcdef" and webauthn_plugin_info("short") == ""
+fn test_refusals() = (webauthn_plugin_register("nope", "n", "r", "i")).ok == 0 and (webauthn_plugin_serve("nope", "p", 100)).ok == 0 and (webauthn_plugin_serve(wp_t_clsid(), "", 100)).ok == 0 and webauthn_plugin_op_public_key("nope") == "" and webauthn_plugin_reply(wp_next_fail("x"), 0, "") == 0
+fn test_without_package_identity() = if webauthn_plugin_supported() == 0 then webauthn_plugin_state(wp_t_clsid()) == "unsupported" and (webauthn_plugin_register(wp_t_clsid(), "Lume test", "lume.invalid", webauthn_plugin_info("0123456789abcdef"))).ok == 0 else let r = webauthn_plugin_register(wp_t_clsid(), "Lume test", "lume.invalid", webauthn_plugin_info("0123456789abcdef")) in r.ok == 0 and r.hr == 2147958100 and webauthn_plugin_state(wp_t_clsid()) == "absent" and (webauthn_plugin_remove(wp_t_clsid())).ok == 0
+fn wp_t_m(clsid, name) = {name: name, publisher: "CN=Lume Test", version: "1.0.0.0", display: "Lume plugin", app_exe: "app.exe", alias: "lume-passkeys.exe", plugin_exe: "plugin.exe", clsid: clsid, logo: "logo.png"}
+fn wp_t_has(s, part, i) = if i + count(part) > count(s) then false else if slice(s, i, i + count(part)) == part then true else wp_t_has(s, part, i + 1)
+fn test_manifest_text() = let x = webauthn_plugin_manifest(wp_t_m("{{D26BCF6F-B54C-43FF-9F06-D5BF148625F7}}", "Lume.Plugin")) in wp_t_has(x, "<Identity Name=" + chr(34) + "Lume.Plugin" + chr(34) + " Publisher=" + chr(34) + "CN=Lume Test" + chr(34), 0) and wp_t_has(x, "<com:Class Id=" + chr(34) + "D26BCF6F-B54C-43FF-9F06-D5BF148625F7" + chr(34), 0) and wp_t_has(x, "<com:ExeServer Executable=" + chr(34) + "plugin.exe" + chr(34), 0) and wp_t_has(x, "<desktop:ExecutionAlias Alias=" + chr(34) + "lume-passkeys.exe" + chr(34), 0) and wp_t_has(x, "<Application Id=" + chr(34) + "App" + chr(34) + " Executable=" + chr(34) + "app.exe" + chr(34), 0) and wp_t_has(x, "runFullTrust", 0) and webauthn_plugin_manifest(wp_t_m("nope", "Lume.Plugin")) == "" and webauthn_plugin_manifest(wp_t_m(wp_t_clsid(), "a<b")) == "" and webauthn_plugin_manifest(wp_t_m(wp_t_clsid(), "")) == ""
+## a key pair made by Windows signs; the function must accept its signature (raw and DER) and refuse a changed byte
+fn wp_t_keypair(alg, bits) =
+    let an = ws_wstr(alg) in
+    let bn = ws_wstr("ECCPUBLICBLOB") in
+    let ha = buf_new(8) in
+    let hk = buf_new(8) in
+    let out = buf_new(256) in
+    let got = buf_new(8) in
+    let ana = buf_addr(an) in
+    let bna = buf_addr(bn) in
+    let haa = buf_addr(ha) in
+    let hka = buf_addr(hk) in
+    let oa = buf_addr(out) in
+    let ga = buf_addr(got) in
+    let a = (unsafe ws_call("bcrypt.dll", "BCryptOpenAlgorithmProvider", ws_l4(haa, ana, 0, 0))) in
+    let g = (unsafe ws_call("bcrypt.dll", "BCryptGenerateKeyPair", ws_l4(buf_get_u64le(ha, 0), hka, bits, 0))) in
+    let f = (unsafe ws_call("bcrypt.dll", "BCryptFinalizeKeyPair", ws_l2(buf_get_u64le(hk, 0), 0))) in
+    let e = (unsafe ws_call("bcrypt.dll", "BCryptExportKey", ws_l7(buf_get_u64le(hk, 0), 0, bna, oa, 256, ga, 0))) in
+    {ok: if a == 0 and g == 0 and f == 0 and e == 0 then 1 else 0, key: buf_get_u64le(hk, 0), public: buf_to_str(out, 0, buf_get(got, 0) + 256 * buf_get(got, 1))}
+fn wp_t_sign(hkey, hash) = let hb = buf_from_str(hash) in let out = buf_new(256) in let got = buf_new(8) in let hba = buf_addr(hb) in let oa = buf_addr(out) in let ga = buf_addr(got) in if (unsafe ws_call("bcrypt.dll", "BCryptSignHash", ws_l8(hkey, 0, hba, count(hash), oa, 256, ga, 0))) != 0 then "" else buf_to_str(out, 0, buf_get(got, 0))
+fn wp_t_dint(v) = let w = (if ord(at(v, 0)) >= 128 then chr(0) + v else v) in chr(2) + chr(count(w)) + w
+fn wp_t_der(rs) = let n = count(rs) / 2 in let body = wp_t_dint(slice(rs, 0, n)) + wp_t_dint(slice(rs, n, 2 * n)) in chr(48) + (if count(body) < 128 then chr(count(body)) else chr(129) + chr(count(body))) + body
+fn wp_t_flip(s, i) = slice(s, 0, i) + chr((ord(at(s, i)) + 1) % 256) + slice(s, i + 1, count(s))
+fn wp_t_verify_alg(alg, bits) = let k = wp_t_keypair(alg, bits) in let msg = "a request Windows signed" in let sig = wp_t_sign(k.key, lcs_sha256(msg)) in k.ok == 1 and count(sig) == 2 * ord(at(k.public, 4)) and webauthn_plugin_verify(k.public, msg, sig) == 1 and webauthn_plugin_verify(k.public, msg, wp_t_der(sig)) == 1 and webauthn_plugin_verify(k.public, msg + "x", sig) == 0 and webauthn_plugin_verify(k.public, msg, wp_t_flip(sig, 5)) == 0 and webauthn_plugin_verify(wp_t_flip(k.public, 20), msg, sig) == 0 and webauthn_plugin_verify(k.public, msg, slice(sig, 0, count(sig) - 1)) == 0
+fn test_verify_operation_signature() = if ws_win() == false then webauthn_plugin_verify("ECS3" + chr(48), "m", "s") == 0 else wp_t_verify_alg("ECDSA_P384", 384) and wp_t_verify_alg("ECDSA_P256", 256) and webauthn_plugin_verify("", "m", "s") == 0 and webauthn_plugin_verify("ECS9" + chr(48) + "xxx", "m", "s") == 0
+## the methods called directly, as Windows calls them inside the plugin's own process
+fn wp_t_obj() = (unsafe wp_object(wp_alloc(8), wp_cstr_new("lume-wap-no-such-pipe"), wp_iid_plugin()))
+fn wp_t_qi(o, iid) = let pp = buf_set_u64le(buf_new(8), 0, 7) in let ia = buf_addr(iid) in let pa = buf_addr(pp) in let hr = lume_wap_qi(o, ia, pa) in {hr: hr, p: ws_u64(pp, 0)}
+fn test_lume_wap_qi() = if ws_win() == 0 then true else let o = wp_t_obj() in let a = wp_t_qi(o, wp_iid_plugin()) in let b = wp_t_qi(o, wp_iid_unknown()) in let c = wp_t_qi(o, wp_iid_factory()) in a.hr == 0 and a.p == o and b.hr == 0 and b.p == o and c.hr == wp_noiface() and c.p == 0
+fn test_lume_wap_addref() = lume_wap_addref(0) == 2
+fn test_lume_wap_release() = lume_wap_release(0) == 1
+fn test_lume_wap_lock() = lume_wap_lock(0, 1) == 0
+fn test_lume_wap_create() = if ws_win() == 0 then true else let o = wp_t_obj() in let f = (unsafe wp_object(wp_alloc(8), o, wp_iid_factory())) in let pp = buf_new(8) in let i = wp_iid_plugin() in let ia = buf_addr(i) in let pa = buf_addr(pp) in let ok = lume_wap_create(f, 0, ia, pa) in let agg = lume_wap_create(f, 1, ia, pa) in ok == 0 and agg == 2147746064 and ws_u64(pp, 0) == 0
+fn test_lume_wap_lock_status() = if ws_win() == 0 then true else let st = buf_new(8) in let sa = buf_addr(st) in lume_wap_lock_status(0, sa) == 0 and ws_u32(st, 0) == 1
+## with no agent listening an operation fails closed and a cancel still answers
+fn wp_t_req() = let r = buf_new(56) in let b = buf_from_str("x") in let ba = buf_addr(b) in let r0 = ws_put32(r, 44, 1) in let r1 = buf_set_u64le(r, 48, ba) in {r: r, b: b}
+fn test_lume_wap_make() = if ws_win() == 0 then true else let o = wp_t_obj() in let q = wp_t_req() in let resp = buf_new(16) in let qa = buf_addr(q.r) in let pa = buf_addr(resp) in lume_wap_make(o, qa, pa) == webauthn_plugin_hr_fail() and ws_u64(resp, 8) == 0 and (unsafe ws_rd64(o + 8)) == 1
+fn test_lume_wap_get() = if ws_win() == 0 then true else let o = wp_t_obj() in let q = wp_t_req() in let resp = buf_new(16) in let qa = buf_addr(q.r) in let pa = buf_addr(resp) in lume_wap_get(o, qa, pa) == webauthn_plugin_hr_fail() and ws_u64(resp, 8) == 0
+fn test_lume_wap_cancel() = if ws_win() == 0 then true else let o = wp_t_obj() in let c = buf_new(32) in let ca = buf_addr(c) in lume_wap_cancel(o, ca) == 0 and (unsafe ws_rd64(o + 8)) == 1
+## Three processes, as on a real machine: this one is the agent; a second copy of the test program is the plugin (the
+## COM server); a third is Windows' part, the caller of the class in another process. LUME_WAP_ROLE tells a copy its part.
+fn wp_t_pipe() = "lume-wap-test-" + str((unsafe ws_call("kernel32.dll", "GetCurrentProcessId", Nil)))
+fn wp_t_call(o, idx, body, tx) =
+    let sig = buf_from_str("signature") in
+    let bb = buf_from_str(body) in
+    let req = buf_new(56) in
+    let sa = buf_addr(sig) in
+    let ba = buf_addr(bb) in
+    let t0 = buf_copy(req, 8, buf_from_str(tx), 0, 16) in
+    let r0 = ws_put32(req, 24, 9) in
+    let r1 = buf_set_u64le(req, 32, sa) in
+    let r2 = ws_put32(req, 40, 1) in
+    let r3 = ws_put32(req, 44, count(body)) in
+    let r4 = buf_set_u64le(req, 48, ba) in
+    let resp = buf_new(16) in
+    let qa = buf_addr(req) in
+    let pa = buf_addr(resp) in
+    let hr = (unsafe ws_vcall(o, idx, ws_l2(qa, pa))) in
+    if hr != 0 then "hr" + str(hr) else let n = ws_u32(resp, 0) in let p = ws_u64(resp, 8) in let s = (unsafe wp_bytes_at(p, n)) in let f = (unsafe ws_callq("ole32.dll", "CoTaskMemFree", ws_l1(p))) in s
+fn wp_t_connect(g, tries) =
+    let pp = buf_new(8) in
+    let i = wp_iid_plugin() in
+    let ga = buf_addr(g) in
+    let ia = buf_addr(i) in
+    let pa = buf_addr(pp) in
+    let hr = (unsafe ws_call("ole32.dll", "CoCreateInstance", ws_l5(ga, 0, 4, ia, pa))) in
+    if hr == 0 then ws_u64(pp, 0) else if tries <= 0 then 0 else let z = os_sleep_ms(250) in wp_t_connect(g, tries - 1)
+fn wp_t_caller(out) =
+    let hi = win_com_start() in
+    let o = wp_t_connect(wp_guid(wp_t_clsid()), 80) in
+    if o == 0 then fs_write_sync(out, "no server") else
+        let st = buf_new(8) in
+        let sa = buf_addr(st) in
+        let h1 = (unsafe ws_vcall(o, 6, ws_l1(sa))) in
+        let m = wp_t_call(o, 3, "create" + chr(0) + chr(200), "0123456789abcdef") in
+        let a = wp_t_call(o, 4, "assert", "fedcba9876543210") in
+        let d = wp_t_call(o, 4, "deny", "fedcba9876543210") in
+        fs_write_sync(out, "lock" + str(h1) + "/" + str(ws_u32(st, 0)) + " [" + wp_hex_str(m) + "] [" + a + "] [" + d + "]")
+fn wp_t_agent(pipe_name, n, acc) = if n <= 0 then acc else
+    let r = webauthn_plugin_next(pipe_name, "", 30000) in
+    if r.ok != 1 then acc + " none:" + r.err else
+        let hr = (if r.request == "deny" then webauthn_plugin_hr_cancelled() else 0) in
+        let w = webauthn_plugin_reply(r, hr, if hr == 0 then "ok:" + r.request else "") in
+        wp_t_agent(pipe_name, n - 1, acc + " " + r.kind + ":" + wp_hex_str(r.transaction) + ":" + r.signature + ":" + wp_hex_str(r.request) + ":" + str(w))
+## a copy runs this one test only (the harness reads LUME_TEST_FILTER), whatever selection this process runs under
+fn wp_t_spawn(role) = let f0 = os_getenv("LUME_TEST_FILTER") in let s0 = os_getenv("LUME_TEST_SHARDS") in let e0 = os_setenv("LUME_WAP_ROLE", role) in let e1 = os_setenv("LUME_TEST_FILTER", "test_plugin_serves_windows_through_the_pipe") in let e2 = os_setenv("LUME_TEST_SHARDS", "") in let s = os_spawn_pipes(os_self_exe(), Nil, 0) in let r0 = os_setenv("LUME_WAP_ROLE", "") in let r1 = os_setenv("LUME_TEST_FILTER", f0) in let r2 = os_setenv("LUME_TEST_SHARDS", s0) in s
+fn wp_t_wait_file(path, n) = if fs_path_exists(path) == 1 and count(fs_read_file(path)) > 0 then fs_read_file(path) else if n <= 0 then "" else let z = os_sleep_ms(200) in wp_t_wait_file(path, n - 1)
+fn wp_t_parent() =
+    let pipe_name = wp_t_pipe() in
+    let out = "/tmp/" + pipe_name + ".txt" in
+    let e0 = os_setenv("LUME_WAP_PIPE", pipe_name) in
+    let e1 = os_setenv("LUME_WAP_OUT", out) in
+    let srv = wp_t_spawn("plugin") in
+    let cli = wp_t_spawn("caller") in
+    let seen = wp_t_agent(pipe_name, 3, "") in
+    let got = wp_t_wait_file(out, 100) in
+    let k0 = os_kill(srv.pid, 9) in
+    let k1 = os_kill(cli.pid, 9) in
+    let rm = fs_remove(out) in
+    seen == " make:30313233343536373839616263646566:signature:63726561746500c8:1 get:66656463626139383736353433323130:signature:617373657274:1 get:66656463626139383736353433323130:signature:64656e79:1" and got == "lock0/1 [6f6b3a63726561746500c8] [ok:assert] [hr" + str(webauthn_plugin_hr_cancelled()) + "]"
+fn test_plugin_serves_windows_through_the_pipe() =
+    if ws_win() == 0 then (webauthn_plugin_serve(wp_t_clsid(), "p", 100)).ok == 0 and (webauthn_plugin_next("p", "", 10)).ok == 0 else
+        let role = os_getenv("LUME_WAP_ROLE") in
+        if role == "plugin" then (webauthn_plugin_serve(wp_t_clsid(), os_getenv("LUME_WAP_PIPE"), 20000)).ok == 1 else
+        if role == "caller" then wp_t_caller(os_getenv("LUME_WAP_OUT")) >= 0 else
+            wp_t_parent()

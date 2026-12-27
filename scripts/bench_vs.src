@@ -1,0 +1,509 @@
+# bench_vs.src -- the same eleven kernels in Lume, C, Rust and Go, timed on this machine.
+#   Usage:  lume run scripts/bench_vs.src
+#           LUME_BENCH_LANGS="c rust"   the other languages to run (default: c rust go; one that is not installed
+#                                       is reported and left out)
+#           LUME_BENCH_SCALE=small      small sizes: a check that every language computes the same results
+#   Each program takes the sizes at run time, runs every kernel three times and keeps the best time; the clock is
+#   read inside the program, so compiling and starting are not counted. C is built with -O2, Rust with
+#   opt-level=3, Go as `go run` builds it. The other languages run through the chameleon (`use lchameleon`), under
+#   its rule for runtimes. The results must agree: a kernel whose result differs from Lume's fails the run.
+#
+#   fib        calls: fib(35) by plain recursion
+#   sieve      a byte buffer written and read in a loop: the primes up to 5,000,000
+#   collatz    integer arithmetic: the longest Collatz chain below 300,000
+#   list       allocation: a linked list of 1,000,000 cells built and summed, five times
+#   strings    200,000 numbers written into one text (Lume: the text builder of `use text`)
+#   checksum   8 MB filled and folded with multiply and remainder
+#   matmul     two 120 x 120 matrices of 64-bit integers multiplied
+#   sad, dct, quant, deblock
+#              the loops of a video encoder over a picture of 640 x 640 bytes: the best of 25 places of every 16 x 16
+#              block, the 4 x 4 transform, the quantization and the filter across the edges of the blocks
+use lchameleon
+use text
+
+fn bk_fib(n) = if n < 2 then n else bk_fib(n - 1) + bk_fib(n - 2)
+
+fn bk_mark(b, j, step, n) = if j > n then 0 else let z = buf_set(b, j, 1) in bk_mark(b, j + step, step, n)
+fn bk_sieve_go(b, i, n, found) = if i > n then found else if buf_get(b, i) == 0 then (let z = (if i * i <= n then bk_mark(b, i * i, i, n) else 0) in bk_sieve_go(b, i + 1, n, found + 1)) else bk_sieve_go(b, i + 1, n, found)
+fn bk_sieve(n) = bk_sieve_go(buf_new(n + 1), 2, n, 0)
+
+fn bk_chain(x, steps) = if x == 1 then steps else if x % 2 == 0 then bk_chain(x / 2, steps + 1) else bk_chain(3 * x + 1, steps + 1)
+fn bk_collatz_go(i, n, best) = if i >= n then best else let s = bk_chain(i, 0) in bk_collatz_go(i + 1, n, if s > best then s else best)
+fn bk_collatz(n) = bk_collatz_go(1, n, 0)
+
+fn bk_build(i, n, acc) = if i > n then acc else bk_build(i + 1, n, Cons(i, acc))
+fn bk_sum(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bk_sum(t, acc + h)
+fn bk_list_go(rounds, n, acc) = if rounds == 0 then acc else bk_list_go(rounds - 1, n, acc + bk_sum(bk_build(1, n, Nil), 0))
+fn bk_list(n) = bk_list_go(5, n, 0)
+
+fn bk_write(b, i, n) = if i >= n then b else bk_write(strb_add(b, str(i)), i + 1, n)
+fn bk_strings(n) = count(strb_text(bk_write(strb_new(), 0, n)))
+
+fn bk_fill(b, i, n) = if i >= n then b else let z = buf_set(b, i, (i * 7 + 3) % 256) in bk_fill(b, i + 1, n)
+fn bk_fold(b, i, n, h) = if i >= n then h else bk_fold(b, i + 1, n, (h * 31 + buf_get(b, i)) % 1000000007)
+fn bk_checksum(n) = bk_fold(bk_fill(buf_new(n), 0, n), 0, n, 7)
+
+fn bk_ma(b, k, n) = if k >= n * n then b else let z = buf_set_u64le(b, 8 * k, (k / n + k % n) % 7) in bk_ma(b, k + 1, n)
+fn bk_mb(b, k, n) = if k >= n * n then b else let z = buf_set_u64le(b, 8 * k, ((k / n) * (k % n)) % 5) in bk_mb(b, k + 1, n)
+# m = {a, b, n}: the two matrices and their side
+fn bk_dot(m, pa, pb, left, acc) = if left == 0 then acc else bk_dot(m, pa + 8, pb + 8 * m.n, left - 1, acc + buf_get_u64le(m.a, pa) * buf_get_u64le(m.b, pb))
+fn bk_row(m, i, j, acc) = if j >= m.n then acc else bk_row(m, i, j + 1, acc + bk_dot(m, 8 * i * m.n, 8 * j, m.n, 0))
+fn bk_rows(m, i, acc) = if i >= m.n then acc else bk_rows(m, i + 1, acc + bk_row(m, i, 0, 0))
+fn bk_matmul(n) = bk_rows({a: bk_ma(buf_new(8 * n * n), 0, n), b: bk_mb(buf_new(8 * n * n), 0, n), n: n}, 0, 0)
+
+# the loops of a video encoder over one picture of n x n bytes: what a program writes when no buf_h264_ builtin does its step
+fn bk_pix(x, y) = 60 + (x / 4 * 5 + y / 4 * 3 + x * y % 5) % 120 + (x + 2 * y) % 3
+fn bk_pic(b, i, n, k) = if i >= n * n then b else let z = buf_set(b, i, bk_pix(i % n + k, i / n + 2 * k) + i % 5 * k) in bk_pic(b, i + 1, n, k)
+fn bk_abs(v) = if v < 0 then 0 - v else v
+fn bk_sadrow(a, b, pa, pb, left, acc) = if left == 0 then acc else bk_sadrow(a, b, pa + 1, pb + 1, left - 1, acc + bk_abs(buf_get(a, pa) - buf_get(b, pb)))
+fn bk_sadblk(a, b, pa, pb, n, left, acc) = if left == 0 then acc else bk_sadblk(a, b, pa + n, pb + n, n, left - 1, bk_sadrow(a, b, pa, pb, 16, acc))
+# the 25 places around a block: the smallest difference
+fn bk_sadbest(a, b, p, n, k, best) = if k >= 25 then best else let s = bk_sadblk(a, b, p, p + (k / 5 - 2) * n + k % 5 - 2, n, 16, 0) in bk_sadbest(a, b, p, n, k + 1, if s < best then s else best)
+fn bk_sadgo(a, b, x, y, n, acc) = if y > n - 32 then acc else if x > n - 32 then bk_sadgo(a, b, 16, y + 16, n, acc) else bk_sadgo(a, b, x + 16, y, n, acc + bk_sadbest(a, b, y * n + x, n, 0, 1000000))
+fn bk_sad(n) = bk_sadgo(bk_pic(buf_new(n * n), 0, n, 0), bk_pic(buf_new(n * n), 0, n, 1), 16, 16, n, 0)
+
+# the 4 x 4 transform of the difference of two pictures, into words of 64 bits: four numbers at w, w + step, ..
+fn bk_four(o, w, step, a, b, c, d) =
+    let z0 = buf_set_u64le(o, w, a + d + b + c) in
+    let z1 = buf_set_u64le(o, w + step, 2 * (a - d) + b - c) in
+    let z2 = buf_set_u64le(o, w + 2 * step, a + d - b - c) in
+    let z3 = buf_set_u64le(o, w + 3 * step, a - d - 2 * (b - c)) in
+    0
+fn bk_diff(a, b, p) = buf_get(a, p) - buf_get(b, p)
+fn bk_dctrows(a, b, o, p, n, w, r) = if r == 4 then 0 else let z = bk_four(o, w, 8, bk_diff(a, b, p), bk_diff(a, b, p + 1), bk_diff(a, b, p + 2), bk_diff(a, b, p + 3)) in bk_dctrows(a, b, o, p + n, n, w + 32, r + 1)
+fn bk_dctcols(o, w, c) = if c == 4 then 0 else let z = bk_four(o, w, 32, buf_get_u64le(o, w), buf_get_u64le(o, w + 32), buf_get_u64le(o, w + 64), buf_get_u64le(o, w + 96)) in bk_dctcols(o, w + 8, c + 1)
+fn bk_dctgo(a, b, o, x, y, n, w) = if y >= n then o else if x >= n then bk_dctgo(a, b, o, 0, y + 4, n, w) else let r = bk_dctrows(a, b, o, y * n + x, n, w, 0) in let c = bk_dctcols(o, w, 0) in bk_dctgo(a, b, o, x + 4, y, n, w + 128)
+fn bk_sumabs(o, i, e, acc) = if i >= e then acc else bk_sumabs(o, i + 8, e, acc + bk_abs(buf_get_u64le(o, i)))
+fn bk_dctrounds(a, b, o, n, left, acc) = if left == 0 then acc else bk_dctrounds(a, b, o, n, left - 1, acc + bk_sumabs(bk_dctgo(a, b, o, 0, 0, n, 0), 0, 8 * n * n, 0))
+fn bk_dct(n) = bk_dctrounds(bk_pic(buf_new(n * n), 0, n, 0), bk_pic(buf_new(n * n), 0, n, 1), buf_new(8 * n * n), n, 10, 0)
+
+# quantization: every coefficient by the factor of its place in the block
+fn bk_coef(b, i, e) = if i >= e then b else let z = buf_set_u64le(b, 8 * i, i * 7919 % 4001 - 2000) in bk_coef(b, i + 1, e)
+fn bk_mf(k) = if bit_and(k, 5) == 0 then 13107 else if bit_and(k, 5) == 5 then 5243 else 8066
+fn bk_level(c, k) = if c < 0 then 0 - ((0 - c) * bk_mf(k) + 10922) / 32768 else (c * bk_mf(k) + 10922) / 32768
+fn bk_quantgo(c, o, i, e) = if i >= e then o else let z = buf_set_u64le(o, 8 * i, bk_level(buf_get_u64le(c, 8 * i), i)) in bk_quantgo(c, o, i + 1, e)
+fn bk_quantrounds(c, o, e, left, acc) = if left == 0 then acc else bk_quantrounds(c, o, e, left - 1, acc + bk_sumabs(bk_quantgo(c, o, 0, e), 0, 8 * e, 0))
+fn bk_quant(n) = bk_quantrounds(bk_coef(buf_new(8 * n * n), 0, n * n), buf_new(8 * n * n), n * n, 10, 0)
+
+# deblocking: the six bytes across every vertical edge of a 4 x 4 block (alpha 40, beta 12, tc0 3)
+fn bk_hold(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+fn bk_edge(b, p, p2, p1, p0, q0, q1, q2) =
+    let ap = if bk_abs(p2 - p0) < 12 then 1 else 0 in
+    let aq = if bk_abs(q2 - q0) < 12 then 1 else 0 in
+    let tc = 3 + ap + aq in
+    let d = bk_hold(((q0 - p0) * 4 + p1 - q1 + 2052) / 8 - 256, 0 - tc, tc) in
+    let m = (p0 + q0 + 1) / 2 in
+    let z1 = if ap == 1 then buf_set(b, p - 2, p1 + bk_hold((p2 + m - 2 * p1 + 2048) / 2 - 1024, 0 - 3, 3)) else 0 in
+    let z2 = if aq == 1 then buf_set(b, p + 1, q1 + bk_hold((q2 + m - 2 * q1 + 2048) / 2 - 1024, 0 - 3, 3)) else 0 in
+    let z3 = buf_set(b, p - 1, bk_hold(p0 + d, 0, 255)) in
+    let z4 = buf_set(b, p, bk_hold(q0 - d, 0, 255)) in
+    0
+fn bk_near(p1, p0, q0, q1) = bk_abs(p0 - q0) < 40 and bk_abs(p1 - p0) < 12 and bk_abs(q1 - q0) < 12
+fn bk_dbkat(b, p) = if bk_near(buf_get(b, p - 2), buf_get(b, p - 1), buf_get(b, p), buf_get(b, p + 1)) then bk_edge(b, p, buf_get(b, p - 3), buf_get(b, p - 2), buf_get(b, p - 1), buf_get(b, p), buf_get(b, p + 1), buf_get(b, p + 2)) else 0
+fn bk_dbkgo(b, x, p, n, e) = if p >= e then b else if x >= n then bk_dbkgo(b, 4, p + 4, n, e) else let z = bk_dbkat(b, p) in bk_dbkgo(b, x + 4, p + 4, n, e)
+fn bk_sumb(b, i, e, acc) = if i >= e then acc else bk_sumb(b, i + 1, e, acc + buf_get(b, i))
+fn bk_dbkrounds(b, n, left, acc) = if left == 0 then acc else bk_dbkrounds(b, n, left - 1, acc + bk_sumb(bk_dbkgo(b, 4, 4, n, n * n), 0, n * n, 0))
+fn bk_deblock(n) = bk_dbkrounds(bk_pic(buf_new(n * n), 0, n, 0), n, 10, 0)
+
+fn bv_names() = ["fib", "sieve", "collatz", "list", "strings", "checksum", "matmul", "sad", "dct", "quant", "deblock"]
+fn bv_sizes() = if os_getenv("LUME_BENCH_SCALE") == "small" then [25, 100000, 10000, 20000, 5000, 200000, 30, 64, 64, 64, 64] else [35, 5000000, 300000, 1000000, 200000, 8000000, 120, 640, 640, 640, 640]
+fn bv_kernel(k, n) = if k == "fib" then bk_fib(n) else if k == "sieve" then bk_sieve(n) else if k == "collatz" then bk_collatz(n) else if k == "list" then bk_list(n) else if k == "strings" then bk_strings(n) else if k == "checksum" then bk_checksum(n) else if k == "matmul" then bk_matmul(n) else if k == "sad" then bk_sad(n) else if k == "dct" then bk_dct(n) else if k == "quant" then bk_quant(n) else bk_deblock(n)
+fn bv_best(k, n, left, best, r) = if left == 0 then {k: k, r: r, ns: best} else let t0 = os_monotonic_ns() in let v = bv_kernel(k, n) in let d = os_monotonic_ns() - t0 in bv_best(k, n, left - 1, (if best < 0 or d < best then d else best), v)
+fn bv_lume(ks, ns) = match ks
+    Nil        => Nil
+    Cons(k, kt) => match ns
+        Nil        => Nil
+        Cons(n, nt) => Cons(bv_best(k, n, 3, 0 - 1, 0), bv_lume(kt, nt))
+
+fn bv_c() =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <stdint.h>\n" +
+    "#include <string.h>\n" +
+    "#include <time.h>\n" +
+    "static int64_t now_ns(void) {{ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }}\n" +
+    "static int64_t k_fib(int64_t n) {{ return n < 2 ? n : k_fib(n - 1) + k_fib(n - 2); }}\n" +
+    "static int64_t k_sieve(int64_t n) {{ unsigned char *b = calloc(n + 1, 1); int64_t c = 0; for (int64_t i = 2; i <= n; i++) if (!b[i]) {{ c++; if (i * i <= n) for (int64_t j = i * i; j <= n; j += i) b[j] = 1; }} free(b); return c; }}\n" +
+    "static int64_t k_collatz(int64_t n) {{ int64_t best = 0; for (int64_t i = 1; i < n; i++) {{ int64_t x = i, s = 0; while (x != 1) {{ x = (x % 2 == 0) ? x / 2 : 3 * x + 1; s++; }} if (s > best) best = s; }} return best; }}\n" +
+    "struct node {{ int64_t v; struct node *next; }};\n" +
+    "static int64_t k_list(int64_t n) {{ int64_t total = 0; for (int r = 0; r < 5; r++) {{ struct node *h = 0; for (int64_t i = 1; i <= n; i++) {{ struct node *p = malloc(sizeof *p); p->v = i; p->next = h; h = p; }} while (h) {{ struct node *t = h->next; total += h->v; free(h); h = t; }} }} return total; }}\n" +
+    "static int64_t k_strings(int64_t n) {{ size_t cap = 64, len = 0; char *s = malloc(cap); char tmp[32]; for (int64_t i = 0; i < n; i++) {{ int k = snprintf(tmp, sizeof tmp, \"%lld\", (long long)i); if (len + k > cap) {{ while (len + k > cap) cap *= 2; s = realloc(s, cap); }} memcpy(s + len, tmp, k); len += k; }} free(s); return (int64_t)len; }}\n" +
+    "static int64_t k_checksum(int64_t n) {{ unsigned char *b = malloc(n); for (int64_t i = 0; i < n; i++) b[i] = (unsigned char)((i * 7 + 3) % 256); int64_t h = 7; for (int64_t i = 0; i < n; i++) h = (h * 31 + b[i]) % 1000000007; free(b); return h; }}\n" +
+    "static int64_t k_matmul(int64_t n) {{ int64_t *a = malloc(8 * n * n), *b = malloc(8 * n * n); for (int64_t k = 0; k < n * n; k++) {{ a[k] = (k / n + k % n) % 7; b[k] = ((k / n) * (k % n)) % 5; }} int64_t t = 0; for (int64_t i = 0; i < n; i++) for (int64_t j = 0; j < n; j++) {{ int64_t d = 0; for (int64_t k = 0; k < n; k++) d += a[i * n + k] * b[k * n + j]; t += d; }} free(a); free(b); return t; }}\n" +
+    "static unsigned char *v_pic(int64_t n, int64_t k) {{ unsigned char *b = malloc(n * n); for (int64_t i = 0; i < n * n; i++) {{ int64_t x = i % n + k, y = i / n + 2 * k; b[i] = (unsigned char)(60 + (x / 4 * 5 + y / 4 * 3 + x * y % 5) % 120 + (x + 2 * y) % 3 + i % 5 * k); } return b; }\n" +
+    "static int64_t v_abs(int64_t v) {{ return v < 0 ? -v : v; }\n" +
+    "static int64_t v_hold(int64_t v, int64_t lo, int64_t hi) {{ return v < lo ? lo : v > hi ? hi : v; }\n" +
+    "static int64_t v_sumabs(const int64_t *o, int64_t e) {{ int64_t t = 0; for (int64_t i = 0; i < e; i++) t += v_abs(o[i]); return t; }\n" +
+    "static int64_t k_sad(int64_t n) {{ unsigned char *a = v_pic(n, 0), *b = v_pic(n, 1); int64_t t = 0; for (int64_t y = 16; y <= n - 32; y += 16) for (int64_t x = 16; x <= n - 32; x += 16) {{ int64_t best = 1000000; for (int64_t k = 0; k < 25; k++) {{ unsigned char *p = a + y * n + x, *q = b + (y + k / 5 - 2) * n + x + k % 5 - 2; int64_t s = 0; for (int r = 0; r < 16; r++, p += n, q += n) for (int c = 0; c < 16; c++) s += v_abs((int64_t)p[c] - q[c]); if (s < best) best = s; } t += best; } free(a); free(b); return t; }\n" +
+    "static void v_four(int64_t *w, int64_t step, int64_t a, int64_t b, int64_t c, int64_t d) {{ w[0] = a + d + b + c; w[step] = 2 * (a - d) + b - c; w[2 * step] = a + d - b - c; w[3 * step] = a - d - 2 * (b - c); }\n" +
+    "static int64_t k_dct(int64_t n) {{ unsigned char *a = v_pic(n, 0), *b = v_pic(n, 1); int64_t *o = malloc(8 * n * n), t = 0; for (int q = 0; q < 10; q++) {{ int64_t *w = o; for (int64_t y = 0; y < n; y += 4) for (int64_t x = 0; x < n; x += 4, w += 16) {{ for (int r = 0; r < 4; r++) {{ int64_t p = (y + r) * n + x; v_four(w + 4 * r, 1, a[p] - b[p], a[p + 1] - b[p + 1], a[p + 2] - b[p + 2], a[p + 3] - b[p + 3]); } for (int c = 0; c < 4; c++) v_four(w + c, 4, w[c], w[c + 4], w[c + 8], w[c + 12]); } t += v_sumabs(o, n * n); } free(a); free(b); free(o); return t; }\n" +
+    "static int64_t k_quant(int64_t n) {{ int64_t e = n * n, *c = malloc(8 * e), *o = malloc(8 * e), t = 0; for (int64_t i = 0; i < e; i++) c[i] = i * 7919 % 4001 - 2000; for (int q = 0; q < 10; q++) {{ for (int64_t i = 0; i < e; i++) {{ int64_t f = (i & 5) == 0 ? 13107 : (i & 5) == 5 ? 5243 : 8066; o[i] = c[i] < 0 ? -((-c[i] * f + 10922) / 32768) : (c[i] * f + 10922) / 32768; } t += v_sumabs(o, e); } free(c); free(o); return t; }\n" +
+    "static int64_t k_deblock(int64_t n) {{ unsigned char *b = v_pic(n, 0); int64_t t = 0; for (int q = 0; q < 10; q++) {{ for (int64_t y = 0; y < n; y++) for (int64_t x = 4; x < n; x += 4) {{ unsigned char *p = b + y * n + x; int64_t p2 = p[-3], p1 = p[-2], p0 = p[-1], q0 = p[0], q1 = p[1], q2 = p[2]; if (v_abs(p0 - q0) < 40 && v_abs(p1 - p0) < 12 && v_abs(q1 - q0) < 12) {{ int64_t ap = v_abs(p2 - p0) < 12, aq = v_abs(q2 - q0) < 12, tc = 3 + ap + aq, d = v_hold(((q0 - p0) * 4 + p1 - q1 + 2052) / 8 - 256, -tc, tc), m = (p0 + q0 + 1) / 2; if (ap) p[-2] = (unsigned char)(p1 + v_hold((p2 + m - 2 * p1 + 2048) / 2 - 1024, -3, 3)); if (aq) p[1] = (unsigned char)(q1 + v_hold((q2 + m - 2 * q1 + 2048) / 2 - 1024, -3, 3)); p[-1] = (unsigned char)v_hold(p0 + d, 0, 255); p[0] = (unsigned char)v_hold(q0 - d, 0, 255); } } for (int64_t i = 0; i < n * n; i++) t += b[i]; } free(b); return t; }\n" +
+    "static void measure(const char *name, int64_t (*f)(int64_t), int64_t n) {{ int64_t best = -1, r = 0; for (int q = 0; q < 3; q++) {{ int64_t t0 = now_ns(); r = f(n); int64_t d = now_ns() - t0; if (best < 0 || d < best) best = d; }} printf(\"%s %lld %lld\\n\", name, (long long)r, (long long)best); }}\n" +
+    "int main(void) {{ long long p[11]; for (int i = 0; i < 11; i++) if (scanf(\"%lld\", &p[i]) != 1) return 2; measure(\"fib\", k_fib, p[0]); measure(\"sieve\", k_sieve, p[1]); measure(\"collatz\", k_collatz, p[2]); measure(\"list\", k_list, p[3]); measure(\"strings\", k_strings, p[4]); measure(\"checksum\", k_checksum, p[5]); measure(\"matmul\", k_matmul, p[6]); measure(\"sad\", k_sad, p[7]); measure(\"dct\", k_dct, p[8]); measure(\"quant\", k_quant, p[9]); measure(\"deblock\", k_deblock, p[10]); return 0; }}\n"
+fn bv_rust() =
+    "use std::io::Read;\n" +
+    "use std::time::Instant;\n" +
+    "fn k_fib(n: i64) -> i64 {{ if n < 2 {{ n }} else {{ k_fib(n - 1) + k_fib(n - 2) }} }}\n" +
+    "fn k_sieve(m: i64) -> i64 {{ let n = m as usize; let mut b = vec![0u8; n + 1]; let mut c = 0i64; let mut i = 2; while i <= n {{ if b[i] == 0 {{ c += 1; if i * i <= n {{ let mut j = i * i; while j <= n {{ b[j] = 1; j += i; }} }} }} i += 1; }} c }}\n" +
+    "fn k_collatz(n: i64) -> i64 {{ let mut best = 0; for i in 1..n {{ let mut x = i; let mut s = 0; while x != 1 {{ x = if x % 2 == 0 {{ x / 2 }} else {{ 3 * x + 1 }}; s += 1; }} if s > best {{ best = s; }} }} best }}\n" +
+    "struct Node {{ v: i64, next: Option<Box<Node>> }}\n" +
+    "fn k_list(n: i64) -> i64 {{ let mut total = 0i64; for _ in 0..5 {{ let mut h: Option<Box<Node>> = None; for i in 1..=n {{ h = Some(Box::new(Node {{ v: i, next: h }})); }} while let Some(node) = h {{ total += node.v; h = node.next; }} }} total }}\n" +
+    "fn k_strings(n: i64) -> i64 {{ let mut s = String::new(); for i in 0..n {{ s.push_str(&i.to_string()); }} s.len() as i64 }}\n" +
+    "fn k_checksum(m: i64) -> i64 {{ let n = m as usize; let mut b = vec![0u8; n]; for i in 0..n {{ b[i] = ((i * 7 + 3) % 256) as u8; }} let mut h: i64 = 7; for i in 0..n {{ h = (h * 31 + b[i] as i64) % 1000000007; }} h }}\n" +
+    "fn k_matmul(m: i64) -> i64 {{ let n = m as usize; let mut a = vec![0i64; n * n]; let mut b = vec![0i64; n * n]; for k in 0..n * n {{ a[k] = ((k / n + k % n) % 7) as i64; b[k] = (((k / n) * (k % n)) % 5) as i64; }} let mut t = 0i64; for i in 0..n {{ for j in 0..n {{ let mut d = 0i64; for k in 0..n {{ d += a[i * n + k] * b[k * n + j]; }} t += d; }} }} t }}\n" +
+    "fn v_pic(n: usize, k: usize) -> Vec<u8> {{ (0..n * n).map(|i| {{ let x = i % n + k; let y = i / n + 2 * k; (60 + (x / 4 * 5 + y / 4 * 3 + x * y % 5) % 120 + (x + 2 * y) % 3 + i % 5 * k) as u8 }).collect() }\n" +
+    "fn v_hold(v: i64, lo: i64, hi: i64) -> i64 {{ if v < lo {{ lo } else if v > hi {{ hi } else {{ v } }\n" +
+    "fn v_sumabs(o: &[i64]) -> i64 {{ o.iter().map(|v| v.abs()).sum() }\n" +
+    "fn k_sad(m: i64) -> i64 {{ let n = m as usize; let a = v_pic(n, 0); let b = v_pic(n, 1); let mut t = 0i64; let mut y = 16; while y + 32 <= n {{ let mut x = 16; while x + 32 <= n {{ let mut best = 1000000i64; for k in 0..25 {{ let p = y * n + x; let q = (y + k / 5 - 2) * n + x + k % 5 - 2; let mut s = 0i64; for r in 0..16 {{ for c in 0..16 {{ s += (a[p + r * n + c] as i64 - b[q + r * n + c] as i64).abs(); } } if s < best {{ best = s; } } t += best; x += 16; } y += 16; } t }\n" +
+    "fn v_four(w: &mut [i64], step: usize, a: i64, b: i64, c: i64, d: i64) {{ w[0] = a + d + b + c; w[step] = 2 * (a - d) + b - c; w[2 * step] = a + d - b - c; w[3 * step] = a - d - 2 * (b - c); }\n" +
+    "fn k_dct(m: i64) -> i64 {{ let n = m as usize; let a = v_pic(n, 0); let b = v_pic(n, 1); let mut o = vec![0i64; n * n]; let mut t = 0i64; for _ in 0..10 {{ let mut k = 0; for y in (0..n).step_by(4) {{ for x in (0..n).step_by(4) {{ let w = &mut o[k..k + 16]; for r in 0..4 {{ let p = (y + r) * n + x; let d = |j: usize| a[p + j] as i64 - b[p + j] as i64; v_four(&mut w[4 * r..], 1, d(0), d(1), d(2), d(3)); } for c in 0..4 {{ let (e, f, g, h) = (w[c], w[c + 4], w[c + 8], w[c + 12]); v_four(&mut w[c..], 4, e, f, g, h); } k += 16; } } t += v_sumabs(&o); } t }\n" +
+    "fn k_quant(m: i64) -> i64 {{ let n = (m * m) as usize; let c: Vec<i64> = (0..n as i64).map(|i| i * 7919 % 4001 - 2000).collect(); let mut o = vec![0i64; n]; let mut t = 0i64; for _ in 0..10 {{ for i in 0..n {{ let f = if i & 5 == 0 {{ 13107 } else if i & 5 == 5 {{ 5243 } else {{ 8066 }; o[i] = if c[i] < 0 {{ -((-c[i] * f + 10922) / 32768) } else {{ (c[i] * f + 10922) / 32768 }; } t += v_sumabs(&o); } t }\n" +
+    "fn k_deblock(m: i64) -> i64 {{ let n = m as usize; let mut b = v_pic(n, 0); let mut t = 0i64; for _ in 0..10 {{ for y in 0..n {{ for x in (4..n).step_by(4) {{ let p = y * n + x; let g = |j: usize| b[p + j - 3] as i64; let (p2, p1, p0, q0, q1, q2) = (g(0), g(1), g(2), g(3), g(4), g(5)); if (p0 - q0).abs() < 40 && (p1 - p0).abs() < 12 && (q1 - q0).abs() < 12 {{ let ap = ((p2 - p0).abs() < 12) as i64; let aq = ((q2 - q0).abs() < 12) as i64; let tc = 3 + ap + aq; let d = v_hold(((q0 - p0) * 4 + p1 - q1 + 2052) / 8 - 256, -tc, tc); let h = (p0 + q0 + 1) / 2; if ap == 1 {{ b[p - 2] = (p1 + v_hold((p2 + h - 2 * p1 + 2048) / 2 - 1024, -3, 3)) as u8; } if aq == 1 {{ b[p + 1] = (q1 + v_hold((q2 + h - 2 * q1 + 2048) / 2 - 1024, -3, 3)) as u8; } b[p - 1] = v_hold(p0 + d, 0, 255) as u8; b[p] = v_hold(q0 - d, 0, 255) as u8; } } } for v in &b {{ t += *v as i64; } } t }\n" +
+    "fn measure(name: &str, f: fn(i64) -> i64, n: i64) {{ let mut best = u128::MAX; let mut r = 0; for _ in 0..3 {{ let t0 = Instant::now(); r = std::hint::black_box(f(std::hint::black_box(n))); let d = t0.elapsed().as_nanos(); if d < best {{ best = d; }} }} println!(\"{{}} {{}} {{}}\", name, r, best); }}\n" +
+    "fn main() {{ let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); let p: Vec<i64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect(); measure(\"fib\", k_fib, p[0]); measure(\"sieve\", k_sieve, p[1]); measure(\"collatz\", k_collatz, p[2]); measure(\"list\", k_list, p[3]); measure(\"strings\", k_strings, p[4]); measure(\"checksum\", k_checksum, p[5]); measure(\"matmul\", k_matmul, p[6]); measure(\"sad\", k_sad, p[7]); measure(\"dct\", k_dct, p[8]); measure(\"quant\", k_quant, p[9]); measure(\"deblock\", k_deblock, p[10]); }}\n"
+fn bv_go() =
+    "package main\n" +
+    "\n" +
+    "import (\n" +
+    "\t\"fmt\"\n" +
+    "\t\"strconv\"\n" +
+    "\t\"strings\"\n" +
+    "\t\"time\"\n" +
+    ")\n" +
+    "\n" +
+    "type node struct {{\n" +
+    "\tv    int64\n" +
+    "\tnext *node\n" +
+    "}\n" +
+    "\n" +
+    "func kFib(n int64) int64 {{\n" +
+    "\tif n < 2 {{\n" +
+    "\t\treturn n\n" +
+    "\t}\n" +
+    "\treturn kFib(n-1) + kFib(n-2)\n" +
+    "}\n" +
+    "func kSieve(n int64) int64 {{\n" +
+    "\tb := make([]byte, n+1)\n" +
+    "\tvar c int64\n" +
+    "\tfor i := int64(2); i <= n; i++ {{\n" +
+    "\t\tif b[i] == 0 {{\n" +
+    "\t\t\tc++\n" +
+    "\t\t\tif i*i <= n {{\n" +
+    "\t\t\t\tfor j := i * i; j <= n; j += i {{\n" +
+    "\t\t\t\t\tb[j] = 1\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t}\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn c\n" +
+    "}\n" +
+    "func kCollatz(n int64) int64 {{\n" +
+    "\tvar best int64\n" +
+    "\tfor i := int64(1); i < n; i++ {{\n" +
+    "\t\tx := i\n" +
+    "\t\tvar s int64\n" +
+    "\t\tfor x != 1 {{\n" +
+    "\t\t\tif x%2 == 0 {{\n" +
+    "\t\t\t\tx = x / 2\n" +
+    "\t\t\t} else {{\n" +
+    "\t\t\t\tx = 3*x + 1\n" +
+    "\t\t\t}\n" +
+    "\t\t\ts++\n" +
+    "\t\t}\n" +
+    "\t\tif s > best {{\n" +
+    "\t\t\tbest = s\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn best\n" +
+    "}\n" +
+    "func kList(n int64) int64 {{\n" +
+    "\tvar total int64\n" +
+    "\tfor r := 0; r < 5; r++ {{\n" +
+    "\t\tvar h *node\n" +
+    "\t\tfor i := int64(1); i <= n; i++ {{\n" +
+    "\t\t\th = &node{{v: i, next: h}}\n" +
+    "\t\t}\n" +
+    "\t\tfor h != nil {{\n" +
+    "\t\t\ttotal += h.v\n" +
+    "\t\t\th = h.next\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn total\n" +
+    "}\n" +
+    "func kStrings(n int64) int64 {{\n" +
+    "\tvar sb strings.Builder\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tsb.WriteString(strconv.FormatInt(i, 10))\n" +
+    "\t}\n" +
+    "\treturn int64(sb.Len())\n" +
+    "}\n" +
+    "func kChecksum(n int64) int64 {{\n" +
+    "\tb := make([]byte, n)\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tb[i] = byte((i*7 + 3) % 256)\n" +
+    "\t}\n" +
+    "\th := int64(7)\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\th = (h*31 + int64(b[i])) % 1000000007\n" +
+    "\t}\n" +
+    "\treturn h\n" +
+    "}\n" +
+    "func kMatmul(n int64) int64 {{\n" +
+    "\ta := make([]int64, n*n)\n" +
+    "\tb := make([]int64, n*n)\n" +
+    "\tfor k := int64(0); k < n*n; k++ {{\n" +
+    "\t\ta[k] = (k/n + k%n) % 7\n" +
+    "\t\tb[k] = ((k / n) * (k % n)) % 5\n" +
+    "\t}\n" +
+    "\tvar t int64\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tfor j := int64(0); j < n; j++ {{\n" +
+    "\t\t\tvar d int64\n" +
+    "\t\t\tfor k := int64(0); k < n; k++ {{\n" +
+    "\t\t\t\td += a[i*n+k] * b[k*n+j]\n" +
+    "\t\t\t}\n" +
+    "\t\t\tt += d\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func vPic(n, k int64) []byte {{\n" +
+    "\tb := make([]byte, n*n)\n" +
+    "\tfor i := int64(0); i < n*n; i++ {{\n" +
+    "\t\tx, y := i%n+k, i/n+2*k\n" +
+    "\t\tb[i] = byte(60 + (x/4*5+y/4*3+x*y%5)%120 + (x+2*y)%3 + i%5*k)\n" +
+    "\t}\n" +
+    "\treturn b\n" +
+    "}\n" +
+    "func vAbs(v int64) int64 {{\n" +
+    "\tif v < 0 {{\n" +
+    "\t\treturn -v\n" +
+    "\t}\n" +
+    "\treturn v\n" +
+    "}\n" +
+    "func vHold(v, lo, hi int64) int64 {{\n" +
+    "\tif v < lo {{\n" +
+    "\t\treturn lo\n" +
+    "\t}\n" +
+    "\tif v > hi {{\n" +
+    "\t\treturn hi\n" +
+    "\t}\n" +
+    "\treturn v\n" +
+    "}\n" +
+    "func vSumabs(o []int64) int64 {{\n" +
+    "\tvar t int64\n" +
+    "\tfor _, v := range o {{\n" +
+    "\t\tt += vAbs(v)\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func kSad(n int64) int64 {{\n" +
+    "\ta, b := vPic(n, 0), vPic(n, 1)\n" +
+    "\tvar t int64\n" +
+    "\tfor y := int64(16); y <= n-32; y += 16 {{\n" +
+    "\t\tfor x := int64(16); x <= n-32; x += 16 {{\n" +
+    "\t\t\tbest := int64(1000000)\n" +
+    "\t\t\tfor k := int64(0); k < 25; k++ {{\n" +
+    "\t\t\t\tp, q := y*n+x, (y+k/5-2)*n+x+k%5-2\n" +
+    "\t\t\t\tvar s int64\n" +
+    "\t\t\t\tfor r := 0; r < 16; r++ {{\n" +
+    "\t\t\t\t\tpa, pb := a[p:p+16], b[q:q+16]\n" +
+    "\t\t\t\t\tfor c := range pa {{\n" +
+    "\t\t\t\t\t\ts += vAbs(int64(pa[c]) - int64(pb[c]))\n" +
+    "\t\t\t\t\t}\n" +
+    "\t\t\t\t\tp += n\n" +
+    "\t\t\t\t\tq += n\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t\tif s < best {{\n" +
+    "\t\t\t\t\tbest = s\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t}\n" +
+    "\t\t\tt += best\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func vFour(w []int64, step int, a, b, c, d int64) {{\n" +
+    "\tw[3*step] = a - d - 2*(b-c)\n" +
+    "\tw[0] = a + d + b + c\n" +
+    "\tw[step] = 2*(a-d) + b - c\n" +
+    "\tw[2*step] = a + d - b - c\n" +
+    "}\n" +
+    "func kDct(n int64) int64 {{\n" +
+    "\ta, b := vPic(n, 0), vPic(n, 1)\n" +
+    "\to := make([]int64, n*n)\n" +
+    "\tvar t int64\n" +
+    "\tfor q := 0; q < 10; q++ {{\n" +
+    "\t\tk := 0\n" +
+    "\t\tfor y := int64(0); y < n; y += 4 {{\n" +
+    "\t\t\tfor x := int64(0); x < n; x += 4 {{\n" +
+    "\t\t\t\tw := o[k : k+16]\n" +
+    "\t\t\t\tfor r := int64(0); r < 4; r++ {{\n" +
+    "\t\t\t\t\tp := (y+r)*n + x\n" +
+    "\t\t\t\t\tpa, pb := a[p:p+4], b[p:p+4]\n" +
+    "\t\t\t\t\tvFour(w[4*r:], 1, int64(pa[0])-int64(pb[0]), int64(pa[1])-int64(pb[1]), int64(pa[2])-int64(pb[2]), int64(pa[3])-int64(pb[3]))\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t\tfor c := 0; c < 4; c++ {{\n" +
+    "\t\t\t\t\tvFour(w[c:], 4, w[c], w[c+4], w[c+8], w[c+12])\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t\tk += 16\n" +
+    "\t\t\t}\n" +
+    "\t\t}\n" +
+    "\t\tt += vSumabs(o)\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func kQuant(n int64) int64 {{\n" +
+    "\tc, o := make([]int64, n*n), make([]int64, n*n)\n" +
+    "\tfor i := range c {{\n" +
+    "\t\tc[i] = int64(i)*7919%4001 - 2000\n" +
+    "\t}\n" +
+    "\tvar t int64\n" +
+    "\tfor q := 0; q < 10; q++ {{\n" +
+    "\t\tfor i, v := range c {{\n" +
+    "\t\t\tf := int64(8066)\n" +
+    "\t\t\tif i&5 == 0 {{\n" +
+    "\t\t\t\tf = 13107\n" +
+    "\t\t\t} else if i&5 == 5 {{\n" +
+    "\t\t\t\tf = 5243\n" +
+    "\t\t\t}\n" +
+    "\t\t\tif v < 0 {{\n" +
+    "\t\t\t\to[i] = -((-v*f + 10922) / 32768)\n" +
+    "\t\t\t} else {{\n" +
+    "\t\t\t\to[i] = (v*f + 10922) / 32768\n" +
+    "\t\t\t}\n" +
+    "\t\t}\n" +
+    "\t\tt += vSumabs(o)\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func kDeblock(n int64) int64 {{\n" +
+    "\tb := vPic(n, 0)\n" +
+    "\tvar t int64\n" +
+    "\tfor q := 0; q < 10; q++ {{\n" +
+    "\t\tfor y := int64(0); y < n; y++ {{\n" +
+    "\t\t\tfor x := int64(4); x < n; x += 4 {{\n" +
+    "\t\t\t\tp := b[y*n+x-3 : y*n+x+3]\n" +
+    "\t\t\t\tp2, p1, p0, q0, q1, q2 := int64(p[0]), int64(p[1]), int64(p[2]), int64(p[3]), int64(p[4]), int64(p[5])\n" +
+    "\t\t\t\tif vAbs(p0-q0) < 40 && vAbs(p1-p0) < 12 && vAbs(q1-q0) < 12 {{\n" +
+    "\t\t\t\t\ttc := int64(3)\n" +
+    "\t\t\t\t\tm := (p0 + q0 + 1) / 2\n" +
+    "\t\t\t\t\tif vAbs(p2-p0) < 12 {{\n" +
+    "\t\t\t\t\t\ttc++\n" +
+    "\t\t\t\t\t\tp[1] = byte(p1 + vHold((p2+m-2*p1+2048)/2-1024, -3, 3))\n" +
+    "\t\t\t\t\t}\n" +
+    "\t\t\t\t\tif vAbs(q2-q0) < 12 {{\n" +
+    "\t\t\t\t\t\ttc++\n" +
+    "\t\t\t\t\t\tp[4] = byte(q1 + vHold((q2+m-2*q1+2048)/2-1024, -3, 3))\n" +
+    "\t\t\t\t\t}\n" +
+    "\t\t\t\t\td := vHold(((q0-p0)*4+p1-q1+2052)/8-256, -tc, tc)\n" +
+    "\t\t\t\t\tp[2] = byte(vHold(p0+d, 0, 255))\n" +
+    "\t\t\t\t\tp[3] = byte(vHold(q0-d, 0, 255))\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t}\n" +
+    "\t\t}\n" +
+    "\t\tfor _, v := range b {{\n" +
+    "\t\t\tt += int64(v)\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func measure(name string, f func(int64) int64, n int64) {{\n" +
+    "\tbest := int64(-1)\n" +
+    "\tvar r int64\n" +
+    "\tfor q := 0; q < 3; q++ {{\n" +
+    "\t\tt0 := time.Now()\n" +
+    "\t\tr = f(n)\n" +
+    "\t\td := time.Since(t0).Nanoseconds()\n" +
+    "\t\tif best < 0 || d < best {{\n" +
+    "\t\t\tbest = d\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\tfmt.Println(name, r, best)\n" +
+    "}\n" +
+    "func main() {{\n" +
+    "\tp := make([]int64, 11)\n" +
+    "\tfor i := range p {{\n" +
+    "\t\tfmt.Scan(&p[i])\n" +
+    "\t}\n" +
+    "\tmeasure(\"fib\", kFib, p[0])\n" +
+    "\tmeasure(\"sieve\", kSieve, p[1])\n" +
+    "\tmeasure(\"collatz\", kCollatz, p[2])\n" +
+    "\tmeasure(\"list\", kList, p[3])\n" +
+    "\tmeasure(\"strings\", kStrings, p[4])\n" +
+    "\tmeasure(\"checksum\", kChecksum, p[5])\n" +
+    "\tmeasure(\"matmul\", kMatmul, p[6])\n" +
+    "\tmeasure(\"sad\", kSad, p[7])\n" +
+    "\tmeasure(\"dct\", kDct, p[8])\n" +
+    "\tmeasure(\"quant\", kQuant, p[9])\n" +
+    "\tmeasure(\"deblock\", kDeblock, p[10])\n" +
+    "}\n"
+
+fn bv_words(s, i, start, acc) = if i >= count(s) then bv_rev((if start < i then Cons(slice(s, start, i), acc) else acc), Nil) else if at(s, i) == " " or at(s, i) == "\n" or at(s, i) == "\r" or at(s, i) == "\t" then bv_words(s, i + 1, i + 1, (if start < i then Cons(slice(s, start, i), acc) else acc)) else bv_words(s, i + 1, start, acc)
+fn bv_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bv_rev(t, Cons(h, acc))
+fn bv_strs(ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => Cons(str(h), bv_strs(t))
+# the rows `name result ns` another language printed
+fn bv_rows(ws) = match ws
+    Nil        => Nil
+    Cons(k, t1) => match t1
+        Nil        => Nil
+        Cons(r, t2) => match t2
+            Nil        => Nil
+            Cons(ns, t3) => Cons({k: k, r: toint(r), ns: toint(ns)}, bv_rows(t3))
+fn bv_row(rows, k) = match rows
+    Nil        => {k: "", r: 0, ns: 0 - 1}
+    Cons(h, t) => if h.k == k then h else bv_row(t, k)
+fn bv_source(lang) = if lang == "c" then bv_c() else if lang == "rust" then bv_rust() else if lang == "go" then bv_go() else ""
+fn bv_flags(lang) = if lang == "c" then ["-O2"] else if lang == "rust" then ["-C", "opt-level=3"] else Nil
+fn bv_first(s) = let p = str_find(s, "\n", 0) in if p < 0 then s else slice(s, 0, p)
+# one language: {lang, rows, note}; note says why it has no rows
+fn bv_other(lang, sizes) = if bv_source(lang) == "" then {lang: lang, rows: Nil, note: "no program for this language"} else if chameleon_runtime(lang) == "" then {lang: lang, rows: Nil, note: "not installed"} else let r = chameleon_run_flags(lang, bv_flags(lang), bv_source(lang), str_join(bv_strs(sizes), " ") + "\n", 900000) in if r.ok != 1 then {lang: lang, rows: Nil, note: "did not run: " + bv_first(r.err)} else {lang: lang, rows: bv_rows(bv_words(r.out, 0, 0, Nil)), note: ""}
+fn bv_others(langs, sizes) = match langs
+    Nil        => Nil
+    Cons(h, t) => Cons(bv_other(h, sizes), bv_others(t, sizes))
+
+fn bv_pad(s, w) = if count(s) >= w then s else bv_pad(" " + s, w)
+fn bv_padr(s, w) = if count(s) >= w then s else bv_padr(s + " ", w)
+fn bv_ms(ns) = if ns < 0 then "-" else str(ns / 1000000) + "." + str(ns / 100000 % 10)
+fn bv_ratio(a, b) = if a < 0 or b <= 0 then "-" else let x = a * 10 / b in str(x / 10) + "." + str(x % 10) + "x"
+fn bv_head(os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(o.lang + " ms", 11) + bv_head(t)
+fn bv_cells(os, k) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(bv_ms(bv_row(o.rows, k).ns), 11) + bv_cells(t, k)
+fn bv_ratios(os, k, mine) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(bv_ratio(mine, bv_row(o.rows, k).ns), 11) + bv_ratios(t, k, mine)
+fn bv_rhead(os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad("lume/" + o.lang, 11) + bv_rhead(t)
+fn bv_table(ls, os) = match ls
+    Nil        => ""
+    Cons(l, t) => bv_padr(l.k, 10) + bv_pad(str(l.r), 16) + bv_pad(bv_ms(l.ns), 11) + bv_cells(os, l.k) + bv_ratios(os, l.k, l.ns) + "\n" + bv_table(t, os)
+# a kernel another language answered differently
+fn bv_diff1(ls, o) = match ls
+    Nil        => ""
+    Cons(l, t) => let x = bv_row(o.rows, l.k) in (if x.ns >= 0 and x.r != l.r then "DIFFERENT: " + l.k + ": lume " + str(l.r) + ", " + o.lang + " " + str(x.r) + "\n" else if x.ns < 0 and o.note == "" then "MISSING: " + l.k + " from " + o.lang + "\n" else "") + bv_diff1(t, o)
+fn bv_diffs(ls, os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_diff1(ls, o) + bv_diffs(ls, t)
+fn bv_notes(os) = match os
+    Nil        => ""
+    Cons(o, t) => (if o.note == "" then "" else o.lang + ": " + o.note + "\n") + bv_notes(t)
+fn bv_main() =
+  let sizes = bv_sizes() in
+  let e = os_getenv("LUME_BENCH_LANGS") in
+  let ls = bv_lume(bv_names(), sizes) in
+  let os = bv_others(bv_words((if e == "" then "c rust go" else e), 0, 0, Nil), sizes) in
+  let bad = bv_diffs(ls, os) in
+  bv_padr("kernel", 10) + bv_pad("result", 16) + bv_pad("lume ms", 11) + bv_head(os) + bv_rhead(os) + "\n" + bv_table(ls, os) + bv_notes(os) + bad + (if bad == "" then "BENCH: OK (best of 3; every language that ran gives Lume's results)\n" else "BENCH: FAILED\n")
+
+print bv_main()

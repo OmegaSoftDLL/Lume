@@ -1,0 +1,110 @@
+## waits_gate.src -- the list of what holds its caller (compiler/stage1/waits.src) against the sources of the library (ledger 552).
+##
+## A function of the library that reaches a call that waits, through any number of others, and that the manual names, has to be in the list: in a
+## row that says until when, or in `at once` (it asks without waiting, or another process does the work). A name of the list that is no builtin and
+## no function of the library, or that stands in two rows, is an error too. The builtins are looked at by builtins_gate.src.
+##
+##   lume run tests/harness/waits_gate.src          from the root of the repository
+use std/map
+use std/waits
+use std/builtins_table
+
+fn wg_isid(c) = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+fn wg_id_end(s, i, n) = if i >= n then n else if wg_isid(ord_at(s, i)) then wg_id_end(s, i + 1, n) else i
+fn wg_line_end(s, i, n) = if i >= n then n else if ord_at(s, i) == 10 then i else wg_line_end(s, i + 1, n)
+fn wg_starts(s, i, p) = i + count(p) <= count(s) and slice(s, i, i + count(p)) == p
+fn wg_ends(s, p) = count(s) >= count(p) and slice(s, count(s) - count(p), count(s)) == p
+## the system calls that wait: poll, epoll_wait, wait4, nanosleep, select, futex, io_uring_enter
+fn wg_syscall(s, i, n) = let e = wg_id_end(s, i, n) in let w = slice(s, i, e) in w == "7" or w == "232" or w == "61" or w == "35" or w == "23" or w == "202" or w == "426"
+## --- who calls whom, from the callee to its callers ----------------------------------------------------------------------
+fn wg_edge(g, callee, caller) = let old = map_get_or(g, callee, Nil) in match old
+    Nil        => map_put(g, callee, [caller])
+    Cons(h, t) => if h == caller then g else map_put(g, callee, Cons(caller, old))
+## m: {f: the module, own: its functions}. A name the module defines is its own function (`name@module`), any other is of whoever defines it
+fn wg_words(s, i, e, cur, m, g) =
+    if i >= e then
+        g
+    else if wg_isid(ord_at(s, i)) then
+        (let z = wg_id_end(s, i, e) in
+        if z >= e or ord_at(s, z) != 40 then wg_words(s, z, e, cur, m, g) else let w = slice(s, i, z) in wg_words(s, z + 1, e, cur, m, if w == "sys_call" then (if wg_syscall(s, z + 1, e) then wg_edge(g, "~wait", cur + "@" + m.f) else g) else wg_edge(g, if map_has(m.own, w) == 1 then w + "@" + m.f else w, cur + "@" + m.f)))
+    else
+        wg_words(s, i + 1, e, cur, m, g)
+## the place of the name of a function, when a line of the first column begins one; -1 otherwise
+fn wg_fn_at(s, i) = if wg_starts(s, i, "fn ") then i + 3 else if wg_starts(s, i, "pub ") then wg_fn_at(s, i + 4) else if wg_starts(s, i, "unsafe ") then wg_fn_at(s, i + 7) else 0 - 1
+fn wg_skip(s, i, e) = if i < e and ord_at(s, i) == 32 then wg_skip(s, i + 1, e) else i
+fn wg_own(s, i, n, acc) = if i >= n then acc else let f = wg_fn_at(s, i) in wg_own(s, wg_line_end(s, i, n) + 1, n, if f < 0 then acc else map_put(acc, slice(s, f, wg_id_end(s, f, n)), 1))
+fn wg_file(s, i, n, cur, m, st) =
+    if i >= n then
+        st
+    else
+        let e = wg_line_end(s, i, n) in
+        let c = ord_at(s, i) in
+        if c == 35 or c == 10 then
+            wg_file(s, e + 1, n, cur, m, st)
+        else if c == 32 then
+            (if cur == "" or wg_starts(s, wg_skip(s, i, e), "#") then wg_file(s, e + 1, n, cur, m, st) else wg_file(s, e + 1, n, cur, m, {fns: st.fns, g: wg_words(s, i, e, cur, m, st.g)}))
+        else
+            let f = wg_fn_at(s, i) in
+            if f < 0 then wg_file(s, e + 1, n, "", m, st) else let z = wg_id_end(s, f, e) in let nm = slice(s, f, z) in wg_file(s, e + 1, n, nm, m, {fns: map_put(st.fns, nm, 1), g: wg_words(s, z + 1, e, nm, m, st.g)})
+## the tools and the tests are not the library
+fn wg_library(f) = wg_ends(f, ".src") and not (wg_ends(f, "_ok.src") or wg_ends(f, "_gate.src") or f == "lasm.src" or f == "lcaas.src" or f == "lcert.src" or f == "lcli.src" or f == "lmanual.src" or f == "lumec.src" or f == "lume_driver.src" or f == "lume_make.src" or f == "llab.src")
+fn wg_files(s, i, n, st) = if i >= n then st else let e = wg_line_end(s, i, n) in let f = slice(s, i, e) in wg_files(s, e + 1, n, if wg_library(f) then (let t = fs_read_file("compiler/stage1/" + f) in wg_file(t, 0, count(t), "", {f: slice(f, 0, count(f) - 4), own: wg_own(t, 0, count(t), map_new())}, st)) else st)
+## --- the words the manual writes as a call or in code marks ----------------------------------------------------------------
+fn wg_doc(s, i, n, m) =
+    if i >= n then
+        m
+    else if wg_isid(ord_at(s, i)) then
+        (let z = wg_id_end(s, i, n) in let call = z < n and ord_at(s, z) == 40 in let mark = i > 0 and z < n and ord_at(s, i - 1) == 96 and ord_at(s, z) == 96 in wg_doc(s, z, n, if call or mark then map_put(m, slice(s, i, z), 1) else m))
+    else
+        wg_doc(s, i + 1, n, m)
+## --- what reaches a wait ------------------------------------------------------------------------------------------------
+fn wg_reach(todo, g, seen) = match todo
+    Nil        => seen
+    Cons(h, t) => let a = map_get_or(g, h, Nil) in let b = (if wg_name(h) == h then Nil else map_get_or(g, wg_name(h), Nil)) in let s1 = wg_mark(a, h, seen) in wg_reach(wg_more(b, h, s1, wg_more(a, h, seen, t)), g, wg_mark(b, h, s1))
+fn wg_name(k) = slice(k, 0, wg_id_end(k, 0, count(k)))
+fn wg_new(x, seen) = map_has(seen, x) == 0 and waits_row(wg_name(x)) != "at once"
+fn wg_more(xs, by, seen, todo) = match xs
+    Nil        => todo
+    Cons(h, t) => wg_more(t, by, seen, if wg_new(h, seen) then Cons(h, todo) else todo)
+fn wg_mark(xs, by, seen) = match xs
+    Nil        => seen
+    Cons(h, t) => wg_mark(t, by, if wg_new(h, seen) then map_put(seen, h, by) else seen)
+fn wg_seeds() = ["~wait", "os_run", "os_run_capture", "os_run_capture_timeout", "os_run_input_capture_timeout", "os_waitpid", "os_waitpid_status", "os_pipe_read_int", "read", "readall", "io_read_byte", "net_tcp_accept", "net_tcp_connect", "net_tcp_connect_addr", "net_recv_str", "net_udp_recv_from", "epoll_wait_one", "os_sleep_ms", "spinlock_acquire"]
+fn wg_way(nm, seen, k) = let by = map_get(seen, nm) in if k == 0 or by == "" then nm else nm + " -> " + wg_way(by, seen, k - 1)
+fn wg_missing(names, docs, fns, seen, acc) = match names
+    Nil        => acc
+    Cons(h, t) => wg_missing(t, docs, fns, seen, if map_has(docs, wg_name(h)) == 1 and waits_row(wg_name(h)) == "" then Cons(h + " waits and is not in compiler/stage1/waits.src: " + wg_way(h, seen, 12), acc) else acc)
+## --- the list itself ----------------------------------------------------------------------------------------------------
+fn wg_is_builtin(nm) = wg_find_row(builtins_table(), 0, nm)
+fn wg_find_row(t, i, nm) = if i >= count(t) then false else let e = wg_line_end(t, i, count(t)) in if wg_starts(t, i, nm + " ") then true else wg_find_row(t, e + 1, nm)
+fn wg_names(s, i, n, seen, fns, acc) =
+    if i >= n then
+        acc
+    else
+        let e = wg_line_end(s, i, n) in
+        let b = waits_bar(s, i, e) in
+        let r = (if b >= e then {seen: seen, acc: acc} else wg_row(s, b + 2, e, seen, fns, acc)) in
+        wg_names(s, e + 1, n, r.seen, fns, r.acc)
+fn wg_row(s, i, e, seen, fns, acc) =
+    if i >= e then
+        {seen: seen, acc: acc}
+    else
+        let z = waits_name_end(s, i, e) in
+        let nm = slice(s, i, z) in
+        let a = (if map_has(seen, nm) == 1 then Cons(nm + " is twice in compiler/stage1/waits.src", acc) else acc) in
+        let b = (if map_has(fns, nm) == 1 or wg_is_builtin(nm) then a else Cons(nm + " of compiler/stage1/waits.src is no builtin and no function of the library", a)) in
+        wg_row(s, z + 1, e, map_put(seen, nm, 1), fns, b)
+fn wg_say(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => let z = emit("  " + h + "\n") in wg_say(t, n + 1)
+fn wg_main() =
+    let dir = fs_read_dir("compiler/stage1") in
+    let st = wg_files(dir, 0, count(dir), {fns: map_new(), g: map_new()}) in
+    let man = fs_read_file("compiler/stage1/lmanual.src") in
+    let docs = wg_doc(man, 0, count(man), map_new()) in
+    let seen = wg_reach(wg_seeds(), st.g, map_new()) in
+    let t = waits_table() in
+    let bad = wg_say(wg_names(t, 0, count(t), map_new(), st.fns, wg_missing(map_keys(seen), docs, st.fns, seen, Nil)), 0) in
+    if map_size(seen) < 200 then ctfail("waits_gate: " + str(map_size(seen)) + " functions of the library wait: it is run from the root of the repository\n") else if bad > 0 then ctfail("WAITS GATE: FAILED, " + str(bad) + " names\n") else emit("WAITS GATE: OK, " + str(map_size(seen)) + " functions of the library reach a call that waits\n")
+let wg_z = wg_main()
+let wg_f = flush()

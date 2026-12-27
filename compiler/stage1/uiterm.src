@@ -1,0 +1,1015 @@
+## uiterm.src -- a terminal on the screen (`use std/uiterm` with `std/uikit`): what a program writes to it (escape sequences of xterm) becomes a grid of characters.
+##
+##   let t = ui_term(80, 24)                     a terminal of 80 columns and 24 rows, with 10000 lines that went up kept
+##   ui_term_feed(t, bytes)                       what the program wrote (from std/pty): it may stop in the middle of a sequence or of a character
+##   ui_term_answer(t)                            what the terminal answers to the program (where the cursor is, what it is): write it to the pty
+##   ui_term_view(attrs, t, f)                    the grid; f(bytes) is the message of what the person types or pastes, to write to the pty
+##   ui_term_follow(t, fn(cols, rows) => ..)      the terminal takes the size of the box it is drawn in by itself, and tells it: give it to pty_resize
+##   ui_term_fit(t)                               {cols, rows} that fit the box where it was drawn last (for a program that resizes by itself)
+##   ui_term_size(t) {cols, rows}
+##   ui_term_resize(t, cols, rows)   ui_term_text(t)  ui_term_line(t, row)  ui_term_title(t)  ui_term_cursor(t) {x, y, shown}
+##   ui_term_copied(t)                            what a program put in the clipboard with OSC 52 and the view did not take yet ("" none); ui_term_clip_read(t, on):
+##                                                a program may also READ the clipboard with OSC 52 (off until asked: any program in the terminal would see it)
+## KNOWN: UTF-8 (wide and joining characters), colours 16, 256 and of 24 bits, bold, faint, italic, underline, blink, inverse, hidden, struck; the cursor moves, the region
+##   that scrolls, inserting and deleting characters and lines, tab stops, the second screen (1049, 1047, 47), keys of the application, bracketed paste, saving the cursor,
+##   the lines of DEC drawing, the title (OSC 0 and 2), answers to DSR 5 and 6 and to DA, the mouse of xterm (1000, 1002, 1003 with 1006) for a program that asks for it.
+##   OSC 52: a program writes the clipboard (base64, 1 MiB of it at most; the view puts it there when it is drawn next) and, only after ui_term_clip_read(t, true),
+##   reads it. Every other OSC, DCS, APC and PM is read and left out. On a new width the lines that went on in the next row are joined and cut again
+##   (those that went up too; the second screen is only cut), and the cursor stays on its character.
+## The mouse selects (double click: a word, triple: a line), the wheel goes up into what went up, ctrl+shift+c copies and ctrl+shift+v pastes.
+use std/uikit
+use std/encoding
+
+## --- rows: {ch, fg, bg, at, w}; colours 0 = the terminal's, 1..256 = palette n - 1, else 0xFFRRGGBB; at: 1 bold 2 faint 4 italic 8 underline 16 blink 32 inverse 64 hidden
+## 128 struck, 256 a wide character, 512 the second half of one, 1024 the last column left empty because a wide character went to the next row. w[0] = 1: the line goes on in the next one
+fn vt_row(cols: int, fg: int, bg: int) -> any = {ch: vt_fill(ub_arr(cols), 0, cols, " "), fg: vt_fill(ub_arr(cols), 0, cols, fg), bg: vt_fill(ub_arr(cols), 0, cols, bg), at: ub_arr(cols), w: ub_arr(1)}
+fn vt_set(a: any, i: int, v: any) -> int = let z = ub_set(a, i, v) in 0
+fn vt_z(v: any) -> int = 0
+fn vt_fill(a: any, i: int, n: int, v: any) -> any = if i >= n then a else let z = vt_set(a, i, v) in vt_fill(a, i + 1, n, v)
+fn vt_rows(n: int, cols: int) -> any = vt_rowsgo(ub_arr(n), 0, n, cols)
+fn vt_rowsgo(a: any, i: int, n: int, cols: int) -> any = if i >= n then a else let z = vt_set(a, i, vt_row(cols, 0, 0)) in vt_rowsgo(a, i + 1, n, cols)
+fn vt_tabs(cols: int) -> any = vt_tabgo(ub_arr(cols), 0, cols)
+fn vt_tabgo(a: any, i: int, n: int) -> any = if i >= n then a else let z = vt_set(a, i, if i % 8 == 0 and i > 0 then 1 else 0) in vt_tabgo(a, i + 1, n)
+
+fn ui_term(cols0: int, rows0: int) -> any = ui_term_with(cols0, rows0, 10000)
+fn ui_term_with(cols0: int, rows0: int, keep: int) -> any
+    let cols = ui_clamp(cols0, 2, 1000)
+    let rows = ui_clamp(rows0, 1, 500)
+    let hm = ui_clamp(keep, 0, 1000000)
+    {cols: cell(cols), rows: cell(rows), scr: cell(vt_rows(rows, cols)), other: cell(vt_rows(rows, cols)), alt: cell(0), hist: ub_arr(ui_max(hm, 1)), hmax: hm, hn: cell(0), hs: cell(0), base: cell(0),
+     x: cell(0), y: cell(0), pend: cell(0), fg: cell(0), bg: cell(0), at: cell(0), saved: cell({x: 0, y: 0, fg: 0, bg: 0, at: 0, g: 0, o: 0}), top: cell(0), bot: cell(rows - 1),
+     md: ub_of([1, 1, 0, 0, 0, 0, 0, 0, 0]), tabs: cell(vt_tabs(cols)), ps: cell(0), par: ub_arr(32), pn: cell(0), pv: cell(0 - 1), lead: cell(0), mid: cell(0), osc: cell(""), part: cell(""),
+     title: cell(""), out: cell(""), rev: cell(0), back: cell(0), sel: cell(0), want: cell({cols: cols, rows: rows}), bell: cell(0), last: cell(" "), clip: cell(0), clipread: cell(0), clipask: cell(0), follow: cell(0)}
+## the modes in md: 0 autowrap, 1 cursor shown, 2 keys of the application, 3 bracketed paste, 4 insert, 5 origin, 6 mouse (1000, 1002, 1003; 0 none), 7 mouse as SGR, 8 drawing lines
+fn vt_cols(t: any) -> int = t.cols.get()
+fn vt_rowsof(t: any) -> int = t.rows.get()
+fn vt_line(t: any, y: int) -> any = (t.scr.get())[y]
+fn vt_touch(t: any) -> int = let z = vt_z(t.rev.set(t.rev.get() + 1)) in 0
+
+## --- what goes up ---------------------------------------------------------------------------------------------------------------------------------------------------
+fn vt_keep(t: any, r: any) -> int
+    if t.hmax == 0 or t.alt.get() == 1
+        return 0
+    let n = t.hn.get()
+    let s = t.hs.get()
+    let z = vt_z(t.base.set(t.base.get() + 1))
+    if n < t.hmax
+        let a = vt_set(t.hist, (s + n) % t.hmax, r)
+        return vt_z(t.hn.set(n + 1))
+    let b = vt_set(t.hist, s, r)
+    vt_z(t.hs.set((s + 1) % t.hmax))
+fn vt_hist(t: any, i: int) -> any = t.hist[(t.hs.get() + i) % ui_max(t.hmax, 1)]
+## line i of all: what went up first, then the screen
+fn vt_any(t: any, i: int) -> any = if i < t.hn.get() then vt_hist(t, i) else vt_line(t, ui_clamp(i - t.hn.get(), 0, vt_rowsof(t) - 1))
+
+## --- moving lines ---------------------------------------------------------------------------------------------------------------------------------------------------------
+## the region from a to b goes up by n lines; what leaves at the top of the screen is kept
+fn vt_up(t: any, a: int, b: int, n0: int) -> int
+    let n = ui_clamp(n0, 0, b - a + 1)
+    let s = t.scr.get()
+    let z = if a == 0 then vt_keepn(t, s, 0, n) else 0
+    let y = vt_shift(s, a, b, n)
+    vt_blank(t, s, b - n + 1, b)
+fn vt_keepn(t: any, s: any, i: int, n: int) -> int = if i >= n then 0 else let z = vt_keep(t, s[i]) in vt_keepn(t, s, i + 1, n)
+fn vt_shift(s: any, a: int, b: int, n: int) -> int = if a + n > b then 0 else let z = vt_set(s, a, s[a + n]) in vt_shift(s, a + 1, b, n)
+fn vt_down(t: any, a: int, b: int, n0: int) -> int
+    let n = ui_clamp(n0, 0, b - a + 1)
+    let s = t.scr.get()
+    let z = vt_shiftd(s, a, b, n)
+    vt_blank(t, s, a, a + n - 1)
+fn vt_shiftd(s: any, a: int, b: int, n: int) -> int = if b - n < a then 0 else let z = vt_set(s, b, s[b - n]) in vt_shiftd(s, a, b - 1, n)
+fn vt_blank(t: any, s: any, a: int, b: int) -> int = if a > b then 0 else let z = vt_set(s, a, vt_row(vt_cols(t), 0, t.bg.get())) in vt_blank(t, s, a + 1, b)
+fn vt_erase(t: any, y: int, a: int, b: int) -> int
+    let r = vt_line(t, y)
+    let n = ui_min(b, vt_cols(t))
+    let z = vt_fill(r.ch, a, n, " ")
+    let y1 = vt_fill(r.fg, a, n, 0)
+    let y2 = vt_fill(r.bg, a, n, t.bg.get())
+    let y3 = vt_fill(r.at, a, n, 0)
+    if n >= vt_cols(t) then vt_set(r.w, 0, 0) else 0
+fn vt_erows(t: any, a: int, b: int) -> int = if a > b then 0 else let z = vt_erase(t, a, 0, vt_cols(t)) in vt_erows(t, a + 1, b)
+## a line feed: down, or the region goes up at its bottom
+fn vt_lf(t: any) -> int
+    let y = t.y.get()
+    let z = vt_z(t.pend.set(0))
+    if y == t.bot.get() then vt_up(t, t.top.get(), t.bot.get(), 1) else vt_z(t.y.set(ui_min(y + 1, vt_rowsof(t) - 1)))
+fn vt_ri(t: any) -> int
+    let y = t.y.get()
+    let z = vt_z(t.pend.set(0))
+    if y == t.top.get() then vt_down(t, t.top.get(), t.bot.get(), 1) else vt_z(t.y.set(ui_max(y - 1, 0)))
+fn vt_goto(t: any, x: int, y: int) -> int
+    let o = t.md[5] == 1
+    let lo = if o then t.top.get() else 0
+    let hi = if o then t.bot.get() else vt_rowsof(t) - 1
+    let a = vt_z(t.x.set(ui_clamp(x, 0, vt_cols(t) - 1)))
+    let b = vt_z(t.pend.set(0))
+    vt_z(t.y.set(ui_clamp(y + lo, lo, hi)))
+
+## --- writing a character ---------------------------------------------------------------------------------------------------------------------------------------------
+fn vt_put(t: any, ch: str, wide: int) -> int
+    let cols = vt_cols(t)
+    let z0 = if t.pend.get() == 1 and t.md[0] == 1 then vt_wrap(t) else 0
+    let z1 = if wide == 2 and t.x.get() == cols - 1 and t.md[0] == 1 then vt_set((vt_line(t, t.y.get())).at, cols - 1, 1024) + vt_wrap(t) else 0
+    let x = t.x.get()
+    let r = vt_line(t, t.y.get())
+    let z2 = if t.md[4] == 1 then vt_ins(t, r, x, wide) else 0
+    let z3 = vt_cell(t, r, x, ch, if wide == 2 then 256 else 0)
+    let z4 = if wide == 2 and x + 1 < cols then vt_cell(t, r, x + 1, "", 512) else 0
+    let z5 = vt_z(t.last.set(ch))
+    let nx = x + wide
+    if nx >= cols then vt_z(t.pend.set(1)) + vt_z(t.x.set(cols - 1)) else vt_z(t.x.set(nx))
+fn vt_wrap(t: any) -> int
+    let z = vt_set((vt_line(t, t.y.get())).w, 0, 1)
+    let y = vt_z(t.x.set(0))
+    vt_lf(t)
+fn vt_cell(t: any, r: any, x: int, ch: str, wide: int) -> int
+    let z0 = vt_unwide(r, x)
+    let z1 = vt_set(r.ch, x, ch)
+    let z2 = vt_set(r.fg, x, t.fg.get())
+    let z3 = vt_set(r.bg, x, t.bg.get())
+    vt_z(vt_set(r.at, x, bit_or(t.at.get(), wide)))
+## writing over half of a wide character leaves the other half blank
+fn vt_unwide(r: any, x: int) -> int
+    let a = r.at[x]
+    if bit_and(a, 256) > 0 and x + 1 < count(r.ch)
+        return vt_z(vt_set(r.ch, x + 1, " ")) + vt_z(vt_set(r.at, x + 1, 0))
+    if bit_and(a, 512) > 0 and x > 0 then vt_z(vt_set(r.ch, x - 1, " ")) + vt_z(vt_set(r.at, x - 1, 0)) else 0
+## a joining mark goes with the character before
+fn vt_join(t: any, s: str) -> int
+    let x0 = if t.pend.get() == 1 then t.x.get() else t.x.get() - 1
+    let r = vt_line(t, t.y.get())
+    let x = if x0 > 0 and bit_and(r.at[x0], 512) > 0 then x0 - 1 else x0
+    if x < 0 or count(r.ch[x]) > 64 then 0 else vt_z(vt_set(r.ch, x, r.ch[x] + s))
+fn vt_ins(t: any, r: any, x: int, n: int) -> int = vt_insgo(r, vt_cols(t) - 1, x + n, n)
+fn vt_insgo(r: any, i: int, lo: int, n: int) -> int
+    if i < lo
+        return 0
+    let z = vt_set(r.ch, i, r.ch[i - n])
+    let a = vt_set(r.fg, i, r.fg[i - n])
+    let b = vt_set(r.bg, i, r.bg[i - n])
+    let c = vt_set(r.at, i, r.at[i - n])
+    vt_insgo(r, i - 1, lo, n)
+fn vt_del(r: any, i: int, n: int, cols: int) -> int
+    if i + n >= cols
+        return 0
+    let z = vt_set(r.ch, i, r.ch[i + n])
+    let a = vt_set(r.fg, i, r.fg[i + n])
+    let b = vt_set(r.bg, i, r.bg[i + n])
+    let c = vt_set(r.at, i, r.at[i + n])
+    vt_del(r, i + 1, n, cols)
+## how many columns: 0 joins, 2 wide
+fn vt_width(c: int) -> int
+    if c < 768
+        return 1
+    if c >= 768 and c <= 879 or c >= 6832 and c <= 6911 or c >= 7616 and c <= 7679 or c >= 8400 and c <= 8447 or c >= 65024 and c <= 65039 or c >= 65056 and c <= 65071 or c == 8203 or c == 8204 or c == 8205 or c >= 917760 and c <= 917999
+        return 0
+    if c >= 4352 and c <= 4447 or c >= 11904 and c <= 42191 and c != 12351 or c >= 44032 and c <= 55203 or c >= 63744 and c <= 64255 or c >= 65072 and c <= 65103 or c >= 65280 and c <= 65376 or c >= 65504 and c <= 65510 or c >= 127744 and c <= 128591 or c >= 128640 and c <= 128767 or c >= 129280 and c <= 129791 or c >= 131072 and c <= 262141
+        return 2
+    1
+## DEC drawing lines for the letters ` to ~
+fn vt_dec(c: int) -> str = let s = "◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·" in if c >= 96 and c <= 126 then vt_nth8(s, c - 96) else chr(c)
+fn vt_nth8(s: str, k: int) -> str = vt_nthgo(s, 0, k)
+fn vt_nthgo(s: str, i: int, k: int) -> str = let n = vt_len8(ord_at(s, i)) in if k == 0 then slice(s, i, i + n) else vt_nthgo(s, i + n, k - 1)
+fn vt_len8(c: int) -> int = if c < 128 then 1 else if c < 224 then 2 else if c < 240 then 3 else 4
+
+## --- reading what the program wrote ----------------------------------------------------------------------------------------------------------------------------------
+fn ui_term_feed(t: any, s0: str) -> any
+    let s = t.part.get() + s0
+    let z = vt_z(t.part.set(""))
+    let y = vt_feed(t, s, 0, count(s))
+    let x = vt_touch(t)
+    let w = if t.back.get() > 0 and t.alt.get() == 0 then vt_z(t.back.set(ui_min(t.back.get() + vt_newlines(s0), t.hn.get()))) else 0
+    t
+fn vt_newlines(s: str) -> int = str_count_of(s, "\n")
+fn vt_feed(t: any, s: str, i: int, n: int) -> int
+    if i >= n
+        return 0
+    let ps = t.ps.get()
+    let c = ord_at(s, i)
+    if ps == 0 and c >= 32 and c < 127
+        return vt_feed(t, s, vt_ascii(t, s, i, n), n)
+    if ps == 0 and c >= 128
+        return vt_feed(t, s, vt_utf8(t, s, i, n), n)
+    if ps == 3 and c >= 32
+        return vt_feed(t, s, vt_oscrun(t, s, i, i, n), n)
+    let z = vt_byte(t, c, ps)
+    vt_feed(t, s, i + 1, n)
+fn vt_ascii(t: any, s: str, i: int, n: int) -> int
+    if i >= n
+        return i
+    let c = ord_at(s, i)
+    if c < 32 or c >= 127
+        return i
+    let z = vt_put(t, if t.md[8] == 1 then vt_dec(c) else chr(c), 1)
+    vt_ascii(t, s, i + 1, n)
+fn vt_utf8(t: any, s: str, i: int, n: int) -> int
+    let c = ord_at(s, i)
+    let k = if c >= 194 and c < 224 then 2 else if c >= 224 and c < 240 then 3 else if c >= 240 and c < 245 then 4 else 0
+    if k == 0 or not vt_conts(s, i + 1, ui_min(n, i + k))
+        return vt_z(vt_put(t, "�", 1)) + i + 1
+    if i + k > n
+        return vt_z(t.part.set(slice(s, i, n))) + n
+    let cp = vt_cp(s, i, k)
+    let w = vt_width(cp)
+    let ch = slice(s, i, i + k)
+    let z = if cp < 160 then vt_put(t, "�", 1) else if w == 0 then vt_join(t, ch) else vt_put(t, ch, w)
+    i + k
+fn vt_conts(s: str, i: int, e: int) -> bool = i >= e or ord_at(s, i) >= 128 and ord_at(s, i) < 192 and vt_conts(s, i + 1, e)
+fn vt_cp(s: str, i: int, k: int) -> int
+    let c = ord_at(s, i)
+    let a = if k == 2 then c - 192 else if k == 3 then c - 224 else c - 240
+    vt_cpgo(s, i + 1, i + k, a)
+fn vt_cpgo(s: str, i: int, e: int, v: int) -> int = if i >= e then v else vt_cpgo(s, i + 1, e, v * 64 + ord_at(s, i) - 128)
+## one byte in a state: 0 ground, 1 after ESC, 2 CSI, 3 OSC, 4 a string to leave out, 5 ESC inside 3 or 4, 6 a set of characters to name, 7 ESC with a middle byte
+fn vt_byte(t: any, c: int, ps: int) -> int
+    if c == 24 or c == 26
+        return vt_z(t.ps.set(0))
+    if ps == 3 or ps == 4
+        return vt_instr(t, c, ps)
+    if ps == 5
+        let z = if c == 92 and t.mid.get() == 3 then vt_osc(t) else 0
+        return vt_z(t.ps.set(if c == 92 or c != 27 then 0 else 5))
+    if c == 27
+        return vt_go(t, 1)
+    if c < 32
+        return vt_ctl(t, c)
+    if ps == 1
+        return vt_esc(t, c)
+    if ps == 2
+        return vt_csi(t, c)
+    if ps == 6
+        let z = if t.mid.get() == 40 then vt_set(t.md, 8, if c == 48 then 1 else 0) else 0
+        return vt_z(t.ps.set(0))
+    if ps == 7 then vt_z(t.ps.set(0)) else 0
+fn vt_go(t: any, ps: int) -> int
+    let z = vt_z(t.ps.set(ps))
+    let a = vt_z(t.pn.set(0))
+    let b = vt_z(t.pv.set(0 - 1))
+    let c = vt_z(t.lead.set(0))
+    vt_z(t.mid.set(0))
+fn vt_instr(t: any, c: int, ps: int) -> int
+    if c == 7
+        let z = if ps == 3 then vt_osc(t) else 0
+        return vt_z(t.ps.set(0))
+    if c == 27
+        let y = vt_z(t.mid.set(ps))
+        return vt_z(t.ps.set(5))
+    if ps == 3 and count(t.osc.get()) < 4096 then vt_z(t.osc.set(t.osc.get() + chr(c))) else 0
+## the bytes of an OSC up to the one that may end it, added at once: 4096 of them are kept, 1400000 when it is the clipboard (52)
+fn vt_oscrun(t: any, s: str, a: int, i: int, n: int) -> int
+    if i < n and ord_at(s, i) >= 32
+        return vt_oscrun(t, s, a, i + 1, n)
+    let o = t.osc.get()
+    let lim = if count(o) >= 3 and slice(o, 0, 3) == "52;" or count(o) < 3 and i - a >= 3 - count(o) and o + slice(s, a, a + 3 - count(o)) == "52;" then 1400000 else 4096
+    let z = if count(o) + i - a <= lim then vt_z(t.osc.set(o + slice(s, a, i))) else vt_z(t.osc.set(if lim > 4096 then "52;!" else slice(o + slice(s, a, ui_min(i, a + 4096)), 0, 4096)))
+    i
+fn vt_osc(t: any) -> int
+    let s = t.osc.get()
+    let z = vt_z(t.osc.set(""))
+    let k = str_before(s, ";")
+    if k == "52"
+        return vt_osc52(t, str_after(s, ";"))
+    if (k == "0" or k == "2") and str_find(s, ";", 0) >= 0 then vt_z(t.title.set(vt_clean(str_after(s, ";"), 0, ""))) else 0
+## OSC 52 ; which ; data: "?" asks for the clipboard, base64 sets it (nothing that is not base64 does anything; an empty text empties it)
+fn vt_osc52(t: any, r: str) -> int
+    if str_find(r, ";", 0) < 0
+        return 0
+    let d = str_after(r, ";")
+    if d == "?"
+        return if t.clipread.get() == 1 then vt_z(t.clipask.set({sel: str_before(r, ";")})) else 0
+    let b = base64_decode(d)
+    if not b.ok or count(b.bytes) > 1048576 then 0 else vt_z(t.clip.set({t: str_replace(b.bytes, chr(0), "")}))
+fn ui_term_copied(t: any) -> str
+    let c = t.clip.get()
+    if c == 0
+        return ""
+    let z = vt_z(t.clip.set(0))
+    c.t
+fn ui_term_clip_read(t: any, on: any) -> any = let z = vt_z(t.clipread.set(if on == true or on == 1 then 1 else 0)) in t
+fn ui_term_follow(t: any, f: any) -> any = let z = vt_z(t.follow.set({f: f})) in t
+## what waits for the clipboard of the system: a text to put there, a question to answer
+fn vt_clipwork(cx: any, t: any) -> int
+    let c = t.clip.get()
+    let s = cx.be.clip_set
+    let a = if c == 0 then 0 else vt_z(s(c.t)) + vt_z(t.clip.set(0))
+    let q = t.clipask.get()
+    if q == 0
+        return 0
+    let g = cx.be.clip_get
+    let z = vt_z(t.clipask.set(0))
+    vt_say(t, "\x1b]52;" + q.sel + ";" + base64_encode(slice(g(), 0, 1048576)) + "\x1b\\")
+fn vt_clean(s: str, i: int, acc: str) -> str = if i >= count(s) or count(acc) > 256 then acc else vt_clean(s, i + 1, if ord_at(s, i) < 32 then acc else acc + slice(s, i, i + 1))
+fn vt_ctl(t: any, c: int) -> int
+    if c == 13
+        let z = vt_z(t.pend.set(0))
+        return vt_z(t.x.set(0))
+    if c == 10 or c == 11 or c == 12
+        return vt_lf(t)
+    if c == 8
+        let y = vt_z(t.pend.set(0))
+        return vt_z(t.x.set(ui_max(0, t.x.get() - 1)))
+    if c == 9
+        return vt_z(t.x.set(vt_nexttab(t, t.x.get() + 1)))
+    if c == 7
+        return vt_z(t.bell.set(t.bell.get() + 1))
+    if c == 14 or c == 15 then 0 else 0
+fn vt_nexttab(t: any, x: int) -> int = if x >= vt_cols(t) - 1 then vt_cols(t) - 1 else if (t.tabs.get())[x] == 1 then x else vt_nexttab(t, x + 1)
+fn vt_prevtab(t: any, x: int) -> int = if x <= 0 then 0 else if (t.tabs.get())[x] == 1 then x else vt_prevtab(t, x - 1)
+fn vt_esc(t: any, c: int) -> int
+    let z = vt_z(t.ps.set(0))
+    if c == 91
+        return vt_go(t, 2)
+    if c == 93
+        let y = vt_z(t.osc.set(""))
+        return vt_z(t.ps.set(3))
+    if c == 80 or c == 95 or c == 94 or c == 88
+        return vt_z(t.ps.set(4))
+    if c == 40 or c == 41 or c == 42 or c == 43
+        let y = vt_z(t.mid.set(c))
+        return vt_z(t.ps.set(6))
+    if c >= 32 and c <= 47
+        return vt_z(t.ps.set(7))
+    if c == 55
+        return vt_save(t)
+    if c == 56
+        return vt_restore(t)
+    if c == 68
+        return vt_lf(t)
+    if c == 69
+        let y = vt_z(t.x.set(0))
+        return vt_lf(t)
+    if c == 77
+        return vt_ri(t)
+    if c == 72
+        return vt_z(vt_set(t.tabs.get(), t.x.get(), 1))
+    if c == 99 then vt_reset(t) else 0
+fn vt_save(t: any) -> int = vt_z(t.saved.set({x: t.x.get(), y: t.y.get(), fg: t.fg.get(), bg: t.bg.get(), at: t.at.get(), g: t.md[8], o: t.md[5]}))
+fn vt_restore(t: any) -> int
+    let s = t.saved.get()
+    let a = vt_z(t.fg.set(s.fg))
+    let b = vt_z(t.bg.set(s.bg))
+    let c = vt_z(t.at.set(s.at))
+    let d = vt_set(t.md, 8, s.g)
+    let e = vt_set(t.md, 5, s.o)
+    let f = vt_z(t.pend.set(0))
+    let g = vt_z(t.x.set(ui_clamp(s.x, 0, vt_cols(t) - 1)))
+    vt_z(t.y.set(ui_clamp(s.y, 0, vt_rowsof(t) - 1)))
+fn vt_reset(t: any) -> int
+    let z = vt_altoff(t)
+    let a = vt_fill(t.md, 0, 9, 0)
+    let b = vt_set(t.md, 0, 1)
+    let c = vt_set(t.md, 1, 1)
+    let d = vt_z(t.fg.set(0)) + vt_z(t.bg.set(0)) + vt_z(t.at.set(0))
+    let e = vt_z(t.top.set(0)) + vt_z(t.bot.set(vt_rowsof(t) - 1))
+    let f = vt_z(t.tabs.set(vt_tabs(vt_cols(t))))
+    let g = vt_erows(t, 0, vt_rowsof(t) - 1)
+    vt_goto(t, 0, 0)
+
+## --- CSI: numbers, then the last byte --------------------------------------------------------------------------------------------------------------------------------
+fn vt_csi(t: any, c: int) -> int
+    if c >= 48 and c <= 57
+        return vt_z(t.pv.set(ui_min(ui_max(t.pv.get(), 0) * 10 + c - 48, 65535)))
+    if c == 59 or c == 58
+        return vt_param(t)
+    if c >= 60 and c <= 63
+        return vt_z(t.lead.set(c))
+    if c >= 32 and c <= 47
+        return vt_z(t.mid.set(c))
+    let z = vt_param(t)
+    let y = vt_z(t.ps.set(0))
+    if c >= 64 and c <= 126 then vt_do(t, c, t.lead.get(), t.mid.get()) else 0
+fn vt_param(t: any) -> int
+    let n = t.pn.get()
+    let z = if n < 32 then vt_set(t.par, n, t.pv.get()) else 0
+    let y = vt_z(t.pn.set(ui_min(n + 1, 32)))
+    vt_z(t.pv.set(0 - 1))
+## the parameter i, d when it is not there or is 0 and zero is not allowed
+fn vt_p(t: any, i: int, d: int) -> int = if i >= t.pn.get() then d else let v = t.par[i] in if v < 0 then d else v
+fn vt_p1(t: any, i: int) -> int = ui_max(vt_p(t, i, 1), 1)
+fn vt_do(t: any, c: int, lead: int, mid: int) -> int
+    let x = t.x.get()
+    let y = t.y.get()
+    let cols = vt_cols(t)
+    let rows = vt_rowsof(t)
+    if mid != 0
+        return 0
+    if lead == 63
+        return if c == 104 or c == 108 then vt_modes(t, 0, c == 104) else 0
+    if lead != 0
+        return if c == 99 and lead == 62 then vt_say(t, "\x1b[>0;10;1c") else 0
+    if c == 65
+        return vt_goto(t, x, ui_max(y - vt_p1(t, 0), t.top.get()) - vt_org(t))
+    if c == 66 or c == 101
+        return vt_goto(t, x, ui_min(y + vt_p1(t, 0), t.bot.get()) - vt_org(t))
+    if c == 67 or c == 97
+        return vt_goto(t, x + vt_p1(t, 0), y - vt_org(t))
+    if c == 68
+        return vt_goto(t, x - vt_p1(t, 0), y - vt_org(t))
+    if c == 69
+        return vt_goto(t, 0, ui_min(y + vt_p1(t, 0), t.bot.get()) - vt_org(t))
+    if c == 70
+        return vt_goto(t, 0, ui_max(y - vt_p1(t, 0), t.top.get()) - vt_org(t))
+    if c == 71 or c == 96
+        return vt_goto(t, vt_p1(t, 0) - 1, y - vt_org(t))
+    if c == 72 or c == 102
+        return vt_goto(t, vt_p1(t, 1) - 1, vt_p1(t, 0) - 1)
+    if c == 100
+        return vt_goto(t, x, vt_p1(t, 0) - 1)
+    if c == 74
+        return vt_ed(t, vt_p(t, 0, 0), x, y)
+    if c == 75
+        let k = vt_p(t, 0, 0)
+        let z = vt_z(t.pend.set(0))
+        return vt_erase(t, y, if k == 0 then x else 0, if k == 1 then x + 1 else cols)
+    if c == 64
+        return vt_z(vt_ins(t, vt_line(t, y), x, ui_min(vt_p1(t, 0), cols - x))) + vt_erase(t, y, x, x + ui_min(vt_p1(t, 0), cols - x))
+    if c == 80
+        let n = ui_min(vt_p1(t, 0), cols - x)
+        let z = vt_del(vt_line(t, y), x, n, cols)
+        return vt_erase(t, y, cols - n, cols)
+    if c == 88
+        return vt_erase(t, y, x, x + ui_min(vt_p1(t, 0), cols - x))
+    if c == 76
+        return if y < t.top.get() or y > t.bot.get() then 0 else vt_down(t, y, t.bot.get(), vt_p1(t, 0)) + vt_z(t.x.set(0))
+    if c == 77
+        return if y < t.top.get() or y > t.bot.get() then 0 else vt_up1(t, y, t.bot.get(), vt_p1(t, 0)) + vt_z(t.x.set(0))
+    if c == 83
+        return vt_up(t, t.top.get(), t.bot.get(), vt_p1(t, 0))
+    if c == 84
+        return vt_down(t, t.top.get(), t.bot.get(), vt_p1(t, 0))
+    if c == 109
+        return vt_sgr(t, 0, ui_max(t.pn.get(), 1))
+    if c == 114
+        let a = vt_p1(t, 0) - 1
+        let b = ui_min(vt_p(t, 1, rows), rows) - 1
+        return if a < b then vt_z(t.top.set(a)) + vt_z(t.bot.set(b)) + vt_goto(t, 0, 0) else 0
+    if c == 115
+        return vt_save(t)
+    if c == 117
+        return vt_restore(t)
+    if c == 104 or c == 108
+        return if vt_p(t, 0, 0) == 4 then vt_z(vt_set(t.md, 4, if c == 104 then 1 else 0)) else 0
+    if c == 110
+        let k = vt_p(t, 0, 0)
+        return if k == 6 then vt_say(t, "\x1b[" + str(y + 1 - vt_org(t)) + ";" + str(x + 1) + "R") else if k == 5 then vt_say(t, "\x1b[0n") else 0
+    if c == 99
+        return vt_say(t, "\x1b[?62;22c")
+    if c == 103
+        let k = vt_p(t, 0, 0)
+        return if k == 0 then vt_z(vt_set(t.tabs.get(), x, 0)) else if k == 3 then vt_z(vt_fill(t.tabs.get(), 0, cols, 0)) else 0
+    if c == 73
+        return vt_z(t.x.set(vt_nexttab(t, x + 1)))
+    if c == 90
+        return vt_z(t.x.set(vt_prevtab(t, x - 1)))
+    if c == 98
+        return vt_rep(t, ui_min(vt_p1(t, 0), 65535))
+    0
+fn vt_org(t: any) -> int = if t.md[5] == 1 then t.top.get() else 0
+## lines taken away inside the region (they do not go into what went up)
+fn vt_up1(t: any, a: int, b: int, n0: int) -> int
+    let n = ui_clamp(n0, 0, b - a + 1)
+    let s = t.scr.get()
+    let y = vt_shift(s, a, b, n)
+    vt_blank(t, s, b - n + 1, b)
+fn vt_rep(t: any, n: int) -> int = if n <= 0 then 0 else let z = vt_put(t, t.last.get(), 1) in vt_rep(t, n - 1)
+fn vt_say(t: any, s: str) -> int = if count(t.out.get()) > 65536 then 0 else vt_z(t.out.set(t.out.get() + s))
+fn vt_ed(t: any, k: int, x: int, y: int) -> int
+    let rows = vt_rowsof(t)
+    let z = vt_z(t.pend.set(0))
+    if k == 0
+        return vt_erase(t, y, x, vt_cols(t)) + vt_erows(t, y + 1, rows - 1)
+    if k == 1
+        return vt_erows(t, 0, y - 1) + vt_erase(t, y, 0, x + 1)
+    if k == 3
+        let a = vt_z(t.hn.set(0))
+        return vt_z(t.hs.set(0))
+    if k == 2 then vt_erows(t, 0, rows - 1) else 0
+fn vt_modes(t: any, i: int, on: bool) -> int
+    if i >= t.pn.get()
+        return 0
+    let v = t.par[i]
+    let b = if on then 1 else 0
+    let z = if v == 7 then vt_set(t.md, 0, b) else if v == 25 then vt_set(t.md, 1, b) else if v == 1 then vt_set(t.md, 2, b) else if v == 2004 then vt_set(t.md, 3, b) else if v == 6 then vt_set(t.md, 5, b) + vt_goto(t, 0, 0) else if v == 1000 or v == 1002 or v == 1003 then vt_set(t.md, 6, if on then v else 0) else if v == 1006 then vt_set(t.md, 7, b) else if v == 1049 or v == 1047 or v == 47 then vt_alt(t, on, v == 1049) else 0
+    vt_modes(t, i + 1, on)
+## the second screen: nothing of it goes up; 1049 keeps the cursor too
+fn vt_alt(t: any, on: bool, cur: bool) -> int
+    if on == (t.alt.get() == 1)
+        return 0
+    let z = if on and cur then vt_save(t) else 0
+    let y = if on then vt_swap(t) else vt_altoff(t)
+    let x = if on then vt_erows(t, 0, vt_rowsof(t) - 1) else 0
+    if not on and cur then vt_restore(t) else 0
+fn vt_altoff(t: any) -> int = if t.alt.get() == 1 then vt_swap(t) else 0
+fn vt_swap(t: any) -> int
+    let a = t.scr.get()
+    let z = vt_z(t.scr.set(t.other.get()))
+    let y = vt_z(t.other.set(a))
+    let w = vt_z(t.sel.set(0))
+    vt_z(t.alt.set(1 - t.alt.get()))
+fn vt_sgr(t: any, i: int, n: int) -> int
+    if i >= n
+        return 0
+    let v = vt_p(t, i, 0)
+    if v == 38 or v == 48
+        let k = vt_p(t, i + 1, 0)
+        let c = if k == 5 then 1 + ui_clamp(vt_p(t, i + 2, 0), 0, 255) else if k == 2 then vt_rgb(vt_p(t, i + 2, 0), vt_p(t, i + 3, 0), vt_p(t, i + 4, 0)) else 0
+        let z = if v == 38 then vt_z(t.fg.set(c)) else vt_z(t.bg.set(c))
+        return vt_sgr(t, i + (if k == 5 then 3 else if k == 2 then 5 else 2), n)
+    let a = t.at.get()
+    let z = if v == 0 then vt_z(t.fg.set(0)) + vt_z(t.bg.set(0)) + vt_z(t.at.set(0)) else if v >= 30 and v <= 37 then vt_z(t.fg.set(v - 29)) else if v >= 90 and v <= 97 then vt_z(t.fg.set(v - 81)) else if v >= 40 and v <= 47 then vt_z(t.bg.set(v - 39)) else if v >= 100 and v <= 107 then vt_z(t.bg.set(v - 91)) else if v == 39 then vt_z(t.fg.set(0)) else if v == 49 then vt_z(t.bg.set(0)) else vt_z(t.at.set(vt_attr(a, v)))
+    vt_sgr(t, i + 1, n)
+fn vt_rgb(r: int, g: int, b: int) -> int = 4278190080 + ui_clamp(r, 0, 255) * 65536 + ui_clamp(g, 0, 255) * 256 + ui_clamp(b, 0, 255)
+fn vt_attr(a: int, v: int) -> int
+    let on = if v == 1 then 1 else if v == 2 then 2 else if v == 3 then 4 else if v == 4 or v == 21 then 8 else if v == 5 or v == 6 then 16 else if v == 7 then 32 else if v == 8 then 64 else if v == 9 then 128 else 0
+    let off = if v == 22 then 3 else if v == 23 then 4 else if v == 24 then 8 else if v == 25 then 16 else if v == 27 then 32 else if v == 28 then 64 else if v == 29 then 128 else 0
+    bit_and(bit_or(a, on), 4095 - off)
+
+## --- what a program reads of it -------------------------------------------------------------------------------------------------------------------------------------
+fn ui_term_answer(t: any) -> str = let s = t.out.get() in let z = vt_z(t.out.set("")) in s
+fn ui_term_title(t: any) -> str = t.title.get()
+fn ui_term_cursor(t: any) -> any = {x: t.x.get(), y: t.y.get(), shown: t.md[1]}
+fn ui_term_fit(t: any) -> any = t.want.get()
+fn ui_term_size(t: any) -> any = {cols: vt_cols(t), rows: vt_rowsof(t)}
+fn vt_rowtext(r: any, a: int, b: int) -> str = str_join(vt_chs(r.ch, a, ui_min(b, count(r.ch)), Nil), "")
+fn vt_chs(a: any, i: int, n: int, acc: any) -> any = if i >= n then ub_rev(acc, Nil) else vt_chs(a, i + 1, n, Cons(a[i], acc))
+fn vt_trimr(s: str) -> str = let e = vt_trimend(s, count(s)) in slice(s, 0, e)
+fn vt_trimend(s: str, e: int) -> int = if e > 0 and ord_at(s, e - 1) == 32 then vt_trimend(s, e - 1) else e
+fn ui_term_line(t: any, y: int) -> str = vt_trimr(vt_rowtext(vt_line(t, ui_clamp(y, 0, vt_rowsof(t) - 1)), 0, vt_cols(t)))
+fn ui_term_text(t: any) -> str = str_join([ui_term_line(t, y) for y in vt_ints(0, vt_rowsof(t))], "\n")
+fn vt_ints(a: int, b: int) -> any = if a >= b then Nil else Cons(a, vt_ints(a + 1, b))
+## a new size. The first screen: a line that went on in the next row is joined and cut again at the new width, with what went up; the last rows stay on the
+## screen and the cursor on its character. The second screen (and the first, while it has no room kept) is cut or filled
+fn ui_term_resize(t: any, cols0: int, rows0: int) -> any
+    let cols = ui_clamp(cols0, 2, 1000)
+    let rows = ui_clamp(rows0, 1, 500)
+    if cols == vt_cols(t) and rows == vt_rowsof(t)
+        return t
+    let alt = t.alt.get() == 1
+    let old = vt_rowsof(t)
+    let sv = t.saved.get()
+    let main = if alt then t.other.get() else t.scr.get()
+    let cx = if alt then ui_clamp(sv.x, 0, vt_cols(t) - 1) else t.x.get()
+    let cy = if alt then ui_clamp(sv.y, 0, old - 1) else t.y.get()
+    let f = vt_reflow(t, main, old, cx, cy, cols, rows)
+    let off = ui_max(0, t.y.get() - (rows - 1))
+    let a = if alt then vt_z(t.other.set(f.scr)) + vt_z(t.scr.set(vt_moved(t.scr.get(), old, off, rows, cols))) else vt_z(t.scr.set(f.scr)) + vt_z(t.other.set(vt_moved(t.other.get(), old, 0, rows, cols)))
+    let c = vt_z(t.cols.set(cols)) + vt_z(t.rows.set(rows))
+    let d = vt_z(t.top.set(0)) + vt_z(t.bot.set(rows - 1))
+    let e = vt_z(t.tabs.set(vt_tabs(cols)))
+    let g = if alt then vt_z(t.saved.set({sv with x: f.x, y: f.y})) + vt_z(t.x.set(ui_min(t.x.get(), cols - 1))) + vt_z(t.y.set(ui_clamp(t.y.get() - off, 0, rows - 1))) else vt_z(t.x.set(f.x)) + vt_z(t.y.set(f.y))
+    let h = vt_z(t.pend.set(0)) + vt_z(t.sel.set(0)) + vt_z(t.back.set(0))
+    let i = vt_touch(t)
+    t
+## where what is written in a row ends: after its last cell that is not a blank of the terminal's ground
+fn vt_clen(r: any, i: int) -> int = if i > 0 and r.ch[i - 1] == " " and r.bg[i - 1] == 0 and bit_and(r.at[i - 1], 40) == 0 then vt_clen(r, i - 1) else i
+fn vt_lastused(s: any, i: int) -> int = if i > 0 and vt_clen(s[i], count(s[i].ch)) == 0 and s[i].w[0] == 0 then vt_lastused(s, i - 1) else i
+fn vt_src(t: any, main: any, n: int) -> any
+    let hn = t.hn.get()
+    let a = ub_arr(hn + n)
+    let z = vt_srch(t, a, 0, hn)
+    vt_srcs(main, a, hn, 0, n)
+fn vt_srch(t: any, a: any, i: int, hn: int) -> int = if i >= hn then 0 else let z = vt_set(a, i, vt_hist(t, i)) in vt_srch(t, a, i + 1, hn)
+fn vt_srcs(main: any, a: any, hn: int, i: int, n: int) -> any = if i >= n then a else let z = vt_set(a, hn + i, main[i]) in vt_srcs(main, a, hn, i + 1, n)
+fn vt_reflow(t: any, main: any, old: int, cx: int, cy: int, cols: int, rows: int) -> any
+    let n = ui_max(cy, vt_lastused(main, old - 1)) + 1
+    let src = vt_src(t, main, n)
+    let hn = t.hn.get()
+    let f = vt_flow(src, count(src), 0, cols, {y: hn + cy, x: cx, oy: 0, ox: 0}, 0, Nil)
+    let out = ub_of(ub_rev(f.out, Nil))
+    let total = count(out)
+    let oy = ui_clamp(f.cur.oy, 0, total - 1)
+    let first = ui_clamp(total - rows, 0, oy)
+    let keep = if t.hmax == 0 then 0 else ui_min(first, t.hmax)
+    let z = vt_rehist(t, out, first - keep, 0, keep)
+    let y = vt_z(t.hn.set(keep)) + vt_z(t.hs.set(0)) + vt_z(t.base.set(ui_max(t.base.get(), keep)))
+    {scr: vt_screen(out, first, total, ub_arr(rows), 0, rows, cols), x: ui_clamp(f.cur.ox, 0, cols - 1), y: ui_clamp(oy - first, 0, rows - 1)}
+fn vt_rehist(t: any, out: any, a: int, i: int, n: int) -> int = if i >= n then 0 else let z = vt_set(t.hist, i, out[a + i]) in vt_rehist(t, out, a, i + 1, n)
+fn vt_screen(out: any, first: int, total: int, d: any, i: int, rows: int, cols: int) -> any
+    if i >= rows
+        return d
+    let z = vt_set(d, i, if first + i < total then vt_fitw(out[first + i], cols) else vt_row(cols, 0, 0))
+    vt_screen(out, first, total, d, i + 1, rows, cols)
+## a row of the screen is as wide as the screen
+fn vt_fitw(r: any, cols: int) -> any = if count(r.ch) == cols then r else let q = vt_cut(r, cols) in let z = vt_set(q.w, 0, r.w[0]) in q
+## rows i.. of src, cut again: a row alone that fits stays the row it is; rows that go on in the next are joined first. cur {y, x} of src becomes {oy, ox}; k rows are out
+fn vt_flow(src: any, n: int, i: int, cols: int, cur: any, k: int, acc: any) -> any
+    if i >= n
+        return {out: acc, cur: cur}
+    let r = src[i]
+    let j = vt_grpend(src, i, n, 4000)
+    if j == i and vt_clen(r, count(r.ch)) <= cols
+        let q = if count(r.ch) <= cols then (if r.w[0] == 0 then r else vt_fitw0(r)) else vt_cut(r, cols)
+        return vt_flow(src, n, i + 1, cols, if cur.y == i then {cur with oy: k, ox: ui_min(cur.x, cols - 1)} else cur, k + 1, Cons(q, acc))
+    let last = vt_clen(src[j], count(src[j].ch))
+    let room = vt_grplen(src, i, j, 0) + last
+    let cs = {ch: ub_arr(room), fg: ub_arr(room), bg: ub_arr(room), at: ub_arr(room)}
+    let tot = vt_gather(src, i, j, last, cs, 0)
+    let co = if cur.y >= i and cur.y <= j then vt_curcell(src, i, j, last, cur) else 0 - 1
+    let s = vt_split(cs, tot, cols, {p: 0, c: 0, row: vt_row(cols, 0, 0), k: k, acc: acc, co: co, oy: 0 - 1, ox: 0})
+    let cur2 = if co < 0 then cur else if s.oy >= 0 then {cur with oy: s.oy, ox: s.ox} else {cur with oy: s.k, ox: ui_min(s.c + co - tot, cols - 1)}
+    vt_flow(src, n, j + 1, cols, cur2, s.k + 1, Cons(s.row, s.acc))
+fn vt_fitw0(r: any) -> any = let q = vt_cut(r, count(r.ch)) in q
+## the last row of the line that begins at row i (at most lim rows are one line)
+fn vt_grpend(src: any, i: int, n: int, lim: int) -> int = if i + 1 < n and lim > 0 and src[i].w[0] == 1 then vt_grpend(src, i + 1, n, lim - 1) else i
+fn vt_grplen(src: any, i: int, j: int, s: int) -> int = if i >= j then s else vt_grplen(src, i + 1, j, s + count(src[i].ch))
+## the cells of rows i to j one after the other (of the last one only what is written), without the columns left empty for a wide character: how many
+fn vt_gather(src: any, i: int, j: int, last: int, cs: any, o: int) -> int
+    if i > j
+        return o
+    let r = src[i]
+    vt_gather(src, i + 1, j, last, cs, vt_gcopy(r, cs, o, 0, if i == j then last else count(r.ch)))
+fn vt_gcopy(r: any, cs: any, o: int, i: int, m: int) -> int
+    if i >= m
+        return o
+    if bit_and(r.at[i], 1024) > 0
+        return vt_gcopy(r, cs, o, i + 1, m)
+    let z = vt_set(cs.ch, o, r.ch[i]) + vt_set(cs.fg, o, r.fg[i]) + vt_set(cs.bg, o, r.bg[i]) + vt_set(cs.at, o, r.at[i])
+    vt_gcopy(r, cs, o + 1, i + 1, m)
+## which of those cells the cursor is on (past the last one when it is after what is written)
+fn vt_curcell(src: any, i: int, j: int, last: int, cur: any) -> int
+    let r = src[cur.y]
+    let m = if cur.y == j then last else count(r.ch)
+    vt_cellsin(src, i, cur.y, 0) + vt_cells(r, 0, ui_min(cur.x, m), 0) + ui_max(cur.x - m, 0)
+fn vt_cellsin(src: any, i: int, e: int, k: int) -> int = if i >= e then k else vt_cellsin(src, i + 1, e, vt_cells(src[i], 0, count(src[i].ch), k))
+fn vt_cells(r: any, i: int, m: int, k: int) -> int = if i >= m then k else vt_cells(r, i + 1, m, if bit_and(r.at[i], 1024) > 0 then k else k + 1)
+## the cells of a line into rows of cols: s {p: the cell, c: the column, row, k: rows out before this one, acc, co: the cell of the cursor, oy ox: where it went}.
+## A wide character that does not fit in the last column goes to the next row; every row but the last says that it goes on
+fn vt_split(cs: any, tot: int, cols: int, s: any) -> any
+    if s.p >= tot
+        return s
+    let a = cs.at[s.p]
+    if bit_and(a, 512) > 0
+        return vt_split(cs, tot, cols, {s with p: s.p + 1, oy: if s.co == s.p then s.k else s.oy, ox: if s.co == s.p then ui_max(s.c - 1, 0) else s.ox})
+    let w = if bit_and(a, 256) > 0 then 2 else 1
+    if s.c + w > cols
+        let z = vt_set(s.row.w, 0, 1) + (if s.c < cols then vt_set(s.row.at, s.c, 1024) else 0)
+        return vt_split(cs, tot, cols, {s with c: 0, row: vt_row(cols, 0, 0), k: s.k + 1, acc: Cons(s.row, s.acc)})
+    let r = s.row
+    let z = vt_set(r.ch, s.c, cs.ch[s.p]) + vt_set(r.fg, s.c, cs.fg[s.p]) + vt_set(r.bg, s.c, cs.bg[s.p]) + vt_set(r.at, s.c, a)
+    let y = if w == 2 then vt_set(r.ch, s.c + 1, "") + vt_set(r.fg, s.c + 1, cs.fg[s.p]) + vt_set(r.bg, s.c + 1, cs.bg[s.p]) + vt_set(r.at, s.c + 1, bit_or(bit_and(a, 4095 - 256), 512)) else 0
+    vt_split(cs, tot, cols, {s with p: s.p + 1, c: s.c + w, oy: if s.co == s.p then s.k else s.oy, ox: if s.co == s.p then s.c else s.ox})
+fn vt_moved(s: any, n: int, off: int, rows: int, cols: int) -> any = vt_movego(s, n, off, ub_arr(rows), 0, rows, cols)
+fn vt_movego(s: any, n: int, off: int, d: any, i: int, rows: int, cols: int) -> any
+    if i >= rows
+        return d
+    let r = if i + off < n then vt_cut(s[i + off], cols) else vt_row(cols, 0, 0)
+    let z = vt_set(d, i, r)
+    vt_movego(s, n, off, d, i + 1, rows, cols)
+fn vt_cut(r: any, cols: int) -> any
+    let m = count(r.ch)
+    let q = vt_row(cols, 0, 0)
+    let z = vt_copy(r, q, 0, ui_min(m, cols))
+    let y = if m > cols and bit_and(q.at[cols - 1], 256) > 0 then vt_set(q.ch, cols - 1, " ") + vt_set(q.at, cols - 1, 0) else 0
+    q
+fn vt_copy(r: any, q: any, i: int, n: int) -> int
+    if i >= n
+        return 0
+    let z = vt_set(q.ch, i, r.ch[i])
+    let a = vt_set(q.fg, i, r.fg[i])
+    let b = vt_set(q.bg, i, r.bg[i])
+    let c = vt_set(q.at, i, r.at[i])
+    vt_copy(r, q, i + 1, n)
+
+## --- the view -----------------------------------------------------------------------------------------------------------------------------------------------------
+## the colour of a cell: palette, rgb or the theme's
+fn vt_pal(i: int) -> int
+    if i < 16
+        return tk_ansi(i)
+    if i < 232
+        let k = i - 16
+        return vt_rgb(vt_cube(k / 36), vt_cube(k / 6 % 6), vt_cube(k % 6))
+    let g = 8 + (i - 232) * 10
+    vt_rgb(g, g, g)
+fn vt_cube(k: int) -> int = if k == 0 then 0 else 55 + k * 40
+fn vt_color(v: int, d: int, bold: bool) -> int = if v == 0 then d else if v <= 256 then vt_pal(if bold and v <= 8 then v + 7 else v - 1) else v
+fn vt_font(cx: any) -> any = ui_font("", ui_clamp(cx.font.size / 64, 6, 64), 400, 0, 1)
+fn vt_csize(cx: any) -> any
+    let f = cx.be.measure
+    let m = f(vt_font(cx), "MMMMMMMMMM")
+    {w: ui_max(m.w / 10, 64), h: ui_max(m.asc + m.desc + 64, 128), asc: m.asc}
+fn vt_measure(cx: any, p: any, st: any, w: int, h: int) -> any
+    let c = vt_csize(cx)
+    {w: ui_min(w, c.w * vt_cols(p.t)), h: ui_min(h, c.h * vt_rowsof(p.t))}
+## st: {down: 0 | 1 word 2 line 3, a: where the selection began {l, c}}
+fn vt_draw(cx: any, p: any, st: any) -> any
+    let t = p.t
+    let c = vt_csize(cx)
+    let want = {cols: ui_clamp(cx.w / c.w, 2, 1000), rows: ui_clamp(cx.h / c.h, 1, 500)}
+    let z = vt_z(t.want.set(want)) + vt_clipwork(cx, t) + vt_followit(t, want)
+    let rows = vt_rowsof(t)
+    let first = t.hn.get() - t.back.get()
+    let sel = vt_selof(t)
+    let font = vt_font(cx)
+    let fg = ui_color(cx.th, tk_text())
+    let bg = ui_color(cx.th, tk_sunken())
+    let cur = if t.md[1] == 1 and t.back.get() == 0 then [dl_rect(t.x.get() * c.w, t.y.get() * c.h, if cx.focus then c.w else 128, c.h, ui_alpha(tk_accent(), if cx.focus then 200 else 255), 0)] else Nil
+    Cons(dl_rect(0, 0, cx.w, cx.h, bg, 0), ub_app(ub_rev(vt_drawrows(t, c, font, fg, bg, sel, first, 0, ui_min(rows, cx.h / c.h + 1), Nil), Nil), cur))
+## a terminal that follows its box takes the size that fits and tells who asked (the pty)
+fn vt_followit(t: any, want: any) -> int
+    let fo = t.follow.get()
+    if fo == 0 or want.cols == vt_cols(t) and want.rows == vt_rowsof(t)
+        return 0
+    let z = ui_term_resize(t, want.cols, want.rows)
+    let g = fo.f
+    let y = g(vt_cols(t), vt_rowsof(t))
+    0
+fn vt_drawrows(t: any, c: any, font: any, fg: int, bg: int, sel: any, first: int, y: int, n: int, acc: any) -> any
+    if y >= n
+        return acc
+    let l = first + y
+    let r = vt_any(t, l)
+    vt_drawrows(t, c, font, fg, bg, sel, first, y + 1, n, vt_runs(r, l + t.base.get() - t.hn.get(), y * c.h, c, font, fg, bg, sel, 0, count(r.ch), acc))
+## one run: the cells from x on with the same look
+fn vt_runs(r: any, line: int, py: int, c: any, font: any, fg: int, bg: int, sel: any, x: int, n: int, acc: any) -> any
+    if x >= n
+        return acc
+    let k = vt_look(r, x, line, sel)
+    let e = vt_runend(r, x + 1, n, line, sel, k)
+    let look = vt_colors(r, x, fg, bg, vt_insel(sel, line, x))
+    let text = vt_rowtext(r, x, e)
+    let w = (e - x) * c.w
+    let a = if look.b != bg then Cons(dl_rect(x * c.w, py, w, c.h, look.b, 0), acc) else acc
+    let f = {font with weight: if bit_and(r.at[x], 1) > 0 then 700 else 400, italic: if bit_and(r.at[x], 4) > 0 then 1 else 0}
+    let b = if bit_and(r.at[x], 64) > 0 or vt_blankstr(text, 0) then a else Cons(dl_text(x * c.w, py + 32, c.h, look.f, text, f), a)
+    let u = if bit_and(r.at[x], 8) > 0 then Cons(dl_rect(x * c.w, py + c.h - 96, w, 64, look.f, 0), b) else b
+    let s = if bit_and(r.at[x], 128) > 0 then Cons(dl_rect(x * c.w, py + c.h / 2, w, 64, look.f, 0), u) else u
+    vt_runs(r, line, py, c, font, fg, bg, sel, e, n, s)
+fn vt_blankstr(s: str, i: int) -> bool = i >= count(s) or ord_at(s, i) == 32 and vt_blankstr(s, i + 1)
+## a cell that is not plain ASCII stands alone, so that it is where its column is
+fn vt_look(r: any, x: int, line: int, sel: any) -> any = {fg: r.fg[x], bg: r.bg[x], at: r.at[x], s: vt_insel(sel, line, x), one: count(r.ch[x]) != 1 or ord_at(r.ch[x], 0) >= 128}
+fn vt_runend(r: any, x: int, n: int, line: int, sel: any, k: any) -> int = if x >= n or k.one or x - 0 > 4000 then x else let q = vt_look(r, x, line, sel) in if q == k then vt_runend(r, x + 1, n, line, sel, k) else x
+fn vt_colors(r: any, x: int, fg: int, bg: int, sel: bool) -> any
+    let a = r.at[x]
+    let f0 = vt_color(r.fg[x], fg, bit_and(a, 1) > 0)
+    let b0 = vt_color(r.bg[x], bg, false)
+    let inv = bit_and(a, 32) > 0
+    let f1 = if inv then b0 else f0
+    let b1 = if inv then f0 else b0
+    let f2 = if bit_and(a, 2) > 0 then ui_alpha(f1, 150) else f1
+    if sel then {f: f2, b: tk_select()} else {f: f2, b: b1}
+## the selection: {a, b} as {l (line of all, counted from the first ever), c}, a before b
+fn vt_selof(t: any) -> any = t.sel.get()
+fn vt_before(a: any, b: any) -> bool = a.l < b.l or a.l == b.l and a.c <= b.c
+fn vt_insel(sel: any, l: int, c: int) -> bool = sel != 0 and vt_before(sel.a, {l: l, c: c}) and vt_before({l: l, c: c}, sel.b) and not (sel.b.l == l and sel.b.c == c)
+fn vt_where(cx: any, t: any, x: int, y: int) -> any
+    let c = vt_csize(cx)
+    let row = ui_clamp(y / c.h, 0, vt_rowsof(t) - 1)
+    {l: t.base.get() - t.hn.get() + t.hn.get() - t.back.get() + row, c: ui_clamp((x + c.w / 2) / c.w, 0, vt_cols(t))}
+fn vt_lineat(t: any, l: int) -> any = let i = l - (t.base.get() - t.hn.get()) in if i < 0 or i >= t.hn.get() + vt_rowsof(t) then 0 else vt_any(t, i)
+fn vt_grain(t: any, p: any, k: int) -> any
+    let r = vt_lineat(t, p.l)
+    if r == 0 or k < 2
+        return {a: p, b: p}
+    if k >= 3
+        return {a: {l: p.l, c: 0}, b: {l: p.l, c: count(r.ch)}}
+    let c = ui_clamp(p.c, 0, count(r.ch) - 1)
+    {a: {l: p.l, c: vt_wordb(r, c)}, b: {l: p.l, c: vt_worde(r, c)}}
+fn vt_wordch(s: str) -> bool = s != " " and s != "" and s != "\t" and str_find("()[]{}<>'\"`,;|", s, 0) < 0
+fn vt_wordb(r: any, c: int) -> int = if c > 0 and vt_wordch(r.ch[c - 1]) and vt_wordch(r.ch[c]) then vt_wordb(r, c - 1) else c
+fn vt_worde(r: any, c: int) -> int = if c < count(r.ch) and vt_wordch(r.ch[c]) then vt_worde(r, c + 1) else ui_max(c, c + (if vt_wordch(r.ch[c]) then 0 else 1))
+fn ui_term_selected(t: any) -> str
+    let s = t.sel.get()
+    if s == 0
+        return ""
+    str_join([vt_seltext(t, s, l) for l in vt_ints(s.a.l, ui_min(s.b.l + 1, s.a.l + 100000))], "")
+fn vt_seltext(t: any, s: any, l: int) -> str
+    let r = vt_lineat(t, l)
+    if r == 0
+        return ""
+    let a = if l == s.a.l then s.a.c else 0
+    let b = if l == s.b.l then s.b.c else count(r.ch)
+    let txt = vt_rowtext(r, a, b)
+    if l == s.b.l then vt_trimr(txt) else (if r.w[0] == 1 then txt else vt_trimr(txt) + "\n")
+fn vt_out(st: any, s: str) -> any = if s == "" then ui_yes(st) else ui_out(st, "input", s)
+## the keys as a program in a terminal reads them
+fn vt_key(t: any, e: any) -> str
+    let k = e.t
+    let m = e.mods
+    let ctrl = bit_and(m, 2) > 0
+    let alt = bit_and(m, 4) > 0
+    let n = (if bit_and(m, 1) > 0 then 1 else 0) + (if alt then 2 else 0) + (if ctrl then 4 else 0)
+    let app = t.md[2] == 1
+    let arrow = if k == "up" then "A" else if k == "down" then "B" else if k == "right" then "C" else if k == "left" then "D" else if k == "home" then "H" else if k == "end" then "F" else ""
+    if arrow != ""
+        return if n > 0 then "\x1b[1;" + str(n + 1) + arrow else if app then "\x1bO" + arrow else "\x1b[" + arrow
+    let tilde = if k == "insert" then 2 else if k == "delete" then 3 else if k == "pageup" then 5 else if k == "pagedown" then 6 else if k == "f5" then 15 else if k == "f6" then 17 else if k == "f7" then 18 else if k == "f8" then 19 else if k == "f9" then 20 else if k == "f10" then 21 else if k == "f11" then 23 else if k == "f12" then 24 else 0
+    if tilde > 0
+        return "\x1b[" + str(tilde) + (if n > 0 then ";" + str(n + 1) else "") + "~"
+    let f = if k == "f1" then "P" else if k == "f2" then "Q" else if k == "f3" then "R" else if k == "f4" then "S" else ""
+    if f != ""
+        return if n > 0 then "\x1b[1;" + str(n + 1) + f else "\x1bO" + f
+    if k == "enter"
+        return if alt then "\x1b\r" else "\r"
+    if k == "backspace"
+        return if ctrl then "\b" else if alt then "\x1b\x7f" else "\x7f"
+    if k == "tab"
+        return if bit_and(m, 1) > 0 then "\x1b[Z" else "\t"
+    if k == "escape"
+        return "\x1b"
+    if ctrl and count(k) == 1 and not alt
+        let c = ord_at(k, 0)
+        return if c >= 97 and c <= 122 then chr(c - 96) else if c == 32 or c == 50 or c == 64 then chr(0) else if c == 91 or c == 51 then "\x1b" else if c == 92 or c == 52 then chr(28) else if c == 93 or c == 53 then chr(29) else if c == 54 then chr(30) else if c == 47 or c == 55 or c == 45 then chr(31) else ""
+    if alt and count(k) == 1 and not ctrl
+        return "\x1b" + k
+    ""
+fn vt_paste(t: any, s0: str) -> str
+    let s = str_replace(str_replace(s0, "\r\n", "\r"), "\n", "\r")
+    if t.md[3] == 1 then "\x1b[200~" + str_replace(s, "\x1b[201~", "") + "\x1b[201~" else s
+## the mouse of xterm, for a program that asked for it: in the SGR form, else the old one when it fits
+fn vt_mouse(t: any, cx: any, e: any, b0: int, up: bool) -> str
+    let c = vt_csize(cx)
+    let col = ui_clamp(e.x / c.w, 0, vt_cols(t) - 1) + 1
+    let row = ui_clamp(e.y / c.h, 0, vt_rowsof(t) - 1) + 1
+    let b = b0 + (if bit_and(e.mods, 1) > 0 then 4 else 0) + (if bit_and(e.mods, 4) > 0 then 8 else 0) + (if bit_and(e.mods, 2) > 0 then 16 else 0)
+    if t.md[7] == 1
+        return "\x1b[<" + str(b) + ";" + str(col) + ";" + str(row) + (if up then "m" else "M")
+    if col > 222 or row > 222 then "" else "\x1b[M" + chr(32 + (if up then 3 else b)) + chr(32 + col) + chr(32 + row)
+fn vt_button(e: any) -> int = if e.b == 3 then 1 else if e.b == 2 then 2 else 0
+fn vt_event(cx: any, p: any, st: any, e: any) -> any
+    let t = p.t
+    let k = e.k
+    let mm = t.md[6]
+    let mine = mm > 0 and bit_and(e.mods, 1) == 0
+    if (k == "down" or k == "up") and mine
+        return vt_out(st, vt_mouse(t, cx, e, vt_button(e), k == "up"))
+    if k == "move" and mine and (mm == 1003 or mm == 1002 and st.down > 0)
+        return vt_out(st, vt_mouse(t, cx, e, vt_button(e) + 32, false))
+    if k == "down" and e.b == 1
+        let g = vt_grain(t, vt_where(cx, t, e.x, e.y), ui_clamp(e.clicks, 1, 3))
+        let z = vt_z(t.sel.set(if g.a == g.b then 0 else g))
+        let y = vt_touch(t)
+        return ui_yes({down: ui_clamp(e.clicks, 1, 3), a: g})
+    if k == "move" and st.down > 0
+        let g = vt_grain(t, vt_where(cx, t, e.x, e.y), st.down)
+        let s = if vt_before(g.a, st.a.a) then {a: g.a, b: st.a.b} else {a: st.a.a, b: g.b}
+        let z = vt_z(t.sel.set(if s.a == s.b then 0 else s))
+        let y = vt_touch(t)
+        return ui_yes(st)
+    if k == "up"
+        return ui_yes({st with down: 0})
+    if k == "wheel" or k == "scroll"
+        return vt_wheel(t, cx, st, e)
+    if k == "char"
+        return if e.t == "" or ord_at(e.t, 0) < 32 or ord_at(e.t, 0) == 127 then ui_yes(st) else vt_typed(t, st, e.t)
+    if k == "do"
+        return if e.t == "copy" then vt_clipcopy(cx, t, st) else if e.t == "paste" then vt_typed(t, st, vt_paste(t, vt_clip(cx))) else ui_not(st)
+    if k != "key"
+        return ui_not(st)
+    let ctsh = bit_and(e.mods, 3) == 3
+    if ctsh and e.t == "c"
+        return vt_clipcopy(cx, t, st)
+    if ctsh and e.t == "v"
+        return vt_typed(t, st, vt_paste(t, vt_clip(cx)))
+    if bit_and(e.mods, 1) > 0 and (e.t == "pageup" or e.t == "pagedown") and t.alt.get() == 0
+        return vt_scrollby(t, st, if e.t == "pageup" then vt_rowsof(t) - 1 else 1 - vt_rowsof(t))
+    let s = vt_key(t, e)
+    if s == "" then ui_not(st) else vt_typed(t, st, s)
+fn vt_typed(t: any, st: any, s: str) -> any
+    let z = if t.back.get() > 0 then vt_z(t.back.set(0)) + vt_touch(t) else 0
+    vt_out(st, s)
+fn vt_clip(cx: any) -> str = let g = cx.be.clip_get in g()
+fn vt_clipcopy(cx: any, t: any, st: any) -> any
+    let s = ui_term_selected(t)
+    let g = cx.be.clip_set
+    let z = if s == "" then 0 else g(s)
+    ui_yes(st)
+fn vt_wheel(t: any, cx: any, st: any, e: any) -> any
+    let c = vt_csize(cx)
+    let lines = ui_clamp(e.dy / ui_max(c.h, 1), 0 - 1000, 1000)
+    let n = if lines == 0 then (if e.dy < 0 then 0 - 1 else if e.dy > 0 then 1 else 0) else lines
+    if t.alt.get() == 1 and t.md[6] > 0
+        return vt_out(st, vt_mouse(t, cx, e, if n < 0 then 64 else 65, false))
+    if t.alt.get() == 1
+        return vt_out(st, vt_reps(if n < 0 then (if t.md[2] == 1 then "\x1bOA" else "\x1b[A") else (if t.md[2] == 1 then "\x1bOB" else "\x1b[B"), ui_min(ui_abs(n) * 3, 30)))
+    vt_scrollby(t, st, 0 - n * 3)
+fn vt_reps(s: str, n: int) -> str = if n <= 0 then "" else s + vt_reps(s, n - 1)
+fn vt_scrollby(t: any, st: any, n: int) -> any
+    let b = ui_clamp(t.back.get() + n, 0, t.hn.get())
+    let z = vt_z(t.back.set(b))
+    let y = vt_touch(t)
+    ui_yes(st)
+fn vt_sem(p: any, st: any) -> any = {role: "document", name: if ui_term_title(p.t) == "" then "terminal" else ui_term_title(p.t), value: vt_trimtext(ui_term_text(p.t)), flags: 0}
+fn vt_trimtext(s: str) -> str = let e = vt_nlend(s, count(s)) in slice(s, 0, e)
+fn vt_nlend(s: str, e: int) -> int = if e > 0 and ord_at(s, e - 1) == 10 then vt_nlend(s, e - 1) else e
+fn vt_widget() -> any = {ui_widget("term") with focus: 1, init: fn(p) => {down: 0, a: 0}, same: fn(a, b) => a.rev == b.rev and a.id == b.id, measure: vt_measure, draw: vt_draw, event: vt_event, sem: vt_sem, cursor: fn(cx, p, st, x, y) => "text"}
+fn ui_term_view(attrs: any, t: any, f: any) -> any = ui_custom(vt_widget(), {t: t, rev: t.rev.get(), id: t.hs}, ub_app(attrs, [ui_on("input", fn(e) => f(e.v))]))
+
+## --- tests ----------------------------------------------------------------------------------------------------------------------------------------------------------
+fn vt_t(cols: int, rows: int, s: str) -> any = ui_term_feed(ui_term(cols, rows), s)
+fn vt_t_note(s: str) -> bool = let z = emit("    [" + str_replace(s, "\n", "|\n    ") + "]\n") in false
+fn vt_t_is(t: any, want: str) -> bool = let s = ui_term_text(t) in s == want or vt_t_note(s)
+fn test_lines_and_wrap() = vt_t_is(vt_t(5, 3, "abcdefg\r\nhi\n\rxyz"), "fg\nhi\nxyz") and vt_t_is(vt_t(4, 2, "1\n2\n3\n4"), "  3\n   4") and vt_t_is(vt_t(6, 2, "ab\tc\bd"), "ab  dc\n")
+fn test_cursor_and_erase()
+    let a = vt_t(6, 3, "aaaaaa\r\nbbbbbb\r\ncccccc\x1b[2;3H\x1b[K\x1b[1;1H\x1b[2P\x1b[3;5HZ")
+    let b = vt_t(6, 3, "aaaaaa\r\nbbbbbb\r\ncccccc\x1b[2;3H\x1b[1J")
+    let c = vt_t(4, 3, "ab\x1b[2@X\x1b[s\x1b[3;1HQ\x1b[uY")
+    vt_t_is(a, "aaaa\nbb\nccccZc") and vt_t_is(b, "\n   bbb\ncccccc") and vt_t_is(c, "abXY\n\nQ")
+fn test_region_and_lines()
+    let a = vt_t(3, 5, "1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[4;1H\n\nX")
+    let b = vt_t(3, 4, "1\r\n2\r\n3\r\n4\x1b[2;1H\x1b[L\x1b[4;1H\x1b[M")
+    let c = vt_t(3, 3, "1\r\n2\r\n3\x1b[1;1H\x1bM")
+    vt_t_is(a, "1\n4\n\nX\n5") and vt_t_is(b, "1\n\n2\n") and vt_t_is(c, "\n1\n2") and a.hn.get() == 0
+fn test_colours()
+    let t = vt_t(10, 1, "\x1b[1;31ma\x1b[38;5;200mb\x1b[48;2;1;2;3mc\x1b[0;7;4md\x1b[mE")
+    let r = vt_line(t, 0)
+    r.fg[0] == 2 and r.at[0] == 1 and r.fg[1] == 201 and r.bg[2] == vt_rgb(1, 2, 3) and r.at[3] == 40 and r.fg[4] == 0 and r.at[4] == 0 and vt_color(2, 0, true) == tk_ansi(9)
+fn test_unicode()
+    let t = vt_t(8, 2, "ação 中文" + chr(226) + chr(130))
+    let u = ui_term_feed(t, chr(172) + "e" + chr(204) + chr(129) + chr(255))
+    vt_t_is(u, "ação 中\n文€e" + chr(204) + chr(129) + "�") and bit_and((vt_line(u, 0)).at[5], 256) > 0
+fn test_second_screen()
+    let t = vt_t(5, 2, "main\x1b[?1049h\x1b[HALT\x1b[2;1Hx")
+    let a = ui_term_text(t)
+    let b = ui_term_feed(t, "\x1b[?1049lz")
+    (a == "ALT\nx" or vt_t_note(a)) and vt_t_is(b, "mainz\n")
+fn test_answers()
+    let t = vt_t(10, 5, "\x1b[3;4H\x1b[6n\x1b[5n\x1b[c\x1b]0;my title\x07ok\x1b]52;c;eA==\x1b\\\x1bP+q\x1b\\")
+    let a = ui_term_answer(t)
+    a == "\x1b[3;4R\x1b[0n\x1b[?62;22c" and ui_term_title(t) == "my title" and ui_term_line(t, 2) == "   ok" and ui_term_answer(t) == ""
+fn test_lines_of_dec() = vt_t_is(vt_t(5, 1, "\x1b(0lqqk\x1b(Bx"), "┌──┐x")
+fn test_resize_keeps_the_cursor_line()
+    let t = vt_t(6, 4, "1\r\n2\r\n3\r\n4")
+    let r = ui_term_resize(t, 4, 2)
+    vt_t_is(r, "3\n4") and r.hn.get() == 2 and ui_term_cursor(r).y == 1
+fn vt_t_app(t: any) -> any = ui_test(400, 200, "", fn(s, m) => s + m, fn(s) => ui_term_view([ui_grow(1), ui_autofocus()], t, fn(b) => b))
+fn test_keys_and_selection()
+    let t = vt_t(20, 4, "hello world\r\nnext")
+    let app = vt_t_app(t)
+    let a = ui_state(ui_type(ui_keys(ui_keys(ui_keys(app, "up"), "ctrl+c"), "enter"), "ã"))
+    let z = ui_term_feed(t, "\x1b[?1h\x1b[?2004h")
+    let b = ui_state(ui_keys(app, "up"))
+    let w = ui_where(app, "terminal")
+    let d = uk_give(app, [{ui_ev("down") with x: ui_px(20), y: ui_px(8), a: 1, b: 2}, {ui_ev("up") with x: ui_px(20), y: ui_px(8), a: 1, b: 2}])
+    let sel = ui_term_selected(t)
+    (a == "\x1b[A\x03\rã" or vt_t_note(a)) and (b == a + "\x1bOA" or vt_t_note(b)) and (sel == "hello" or vt_t_note(sel)) and w.w > 0
+fn test_what_is_said() = let s = ui_said(vt_t_app(vt_t(8, 2, "\x1b]2;sh\x07hi"))) in s == "document sh = hi focus\n" or vt_t_note(s)
+fn vt_t_rep(s: str, n: int) -> str = if n <= 0 then "" else if n == 1 then s else let h = vt_t_rep(s, n / 2) in h + h + (if n % 2 == 1 then s else "")
+## bytes no terminal should trap on
+fn test_hostile_bytes()
+    let t0 = os_monotonic_ns()
+    let t = ui_term_with(40, 10, 100)
+    let a = [ui_term_feed(t, s) for s in [vt_t_rep("\x1b[", 5000), "\x1b[99999999999999999999;99999999999A", "\x1b[" + vt_t_rep("1;", 500) + "m", "\x1b]" + vt_t_rep("x", 100000), "\x07\x1b\\", vt_t_rep(chr(255), 1000), vt_t_rep("\x1b[?1049h\x1b[?1049l", 200), "\x1b[100;1r\x1b[0;0r\x1b[5;2r", vt_t_rep("\x1b[L\x1b[M\x1b[100@\x1b[100P\x1b[100X", 200), "\x1b[38;5;999m\x1b[38;2m\x1b[48;5m", vt_t_rep("中", 300), vt_t_rep("e" + chr(204) + chr(129), 300), vt_t_rep(chr(204) + chr(129), 300), "\x1b[65535b", vt_t_rep("\n", 1000)]]
+    let r = ui_term_resize(ui_term_resize(t, 1, 1), 1000000, 1000000)
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = emit("    hostile terminal: " + str(ms) + " ms\n")
+    ub_len(a, 0) == 15 and vt_cols(r) == 1000 and t.hn.get() <= 100
+## a screen of a program that draws all of it, many times: how long the bytes take
+fn test_speed_of_bytes()
+    let screen = str_join([("\x1b[" + str(y + 1) + ";1H\x1b[3" + str(y % 8) + "m" + vt_t_rep("x", 70) + "\x1b[0m") for y in vt_ints(0, 24)], "")
+    let t = ui_term(80, 24)
+    let t0 = os_monotonic_ns()
+    let z = [ui_term_feed(t, screen) for i in vt_ints(0, 20)]
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let y = emit("    20 screens of 80 x 24 (" + str(20 * count(screen)) + " bytes): " + str(ms) + " ms\n")
+    ui_term_line(t, 23) == vt_t_rep("x", 70)
+## the clipboard by OSC 52: a text a program wrote goes to the clipboard when the terminal is drawn; reading is refused until it is allowed
+fn test_clipboard_of_a_program()
+    let t = vt_t(20, 3, "a\x1b]52;c;aGVsbG8gw6dh\x07b\x1b]52;c;?\x07")
+    let app = vt_t_app(t)
+    let got = ui_soft_clip(app.be)
+    let none = ui_term_answer(t)
+    let u = ui_term_feed(ui_term_clip_read(t, true), "\x1b]52;p;?\x1b\\\x1b]52;c;!!notbase64\x07")
+    let z = ui_turn(uk_give(app, [ui_ev("paint")]))
+    let ans = ui_term_answer(t)
+    let big = ui_term_feed(ui_term(10, 2), "\x1b]52;c;" + vt_t_rep("QUJD", 300000) + "\x07")
+    let part = ui_term_feed(ui_term_feed(ui_term_feed(ui_term(10, 2), "\x1b]5"), "2;c;SGk"), "=\x07")
+    (got == "hello ça" or vt_t_note(got)) and none == "" and (ans == "\x1b]52;p;aGVsbG8gw6dh\x1b\\" or vt_t_note(ans)) and ui_term_line(t, 0) == "ab" and count(ui_term_copied(big)) == 900000 and ui_term_copied(big) == "" and ui_term_copied(part) == "Hi" and ui_term_copied(ui_term_feed(ui_term(10, 2), "\x1b]52;c;" + vt_t_rep("QUJD", 400000) + "\x07x")) == ""
+## a new width joins the lines that went on and cuts them again; the cursor stays on its character; what went up comes back when there is room
+fn test_lines_flow_again()
+    let t = vt_t(10, 4, "one\r\nabcdefghijKLMNOPQRSTuvw\r\nlast")
+    let a = ui_term_text(t)
+    let n = ui_term_text(ui_term_resize(t, 5, 4))
+    let cn = ui_term_cursor(t)
+    let hn = t.hn.get()
+    let w = ui_term_text(ui_term_resize(t, 30, 4))
+    let cw = ui_term_cursor(t)
+    let hw = t.hn.get()
+    let back = ui_term_text(ui_term_resize(t, 10, 4))
+    (a == "abcdefghij\nKLMNOPQRST\nuvw\nlast" or vt_t_note(a)) and (n == "KLMNO\nPQRST\nuvw\nlast" or vt_t_note(n)) and cn.x == 4 and cn.y == 3 and hn == 3 and (w == "one\nabcdefghijKLMNOPQRSTuvw\nlast\n" or vt_t_note(w)) and cw.x == 4 and cw.y == 2 and hw == 0 and (back == "abcdefghij\nKLMNOPQRST\nuvw\nlast" or vt_t_note(back)) and t.hn.get() == 1 and (ui_term_line(ui_term_feed(t, "!"), 3) == "last!" or vt_t_note(ui_term_text(t))) or vt_t_note(str(cn.x) + "," + str(cn.y) + " " + str(hn) + " " + str(cw.x) + "," + str(cw.y))
+fn test_flow_with_wide_characters_and_the_second_screen()
+    let t = vt_t(6, 2, "ab中文cd\x1b[31mEF")
+    let a = ui_term_text(ui_term_resize(t, 5, 3))
+    let r = vt_line(t, 1)
+    let u = vt_t(8, 3, "main line that is long\x1b[?1049h\x1b[HALT")
+    let b = ui_term_text(ui_term_resize(u, 4, 3))
+    let c = ui_term_text(ui_term_feed(u, "\x1b[?1049l"))
+    (a == "ab中\n文cdE\nF" or vt_t_note(a)) and bit_and(r.at[0], 256) > 0 and r.fg[4] == 2 and (b == "ALT\n\n" or vt_t_note(b)) and (c == "at i\ns lo\nng" or vt_t_note(c)) and u.hn.get() == 3
+## the terminal takes the size of its box and says it
+fn test_the_box_gives_the_size()
+    let told = cell("")
+    let t = ui_term_follow(vt_t(80, 24, "prompt> "), fn(c, r) => told.set(told.get() + str(c) + "x" + str(r) + " "))
+    let app = ui_test(400, 200, "", fn(s, m) => s + m, fn(s) => ui_term_view([ui_grow(1), ui_autofocus()], t, fn(b) => b))
+    let first = told.get()
+    let f = ui_term_fit(t)
+    let z = ui_soft_size(app.be, 240, 120)
+    let y = ui_turn(app)
+    let g = ui_term_fit(t)
+    (first == str(f.cols) + "x" + str(f.rows) + " " or vt_t_note(first)) and f.cols < 80 and vt_cols(t) == g.cols and vt_rowsof(t) == g.rows and g.cols < f.cols and (told.get() == first + str(g.cols) + "x" + str(g.rows) + " " or vt_t_note(told.get())) and ui_term_line(t, 0) == "prompt>"
+fn test_hostile_sizes()
+    let t0 = os_monotonic_ns()
+    let t = ui_term_with(80, 24, 3000)
+    let a = ui_term_feed(t, vt_t_rep(vt_t_rep("x", 200) + "\r\n", 3000) + vt_t_rep("中", 500) + vt_t_rep("e" + chr(204) + chr(129), 100))
+    let b = [ui_term_resize(t, c, 7 + c % 30) for c in [2, 1000, 3, 79, 80, 81, 2, 500, 40, 80]]
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = emit("    10 new sizes of 3000 long lines: " + str(ms) + " ms\n")
+    (vt_cols(t) == 80 and t.hn.get() <= 3000 and str_find(ui_term_text(t), "中中中", 0) >= 0) or vt_t_note(str(vt_cols(t)) + " " + str(t.hn.get()) + " " + ui_term_text(t))

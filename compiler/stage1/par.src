@@ -16,7 +16,7 @@
 
 ## the pool: n workers; fds holds per worker the pipe it reads jobs from (write end), the pipe it answers on (read
 ## end) and its process id, 4 bytes each, little endian
-fn par_pool(n, work) = par_fork(buf_new(n * 12 + 12), n, 0, work)
+fn par_pool(n, work) = par_fork(buf_new(n * 12 + 12), n, 0, __lume_p_cross(work))
 fn par_fork(b, n, k, work) = if k >= n then {n: n, fds: b} else par_fork2(b, n, k, work, os_pipe_new(), os_pipe_new())
 ## orphan safety (LumeDesk #23): a forked worker inherits a COPY of every pipe end, including the write end of its own
 ## job pipe. While it holds that write end, its own os_pipe_read_int never sees EOF, so if the parent exits without
@@ -26,8 +26,8 @@ fn par_fork(b, n, k, work) = if k >= n then {n: n, fds: b} else par_fork2(b, n, 
 ## dies every reader sees EOF and exits. On Linux it also arms PR_SET_PDEATHSIG (prctl 1) with SIGKILL (9) so a killed
 ## parent takes the worker down at once. The parent, in turn, closes the child-side ends it does not use.
 fn par_cl_priors(b, k) = if k <= 0 then 0 else (let z1 = net_close(par_get(b, (k - 1) * 12)) in let z2 = net_close(par_get(b, (k - 1) * 12 + 4)) in par_cl_priors(b, k - 1))
-fn par_child_setup(b, k, jobs, answers) = let g = (if os_platform() == "windows" then 0 else sys_call(157, 1, 9, 0, 0, 0)) in let c1 = net_close(jobs % 10000) in let c2 = net_close(answers / 10000) in par_cl_priors(b, k)
-fn par_fork2(b, n, k, work, jobs, answers) = let pid = os_fork() in if pid == 0 then (let d = par_child_setup(b, k, jobs, answers) in let x = par_worker(k, jobs / 10000, answers % 10000, work) in {n: n, fds: b}) else (let c1 = net_close(jobs / 10000) in let c2 = net_close(answers % 10000) in let s1 = par_put(b, k * 12, jobs % 10000) in let s2 = par_put(b, k * 12 + 4, answers / 10000) in let s3 = par_put(b, k * 12 + 8, pid) in par_fork(b, n, k + 1, work))
+fn par_child_setup(b, k, jobs, answers) = let g = (if os_platform() == "windows" then 0 else (unsafe sys_call(157, 1, 9, 0, 0, 0))) in let c1 = net_close(jobs % 10000) in let c2 = net_close(answers / 10000) in par_cl_priors(b, k)
+fn par_fork2(b, n, k, work, jobs, answers) = let pid = (unsafe os_fork()) in if pid == 0 then (let d = par_child_setup(b, k, jobs, answers) in let x = par_worker(k, jobs / 10000, answers % 10000, work) in {n: n, fds: b}) else (let c1 = net_close(jobs / 10000) in let c2 = net_close(answers % 10000) in let s1 = par_put(b, k * 12, jobs % 10000) in let s2 = par_put(b, k * 12 + 4, answers / 10000) in let s3 = par_put(b, k * 12 + 8, pid) in par_fork(b, n, k + 1, work))
 ## a worker: read a job, run it, answer; a negative job (or a closed pipe) ends the process
 fn par_worker(k, rfd, wfd, work) = let job = os_pipe_read_int(rfd) in if job < 0 then os_exit(0) else (let r = work(k, job) in let w = os_pipe_write_int(wfd, r) in par_worker(k, rfd, wfd, work))
 ## par_run(pool, job): every worker runs work(k, job) at once; the sum of their answers
@@ -45,11 +45,11 @@ fn par_get(b, o) = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) *
 ## a work queue: when the items are not equally hard, or the cores are not equally fast (performance and efficiency
 ## cores), workers that take the next item as soon as they are free finish together; with fixed slices the fastest
 ## core waits for the slowest. par_queue() is a shared counter, par_reset(q) sets it to 0 before a par_run, and
-## par_take(q) answers the next item number (0, 1, 2 ...) to exactly one worker (atomic_xadd64 on the shared word):
+## par_take(q) answers the next item number (0, 1, 2 ...) to exactly one worker (one locked addition; sharedmem.src):
 ##   let q = par_queue()
 ##   let pool = par_pool(8, fn(k, job) => run_items(q, total))   ## run_items: i = par_take(q) until i >= total
 ##   let r = par_reset(q)
 ##   let done = par_run(pool, frame_no)
-fn par_queue() = buf_shared(8)
-fn par_reset(q) = atomic_xadd64(buf_addr(q), 0 - atomic_xadd64(buf_addr(q), 0))
-fn par_take(q) = atomic_xadd64(buf_addr(q), 1)
+fn par_queue() = __lume_sh_new(1, 0)
+fn par_reset(q) = __lume_sh_swap(q, 0, 0)
+fn par_take(q) = __lume_sh_add(q, 0, 1)

@@ -1,0 +1,404 @@
+## rt_uefi.src -- the loader of a kernel under UEFI firmware (ledger 442). Compiled by `lumec --raw` into rt_lume_uefi; it is not part
+## of any program: `lume build --target x86_64-uefi-pe` of a `@target(freestanding)` program writes a PE32+ image (lasm --uefi) that holds
+## this loader and, after it, the disk image of the kernel (the one of `-o NAME.kernel`: the boot sector, then the program linked at 0x8000).
+##
+## The firmware calls _start (the glue in 07_driver.src, rt_uefi_glue) with the handle of the image and the system table. The loader
+##   1. refuses a machine it cannot hand over: five-level paging, an image or a stack of its own inside the memory the kernel is
+##      copied to, an image above 512 GiB (before anything is changed: the firmware gets an error and goes on);
+##   2. asks for the screen (the graphics output of the firmware; the mode of the size the kernel asked for, when it has one of 32 bits) and
+##      for the table of ACPI;
+##   3. asks the firmware for the memory map and refuses when 0x1000 .. 0xA0000, or the memory the kernel has besides (the first sector of
+##      its image says which, at 304 and 308), is not memory that is free once the firmware is left;
+##   4. leaves the firmware (ExitBootServices, asked again once with a new map when the firmware says the map changed);
+##   5. gives the kernel the machine as its own loader does (lasm.src, the image of a kernel): what was found at 0x99000, the first sector at
+##      0x7C00, the program at its place, page tables of the first GiB, then the long-mode part of the sector itself (at 0x7C80: segments,
+##      stack, BSS, the jump to the entry) with the sector's own table of segments.
+## The processor goes from the page tables of the firmware to the new ones in code that both map: the two instructions of
+## __uefi_switch (5 bytes), at the address the firmware loaded them. Nothing is executed in low memory while the firmware's tables are in
+## use: a firmware may map free memory without the right to execute.
+##
+## Offsets of the UEFI specification (x64): system table +64 ConOut, +96 BootServices, +104 how many configuration tables, +112 the tables (24
+## bytes: a name of 16, an address); boot services +56 GetMemoryMap, +232 ExitBootServices, +320 LocateProtocol; text output +8 OutputString; a
+## memory descriptor: +0 type (32 bits), +8 first address, +24 pages of 4 KiB; graphics output +0 QueryMode, +8 SetMode, +24 its mode: +0 how
+## many modes, +8 the mode in use, +24 the address of the screen; a mode: +4 width, +8 height, +12 how a point is written (0 red first, 1
+## blue first), +32 points a line.
+
+## --- a disk with two places for a kernel (bootslots.src says how it is made and what a start does; ledger 894) -------------------------------
+## The kernel inside this program is the last resort: it runs when the disk has no places, or neither can be read. __uefi_slot: +0 the image that
+## goes, 0 for the one inside; +16 how many devices, +24 their handles, +40 the pages asked for.
+## Offsets: boot services +40 AllocatePages, +152 HandleProtocol, +312 LocateHandleBuffer; the loaded image +24 the device it came from; a block device +8 its
+## description (+0 its number, +5 a disk is there, +6 it is a part of a disk, +7 it is read only, +12 bytes a block), +24 ReadBlocks, +32 WriteBlocks, +40 FlushBlocks
+fn __uf_img() = let p = load64(sym_addr("__uefi_slot")) in if p == 0 then sym_addr("__uefi_kimg") else p
+fn __uf_proto(bs, h, lo, hi) =
+    let g = sym_addr("__uefi_guid") in
+    let a = store64(g, lo) in
+    let b = store64(g + 8, hi) in
+    let c = store64(g + 16, 0) in
+    let r = __uefi_call5(load64(bs + 152), h, g, g + 16, 0, 0) in
+    if r != 0 then 0 else load64(g + 16)
+fn __uf_blk(bs, h) = __uf_proto(bs, h, 1284199179690597153, 4283602510276475278)
+fn __uf_path(bs, h) = __uf_proto(bs, h, 1284208961261104785, 4283602510276475278)
+fn __uf_slots(image, bs) =
+    if bit_and(load8(sym_addr("__uefi_kimg") + 240), 2) == 0 then
+        0
+    else
+        let li = __uf_proto(bs, image, 1284253093421855137, 4283602510276476814) in
+        let path = (if li == 0 then 0 else __uf_path(bs, load64(li + 24))) in
+        if path == 0 then
+            0
+        else
+            let s = sym_addr("__uefi_slot") in
+            let g = sym_addr("__uefi_guid") in
+            let a = store64(g, 1284199179690597153) in
+            let b = store64(g + 8, 4283602510276475278) in
+            let r = __uefi_call5(load64(bs + 312), 2, g, 0, s + 16, s + 24) in
+            if r != 0 then 0 else __uf_disks(bs, path, load64(s + 24), load64(s + 16))
+## the whole disk this program came from: the one whose path begins the path of its partition
+fn __uf_disks(bs, path, hs, n) =
+    if n <= 0 then
+        0
+    else
+        let b = __uf_blk(bs, load64(hs)) in
+        let p = __uf_path(bs, load64(hs)) in
+        if b != 0 and p != 0 and __uf_whole(load64(b + 8)) == 1 and __uf_begins(p, path) == 1 then
+            __uf_places(bs, b)
+        else
+            __uf_disks(bs, path, hs + 8, n - 1)
+fn __uf_whole(m) = if load8(m + 5) != 0 and load8(m + 6) == 0 and load32(m + 12) == 512 then 1 else 0
+fn __uf_begins(p, path) =
+    if load8(p) == 127 then
+        1
+    else
+        let n = load8(p + 2) + load8(p + 3) * 256 in
+        if n < 4 or __uf_same(p, path, n) == 0 then 0 else __uf_begins(p + n, path + n)
+fn __uf_same(a, b, n) = if n <= 0 then 1 else if load8(a) != load8(b) then 0 else __uf_same(a + 1, b + 1, n - 1)
+fn __uf_pages(bs, n) =
+    let p = sym_addr("__uefi_slot") + 40 in
+    let a = store64(p, 0) in
+    let r = __uefi_call5(load64(bs + 40), 0, 2, n, p, 0) in
+    if r != 0 then 0 else load64(p)
+## 1 when the n blocks from the sector `at` are at `to`
+fn __uf_read(b, at, n, to) = if __uefi_call5(load64(b + 24), b, load32(load64(b + 8)), at, n * 512, to) == 0 then 1 else 0
+fn __uf_places(bs, b) =
+    let d = __uf_pages(bs, 1) in
+    if d == 0 then
+        0
+    else if __uf_read(b, 0, 1, d) == 0 then
+        0
+    else if load64(d + 424) != 6075158342874781004 or load8(d + 432) != 1 then
+        0
+    else
+        let got = __uf_read(b, load32(d + 408), 1, d + 512) in
+        let t = d + 512 in
+        if got == 0 or load64(t) != 6071226489293854028 or __uf_sum(t) != load8(t + 11) then
+            (let z = store64(t + 8, 0) in __uf_take(bs, b, d, 4, 2))
+        else
+            let z = store8(t + 8, bit_and(load8(t + 8), 1)) in
+            __uf_take(bs, b, d, __uf_turn(b, d, t), 2)
+fn __uf_sum(t) = bit_xor(bit_xor(load8(t + 8), load8(t + 9)), bit_xor(bit_xor(load8(t + 10), load8(t + 12)), 165))
+## what the selector does with the state: the bits the kernel is told
+fn __uf_turn(b, d, t) =
+    if load8(t + 9) != 0 then
+        0
+    else if load8(t + 10) == 0 then
+        let u = store8(t + 8, bit_xor(load8(t + 8), 1)) in
+        let v = store8(t + 9, 1) in
+        let w = store8(t + 12, 1) in
+        let x = __uf_save(b, d, t) in
+        0
+    else
+        let y = store8(t + 10, load8(t + 10) - 1) in
+        if __uf_save(b, d, t) == 1 then
+            0
+        else
+            (let z = store8(t + 8, bit_xor(load8(t + 8), 1)) in 2)
+fn __uf_save(b, d, t) =
+    let a = store8(t + 11, __uf_sum(t)) in
+    if __uefi_call5(load64(b + 32), b, load32(load64(b + 8)), load32(d + 408), 512, t) != 0 then
+        0
+    else if __uefi_call5(load64(b + 40), b, 0, 0, 0, 0) != 0 then
+        0
+    else
+        1
+fn __uf_take(bs, b, d, bits, left) =
+    let t = d + 512 in
+    let at = load32(d + 412 + load8(t + 8) * 4) in
+    let img = (if __uf_read(b, at, 1, d + 1024) == 0 then 0 else __uf_fetch(bs, b, d, at)) in
+    if img != 0 then
+        let a = store8(img + 260, load8(t + 8) + 1) in
+        let c = store8(img + 261, bits + load8(t + 9) * 8 + load8(t + 12)) in
+        let e = __uf_copy(img + 262, d + 408, 2) in
+        let f = __uf_copy(img + 264, d + 412, 8) in
+        store64(sym_addr("__uefi_slot"), img)
+    else if left == 1 then
+        0
+    else
+        let g = store8(t + 8, bit_xor(load8(t + 8), 1)) in
+        __uf_take(bs, b, d, bit_xor(bits, 2), 1)
+fn __uf_fetch(bs, b, d, at) =
+    let h = d + 1024 in
+    let n = load32(h + 248) + 9 in
+    if load8(h + 510) != 85 or load8(h + 511) != 170 or n > load32(d + 420) then
+        0
+    else
+        let p = __uf_room(bs, n, load32(h + 304), load32(h + 308), 8) in
+        if p == 0 then
+            0
+        else if __uf_read(b, at, n, p) == 0 then
+            0
+        else
+            p
+## pages for n sectors, away from the first MiB and from the memory lo .. hi of the kernel
+fn __uf_room(bs, n, lo, hi, left) =
+    let p = __uf_pages(bs, (n + 7) / 8) in
+    if p == 0 or left == 0 then
+        0
+    else if p < 1048576 or p < hi and p + n * 512 > lo then
+        __uf_room(bs, n, lo, hi, left - 1)
+    else
+        p
+
+fn __uf_err() = 0 - 9223372036854775807
+fn __uefi_main(image, st) =
+    if bit_and(__uefi_cr4(), 4096) != 0 then
+        __uf_fail(st, "lume: this firmware runs with five-level paging, and a Lume kernel starts with four levels\n")
+    else
+        __uf_where(image, st, sym_addr("__uefi_text0"), frame_ptr())
+## the loader itself must be out of what it writes: its image (the firmware loads it whole, in one piece, and its code is the first
+## section) and its stack
+fn __uf_where(image, st, lo, fp) =
+    if lo < 659456 then
+        __uf_fail(st, "lume: the firmware loaded this image below 0xA0000, where the kernel goes\n")
+    else if fp < 720896 then
+        __uf_fail(st, "lume: the stack the firmware gave is below 0xB0000, where the kernel goes\n")
+    else if bit_shr(sym_addr("__uefi_switch"), 39) != 0 then
+        __uf_fail(st, "lume: the firmware loaded this image above 512 GiB\n")
+    else
+        __uf_map(image, st, load64(st + 96), 0)
+## the screen, once, while the firmware is whole
+fn __uf_map(image, st, bs, again) = if again == 0 then (let y = __uf_slots(image, bs) in let z = __uf_screen(bs) in __uf_map2(image, st, bs, again)) else __uf_map2(image, st, bs, again)
+fn __uf_screen(bs) =
+    let g = sym_addr("__uefi_guid") in
+    let a = store64(g, 5348063987722529246) in
+    let b = store64(g + 8, 7661046075708078998) in
+    let c = store64(g + 16, 0) in
+    let r = __uefi_call5(load64(bs + 320), g, 0, g + 16, 0, 0) in
+    let p = load64(g + 16) in
+    if r != 0 or p == 0 then
+        0
+    else
+        let w = load32(__uf_img() + 256) in
+        let m = (if w == 0 then 0 else __uf_mode(p, 0, load32(load64(p + 24)), bit_and(w, 65535), bit_shr(w, 16))) in
+        __uf_scr(load64(p + 24))
+## the first mode of that size with 32 bits a point is taken
+fn __uf_mode(p, i, n, w, h) =
+    if i >= n then
+        0
+    else
+        let g = sym_addr("__uefi_guid") in
+        let r = __uefi_call5(load64(p), p, i, g + 24, g + 32, 0) in
+        let q = load64(g + 32) in
+        if r == 0 and load32(q + 4) == w and load32(q + 8) == h and load32(q + 12) < 2 then
+            __uefi_call5(load64(p + 8), p, i, 0, 0, 0)
+        else
+            __uf_mode(p, i + 1, n, w, h)
+fn __uf_scr(m) =
+    let q = load64(m + 8) in
+    if load32(q + 12) > 1 then
+        0
+    else
+        let s = sym_addr("__uefi_scr") in
+        let a = store64(s, load64(m + 24)) in
+        let b = store64(s + 8, load32(q + 4)) in
+        let c = store64(s + 16, load32(q + 8)) in
+        let d = store64(s + 24, load32(q + 32) * 4) in
+        store64(s + 32, load32(q + 12) + 1)
+## the memory map, the ranges, and out of the firmware. `again` is 1 after the firmware said the map had changed
+fn __uf_map2(image, st, bs, again) =
+    let a = store64(sym_addr("__uefi_sz"), 32768) in
+    let rc = __uefi_call5(load64(bs + 56), sym_addr("__uefi_sz"), sym_addr("__uefi_map"), sym_addr("__uefi_key"), sym_addr("__uefi_ds"), sym_addr("__uefi_dv")) in
+    if rc != 0 then
+        __uf_gone(st, again, "lume: the firmware did not give its memory map (more than 32 KiB of it, or an error)\n")
+    else
+        __uf_ranges(image, st, bs, again, load64(sym_addr("__uefi_ds")))
+fn __uf_ranges(image, st, bs, again, ds) =
+    let m = sym_addr("__uefi_map") in
+    let e = m + load64(sym_addr("__uefi_sz")) in
+    if ds < 40 then
+        __uf_gone(st, again, "lume: the memory map of the firmware has descriptors shorter than 40 bytes\n")
+    else if __uf_free(m, e, ds, 4096, 655360) == 0 then
+        __uf_gone(st, again, "lume: the firmware keeps memory between 0x1000 and 0xA0000, where a Lume kernel goes\n")
+    else if __uf_free(m, e, ds, load32(__uf_img() + 304), load32(__uf_img() + 308)) == 0 then
+        __uf_gone(st, again, "lume: the firmware keeps memory where this kernel goes, or the machine has too little\n")
+    else if __uf_over(load32(__uf_img() + 304), load32(__uf_img() + 308), frame_ptr()) == 1 then
+        __uf_gone(st, again, "lume: the firmware loaded this image, or put its stack, where the memory of this kernel goes: ask for a smaller heap\n")
+    else
+        __uf_leave(image, st, bs, again)
+## 1 when this loader, or the stack in use, lies in lo .. hi
+fn __uf_over(lo, hi, sp) = if sp >= lo and sp - 65536 < hi then 1 else if sym_addr("__uefi_text0") < hi and sym_addr("__uefi_kimg_end") + 65536 > lo then 1 else 0
+fn __uf_leave(image, st, bs, again) =
+    let rc = __uefi_call5(load64(bs + 232), image, load64(sym_addr("__uefi_key")), 0, 0, 0) in
+    if rc == 0 then
+        __uf_boot(st, __uf_img())
+    else if again == 0 then
+        __uf_map(image, st, bs, 1)
+    else
+        __uefi_halt()
+## before the first ExitBootServices the firmware is whole: the message goes to its console and the image answers an error.
+## After a refused ExitBootServices only the map and the exit may be asked: the machine stops
+fn __uf_gone(st, again, msg) = if again == 0 then __uf_fail(st, msg) else __uefi_halt()
+fn __uf_fail(st, msg) =
+    let out = load64(st + 64) in
+    let a = if out == 0 then 0 else __uf_say(out, msg) in
+    __uf_err()
+fn __uf_say(out, msg) =
+    let b = sym_addr("__uefi_msg") in
+    let n = __uf_wide(b, msg, 0, 0) in
+    __uefi_call5(load64(out + 8), out, b, 0, 0, 0)
+## the text as the 16-bit characters the firmware reads (the end of a line is two of them there), at most 250 and a zero
+fn __uf_wide(b, msg, i, j) =
+    if load8(msg + i) == 0 or j >= 250 then
+        store64(b + j * 2, 0)
+    else if load8(msg + i) == 10 then
+        (let a = store8(b + j * 2, 13) in let c = store8(b + j * 2 + 1, 0) in __uf_put(b, msg, i, j + 1))
+    else
+        __uf_put(b, msg, i, j)
+fn __uf_put(b, msg, i, j) =
+    let a = store8(b + j * 2, load8(msg + i)) in
+    let c = store8(b + j * 2 + 1, 0) in
+    __uf_wide(b, msg, i + 1, j + 1)
+## 1 when every page of [lo, hi) is in a part of the map that is free after the firmware: the code and data of loaders (1, 2) and
+## of boot services (3, 4), and free memory (7). The parts of a map are in no order: the one that holds `lo` is looked for, and the
+## question goes on from its end
+fn __uf_free(m, e, ds, lo, hi) =
+    if lo >= hi then
+        1
+    else
+        __uf_free2(m, e, ds, hi, __uf_end(m, e, ds, lo))
+fn __uf_free2(m, e, ds, hi, end) = if end == 0 then 0 else __uf_free(m, e, ds, end, hi)
+## the end of the usable part that holds address a, 0 when none does
+fn __uf_end(p, e, ds, a) =
+    if p + 40 > e then
+        0
+    else if __uf_holds(load32(p), load64(p + 8), load64(p + 24), a) == 1 then
+        load64(p + 8) + load64(p + 24) * 4096
+    else
+        __uf_end(p + ds, e, ds, a)
+fn __uf_holds(ty, start, pages, a) =
+    if a < start then
+        0
+    else if a >= start + pages * 4096 then
+        0
+    else if ty == 7 then
+        1
+    else if ty >= 1 and ty <= 4 then
+        1
+    else
+        0
+
+## --- after the firmware: nothing is asked of anybody any more ----------------------------------------------------------------
+fn __uf_boot(st, img) =
+    let i = __uefi_cli() in
+    let c = __uf_zero(4096, 31744) in
+    let a = __uf_copy(31744, img, 512) in
+    let b = __uf_copy(load32(img + 252), img + 4608, load32(img + 248) * 512) in
+    let f = __uf_found(st) in let h = __uf_copy(626792, img + 260, 12) in
+    let d = store64(4096, 8195) in
+    let e = store64(8192, 12291) in
+    let g = __uf_dir(12288, 0, 512) in
+    __uf_cross(sym_addr("__uefi_switch"))
+fn __uf_dir(t, p, n) =
+    if n == 0 then
+        0
+    else
+        let a = store64(t, p + 131) in
+        __uf_dir(t + 8, p + 2097152, n - 1)
+## the page with __uefi_switch (5 bytes at a multiple of 16: it is in one page) for the moment of the change of tables. Below 1 GiB the new
+## tables map it. Above, an entry of the table at 0x2000 and a directory at 0x4000 do. The kernel writes its own tables first of all
+fn __uf_cross(sw) =
+    let j = bit_shr(sw, 30) in
+    if j == 0 then
+        __uf_go()
+    else
+        let a = store64(8192 + j * 8, 16387) in
+        let b = store64(16384 + bit_and(bit_shr(sw, 21), 511) * 8, bit_or(bit_shl(bit_shr(sw, 21), 21), 131)) in
+        __uf_go()
+## what was found, at 0x99000 (rt_krn.src says how it is written)
+fn __uf_found(st) =
+    let z = __uf_zero(626688, 630784) in
+    let a = store64(626688, 6075161568395220300) in
+    let b = store64(626696, 2) in
+    let s = sym_addr("__uefi_scr") in
+    let c = store64(626712, __uf_acpi(load64(st + 112), load64(st + 104), 0)) in
+    let d = (if load64(s + 32) == 0 then 0 else __uf_found_scr(s, load64(s + 32))) in
+    let n = __uf_parts(sym_addr("__uefi_map"), sym_addr("__uefi_map") + load64(sym_addr("__uefi_sz")), load64(sym_addr("__uefi_ds")), 0) in
+    store64(626704, n)
+fn __uf_found_scr(s, k) =
+    let a = store64(626720, load64(s)) in
+    let b = store64(626728, load64(s + 8)) in
+    let c = store64(626736, load64(s + 16)) in
+    let d = store64(626744, load64(s + 24)) in
+    let e = store64(626752, 32) in
+    let f = store64(626760, if k == 1 then 0 else 16) in
+    let g = store64(626768, 8) in
+    store64(626776, if k == 1 then 16 else 0)
+## the table of ACPI: the one of version 2 when there is one
+fn __uf_acpi(t, n, old) =
+    if n <= 0 then
+        old
+    else if load64(t) == 1284622044757551217 and load64(t + 8) == 0 - 9112967018440547652 then
+        load64(t + 16)
+    else if load64(t) == 1284420384822471984 and load64(t + 8) == 5602828850577807002 then
+        __uf_acpi(t + 24, n - 1, load64(t + 16))
+    else
+        __uf_acpi(t + 24, n - 1, old)
+## the parts of the map, one after the other; a part that goes on from the one before, of the same kind, is joined to it
+fn __uf_parts(p, e, ds, n) =
+    if p + 40 > e then
+        n
+    else
+        __uf_parts(p + ds, e, ds, __uf_part(626816 + n * 24, n, load64(p + 8), load64(p + 24) * 4096, __uf_kind(load32(p))))
+fn __uf_part(t, n, at, len, kind) =
+    if n > 0 and load64(t - 8) == kind and load64(t - 24) + load64(t - 16) == at then
+        (let a = store64(t - 16, load64(t - 16) + len) in n)
+    else if n >= 165 then
+        (let b = store64(626784, 1) in n)
+    else
+        let c = store64(t, at) in
+        let d = store64(t + 8, len) in
+        let e = store64(t + 16, kind) in
+        n + 1
+fn __uf_kind(ty) = if ty == 7 or ty >= 1 and ty <= 4 then 1 else if ty == 8 then 5 else if ty == 9 then 3 else if ty == 10 then 4 else 2
+## the code at 0x7C00, run with the new tables: no global pages (what the firmware mapped is forgotten at the next change), the tables
+## again, the table of segments of the boot sector (its pointer is at 0x7CD8), a stack, and the far return to 8:0x7C80, the long-mode part of the
+## sector
+fn __uf_go() =
+    let p = __uf_bytes8(31744, 15, 32, 224, 36, 127) in
+    let q = __uf_bytes8(p, 15, 34, 224, 144, 144) in
+    let t = __uf_bytes8(q, 184, 0, 16, 0, 0) in
+    let u = __uf_bytes8(t, 15, 34, 216, 15, 1) in
+    let v = __uf_bytes8(u, 20, 37, 216, 124, 0) in
+    let w = __uf_bytes8(v, 0, 188, 0, 124, 0) in
+    let x = __uf_bytes8(w, 0, 106, 8, 104, 128) in
+    let y = __uf_bytes8(x, 124, 0, 0, 72, 203) in
+    __uefi_switch(4096, 31744)
+## five bytes at p, the place after them
+fn __uf_bytes8(p, a, b, c, d, e) =
+    let z = store8(p, a) in
+    let y = store8(p + 1, b) in
+    let x = store8(p + 2, c) in
+    let w = store8(p + 3, d) in
+    let v = store8(p + 4, e) in
+    p + 5
+fn __uf_copy(to, from, n) =
+    if n <= 0 then
+        0
+    else
+        let a = store8(to, load8(from)) in
+        __uf_copy(to + 1, from + 1, n - 1)
+fn __uf_zero(p, end) =
+    if p >= end then
+        0
+    else
+        let a = store64(p, 0) in
+        __uf_zero(p + 8, end)

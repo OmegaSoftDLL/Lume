@@ -1,0 +1,320 @@
+## embed_c_ok.src -- End-to-end tests for `compiler/stage1/embed_c.src` (item L1).
+## Builds the real shared library (.dll / .so) and its generated C header (--emit-c-header),
+## then drives it from a real Python `ctypes` script and a real C program (when a C compiler
+## is installed). When a runtime/compiler is missing on the machine, calls `skip_test(...)`.
+
+use lchameleon
+
+fn eco_sep() = if os_platform() == "windows" then chr(92) else "/"
+
+fn eco_has_at(s, sub, ns, np, i) =
+    if i + np > ns then false
+    else if slice(s, i, i + np) == sub then true
+    else eco_has_at(s, sub, ns, np, i + 1)
+
+fn eco_has(s, sub) =
+    let ns = count(s) in
+    let np = count(sub) in
+    if np == 0 then true else eco_has_at(s, sub, ns, np, 0)
+
+fn eco_esc_c(s, i, acc) =
+    if i >= count(s) then acc
+    else
+        let c = at(s, i) in
+        let piece = if c == chr(92) then chr(92) + chr(92) else if c == chr(34) then chr(92) + chr(34) else c in
+        eco_esc_c(s, i + 1, acc + piece)
+
+fn eco_norm(p) = if os_platform() == "windows" then cham_win_path(p) else p
+
+fn eco_tmp_dir() =
+    let t0 = if os_platform() == "windows" then os_getenv("TEMP") else os_getenv("TMPDIR") in
+    let t1 = if t0 == "" and os_platform() == "windows" then os_getenv("TMP") else t0 in
+    let t2 = if t1 == "" then "/tmp" else t1 in
+    let n = count(t2) in
+    let t3 = if n > 3 and (at(t2, n - 1) == "/" or at(t2, n - 1) == chr(92)) then slice(t2, 0, n - 1) else t2 in
+    eco_norm(t3)
+
+fn eco_lib_ext() = if os_platform() == "windows" then ".dll" else ".so"
+
+fn eco_lib_name() = if os_platform() == "windows" then "embed_c.dll" else "libembed_c.so"
+
+fn eco_all_present(hdr, names) = match names
+    Nil        => true
+    Cons(n, r) => eco_has(hdr, n) and eco_all_present(hdr, r)
+
+fn eco_cleanup(dir, lib, hdr) =
+    let base = if count(lib) > 4 and slice(lib, count(lib) - 4, count(lib)) == ".dll" then slice(lib, 0, count(lib) - 4)
+               else if count(lib) > 3 and slice(lib, count(lib) - 3, count(lib)) == ".so" then slice(lib, 0, count(lib) - 3)
+               else lib in
+    let _r0 = fs_remove(lib) in
+    let _r1 = fs_remove(hdr) in
+    let _r2 = fs_remove(base + ".h") in
+    let _r3 = fs_remove(base + ".modulemap") in
+    let _r4 = fs_remove(base + ".swift") in
+    let _r5 = fs_remove(lib + ".s") in
+    let _r6 = fs_remove(lib + ".bundled.src") in
+    let _r7 = fs_remove(lib + ".bundled.map") in
+    let _r8 = fs_remove(lib + ".compile.err") in
+    let _r9 = fs_remove(lib + ".assemble.err") in
+    let _rd = fs_rmdir(dir) in
+    1
+
+fn eco_build(tag) =
+    let drv = chameleon_compiler("lume") in
+    if drv == "" then
+        {ok: false, dir: "", lib: "", hdr: "", err: "lume driver not found (set LUME_DRIVER)"}
+    else
+        let dir = eco_tmp_dir() + eco_sep() + "lume_embed_c_ok_" + str(os_getpid()) + "_" + tag in
+        let _mk = fs_mkdir(dir) in
+        let lib = dir + eco_sep() + eco_lib_name() in
+        let hdr = dir + eco_sep() + "embed_c.h" in
+        let outp = dir + eco_sep() + "b.out" in
+        let errp = dir + eco_sep() + "b.err" in
+        let inpp = dir + eco_sep() + "b.in" in
+        let _wi = fs_write_sync(inpp, "") in
+        let rc = os_run_input_capture_timeout(drv, ["build", "compiler/stage1/embed_c.src", "-o", lib, "--emit-c-header", hdr], inpp, outp, errp, 120000) in
+        let log = fs_read_file(outp) + fs_read_file(errp) in
+        let _rm = fs_remove(outp) + fs_remove(errp) + fs_remove(inpp) in
+        if rc != 0 or fs_path_exists(lib) != 1 or fs_path_exists(hdr) != 1 then
+            let _c = eco_cleanup(dir, lib, hdr) in
+            {ok: false, dir: "", lib: "", hdr: "", err: "build failed rc=" + str(rc) + ": " + log}
+        else
+            {ok: true, dir: dir, lib: lib, hdr: hdr, err: ""}
+
+fn eco_run_lang(lang, source, timeout_ms) =
+    let rt = chameleon_runtime(lang) in
+    if rt == "" then {ok: 0, status: 0 - 1, out: "", err: "runtime missing", timed_out: 0}
+    else if chameleon_runtime_trusted(rt) then
+        chameleon_run(lang, source, "", timeout_ms)
+    else
+        let sha = fs_sha256_file(rt) in
+        chameleon_run_pinned(lang, chameleon_pin(rt, sha), source, "", timeout_ms)
+
+fn eco_python_script(lib_path) =
+    let lp = eco_esc_c(lib_path, 0, "") in
+    let nl = chr(10) in
+    "import ctypes, json, math" + nl +
+    "lib = ctypes.CDLL(\"" + lp + "\")" + nl +
+    "lib.lume_new.argtypes = []" + nl +
+    "lib.lume_new.restype = ctypes.c_int64" + nl +
+    "lib.lume_free.argtypes = [ctypes.c_int64]" + nl +
+    "lib.lume_free.restype = ctypes.c_int64" + nl +
+    "lib.lume_limit.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]" + nl +
+    "lib.lume_limit.restype = ctypes.c_int64" + nl +
+    "lib.lume_set_int.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_int64]" + nl +
+    "lib.lume_set_int.restype = ctypes.c_int64" + nl +
+    "lib.lume_set_str.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_char_p]" + nl +
+    "lib.lume_set_str.restype = ctypes.c_int64" + nl +
+    "lib.lume_set_f64.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]" + nl +
+    "lib.lume_set_f64.restype = ctypes.c_int64" + nl +
+    "lib.lume_load.argtypes = [ctypes.c_int64, ctypes.c_char_p]" + nl +
+    "lib.lume_load.restype = ctypes.c_int64" + nl +
+    "lib.lume_call.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_char_p]" + nl +
+    "lib.lume_call.restype = ctypes.c_int64" + nl +
+    "lib.lume_kind.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64]" + nl +
+    "lib.lume_kind.restype = ctypes.c_int64" + nl +
+    "lib.lume_int.argtypes = [ctypes.c_int64]" + nl +
+    "lib.lume_int.restype = ctypes.c_int64" + nl +
+    "lib.lume_f64.argtypes = [ctypes.c_int64]" + nl +
+    "lib.lume_f64.restype = ctypes.c_double" + nl +
+    "lib.lume_str.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64]" + nl +
+    "lib.lume_str.restype = ctypes.c_int64" + nl +
+    "lib.lume_error.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64]" + nl +
+    "lib.lume_error.restype = ctypes.c_int64" + nl +
+    "lib.lume_output.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64]" + nl +
+    "lib.lume_output.restype = ctypes.c_int64" + nl +
+    "CB = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int64)" + nl +
+    "lib.lume_fn.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int64]" + nl +
+    "lib.lume_fn.restype = ctypes.c_int64" + nl +
+    "def read_buf(fn, h):" + nl +
+    "    need = fn(h, None, 0)" + nl +
+    "    b = ctypes.create_string_buffer(need + 1)" + nl +
+    "    got = fn(h, b, need + 1)" + nl +
+    "    assert got == need, f'length mismatch {{got}} != {{need}}'" + nl +
+    "    return b.value.decode('utf-8')" + nl +
+    "cb_hits = []" + nl +
+    "def host_add(ud, args_j, out_b, out_cap):" + nl +
+    "    xs = json.loads(args_j.decode('utf-8'))" + nl +
+    "    cb_hits.append((ud, xs))" + nl +
+    "    s = json.dumps(ud + xs[0] + xs[1]).encode('utf-8')" + nl +
+    "    ctypes.memmove(out_b, s, len(s))" + nl +
+    "    return len(s)" + nl +
+    "def host_fail(ud, args_j, out_b, out_cap):" + nl +
+    "    msg = b'boom from python callback'" + nl +
+    "    ctypes.memmove(out_b, msg, len(msg) + 1)" + nl +
+    "    return -1" + nl +
+    "cb_add = CB(host_add)" + nl +
+    "cb_fail = CB(host_fail)" + nl +
+    "h = lib.lume_new()" + nl +
+    "assert h > 0" + nl +
+    "assert lib.lume_set_int(h, b'base', 10) == 1" + nl +
+    "assert lib.lume_set_str(h, b'who', b'World') == 1" + nl +
+    "assert lib.lume_set_f64(h, b'scale', 2.5) == 1" + nl +
+    "assert lib.lume_fn(h, b'host_add', ctypes.cast(cb_add, ctypes.c_void_p).value, 100) == 1" + nl +
+    "assert lib.lume_fn(h, b'host_fail', ctypes.cast(cb_fail, ctypes.c_void_p).value, 0) == 1" + nl +
+    "assert lib.lume_fn(h, b'zero_cb', 0, 0) == 0" + nl +
+    "script = (" + nl +
+    "    'print host_add(5, 7)\\n'" + nl +
+    "    'print \"hi \" + who\\n'" + nl +
+    "    'fn calc(a: int, b: int) -> int = base + a + b\\n'" + nl +
+    "    'fn half(x: f64) -> f64 = x / scale\\n'" + nl +
+    "    'fn greet(name: str) -> str = \"hello \" + name\\n'" + nl +
+    "    'fn make_rec(n: int) = {{n: n, ok: true}}\\n'" + nl +
+    ")" + nl +
+    "assert lib.lume_load(h, script.encode('utf-8')) == 1, read_buf(lib.lume_error, h)" + nl +
+    "assert cb_hits == [(100, [5, 7])], cb_hits" + nl +
+    "assert read_buf(lib.lume_output, h) == '112\\nhi World\\n'" + nl +
+    "assert lib.lume_call(h, b'calc', b'[3, 4]') == 1" + nl +
+    "assert read_buf(lib.lume_kind, h) == 'int'" + nl +
+    "assert lib.lume_int(h) == 17" + nl +
+    "assert lib.lume_call(h, b'half', b'[5.0]') == 1" + nl +
+    "assert read_buf(lib.lume_kind, h) == 'f64'" + nl +
+    "assert abs(lib.lume_f64(h) - 2.0) < 1e-9" + nl +
+    "assert lib.lume_call(h, b'greet', b'[\"Lume\"]') == 1" + nl +
+    "assert read_buf(lib.lume_kind, h) == 'str'" + nl +
+    "full_len = lib.lume_str(h, None, 0)" + nl +
+    "assert full_len == len('hello Lume')" + nl +
+    "small = ctypes.create_string_buffer(6)" + nl +
+    "assert lib.lume_str(h, small, 6) == full_len" + nl +
+    "assert small.value == b'hello'" + nl +
+    "assert read_buf(lib.lume_str, h) == 'hello Lume'" + nl +
+    "assert lib.lume_call(h, b'make_rec', b'[9]') == 1" + nl +
+    "assert read_buf(lib.lume_kind, h) == 'record'" + nl +
+    "assert json.loads(read_buf(lib.lume_str, h)) == {{'n': 9, 'ok': True}}" + nl +
+    "assert lib.lume_load(h, b'print 10 / 0\\n') == 0" + nl +
+    "assert read_buf(lib.lume_kind, h) == 'error'" + nl +
+    "assert 'division by zero' in read_buf(lib.lume_error, h)" + nl +
+    "assert lib.lume_load(h, b'print host_fail()\\n') == 0" + nl +
+    "assert 'boom from python callback' in read_buf(lib.lume_error, h)" + nl +
+    "assert lib.lume_limit(h, 60, 65536) == 1" + nl +
+    "assert lib.lume_load(h, b'fn inf(n: int) -> int = inf(n + 1)\\nprint inf(0)\\n') == 0" + nl +
+    "assert 'step limit' in read_buf(lib.lume_error, h)" + nl +
+    "assert lib.lume_free(h) == 1" + nl +
+    "assert lib.lume_load(h, b'print 1\\n') == 0" + nl +
+    "assert 'invalid handle' in read_buf(lib.lume_error, h)" + nl +
+    "print('PY_EMBED_C_OK')" + nl
+
+fn eco_c_program(lib_path, hdr_path) =
+    let lp = eco_esc_c(lib_path, 0, "") in
+    let hp = eco_esc_c(hdr_path, 0, "") in
+    let nl = chr(10) in
+    "#include <stdio.h>" + nl +
+    "#include <stdlib.h>" + nl +
+    "#include <string.h>" + nl +
+    "#include <stdint.h>" + nl +
+    "#include <math.h>" + nl +
+    "#include \"" + hp + "\"" + nl +
+    "#ifdef _WIN32" + nl +
+    "#include <windows.h>" + nl +
+    "static void* eco_open(const char* p) {{ return (void*)LoadLibraryA(p); }}" + nl +
+    "static void* eco_sym(void* h, const char* n) {{ return (void*)GetProcAddress((HMODULE)h, n); }}" + nl +
+    "#else" + nl +
+    "#include <dlfcn.h>" + nl +
+    "static void* eco_open(const char* p) {{ return dlopen(p, RTLD_NOW); }}" + nl +
+    "static void* eco_sym(void* h, const char* n) {{ return dlsym(h, n); }}" + nl +
+    "#endif" + nl +
+    "static int64_t g_cb_ud = 0;" + nl +
+    "static int64_t host_cb(int64_t ud, const char* args_j, char* out_b, int64_t cap) {{" + nl +
+    "    g_cb_ud = ud;" + nl +
+    "    (void)args_j;" + nl +
+    "    const char* r = \"112\";" + nl +
+    "    int64_t n = (int64_t)strlen(r);" + nl +
+    "    if (n + 1 <= cap) memcpy(out_b, r, (size_t)n + 1);" + nl +
+    "    return n;" + nl +
+    "}}" + nl +
+    "int main(void) {{" + nl +
+    "    void* hlib = eco_open(\"" + lp + "\");" + nl +
+    "    if (!hlib) return 2;" + nl +
+    "    int64_t (*p_new)(void) = (int64_t(*)(void))eco_sym(hlib, \"lume_new\");" + nl +
+    "    int64_t (*p_free)(int64_t) = (int64_t(*)(int64_t))eco_sym(hlib, \"lume_free\");" + nl +
+    "    int64_t (*p_lim)(int64_t,int64_t,int64_t) = (int64_t(*)(int64_t,int64_t,int64_t))eco_sym(hlib, \"lume_limit\");" + nl +
+    "    int64_t (*p_seti)(int64_t,const char*,int64_t) = (int64_t(*)(int64_t,const char*,int64_t))eco_sym(hlib, \"lume_set_int\");" + nl +
+    "    int64_t (*p_load)(int64_t,const char*) = (int64_t(*)(int64_t,const char*))eco_sym(hlib, \"lume_load\");" + nl +
+    "    int64_t (*p_call)(int64_t,const char*,const char*) = (int64_t(*)(int64_t,const char*,const char*))eco_sym(hlib, \"lume_call\");" + nl +
+    "    int64_t (*p_int)(int64_t) = (int64_t(*)(int64_t))eco_sym(hlib, \"lume_int\");" + nl +
+    "    int64_t (*p_err)(int64_t,int64_t,int64_t) = (int64_t(*)(int64_t,int64_t,int64_t))eco_sym(hlib, \"lume_error\");" + nl +
+    "    int64_t (*p_out)(int64_t,int64_t,int64_t) = (int64_t(*)(int64_t,int64_t,int64_t))eco_sym(hlib, \"lume_output\");" + nl +
+    "    int64_t (*p_fn)(int64_t,const char*,int64_t,int64_t) = (int64_t(*)(int64_t,const char*,int64_t,int64_t))eco_sym(hlib, \"lume_fn\");" + nl +
+    "    if (!p_new || !p_free || !p_lim || !p_seti || !p_load || !p_call || !p_int || !p_err || !p_out || !p_fn) return 3;" + nl +
+    "    int64_t h = p_new();" + nl +
+    "    if (h <= 0) return 4;" + nl +
+    "    if (p_seti(h, \"base\", 10) != 1) return 5;" + nl +
+    "    if (p_fn(h, \"host_cb\", (int64_t)(uintptr_t)&host_cb, 100) != 1) return 6;" + nl +
+    "    if (p_load(h, \"print host_cb(5, 7)\\nfn calc(a: int, b: int) -> int = base + a + b\\n\") != 1) return 7;" + nl +
+    "    if (g_cb_ud != 100) return 8;" + nl +
+    "    char buf[256];" + nl +
+    "    int64_t ol = p_out(h, 0, 0);" + nl +
+    "    if (ol != 4) return 9;" + nl +
+    "    p_out(h, (int64_t)(uintptr_t)buf, sizeof(buf));" + nl +
+    "    if (strcmp(buf, \"112\\n\") != 0) return 10;" + nl +
+    "    if (p_call(h, \"calc\", \"[3,4]\") != 1 || p_int(h) != 17) return 11;" + nl +
+    "    if (p_load(h, \"print 10 / 0\\n\") != 0) return 12;" + nl +
+    "    p_err(h, (int64_t)(uintptr_t)buf, sizeof(buf));" + nl +
+    "    if (!strstr(buf, \"division by zero\")) return 13;" + nl +
+    "    p_lim(h, 60, 65536);" + nl +
+    "    if (p_load(h, \"fn inf(n: int) -> int = inf(n + 1)\\nprint inf(0)\\n\") != 0) return 14;" + nl +
+    "    p_err(h, (int64_t)(uintptr_t)buf, sizeof(buf));" + nl +
+    "    if (!strstr(buf, \"step limit\")) return 15;" + nl +
+    "    if (p_free(h) != 1) return 16;" + nl +
+    "    puts(\"C_EMBED_C_OK\");" + nl +
+    "    return 0;" + nl +
+    "}}" + nl
+
+fn test_embed_c_build_dll_and_header() =
+    let b = eco_build("hdr") in
+    if not b.ok then
+        let _l = fs_append_sync("/dev/stdout", b.err + "\n") in
+        false
+    else
+        let hdr = fs_read_file(b.hdr) in
+        let ok = eco_all_present(hdr, [
+            "int64_t lume_new(void);",
+            "int64_t lume_free(int64_t",
+            "int64_t lume_limit(int64_t",
+            "int64_t lume_set_int(int64_t",
+            "int64_t lume_set_str(int64_t",
+            "int64_t lume_set_f64(int64_t",
+            "int64_t lume_load(int64_t",
+            "int64_t lume_call(int64_t",
+            "int64_t lume_kind(int64_t",
+            "int64_t lume_int(int64_t",
+            "double lume_f64(int64_t",
+            "int64_t lume_str(int64_t",
+            "int64_t lume_error(int64_t",
+            "int64_t lume_output(int64_t",
+            "int64_t lume_fn(int64_t"
+        ]) in
+        let _c = eco_cleanup(b.dir, b.lib, b.hdr) in
+        ok
+
+fn test_embed_c_python_ctypes() =
+    if chameleon_runtime("python") == "" then
+        skip_test("python runtime not installed")
+    else
+        let b = eco_build("py") in
+        if not b.ok then
+            let _l = fs_append_sync("/dev/stdout", b.err + "\n") in
+            false
+        else
+            let r = eco_run_lang("python", eco_python_script(b.lib), 60000) in
+            let _c = eco_cleanup(b.dir, b.lib, b.hdr) in
+            if r.ok != 1 or not eco_has(r.out, "PY_EMBED_C_OK") then
+                let _l = fs_append_sync("/dev/stdout", "py failed status=" + str(r.status) + " out=" + r.out + " err=" + r.err + "\n") in
+                false
+            else true
+
+fn test_embed_c_from_c_program() =
+    if chameleon_compiler("c") == "" then
+        skip_test("no C compiler (cc/gcc/clang) installed")
+    else
+        let b = eco_build("c") in
+        if not b.ok then
+            let _l = fs_append_sync("/dev/stdout", b.err + "\n") in
+            false
+        else
+            let r = eco_run_lang("c", eco_c_program(b.lib, b.hdr), 60000) in
+            let _c = eco_cleanup(b.dir, b.lib, b.hdr) in
+            if r.ok != 1 or not eco_has(r.out, "C_EMBED_C_OK") then
+                let _l = fs_append_sync("/dev/stdout", "c failed status=" + str(r.status) + " out=" + r.out + " err=" + r.err + "\n") in
+                false
+            else true

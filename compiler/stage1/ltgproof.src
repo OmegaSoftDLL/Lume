@@ -1,0 +1,260 @@
+## compiler/stage1/ltgproof.src -- may the contract checks of a function be left out of a target's code? (ltarget.src)
+##
+## `tp_proves(f)` answers 1 only with a proof: the body is split into its paths, each path gives linear constraints over the
+## parameters, and the path with its result breaking an `ensures` clause must have no solution (Fourier-Motzkin elimination
+## over the rationals, so "no solution" holds for integers). The targets compute in machine words that wrap, so every sum,
+## difference and product must also be proven to stay within 2^30 of zero before its value is used; without that the
+## answer is 0 and the check stays. A call, a product of two variables, a division: 0. A `requires` is
+## left out when every call in the program is proven to respect it (`tp_calls_ok`, below).
+##
+## A linear form is {c: constant, v: [{k: name, a: coefficient}]}; a constraint is a form that is <= 0.
+
+fn tp_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, tp_app(t, b))
+fn tp_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => tp_len(t, n + 1)
+fn tp_num(n) = {c: n, v: Nil}
+fn tp_coef(v, k) = match v
+    Nil        => 0
+    Cons(h, t) => if h.k == k then h.a else tp_coef(t, k)
+fn tp_without(v, k) = match v
+    Nil        => Nil
+    Cons(h, t) => if h.k == k then t else Cons(h, tp_without(t, k))
+fn tp_put(v, k, a) = if a == 0 then tp_without(v, k) else Cons({k: k, a: a}, tp_without(v, k))
+## p * a + q * b
+fn tp_mix(a, p, b, q) = {c: a.c * p + b.c * q, v: tp_mixv(tp_scale(a.v, p), b.v, q)}
+fn tp_scale(v, p) = match v
+    Nil        => Nil
+    Cons(h, t) => if p == 0 then Nil else Cons({k: h.k, a: h.a * p}, tp_scale(t, p))
+fn tp_mixv(v, w, q) = match w
+    Nil        => v
+    Cons(h, t) => tp_mixv(tp_put(v, h.k, tp_coef(v, h.k) + h.a * q), t, q)
+fn tp_off(a, n) = {c: a.c + n, v: a.v}
+fn tp_abs(n) = if n < 0 then 0 - n else n
+fn tp_small(a) = tp_abs(a.c) <= 4294967296 and tp_smallv(a.v)
+fn tp_smallv(v) = match v
+    Nil        => true
+    Cons(h, t) => tp_abs(h.a) <= 1048576 and tp_smallv(t)
+fn tp_allsmall(cs) = match cs
+    Nil        => true
+    Cons(h, t) => tp_small(h) and tp_allsmall(t)
+
+## --- no solution? ---
+fn tp_false_in(cs) = match cs
+    Nil        => false
+    Cons(h, t) => tp_len(h.v, 0) == 0 and h.c > 0 or tp_false_in(t)
+fn tp_var_in(cs) = match cs
+    Nil        => ""
+    Cons(h, t) => let k = tp_first(h.v) in if k != "" then k else tp_var_in(t)
+fn tp_first(v) = match v
+    Nil        => ""
+    Cons(h, t) => h.k
+fn tp_pick(cs, k, sign) = match cs
+    Nil        => Nil
+    Cons(h, t) => let a = tp_coef(h.v, k) in
+        if sign > 0 and a > 0 or sign < 0 and a < 0 or sign == 0 and a == 0 then
+            Cons(h, tp_pick(t, k, sign))
+        else
+            tp_pick(t, k, sign)
+fn tp_cross(ps, ns, k, acc) = match ps
+    Nil        => acc
+    Cons(p, t) => tp_cross(t, ns, k, tp_cross1(p, ns, k, acc))
+fn tp_cross1(p, ns, k, acc) = match ns
+    Nil        => acc
+    Cons(n, t) => tp_cross1(p, t, k, Cons(tp_mix(p, 0 - tp_coef(n.v, k), n, tp_coef(p.v, k)), acc))
+fn tp_unsat(cs) =
+    if tp_false_in(cs) then
+        true
+    else if not tp_allsmall(cs) or tp_len(cs, 0) > 200 then
+        false
+    else
+        let k = tp_var_in(cs) in
+        if k == "" then
+            false
+        else
+            let ps = tp_pick(cs, k, 1) in
+            let ns = tp_pick(cs, k, 0 - 1) in
+            if tp_len(ps, 0) * tp_len(ns, 0) > 400 then false else tp_unsat(tp_cross(ps, ns, k, tp_pick(cs, k, 0)))
+
+## --- expressions ---
+fn tp_bad() = {ok: false, l: tp_num(0)}
+fn tp_look(env, nm) = match env
+    Nil        => {ok: true, l: {c: 0, v: Cons({k: nm, a: 1}, Nil)}}
+    Cons(h, t) => if h.k == nm then {ok: true, l: h.l} else tp_look(t, nm)
+fn tp_konst(a) = tp_len(a.v, 0) == 0
+## the value as a linear form, when every step of it stays within 2^30 under the constraints cs
+fn tp_lin(e, env, cs, chk) = match e
+    TNum(n)        => if tp_abs(n) > 1073741824 then tp_bad() else {ok: true, l: tp_num(n)}
+    TVar(nm)       => tp_look(env, nm)
+    TBin(op, l, r) => let a = tp_lin(l, env, cs, chk) in
+        let b = tp_lin(r, env, cs, chk) in
+        if not a.ok or not b.ok or not tp_small(a.l) or not tp_small(b.l) then
+            tp_bad()
+        else
+            tp_range(tp_op(op, a.l, b.l), cs, chk)
+    _              => tp_bad()
+fn tp_op(op, a, b) =
+    if op == "+" then
+        {ok: true, l: tp_mix(a, 1, b, 1)}
+    else if op == "-" then
+        {ok: true, l: tp_mix(a, 1, b, 0 - 1)}
+    else if op == "*" and tp_konst(a) and tp_abs(a.c) <= 1048576 then
+        {ok: true, l: tp_mix(b, a.c, tp_num(0), 1)}
+    else if op == "*" and tp_konst(b) and tp_abs(b.c) <= 1048576 then
+        {ok: true, l: tp_mix(a, b.c, tp_num(0), 1)}
+    else
+        tp_bad()
+fn tp_range(r, cs, chk) =
+    if not r.ok or not chk then
+        r
+    else if tp_unsat(Cons(tp_off(tp_mix(r.l, 0 - 1, tp_num(0), 1), 1073741825), cs)) and tp_unsat(Cons(tp_off(r.l, 1073741825), cs)) then
+        r
+    else
+        tp_bad()
+## a condition that must hold (want) or fail: {ok, ds}: the ways it can, each a list of constraints that includes cs
+fn tp_no() = {ok: false, ds: Nil}
+fn tp_one(xs) = {ok: true, ds: Cons(xs, Nil)}
+fn tp_two(a, b) = if a.ok and b.ok then {ok: true, ds: tp_app(a.ds, b.ds)} else tp_no()
+fn tp_cond(e, want, env, cs, chk) = match e
+    TBin(op, l, r) => if (op == "and" and want) or (op == "or" and not want) then
+            tp_then(tp_cond(l, want, env, cs, chk), r, want, env, chk)
+        else if op == "and" or op == "or" then
+            tp_two(tp_cond(l, want, env, cs, chk), tp_then(tp_cond(l, not want, env, cs, chk), r, want, env, chk))
+        else if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" then
+            tp_cmp(op, tp_lin(l, env, cs, chk), tp_lin(r, env, cs, chk), want, cs)
+        else
+            tp_cmp("!=", tp_lin(e, env, cs, chk), {ok: true, l: tp_num(0)}, want, cs)
+    _              => tp_cmp("!=", tp_lin(e, env, cs, chk), {ok: true, l: tp_num(0)}, want, cs)
+fn tp_then(d, e, want, env, chk) = if not d.ok then d else tp_then_go(d.ds, e, want, env, chk)
+fn tp_then_go(ds, e, want, env, chk) = match ds
+    Nil        => {ok: true, ds: Nil}
+    Cons(h, t) => tp_two(tp_cond(e, want, env, h, chk), tp_then_go(t, e, want, env, chk))
+fn tp_cmp(op, a, b, want, cs) =
+    if not a.ok or not b.ok then
+        tp_no()
+    else
+        tp_cmp1(if want then op else tp_neg(op), tp_mix(a.l, 1, b.l, 0 - 1), tp_mix(b.l, 1, a.l, 0 - 1), cs)
+fn tp_neg(op) =
+    if op == "==" then
+        "!="
+    else if op == "!=" then
+        "=="
+    else if op == "<" then
+        ">="
+    else if op == ">=" then
+        "<"
+    else if op == ">" then
+        "<="
+    else
+        ">"
+## d = a - b, e = b - a
+fn tp_cmp1(op, d, e, cs) =
+    if op == "<=" then
+        tp_one(Cons(d, cs))
+    else if op == "<" then
+        tp_one(Cons(tp_off(d, 1), cs))
+    else if op == ">=" then
+        tp_one(Cons(e, cs))
+    else if op == ">" then
+        tp_one(Cons(tp_off(e, 1), cs))
+    else if op == "==" then
+        tp_one(Cons(d, Cons(e, cs)))
+    else
+        {ok: true, ds: Cons(Cons(tp_off(d, 1), cs), Cons(Cons(tp_off(e, 1), cs), Nil))}
+
+## --- paths ---  {ok, ps: [{cs, l}]}
+fn tp_pbad() = {ok: false, ps: Nil}
+fn tp_paths(e, env, cs) = match e
+    TTrap          => {ok: true, ps: Nil}
+    TLet(nm, v, b) => let r = tp_paths(v, env, cs) in if r.ok then tp_let(r.ps, nm, b, env) else tp_pbad()
+    TIf(c, a, b)   => tp_join(tp_branch(tp_cond(c, true, env, cs, true), a, env), tp_branch(tp_cond(c, false, env, cs, true), b, env))
+    _              => let r = tp_lin(e, env, cs, true) in
+        if r.ok then
+            {ok: true, ps: Cons({cs: cs, l: r.l}, Nil)}
+        else
+            tp_pbad()
+fn tp_join(a, b) =
+    if a.ok and b.ok and tp_len(a.ps, 0) + tp_len(b.ps, 0) <= 64 then
+        {ok: true, ps: tp_app(a.ps, b.ps)}
+    else
+        tp_pbad()
+fn tp_let(ps, nm, b, env) = match ps
+    Nil        => {ok: true, ps: Nil}
+    Cons(h, t) => tp_join(tp_paths(b, Cons({k: nm, l: h.l}, env), h.cs), tp_let(t, nm, b, env))
+fn tp_branch(d, e, env) = if not d.ok then tp_pbad() else tp_branch_go(d.ds, e, env)
+fn tp_branch_go(ds, e, env) = match ds
+    Nil        => {ok: true, ps: Nil}
+    Cons(h, t) => if tp_unsat(h) then tp_branch_go(t, e, env) else tp_join(tp_paths(e, env, h), tp_branch_go(t, e, env))
+fn tp_reqs(rs, ds) = match rs
+    Nil        => ds
+    Cons(r, t) => tp_reqs(t, tp_then(ds, r, true, Nil, true))
+fn tp_noway(ds) = match ds
+    Nil        => true
+    Cons(h, t) => tp_unsat(h) and tp_noway(t)
+fn tp_holds(es, p) = match es
+    Nil        => true
+    Cons(e, t) => let d = tp_cond(e, false, Cons({k: "result", l: p.l}, Nil), p.cs, false) in
+        d.ok and tp_noway(d.ds) and tp_holds(t, p)
+fn tp_every(ps, es) = match ps
+    Nil        => true
+    Cons(p, t) => tp_holds(es, p) and tp_every(t, es)
+fn tp_proves(f) =
+    let d = tp_reqs(f.reqs, {ok: true, ds: Cons(Nil, Nil)}) in
+    let r = tp_branch(d, f.body, Nil) in
+    if r.ok and tp_every(r.ps, f.enss) then
+        1
+    else
+        0
+
+## --- callers ---
+## `tp_calls_ok(f, fns, prints)`: every call of f in the whole program is proven to respect its `requires`, so no check is
+## needed at its entry. Inside a function its own `requires` is known to hold: it is checked at the entry or proven for
+## every call, and the first call that broke one would have had to come from a place already covered. A value the linear
+## form cannot hold (a call, a product of variables) is a new name nothing is known about.
+fn ts_opaque(tag, n) = {c: 0, v: Cons({k: "?" + tag + str(n), a: 1}, Nil)}
+fn ts_args(ps, xs, env, cs, i) = match xs
+    Nil        => Nil
+    Cons(x, t) => let r = tp_lin(x, env, cs, true) in
+        Cons({k: ts_hd(ps), l: if r.ok then r.l else ts_opaque("a", i)}, ts_args(ts_tl(ps), t, env, cs, i + 1))
+fn ts_hd(ps) = match ps
+    Nil        => ""
+    Cons(h, t) => h
+fn ts_tl(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => t
+fn ts_meets(rs, env, cs) = match rs
+    Nil        => true
+    Cons(r, t) => let d = tp_cond(r, false, env, cs, true) in d.ok and tp_noway(d.ds) and ts_meets(t, env, cs)
+fn ts_all(xs, env, cs, f) = match xs
+    Nil        => true
+    Cons(x, t) => ts_ok(x, env, cs, f) and ts_all(t, env, cs, f)
+fn ts_ok(e, env, cs, f) = match e
+    TCall(nm, xs)  => ts_all(xs, env, cs, f) and (nm != f.nm or tp_len(xs, 0) == tp_len(f.ps, 0) and ts_meets(f.reqs, ts_args(f.ps, xs, env, cs, 0), cs))
+    TBin(op, l, r) => ts_ok(l, env, cs, f) and (if op == "and" or op == "or" then ts_under(tp_cond(l, op == "and", env, cs, true), r, env, cs, f) else ts_ok(r, env, cs, f))
+    TIf(c, a, b)   => ts_ok(c, env, cs, f) and ts_under(tp_cond(c, true, env, cs, true), a, env, cs, f) and ts_under(tp_cond(c, false, env, cs, true), b, env, cs, f)
+    TLet(nm, v, b) => ts_ok(v, env, cs, f) and ts_let(tp_paths(v, env, cs), nm, b, env, cs, f)
+    _              => true
+## many cases at once are given up (the value or the condition is then unknown), so the work stays small
+fn ts_wide(n, cs) = n > 4 or n > 1 and tp_len(cs, 0) >= 8
+fn ts_under(d, e, env, cs, f) =
+    if d.ok and not ts_wide(tp_len(d.ds, 0), cs) then
+        ts_each(d.ds, e, env, f)
+    else
+        ts_ok(e, env, cs, f)
+fn ts_each(ds, e, env, f) = match ds
+    Nil        => true
+    Cons(h, t) => (tp_unsat(h) or ts_ok(e, env, h, f)) and ts_each(t, e, env, f)
+fn ts_let(r, nm, b, env, cs, f) =
+    if r.ok and not ts_wide(tp_len(r.ps, 0), cs) then
+        ts_bound(r.ps, nm, b, env, f)
+    else
+        ts_ok(b, Cons({k: nm, l: ts_opaque("v", tp_len(env, 0))}, env), cs, f)
+fn ts_bound(ps, nm, b, env, f) = match ps
+    Nil        => true
+    Cons(h, t) => ts_ok(b, Cons({k: nm, l: h.l}, env), h.cs, f) and ts_bound(t, nm, b, env, f)
+fn ts_fns(gs, f) = match gs
+    Nil        => true
+    Cons(g, t) => ts_all(g.reqs, Nil, Nil, f) and ts_all(g.enss, Nil, Nil, f) and ts_under(tp_reqs(g.reqs, {ok: true, ds: Cons(Nil, Nil)}), g.body, Nil, Nil, f) and ts_fns(t, f)
+fn tp_calls_ok(f, fns, prints) = ts_all(prints, Nil, Nil, f) and ts_fns(fns, f)

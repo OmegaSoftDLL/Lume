@@ -1,0 +1,198 @@
+## jobs_ok.src -- std/jobs against a real server: LUME_TEST_PGSQL is the address of a database where the tests may make the tables lume_*
+## (they remove them). The services are processes of their own, some of them killed in the middle of a job. Every test is true
+## without a server.
+use jobs
+use pgsql
+use testing
+
+fn jt_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + got + "\nwant: " + want + "\n") in false
+fn jt_url() = os_getenv("LUME_TEST_PGSQL")
+fn jt_drop() = "set client_min_messages to warning; drop table if exists lume_job, lume_schedule, lume_message, lume_actor, jt_seen"
+fn jt_with(f) =
+    if jt_url() == "" then
+        skip_test("LUME_TEST_PGSQL is not set")
+    else
+        let o = pgsql_open(jt_url(), 20000) in
+        let a = pgsql_exec(o.db, jt_drop()) in
+        let m = pgsql_exec(o.db, jobs_sql() + "create table jt_seen (n bigint generated always as identity, what text not null, at timestamptz not null default clock_timestamp())") in
+        let r = (if o.ok != 1 then jt_is(o.err, "") else if m.ok != 1 then jt_is(m.err, "") else f(o.db)) in
+        let d = pgsql_exec(o.db, jt_drop()) in
+        let z = pgsql_close(o.db) in
+        r and jt_is(d.err, "")
+fn jt_o(n) = {jobs_options(jt_url()) with workers: n, lease: 2, grace: 5, wait: 0, poll: 200, log: os_getenv("LUME_TEST_LOG") != ""}
+## a service in a process of its own; its answer is its exit status
+fn jt_serve(o, hs) = let p = (unsafe os_fork()) in if p == 0 then (let r = jobs_run(o, hs) in let z = os_exit(if r == "stopped" then 0 else 1) in 0) else p
+fn jt_end(p) = let k = (if os_platform() == "windows" then os_kill(p, 9) else os_kill(p, 15)) in os_waitpid_status(p)
+fn jt_kill(p) = let k = os_kill(p, 9) in os_waitpid_status(p)
+fn jt_ask(db, sql) = let q = pgsql_query(db, sql, Nil) in if q.ok != 1 then q.err else jt_rows(q.rows)
+fn jt_rows(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => jt_cells(h) + (if t == Nil then "" else ";") + jt_rows(t)
+fn jt_cells(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h + (if t == Nil then "" else ",") + jt_cells(t)
+## the answer of a question once it is the one wanted; the last one after `ms`
+fn jt_until(db, sql, want, ms) = let r = jt_ask(db, sql) in if r == want or ms <= 0 then jt_is(r, want) else let z = os_sleep_ms(100) in jt_until(db, sql, want, ms - 100)
+fn jt_see(d, s) = pgsql_query(d, "insert into jt_seen (what) values ($1)", [s])
+fn jt_seen(h) = jobs_on("see", fn(d, j) => let q = jt_see(d, j.body) in if q.ok == 1 then jobs_ok() else jobs_fail(q.err))
+fn jt_puts(db, name, i, n) = if i > n then 1 else let r = jobs_put(db, jobs_new(name, str(i))) in if r.ok == 1 then jt_puts(db, name, i + 1, n) else 0
+
+fn jt_many(db) =
+    let a = jt_puts(db, "see", 1, 300) in
+    let p = jt_serve(jt_o(4), [jt_seen(0)]) in
+    let q = jt_serve(jt_o(4), [jt_seen(0)]) in
+    let r = jt_until(db, "select count(*) from lume_job where state = 'done' and attempt = 1", "300", 60000) in
+    let e = jt_end(p) + jt_end(q) in
+    r and jt_is(jt_ask(db, "select count(*), count(distinct what) from jt_seen"), "300,300") and (os_platform() == "windows" or jt_is(str(e), "0"))
+fn test_jobs_each_one_once() = jt_with(jt_many)
+
+fn jt_putting(db) =
+    let t = pgsql_tx(db, fn(d) => let r = jobs_put(d, jobs_new("see", "undone")) in {ok: 0, err: r.err}) in
+    let a = jobs_put(db, {jobs_new("see", "a") with key: "k"}) in
+    let b = jobs_put(db, {jobs_new("see", "b") with key: "k"}) in
+    let c = jobs_put(db, {jobs_new("see", "later") with after: 3600}) in
+    let n = jt_is(str(b.ok) + b.id + jt_ask(db, "select body from lume_job order by id"), "1a;later") in
+    let p = jt_serve(jt_o(2), [jt_seen(0)]) in
+    let r = jt_until(db, "select state from lume_job where key = 'k'", "done", 20000) in
+    let d = jobs_put(db, {jobs_new("see", "again") with key: "k"}) in
+    let s = jt_until(db, "select string_agg(what, ',' order by n) from jt_seen", "a,again", 20000) in
+    let e = jt_end(p) in
+    n and r and s and jt_is(jt_ask(db, "select body, state from lume_job where state <> 'done'"), "later,ready")
+fn test_jobs_put_in_a_transaction_with_a_key_and_later() = jt_with(jt_putting)
+
+fn jt_failing(db) =
+    let hs = [jobs_on("bad", fn(d, j) => jobs_fail("no " + str(j.attempt))), jobs_on("no", fn(d, j) => jobs_stop("never")), jobs_on("die", fn(d, j) => let z = jt_see(d, "die") in let x = os_exit(9) in jobs_ok()), jobs_on("open", fn(d, j) => let z = pgsql_exec(d, "begin; insert into jt_seen (what) values ('open')") in jobs_ok()), jt_seen(0)] in
+    let a = jobs_put(db, {jobs_new("bad", "") with tries: 3}) in
+    let b = jobs_put(db, jobs_new("no", "")) in
+    let c = jobs_put(db, {jobs_new("die", "") with tries: 2}) in
+    let o = jobs_put(db, {jobs_new("open", "") with tries: 1}) in
+    let x = jobs_put(db, jobs_new("nobody", "")) in
+    let p = jt_serve(jt_o(2), hs) in
+    let r = jt_until(db, "select name, attempt, error from lume_job where state = 'dead' order by id", "bad,3,no 3;no,1,never;die,2,the process that had it ended, status 9;open,1,the job left a transaction open", 30000) in
+    let d = jobs_dead(db, 10) in
+    let g = jobs_again(db, b.id) in
+    let s = jt_until(db, "select state, attempt, error from lume_job where name = 'no' and ended > made + interval '1 ms'", "dead,1,never", 10000) in
+    let e = jt_end(p) in
+    r and s and jt_is(str(count(d.rows)) + g.id, "4" + b.id) and jt_is(jt_ask(db, "select string_agg(what, ',') from jt_seen"), "die,die") and jt_is(jt_ask(db, "select state, attempt from lume_job where name = 'nobody'"), "ready,0")
+fn test_jobs_that_fail() = jt_with(jt_failing)
+
+## the whole service is killed in the middle of a job, as when the machine goes: another takes it after the lease, and the first worker, that
+## comes back too late, cannot close it
+fn jt_machine(db) =
+    let a = jobs_put(db, jobs_new("long", "")) in
+    let p = jt_serve(jt_o(1), [jobs_on("long", fn(d, j) => let z = jt_see(d, "first") in let y = os_sleep_ms(60000) in jobs_ok())]) in
+    let r = jt_until(db, "select what from jt_seen", "first", 20000) in
+    let k = jt_kill(p) in
+    let q = jt_serve(jt_o(1), [jobs_on("long", fn(d, j) => let z = jt_see(d, "attempt " + str(j.attempt)) in jobs_ok())]) in
+    let s = jt_until(db, "select string_agg(what, ',' order by n) from jt_seen", "first,attempt 2", 20000) in
+    let e = jt_end(q) in
+    r and s and jt_until(db, "select state, attempt from lume_job", "done,2", 3000)
+fn test_jobs_of_a_machine_that_died() = jt_with(jt_machine)
+fn jt_job(id, attempt) = {id: id, name: "x", queue: "default", key: "", body: "", state: "", attempt: attempt, tries: 5, due: 0, sl: buf_new(32), k: 0}
+fn jt_fence(db) =
+    let a = jobs_put(db, jobs_new("x", "")) in
+    let u = pgsql_exec(db, "update lume_job set state = 'running', attempt = 2, lease_until = now()") in
+    let old = jt_job(a.id, 1) in
+    let c = jb_done(db, old) in
+    let f = jb_failed(jt_o(1), db, a.id, 1, "late", 0) in
+    let t = jobs_once(db, old, fn(d) => let z = jt_see(d, "late") in jobs_ok()) in
+    let b = jobs_beat(db, old) in
+    let g = jobs_beat(db, jt_job(a.id, 2)) in
+    let n = jobs_once(db, jt_job(a.id, 2), fn(d) => let z = jt_see(d, "mine") in jobs_ok()) in
+    jt_is(str(c.changed) + str(f.changed) + str(t.ok) + str(b) + str(g) + str(n.ok) + jt_ask(db, "select what from jt_seen") + jt_ask(db, "select state, attempt from lume_job"), "0000" + "11minedone,2")
+fn test_jobs_a_late_worker_closes_nothing() = jt_with(jt_fence)
+
+## exactly once: the work is undone when the process dies before the end of the job is written, and is not done twice
+fn jt_once(db) =
+    let h = jobs_on("pay", fn(d, j) => jobs_once(d, j, fn(t) => let z = jt_see(t, j.body) in let y = (if j.attempt == 1 then os_exit(1) else 0) in jobs_ok())) in
+    let a = jt_puts(db, "pay", 1, 5) in
+    let p = jt_serve(jt_o(2), [h]) in
+    let r = jt_until(db, "select count(*) from lume_job where state = 'done'", "5", 40000) in
+    let e = jt_end(p) in
+    r and jt_is(jt_ask(db, "select string_agg(what, ',' order by what) from jt_seen"), "1,2,3,4,5")
+fn test_jobs_exactly_once() = jt_with(jt_once)
+
+## longer than its lease, it stays of the same worker; over the limit it is stopped
+fn jt_lease(db) =
+    let a = jobs_put(db, jobs_new("slow", "")) in
+    let b = jobs_put(db, {jobs_new("stuck", "") with tries: 1}) in
+    let hs = [jobs_on("slow", fn(d, j) => let y = os_sleep_ms(4500) in let z = jt_see(d, "slow") in jobs_ok()), jobs_on("stuck", fn(d, j) => let y = os_sleep_ms(60000) in jobs_ok())] in
+    let p = jt_serve({jt_o(2) with limit: 7}, hs) in
+    let q = jt_serve({jt_o(2) with limit: 7}, hs) in
+    let r = jt_until(db, "select name, state, attempt, error from lume_job order by id", "slow,done,1,;stuck,dead,1,the process that had it ended, stopped: more than 7 s", 30000) in
+    let e = jt_end(p) + jt_end(q) in
+    r and jt_is(jt_ask(db, "select count(*) from jt_seen"), "1")
+fn test_jobs_lease_and_limit() = jt_with(jt_lease)
+
+## asked to stop, it ends the job it has and takes no other. Windows has no signal for one process: there it is the next test that says so
+fn jt_stop(db) =
+    let a = jt_puts(db, "slow", 1, 3) in
+    let p = jt_serve(jt_o(1), [jobs_on("slow", fn(d, j) => let z = jt_see(d, "in") in let y = os_sleep_ms(1500) in let x = jt_see(d, "out") in jobs_ok())]) in
+    let r = jt_until(db, "select count(*) from jt_seen", "1", 20000) in
+    let e = jt_end(p) in
+    r and jt_is(str(e) + jt_ask(db, "select string_agg(what, ',' order by n) from jt_seen") + jt_ask(db, "select state, count(*) from lume_job group by state order by state"), "0in,outdone,1;ready,2")
+fn test_jobs_asked_to_stop() = os_platform() == "windows" or jt_with(jt_stop)
+
+## the same when the process that supervises it is killed: the end of its pipe is what tells the service
+fn jt_orphan(db) =
+    let a = jt_puts(db, "slow", 1, 3) in
+    let hs = [jobs_on("slow", fn(d, j) => let z = jt_see(d, "in") in let y = os_sleep_ms(1500) in let x = jt_see(d, "out") in jobs_ok())] in
+    let p = (unsafe os_fork()) in
+    let s = (if p == 0 then (let r = supervise_run({supervise_options() with log: false}, [supervise_child("jobs", fn(u) => jobs_run({jt_o(1) with url: jt_url() + " application_name=jt_orphan"}, hs))]) in let z = os_exit(0) in 0) else 0) in
+    let r = jt_until(db, "select count(*) from jt_seen", "1", 20000) in
+    let k = jt_kill(p) in
+    let w = jt_until(db, "select count(*) from lume_job where state = 'done'", "1", 10000) in
+    let z = os_sleep_ms(2500) in
+    r and w and jt_is(jt_ask(db, "select string_agg(what, ',' order by n) from jt_seen") + jt_ask(db, "select state, count(*) from lume_job group by state order by state"), "in,outdone,1;ready,2") and
+    jt_is(jt_ask(db, "select count(*) from pg_stat_activity where application_name = 'jt_orphan'"), "0")
+fn test_jobs_supervisor_gone() = jt_with(jt_orphan)
+
+## two services race for the same time of a schedule; after an outage only the last time is done
+fn jt_cron(db) =
+    let s = {o: jt_o(1), db: db, queue: "default"} in
+    let cs = jb_plans([jobs_at("tick", "*/5 * * * *", "UTC", "b")]) in
+    let t = 1800000000 in
+    let c1 = jb_due(s, cs, t + 10) in
+    let none = jt_ask(s.db, "select count(*) from lume_job") in
+    let c2 = jb_due(s, cs, t + 20) in
+    let c3 = jb_due(s, c1, t + 310) in
+    let c4 = jb_due(s, c2, t + 311) in
+    let one = jt_ask(s.db, "select count(*) from lume_job") in
+    let c5 = jb_due(s, c3, t + 3650) in
+    let c6 = jb_due(s, c4, t + 3300) in
+    jt_is(none + one + jt_ask(s.db, "select extract(epoch from due)::bigint - 1800000000, body from lume_job order by id"), "01300,b;3600,b")
+fn test_jobs_schedule() = jt_with(jt_cron)
+fn jt_race1(db, t, i, n) = if i > n then 0 else let z = jb_due({o: jt_o(1), db: db, queue: "default"}, [{h: jobs_at("tick", "* * * * *", "UTC", ""), c: cron_parse("* * * * *"), z: tz_zone("UTC"), slot: 1}], t + i * 60) in jt_race1(db, t, i + 1, n)
+fn jt_racer(u) = let p = (unsafe os_fork()) in if p == 0 then (let o = pgsql_open(jt_url(), 20000) in let r = jt_race1(o.db, 1800000000, 1, 60) in let z = os_exit(0) in 0) else p
+fn jt_race(db) =
+    let i = pgsql_exec(db, "insert into lume_schedule values ('tick', 1)") in
+    let a = jt_racer(0) in let b = jt_racer(0) in let c = jt_racer(0) in
+    let w = os_waitpid(a) + os_waitpid(b) + os_waitpid(c) in
+    jt_is(jt_ask(db, "select count(*) >= 20, count(*) = count(distinct due) from lume_job"), "t,t")
+fn test_jobs_schedule_race() = jt_with(jt_race)
+
+## each message once, in its order, never two of a key at once: the handler notes where it begins and ends outside of its transaction
+fn jt_tells(db, i, n, keys) = if i > n then 1 else let r = jobs_tell(db, "cart", "k" + str(i % keys), str(i)) in if r.ok == 1 then jt_tells(db, i + 1, n, keys) else 0
+fn jt_note(s) = let o = pgsql_open(jt_url(), 20000) in let z = jt_see(o.db, s) in pgsql_close(o.db)
+fn jt_actors(db) =
+    let a = jt_tells(db, 1, 60, 5) in
+    let h = jobs_actor("cart", fn(d, m) => let x = jt_note(m.key + " in") in let y = os_sleep_ms(5) in let z = jt_note(m.key + " out") in if m.body == "7" and m.attempt == 1 then jobs_fail("once") else if m.body == "13" and m.attempt == 1 then (let e = os_exit(3) in jobs_ok()) else jobs_state(m.state + m.body + " ")) in
+    let p = jt_serve(jt_o(3), [h]) in
+    let q = jt_serve(jt_o(3), [h]) in
+    let r = jt_until(db, "select count(*) from lume_message", "0", 60000) in
+    let e = jt_end(p) + jt_end(q) in
+    r and jt_is(jt_ask(db, "select key, state from lume_actor order by key"), "k0,5 10 15 20 25 30 35 40 45 50 55 60 ;k1,1 6 11 16 21 26 31 36 41 46 51 56 ;k2,2 7 12 17 22 27 32 37 42 47 52 57 ;k3,3 8 13 18 23 28 33 38 43 48 53 58 ;k4,4 9 14 19 24 29 34 39 44 49 54 59 ") and
+    jt_is(jt_ask(db, "select count(*) from (select what, lag(what) over (partition by split_part(what, ' ', 1) order by n) as before from jt_seen) x where what = before"), "0")
+fn test_jobs_actors() = jt_with(jt_actors)
+## two actors that write to each other while both work: nobody waits for the other; and a message that ends each process is dead at last
+fn jt_pair(db) =
+    let h = jobs_actor("p", fn(d, m) => let y = os_sleep_ms(400) in let n = toint(m.body) in let z = (if n > 0 then jobs_tell(d, "p", if m.key == "a" then "b" else "a", str(n - 1)) else {ok: 1, id: "", err: ""}) in if z.ok == 1 then jobs_state(m.state + m.body + (if m.attempt > 1 then "!" else "")) else jobs_fail(z.err)) in
+    let k = jobs_actor("bomb", fn(d, m) => let z = os_exit(1) in jobs_ok()) in
+    let t = (jobs_tell(db, "p", "a", "4")).ok + (jobs_tell(db, "p", "b", "4")).ok + (jobs_tell(db, "bomb", "x", "")).ok in
+    let p = jt_serve(jt_o(3), [h, k]) in
+    let r = jt_until(db, "select key, state from lume_actor where kind = 'p' order by key", "a,43210;b,43210", 30000) in
+    let s = jt_until(db, "select kind, attempt, error from lume_message where dead", "bomb,5,the process that had it ended, status 1", 60000) in
+    let e = jt_end(p) in
+    let d = jobs_dead(db, 5) in
+    r and s and jt_is(jt_rows(d.rows), d.rows[0][0] + ",actors,bomb x,5,the process that had it ended, status 1") and jt_is((jobs_again(db, d.rows[0][0])).id, d.rows[0][0]) and jt_is(jt_ask(db, "select dead, attempt from lume_message"), "f,0")
+fn test_jobs_actors_that_write_to_each_other() = jt_with(jt_pair)

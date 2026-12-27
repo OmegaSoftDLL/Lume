@@ -1,0 +1,637 @@
+## serial_ok.src -- the tests of std/serial. What runs everywhere: the refusals (a bad line, a bad name, a port that is not there, a port
+## that is not open, a refusal among tasks), the structures the systems are given, byte by byte (termios2 and serial_rs485 of Linux, termios
+## and the request numbers of macOS, DCB, COMMTIMEOUTS and the block of OVERLAPPED of Windows), the list of the ports. Linux and macOS: a
+## pseudo-terminal is a tty, so the other side of one is opened as a port and bytes really go both ways, with the time limits, the silence
+## that ends a frame (a second process writes with pauses), net_wait and a loop of std/evloop on the descriptor, the tasks of the language
+## that go on during a wait, and the answer about RS-485. Windows has no loopback device. With LUME_TEST_SERIAL_PORTS="COM4,COM5" (ports
+## of the machine that are quiet: nothing sends to them) the list must hold each, and the first that opens is waited on: its event, its
+## time limits, RS-485 in its DCB, tasks, a loop. Data over a real port needs two ports joined (a null-modem pair) or an adapter with its
+## transmit wire on its receive wire; with one, set LUME_TEST_SERIAL=COMn (or a /dev name) and the last test sends and reads through it.
+use std/serial
+use std/pty
+use std/netctl
+use std/evloop
+use std/testing
+
+fn sk_lin() = os_platform() == "linux"
+fn sk_pty() = os_platform() == "linux" or os_platform() == "macos"
+fn sk_has(s, w, i) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else sk_has(s, w, i + 1)
+fn sk_all(xs) = match xs
+    Nil        => true
+    Cons(h, t) => h and sk_all(t)
+
+## --- everywhere ----------------------------------------------------------------------------------------------------------------------------
+fn test_serial_line_is_checked_before_the_system() =
+    serial_line_error(serial_8n1(9600)) == "" and serial_line_error(serial_line(250000, 7, "mark", 2, "rtscts")) == ""
+    and sk_has(serial_line_error(serial_8n1(0)), "rate", 0) and sk_has(serial_line_error(serial_8n1(0 - 9600)), "rate", 0)
+    and sk_has(serial_line_error(serial_8n1(20000001)), "rate", 0)
+    and sk_has(serial_line_error(serial_line(9600, 9, "none", 1, "none")), "data bits", 0)
+    and sk_has(serial_line_error(serial_line(9600, 4, "none", 1, "none")), "data bits", 0)
+    and sk_has(serial_line_error(serial_line(9600, 8, "any", 1, "none")), "parity", 0)
+    and sk_has(serial_line_error(serial_line(9600, 8, "none", 3, "none")), "stop", 0)
+    and sk_has(serial_line_error(serial_line(9600, 8, "none", 1, "dtr")), "flow", 0)
+
+fn sk_some_name() = if os_platform() == "windows" then "COM1" else "/dev/ttyS0"
+fn test_serial_open_refuses_a_bad_rate() =
+    let p = serial_open(sk_some_name(), serial_8n1(0)) in
+    let q = serial_open(sk_some_name(), serial_line(9600, 8, "none", 7, "none")) in
+    p.ok == 0 and sk_has(p.err, "rate", 0) and q.ok == 0 and sk_has(q.err, "stop", 0) and serial_fd(p) == 0 - 1
+
+fn test_serial_open_refuses_a_bad_name() =
+    let a = serial_open("", serial_8n1(9600)) in
+    let b = serial_open("COM3" + chr(0) + "x", serial_8n1(9600)) in
+    a.ok == 0 and sk_has(a.err, "not a port name", 0) and b.ok == 0 and sk_has(b.err, "not a port name", 0)
+
+fn test_serial_windows_names() =
+    let bs = chr(92) in
+    let pre = bs + bs + "." + bs in
+    srl_win_path("COM3") == pre + "COM3" and srl_win_path("com12") == pre + "com12" and srl_win_path(pre + "COM12") == pre + "COM12"
+    and srl_win_path(pre + "CNCA0") == pre + "CNCA0" and srl_win_path("COM") == "" and srl_win_path("COM3x") == "" and srl_win_path("LPT1") == ""
+    and srl_win_path("notes.txt") == "" and srl_win_path("/dev/ttyUSB0") == "" and srl_win_path("C:" + bs + "x") == "" and srl_win_path("COM" + chr(233)) == ""
+
+fn test_serial_linux_names() = srl_lin_path("ttyUSB0") == "/dev/ttyUSB0" and srl_lin_path("/dev/ttyS1") == "/dev/ttyS1" and srl_lin_path("/tmp/vport") == "/tmp/vport" and srl_lin_path("") == ""
+
+fn test_serial_a_port_that_is_not_there() =
+    if os_platform() == "windows" then
+        let p = serial_open("COM250", serial_8n1(9600)) in
+        let q = serial_open("notes.txt", serial_8n1(9600)) in
+        p.ok == 0 and sk_has(p.err, "no such port", 0) and sk_has(p.err, "Windows error 2", 0) and q.ok == 0 and sk_has(q.err, "not a port name", 0)
+    else if sk_lin() then
+        let p = serial_open("/dev/ttyNOPE9", serial_8n1(9600)) in
+        let q = serial_open("/dev/null", serial_8n1(9600)) in
+        p.ok == 0 and sk_has(p.err, "no such port", 0) and sk_has(p.err, "errno 2", 0) and q.ok == 0 and sk_has(q.err, "not a serial port", 0)
+    else
+        let p = serial_open("/dev/ttyS0", serial_8n1(9600)) in
+        p.ok == 0
+
+## every call on a port that is not open refuses, and none of them reaches the system
+fn sk_refuses(p) =
+    let r = serial_read(p, 16, 0, 0) in
+    let f = serial_read_frame(p, 16, 0, 1000) in
+    let l = serial_lines(p) in
+    let g = serial_get_line(p) in
+    let s = serial_set_line(p, serial_8n1(19200)) in
+    let e = serial_errors(p) in
+    let rs = serial_rs485(p, 1, 1, 0, 0) in
+    let rz = serial_rs485_state(p) in
+    rs.ok == 0 and rs.how == "off" and sk_has(rs.err, "not open", 0) and rz.on == 0 and rz.how == "off" and serial_event(p) == 0 and
+    r.n == 0 - 1 and r.data == "" and sk_has(r.err, "not open", 0) and f.n == 0 - 1 and sk_has(f.err, "not open", 0)
+    and serial_write(p, "x") == 0 - 1 and serial_write_wait(p, "x", 10) == 0 - 1 and serial_drain(p) == 0 and serial_drain_wait(p, 10) == 0
+    and serial_flush(p) == 0 and serial_flush_input(p) == 0 and serial_flush_output(p) == 0
+    and serial_available(p) == 0 - 1 and serial_wait(p, 0) == 0 - 1 and serial_fd(p) == 0 - 1
+    and l.ok == 0 and sk_has(l.err, "not open", 0) and g.ok == 0 and s.ok == 0 and sk_has(s.err, "not open", 0) and e.ok == 0
+    and serial_set_rts(p, 1) == 0 and serial_set_dtr(p, 0) == 0 and serial_break(p, 1) == 0 and serial_close(p) == 0
+fn test_serial_a_port_that_did_not_open_refuses_everything() = sk_refuses(serial_open("", serial_8n1(9600)))
+
+fn test_serial_character_times() =
+    serial_char_bits(serial_8n1(9600)) == 10 and serial_char_bits(serial_8e1(9600)) == 11 and serial_char_bits(serial_line(9600, 7, "even", 2, "none")) == 11
+    and serial_char_us(serial_8e1(9600)) == 1146 and serial_char_us(serial_8n1(115200)) == 87
+    and serial_rtu_silence_us(serial_8e1(9600)) == 4011 and serial_rtu_silence_us(serial_8e1(19200)) == 2006
+    and serial_rtu_silence_us(serial_8e1(38400)) == 1750 and serial_rtu_silence_us(serial_8n1(115200)) == 1750
+    and serial_rtu_silence_us(serial_8n1(300)) == 116667
+
+fn test_serial_same_line() =
+    serial_line_same(serial_8e1(9600), serial_8e1(9600)) and serial_line_same(serial_8n1(115200), serial_8n1(115942)) and serial_line_same(serial_8n1(115200), serial_8n1(113000))
+    and serial_line_same(serial_8n1(115200), serial_8n1(120000)) == false and serial_line_same(serial_8e1(9600), serial_8n1(9600)) == false
+    and serial_line_same(serial_8n1(9600), serial_line(9600, 7, "none", 1, "none")) == false and serial_line_same(serial_8n1(9600), serial_line(9600, 8, "none", 2, "none")) == false
+    and serial_line_same(serial_8n1(9600), serial_line(9600, 8, "none", 1, "xonxoff")) == false
+
+## --- the DCB of Windows, field by field ----------------------------------------------------------------------------------------------------
+fn sk_dcb(line, rts, dtr) = srl_dcb(srl_p32(buf_new(28), 0, 28), line, rts, dtr)
+fn sk_dcb_is(b, baud, flags, size, parity, stop) = srl_g32(b, 0) == 28 and srl_g32(b, 4) == baud and srl_g32(b, 8) == flags and buf_get(b, 18) == size and buf_get(b, 19) == parity and buf_get(b, 20) == stop and buf_get(b, 21) == 17 and buf_get(b, 22) == 19 and srl_g16(b, 12) == 0
+fn test_serial_dcb_of_each_setting() =
+    sk_dcb_is(sk_dcb(serial_8n1(9600), 1, 1), 9600, 4113, 8, 0, 0)
+    and sk_dcb_is(sk_dcb(serial_8e1(19200), 1, 1), 19200, 4115, 8, 2, 0)
+    and sk_dcb_is(sk_dcb(serial_8o1(115200), 1, 1), 115200, 4115, 8, 1, 0)
+    and sk_dcb_is(sk_dcb(serial_line(1200, 7, "mark", 2, "none"), 1, 1), 1200, 4115, 7, 3, 2)
+    and sk_dcb_is(sk_dcb(serial_line(250000, 6, "space", 1, "none"), 1, 1), 250000, 4115, 6, 4, 0)
+    and sk_dcb_is(sk_dcb(serial_line(50, 5, "none", 2, "none"), 1, 1), 50, 4113, 5, 0, 1)
+    and sk_dcb_is(sk_dcb(serial_line(57600, 8, "none", 1, "rtscts"), 1, 1), 57600, 8213, 8, 0, 0)
+    and sk_dcb_is(sk_dcb(serial_line(57600, 8, "even", 1, "xonxoff"), 1, 1), 57600, 4883, 8, 2, 0)
+    and sk_dcb_is(sk_dcb(serial_8n1(9600), 0, 0), 9600, 1, 8, 0, 0)
+    and sk_dcb_is(sk_dcb(serial_8n1(9600), 0, 1), 9600, 17, 8, 0, 0)
+    and sk_dcb_is(sk_dcb(serial_8n1(9600), 1, 0), 9600, 4097, 8, 0, 0)
+fn test_serial_dcb_never_stops_on_an_error_and_keeps_every_byte() =
+    let f = srl_g32(sk_dcb(serial_line(9600, 8, "even", 1, "rtscts"), 1, 1), 8) in
+    bit_and(f, 16384) == 0 and bit_and(f, 1024) == 0 and bit_and(f, 2048) == 0 and bit_and(f, 64) == 0 and bit_and(f, 8) == 0 and bit_and(f, 1) == 1
+fn test_serial_dcb_limits() =
+    let fresh = sk_dcb(serial_8n1(9600), 1, 1) in
+    let old = srl_p16(srl_p16(srl_p32(buf_new(28), 0, 28), 14, 100), 16, 200) in
+    let kept = srl_dcb(old, serial_8n1(9600), 1, 1) in
+    srl_g16(fresh, 14) == 2048 and srl_g16(fresh, 16) == 512 and srl_g16(kept, 14) == 100 and srl_g16(kept, 16) == 200
+fn sk_dcb_back(line) = let g = srl_undcb(sk_dcb(line, 1, 1)) in g.baud == line.baud and g.bits == line.bits and g.parity == line.parity and g.stop == line.stop and g.flow == line.flow
+fn test_serial_dcb_reads_back() =
+    sk_dcb_back(serial_8n1(9600)) and sk_dcb_back(serial_8e1(19200)) and sk_dcb_back(serial_8o1(300)) and sk_dcb_back(serial_line(4800, 7, "mark", 2, "rtscts"))
+    and sk_dcb_back(serial_line(2400, 6, "space", 1, "xonxoff")) and sk_dcb_back(serial_line(110, 5, "none", 2, "none")) and sk_dcb_back(serial_line(3000000, 8, "none", 1, "none"))
+fn sk_ctm_is(b, a0, a1, a2, a3, a4) = srl_g32(b, 0) == a0 and srl_g32(b, 4) == a1 and srl_g32(b, 8) == a2 and srl_g32(b, 12) == a3 and srl_g32(b, 16) == a4
+## a read never waits in the driver (MAXDWORD, 0, 0); only a write has a time limit there
+fn test_serial_windows_timeouts() =
+    sk_ctm_is(srl_ctm(0), 4294967295, 0, 0, 0, 0) and sk_ctm_is(srl_ctm(40), 4294967295, 0, 0, 0, 40) and sk_ctm_is(srl_ctm(1000), 4294967295, 0, 0, 0, 1000)
+## the handle is opened overlapped, and the block the system writes into holds the three events at the place of hEvent (24 of each 32 bytes)
+fn test_serial_windows_opens_overlapped_with_three_events() =
+    let b = srl_ovs(1111, 2222, 3333) in
+    srl_open_flags() == 1073741824 and buf_len(b) == 128 and buf_get_u64le(b, 24) == 1111 and buf_get_u64le(b, 56) == 2222 and buf_get_u64le(b, 88) == 3333
+    and buf_get_u64le(b, 0) == 0 and buf_get_u64le(b, 8) == 0 and buf_get_u64le(b, 16) == 0 and buf_get_u64le(b, 32) == 0 and buf_get_u64le(b, 64) == 0 and buf_get_u64le(b, 96) == 0
+## a silence below 30 ms is measured with the clock once a byte came; everything else waits on the event, 1000 ms a piece at most (1 ms
+## once the tasks of the program have started)
+fn test_serial_windows_waits_on_the_event_or_by_the_clock() =
+    srl_spins(0, 2000000) == false and srl_spins(3, 2000000) and srl_spins(3, 29999999) and srl_spins(3, 30000000) == false and srl_spins(3, 0 - 1) == false and srl_spins(3, 0)
+    and (if srl_tasks() then srl_wms(0 - 1, 5) == 1 and srl_wms(50000005, 5) == 1
+         else srl_wms(0 - 1, 5) == 1000 and srl_wms(50000005, 5) == 50 and srl_wms(5000000005, 5) == 1000 and srl_wms(1500005, 5) == 2 and srl_wms(6, 5) == 1)
+## RS-485 in the DCB: fRtsControl = toggle (12288); with RTS / CTS flow control the handshake stays
+fn test_serial_dcb_of_rs485() =
+    sk_dcb_is(sk_dcb(serial_8n1(9600), 2, 1), 9600, 12305, 8, 0, 0) and sk_dcb_is(sk_dcb(serial_8e1(19200), 2, 0), 19200, 12291, 8, 2, 0)
+    and sk_dcb_is(sk_dcb(serial_line(57600, 8, "none", 1, "rtscts"), 2, 1), 57600, 8213, 8, 0, 0) and sk_dcb_back(serial_8e1(19200))
+    and (srl_undcb(sk_dcb(serial_8e1(19200), 2, 1))).flow == "none"
+## struct serial_rs485 of Linux
+fn sk_rs_is(b, flags, before, after) = buf_len(b) == 32 and srl_g32(b, 0) == flags and srl_g32(b, 4) == before and srl_g32(b, 8) == after and srl_g32(b, 12) == 0 and srl_g32(b, 28) == 0
+fn test_serial_rs485_structure_of_linux() =
+    sk_rs_is(srl_rs_buf(1, 1, 0, 0), 3, 0, 0) and sk_rs_is(srl_rs_buf(1, 0, 0, 0), 5, 0, 0) and sk_rs_is(srl_rs_buf(1, 1, 2, 7), 3, 2, 7) and sk_rs_is(srl_rs_buf(0, 1, 2, 7), 0, 0, 0)
+
+## --- the termios2 of Linux, field by field -------------------------------------------------------------------------------------------------
+fn sk_tio(line) = srl_tio(buf_new(44), line)
+fn sk_tio_is(b, iflag, cflag, baud) = srl_g32(b, 0) == iflag and srl_g32(b, 4) == 0 and srl_g32(b, 8) == cflag and srl_g32(b, 12) == 0 and buf_get(b, 22) == 0 and buf_get(b, 23) == 1 and buf_get(b, 25) == 17 and buf_get(b, 26) == 19 and srl_g32(b, 36) == baud and srl_g32(b, 40) == baud
+fn test_serial_termios_of_each_setting() =
+    sk_tio_is(sk_tio(serial_8n1(9600)), 0, 6320, 9600)
+    and sk_tio_is(sk_tio(serial_8e1(19200)), 0, 6576, 19200)
+    and sk_tio_is(sk_tio(serial_8o1(115200)), 0, 7088, 115200)
+    and sk_tio_is(sk_tio(serial_line(1200, 7, "mark", 2, "none")), 0, 1073748960, 1200)
+    and sk_tio_is(sk_tio(serial_line(250000, 6, "space", 1, "none")), 0, 1073748368, 250000)
+    and sk_tio_is(sk_tio(serial_line(50, 5, "none", 2, "none")), 0, 6336, 50)
+    and sk_tio_is(sk_tio(serial_line(57600, 8, "none", 1, "rtscts")), 0, 2147489968, 57600)
+    and sk_tio_is(sk_tio(serial_line(12345, 8, "even", 1, "xonxoff")), 5120, 6576, 12345)
+fn test_serial_termios_keeps_what_is_not_the_line() =
+    let old = buf_set(buf_set(srl_p32(srl_p32(srl_p32(srl_p32(buf_new(44), 0, 11522), 4, 5), 8, 3261), 12, 35387), 16, 7), 17, 3) in
+    let b = srl_tio(old, serial_8n1(9600)) in
+    srl_g32(b, 0) == 0 and srl_g32(b, 4) == 0 and srl_g32(b, 12) == 0 and srl_g32(b, 8) == 7344 and buf_get(b, 16) == 7 and buf_get(b, 17) == 3
+fn sk_tio_back(line) = let g = srl_untio(sk_tio(line)) in g.baud == line.baud and g.bits == line.bits and g.parity == line.parity and g.stop == line.stop and g.flow == line.flow
+fn test_serial_termios_reads_back() =
+    sk_tio_back(serial_8n1(9600)) and sk_tio_back(serial_8e1(19200)) and sk_tio_back(serial_8o1(300)) and sk_tio_back(serial_line(4800, 7, "mark", 2, "rtscts"))
+    and sk_tio_back(serial_line(2400, 6, "space", 1, "xonxoff")) and sk_tio_back(serial_line(110, 5, "none", 2, "none")) and sk_tio_back(serial_line(3000000, 8, "none", 1, "none"))
+
+## --- the termios of macOS, field by field, and its request numbers ---------------------------------------------------------------------------
+fn sk_mtio(line) = srl_mtio(buf_new(72), line, line.baud)
+fn sk_mtio_is(b, iflag, cflag, baud) = buf_len(b) == 72 and buf_get_u64le(b, 0) == iflag and buf_get_u64le(b, 8) == 0 and buf_get_u64le(b, 16) == cflag and buf_get_u64le(b, 24) == 0 and buf_get(b, 44) == 17 and buf_get(b, 45) == 19 and buf_get(b, 48) == 1 and buf_get(b, 49) == 0 and buf_get_u64le(b, 56) == baud and buf_get_u64le(b, 64) == baud
+fn test_serial_macos_termios_of_each_setting() =
+    sk_mtio_is(sk_mtio(serial_8n1(9600)), 0, 35584, 9600)
+    and sk_mtio_is(sk_mtio(serial_8e1(19200)), 0, 39680, 19200)
+    and sk_mtio_is(sk_mtio(serial_8o1(115200)), 0, 47872, 115200)
+    and sk_mtio_is(sk_mtio(serial_line(50, 5, "none", 2, "none")), 0, 35840, 50)
+    and sk_mtio_is(sk_mtio(serial_line(1200, 7, "even", 2, "none")), 0, 40448, 1200)
+    and sk_mtio_is(sk_mtio(serial_line(57600, 8, "none", 1, "rtscts")), 0, 232192, 57600)
+    and sk_mtio_is(sk_mtio(serial_line(12345, 6, "odd", 1, "xonxoff")), 1536, 47360, 12345)
+fn test_serial_macos_termios_keeps_what_is_not_the_line() =
+    let old = buf_set(buf_set(buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_new(72), 0, 11522), 8, 3), 16, 19200), 24, 1483), 32, 4), 51, 9) in
+    let b = srl_mtio(old, serial_8n1(9600), 9600) in
+    buf_get_u64le(b, 0) == 0 and buf_get_u64le(b, 8) == 0 and buf_get_u64le(b, 24) == 0 and buf_get_u64le(b, 16) == 51968 and buf_get(b, 32) == 4 and buf_get(b, 51) == 9
+fn sk_mtio_back(line) = let g = srl_unmtio(sk_mtio(line), 0) in g.baud == line.baud and g.bits == line.bits and g.parity == line.parity and g.stop == line.stop and g.flow == line.flow
+fn test_serial_macos_termios_reads_back() =
+    sk_mtio_back(serial_8n1(9600)) and sk_mtio_back(serial_8e1(19200)) and sk_mtio_back(serial_8o1(300)) and sk_mtio_back(serial_line(4800, 7, "even", 2, "rtscts"))
+    and sk_mtio_back(serial_line(2400, 6, "odd", 1, "xonxoff")) and sk_mtio_back(serial_line(110, 5, "none", 2, "none")) and sk_mtio_back(serial_line(3000000, 8, "none", 1, "none"))
+    and (srl_unmtio(sk_mtio(serial_8n1(9600)), 250000)).baud == 250000
+## each request number is what the header of the system makes of it
+fn sk_io(g, n) = 536870912 + 256 * g + n
+fn sk_ior(g, n, bytes) = 1073741824 + 65536 * bytes + 256 * g + n
+fn sk_iow(g, n, bytes) = 2147483648 + 65536 * bytes + 256 * g + n
+fn test_serial_macos_request_numbers() =
+    let q = srl_rq_mac() in
+    q.excl == sk_io(116, 13) and q.mget == sk_ior(116, 106, 4) and q.mbis == sk_iow(116, 108, 4) and q.mbic == sk_iow(116, 107, 4) and q.nread == sk_ior(102, 127, 4)
+    and q.sbrk == sk_io(116, 123) and q.cbrk == sk_io(116, 122) and q.geta == sk_ior(116, 19, 72) and q.seta == sk_iow(116, 20, 72) and q.speed == sk_iow(84, 2, 8)
+    and q.drain == sk_io(116, 94) and q.flush == sk_iow(116, 16, 4)
+## the set of descriptors select is given: one bit, in a buffer of whole 32-bit words
+fn test_serial_macos_descriptor_set() =
+    let a = srl_fdset(0) in
+    let b = srl_fdset(9) in
+    let c = srl_fdset(70) in
+    buf_len(a) == 4 and buf_get(a, 0) == 1 and buf_len(b) == 4 and buf_get(b, 1) == 2 and buf_get(b, 0) == 0 and buf_len(c) == 12 and buf_get(c, 8) == 64
+fn sk_mac_names(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.name + "=" + h.about + ";" + sk_mac_names(t)
+fn test_serial_macos_ports_are_the_call_out_devices() =
+    sk_mac_names(srl_ports_mac("console\ncu.usbserial-1420\ntty.usbserial-1420\ncu.\nnull\ncu.Bluetooth-Incoming-Port\n", 0, Nil)) == "/dev/cu.usbserial-1420=usbserial-1420;/dev/cu.Bluetooth-Incoming-Port=Bluetooth-Incoming-Port;"
+
+fn test_serial_reading_rules() =
+    srl_until(0, 100, 7, 900, 50) == 100 and srl_until(0, 0 - 1, 7, 900, 50) == 0 - 1 and srl_until(2, 100, 7, 900, 50) == 57 and srl_until(2, 100, 7, 55, 50) == 55
+    and srl_until(2, 100, 7, 0 - 1, 50) == 57 and srl_until(2, 100, 0 - 1, 900, 50) == 900 and srl_until(2, 100, 0 - 1, 0 - 1, 50) == 0 - 1
+    and srl_gap(0, 50, 9050) == 0 and srl_gap(3, 50, 9050) == 9
+
+## --- the ports of the machine --------------------------------------------------------------------------------------------------------------
+fn sk_ports_ok(xs) = match xs
+    Nil        => true
+    Cons(h, t) => count(h.name) > 0 and count(h.about) > 0 and (os_platform() == "windows" or sk_has(h.name, "/dev/", 0)) and sk_ports_ok(t)
+fn sk_ports_text(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => sk_ports_text(t, acc + h.name + " = " + h.about + "\n")
+fn test_serial_ports_are_listed() = sk_ports_ok(serial_ports())
+## LUME_TEST_SERIAL_PORTS="COM4,COM5": the list has to hold each of them (on the machine where somebody knows what is there)
+fn sk_port_in(xs, name) = match xs
+    Nil        => false
+    Cons(h, t) => h.name == name or sk_port_in(t, name)
+fn sk_each_in(xs, names, i, j) =
+    if i > count(names) then true
+    else if j < count(names) and at(names, j) != "," then sk_each_in(xs, names, i, j + 1)
+    else (j == i or sk_port_in(xs, slice(names, i, j))) and sk_each_in(xs, names, j + 1, j + 1)
+fn test_serial_ports_named_by_the_environment_are_in_the_list() =
+    let want = skip_without("LUME_TEST_SERIAL_PORTS") in
+    if want == "" then true else sk_each_in(serial_ports(), want, 0, 0)
+
+## --- Linux, macOS: the other side of a pseudo-terminal is a port ----------------------------------------------------------------------------------
+fn sk_slave(m, line) = if m.ok == 0 then serial_open("", line) else serial_open(pty_slave_name(m.hpc), line)
+fn sk_end(m, p) = let a = serial_close(p) in let b = pty_close(m) in a
+## what the master side gets within ms
+fn sk_master(m, want, till, acc) =
+    let s = pty_read(m) in
+    let got = acc + s in
+    if count(got) >= want or os_monotonic_ns() >= till then got else (let z = os_sleep_ms(2) in sk_master(m, want, till, got))
+fn sk_master_read(m, want, ms) = sk_master(m, want, os_monotonic_ns() + ms * 1000000, "")
+fn sk_ms(since) = (os_monotonic_ns() - since) / 1000000
+
+fn test_serial_pty_opens_a_tty_and_bytes_go_both_ways() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let w1 = pty_write(m, "hello") in
+    let r1 = serial_read(p, 64, 1000, 20) in
+    let raw = "a" + chr(0) + chr(255) + chr(13) + chr(10) + chr(3) + chr(17) + chr(19) + chr(26) + chr(127) + "z" in
+    let w2 = serial_write(p, raw) in
+    let back = sk_master_read(m, count(raw), 1000) in
+    let d = serial_drain(p) in
+    let w3 = pty_write(m, raw) in
+    let r3 = serial_read(p, 64, 1000, 20) in
+    let c = sk_end(m, p) in
+    p.ok == 1 and p.err == "" and serial_fd(p) == 0 - 1 and p.fd > 2 and p.took == 1 and p.line.baud == 9600 and p.line.bits == 8 and p.line.parity == "none" and p.line.stop == 1 and p.line.flow == "none"
+    and w1 == 5 and r1.n == 5 and r1.data == "hello" and r1.err == "" and w2 == count(raw) and d == 1 and back == raw and w3 == count(raw) and r3.data == raw and c == 1
+
+## macOS keeps the bytes in the queue until the other side of a pseudo-terminal reads them, so the wait ends by its limit; Linux hands them over at once
+fn test_serial_pty_a_drain_has_a_limit() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let d0 = serial_drain_wait(p, 1000) in
+    let w = serial_write(p, "held") in
+    let t0 = os_monotonic_ns() in
+    let d1 = serial_drain_wait(p, 60) in
+    let ms = sk_ms(t0) in
+    let back = sk_master_read(m, 4, 1000) in
+    let d2 = serial_drain_wait(p, 1000) in
+    let d3 = serial_drain_wait(p, 0 - 1) in
+    let c = sk_end(m, p) in
+    d0 == 1 and w == 4 and ms < 1000 and (if srl_mac() then d1 == 0 and ms >= 60 else d1 == 1) and back == "held" and d2 == 1 and d3 == 1 and c == 1
+
+## 9600 8E1, then a second TCGETS2: the rate took; a pseudo-terminal keeps 8 bits without parity (its driver says so), and `took` tells it
+fn test_serial_linux_the_line_is_asked_again_after_it_is_set() =
+    if sk_lin() == false then skip_test("the termios2 of a pseudo-terminal: Linux") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8e1(9600)) in
+    let g = serial_get_line(p) in
+    let raw = buf_new(44) in
+    let r = srl_ioctl(p.fd, 2150388778, raw) in
+    let p2 = serial_set_line(p, serial_line(12345, 8, "none", 2, "xonxoff")) in
+    let g2 = serial_get_line(p2) in
+    let p3 = serial_set_line(p2, serial_line(9600, 9, "none", 1, "none")) in
+    let g3 = serial_get_line(p3) in
+    let c = sk_end(m, p) in
+    p.ok == 1 and g.ok == 1 and g.line.baud == 9600 and p.line.baud == 9600 and g.line.stop == 1 and g.line.flow == "none"
+    and r == 0 and srl_g32(raw, 40) == 9600 and srl_g32(raw, 36) == 9600 and srl_g32(raw, 12) == 0 and srl_g32(raw, 4) == 0 and srl_g32(raw, 0) == 0 and buf_get(raw, 23) == 1 and buf_get(raw, 22) == 0
+    and bit_and(srl_g32(raw, 8), 2048 + 128) == 2048 + 128
+    and p.took == (if g.line.parity == "even" then 1 else 0) and g.line.bits == 8
+    and p2.ok == 1 and p2.took == 1 and g2.line.baud == 12345 and g2.line.stop == 2 and g2.line.flow == "xonxoff" and g2.line.parity == "none"
+    and p3.ok == 1 and sk_has(p3.err, "data bits", 0) and g3.line.baud == 12345 and c == 1
+
+fn test_serial_pty_time_limits() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(19200)) in
+    let t0 = os_monotonic_ns() in
+    let r0 = serial_read(p, 16, 0, 0) in
+    let d0 = sk_ms(t0) in
+    let t1 = os_monotonic_ns() in
+    let r1 = serial_read(p, 16, 60, 10) in
+    let d1 = sk_ms(t1) in
+    let w = pty_write(m, "ab") in
+    let t2 = os_monotonic_ns() in
+    let r2 = serial_read(p, 16, 3000, 40) in
+    let d2 = sk_ms(t2) in
+    let w3 = pty_write(m, "cdef") in
+    let t3 = os_monotonic_ns() in
+    let r3 = serial_read(p, 4, 3000, 2000) in
+    let d3 = sk_ms(t3) in
+    let w4 = pty_write(m, "gh") in
+    let t4 = os_monotonic_ns() in
+    let r4 = serial_read(p, 16, 80, 0 - 1) in
+    let d4 = sk_ms(t4) in
+    let w5 = pty_write(m, "ij") in
+    let z = os_sleep_ms(20) in
+    let r5 = serial_read(p, 16, 3000, 0) in
+    let c = sk_end(m, p) in
+    r0.n == 0 and r0.err == "" and d0 < 50 and r1.n == 0 and r1.err == "" and d1 >= 60 and d1 < 1000
+    and r2.data == "ab" and d2 >= 40 and d2 < 1500 and r2.gap_us >= 40000 and r2.gap_us < 1000000
+    and r3.data == "cdef" and d3 < 1000 and r4.data == "gh" and d4 >= 80 and d4 < 1500 and r5.data == "ij" and c == 1
+
+## a second process writes "one", 5 ms later "two", 150 ms later "three": a silence of 40 ms cuts after "onetwo", and "three" is the next frame
+fn sk_writer(m) =
+    let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in
+    if pid != 0 then pid else
+    let z0 = os_sleep_ms(30) in
+    let a = pty_write(m, "one") in
+    let z1 = os_sleep_ms(5) in
+    let b = pty_write(m, "two") in
+    let z2 = os_sleep_ms(150) in
+    let c = pty_write(m, "three") in
+    (unsafe sys_call(231, 0, 0, 0, 0, 0))
+fn sk_reap(pid) = let st = buf_new(8) in let r = (unsafe sys_call(61, pid, buf_addr(st), 0, 0, 0)) in if buf_len(st) > 0 then r else 0
+fn test_serial_pty_a_frame_ends_with_a_silence() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8e1(9600)) in
+    let pid = sk_writer(m) in
+    let t1 = os_monotonic_ns() in
+    let f1 = serial_read_frame(p, 256, 2000, 40000) in
+    let d1 = sk_ms(t1) in
+    let f2 = serial_read_frame(p, 256, 2000, 40000) in
+    let f3 = serial_read_frame(p, 256, 50, 40000) in
+    let w = sk_reap(pid) in
+    let c = sk_end(m, p) in
+    pid > 0 and f1.data == "onetwo" and f1.n == 6 and f1.err == "" and f1.gap_us >= 40000 and f1.gap_us < 140000 and d1 >= 70 and d1 < 180
+    and f2.data == "three" and f2.gap_us >= 40000 and f3.n == 0 and f3.data == "" and f3.err == "" and w == pid and c == 1
+
+## the silence of Modbus RTU at 19200 8E1 (2006 microseconds), measured: how much later than asked does the frame end? Said, not judged
+## harder than 20 ms (a loaded machine), and a frame that fills its room ends at once
+fn test_serial_pty_a_short_silence_is_measured_by_the_clock() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let line = serial_8e1(19200) in
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, line) in
+    let us = serial_rtu_silence_us(line) in
+    let w = pty_write(m, chr(1) + chr(3) + chr(0) + chr(0) + chr(0) + chr(2) + chr(196) + chr(11)) in
+    let f = serial_read_frame(p, 256, 1000, us) in
+    let w2 = pty_write(m, "12345678") in
+    let t = os_monotonic_ns() in
+    let g = serial_read_frame(p, 8, 1000, 500000) in
+    let d = sk_ms(t) in
+    let say = os_setenv("LUME_TEST_SERIAL_GAP_US", str(f.gap_us)) in
+    let c = sk_end(m, p) in
+    us == 2006 and f.n == 8 and ord_at(f.data, 6) == 196 and f.gap_us >= us and f.gap_us < us + 20000 and g.n == 8 and g.data == "12345678" and d < 400 and c == 1
+
+fn test_serial_pty_wait_available_flush_and_net_wait() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(115200)) in
+    let t0 = os_monotonic_ns() in
+    let w0 = serial_wait(p, 50) in
+    let d0 = sk_ms(t0) in
+    let n0 = net_wait(p.fd, epoll_in(), 30) in
+    let w = pty_write(m, "xyz") in
+    let w1 = serial_wait(p, 1000) in
+    let n1 = net_wait(p.fd, epoll_in(), 1000) in
+    let a1 = serial_available(p) in
+    let fl = serial_flush_input(p) in
+    let a2 = serial_available(p) in
+    let w2 = serial_wait(p, 20) in
+    let wr = serial_write(p, "out") in
+    let fo = serial_flush_output(p) in
+    let fb = serial_flush(p) in
+    let w3 = pty_write(m, "q") in
+    let w4 = serial_wait(p, 0 - 1) in
+    let r = serial_read(p, 8, 0, 0) in
+    let c = sk_end(m, p) in
+    w0 == 0 and d0 >= 50 and d0 < 1000 and n0 == 0 and w1 == 1 and bit_and(n1, epoll_in()) == epoll_in() and a1 == 3 and fl == 1 and a2 == 0 and w2 == 0
+    and wr == 3 and fo == 1 and fb == 1 and w4 == 1 and r.data == "q" and c == 1
+
+## a pseudo-terminal has no wires: the calls answer (a refusal with its reason, or the lines), never a stop; a break and a drain are taken
+fn test_serial_pty_lines_break_and_errors_answer() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let l = serial_lines(p) in
+    let rts = serial_set_rts(p, 0) in
+    let dtr = serial_set_dtr(p, 1) in
+    let e = serial_errors(p) in
+    let b = serial_break(p, 2) in
+    let d = serial_drain(p) in
+    let c = sk_end(m, p) in
+    (l.ok == 1 or (l.ok == 0 and sk_has(l.err, "errno", 0))) and (rts == 0 or rts == 1) and (dtr == 0 or dtr == 1) and (e.ok == 0 or e.ok == 1) and (b == 1 or sk_lin() == false) and d == 1 and c == 1
+
+fn test_serial_pty_a_closed_port_refuses_everything() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let copy = {p with err: ""} in
+    let c = serial_close(p) in
+    let again = sk_refuses(p) and sk_refuses(copy) in
+    let mc = pty_close(m) in
+    p.ok == 1 and c == 1 and again
+
+fn test_serial_pty_the_other_side_goes_away() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let w = pty_write(m, "last") in
+    let r1 = serial_read(p, 64, 1000, 20) in
+    let mc = pty_close(m) in
+    let r2 = serial_read(p, 64, 300, 20) in
+    let c = serial_close(p) in
+    r1.data == "last" and (r2.n == 0 - 1 or r2.n == 0) and r2.err != "" and c == 1
+
+## --- RS-485 on a pseudo-terminal: no driver turns its line and it may have no RTS; the answer says which, and the port goes on -------------
+fn test_serial_pty_rs485_answers_and_the_port_goes_on() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8e1(19200)) in
+    let bad = serial_rs485(p, 1, 1, 2000, 0) in
+    let r = serial_rs485(p, 1, 1, 0, 1) in
+    let st = serial_rs485_state(p) in
+    let w = serial_write(p, "frame") in
+    let back = sk_master_read(m, 5, 1000) in
+    let off = serial_rs485(p, 0, 1, 0, 0) in
+    let st2 = serial_rs485_state(p) in
+    let w2 = serial_write(p, "next") in
+    let back2 = sk_master_read(m, 4, 1000) in
+    let say = os_setenv("LUME_TEST_SERIAL_RS485", r.how + " " + r.err) in
+    let c = sk_end(m, p) in
+    bad.ok == 0 and sk_has(bad.err, "0 to 1000", 0)
+    and ((r.ok == 1 and (r.how == "driver" or r.how == "module") and r.err == "" and st.on == 1 and st.how == r.how) or (r.ok == 0 and r.how == "off" and sk_has(r.err, "RS-485", 0) and st.on == 0))
+    and w == 5 and back == "frame" and off.ok == 1 and off.how == "off" and st2.on == 0 and w2 == 4 and back2 == "next" and c == 1
+
+## --- the tasks of the language go on while a port waits ------------------------------------------------------------------------------------
+fn sk_ticker(on, n) =
+    while on.get()
+        sleep(5)
+        n.set(n.get() + 1)
+fn sk_late_writer(m, text) =
+    sleep(60)
+    pty_write(m, text)
+## a read that waits 300 ms for nothing, then a frame another task writes 60 ms later, then a wait of 100 ms: the ticker (every 5 ms) goes on
+fn sk_tasks_pty(m, p) =
+    let on = cell(true)
+    let n = cell(0)
+    var ticks = 0
+    var empty = 0 - 9
+    var got = ""
+    var waited = 0 - 9
+    scope s
+        let t = s.spawn sk_ticker(on, n)
+        let r0 = serial_read(p, 16, 300, 0 - 1)
+        ticks = n.get()
+        empty = r0.n
+        let w = s.spawn sk_late_writer(m, "abc")
+        let f = serial_read_frame(p, 64, 2000, 40000)
+        got = f.data
+        waited = serial_wait(p, 100)
+        on.set(false)
+    let z = os_setenv("LUME_TEST_SERIAL_TICKS", str(ticks) + " in 300 ms, " + str(n.get()) + " at the end")
+    empty == 0 and ticks >= 15 and got == "abc" and waited == 0 and n.get() >= ticks + 10
+fn test_serial_pty_a_wait_lets_the_tasks_go_on() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(19200)) in
+    let ok = sk_tasks_pty(m, p) in
+    let c = sk_end(m, p) in
+    ok and c == 1
+## a port that refuses, inside a scope with a task: the refusal comes back at once and the task was not held
+fn sk_tasks_refusal(name) =
+    let on = cell(true)
+    let n = cell(0)
+    var opened = 0 - 9
+    var waited = 0 - 9
+    var read = 0 - 9
+    var ticks = 0
+    scope s
+        let t = s.spawn sk_ticker(on, n)
+        let p = serial_open(name, serial_8n1(9600))
+        opened = p.ok
+        waited = serial_wait(p, 500)
+        let r = serial_read(p, 16, 500, 0 - 1)
+        read = r.n
+        sleep(60)
+        ticks = n.get()
+        on.set(false)
+    opened == 0 and waited == 0 - 1 and read == 0 - 1 and ticks >= 3
+fn test_serial_a_refusal_among_tasks() =
+    let t0 = os_monotonic_ns() in
+    let ok = sk_tasks_refusal(if os_platform() == "windows" then "COM250" else "/dev/ttyNOPE9") in
+    ok and sk_ms(t0) < 450
+
+## --- a port in a loop of std/evloop ----------------------------------------------------------------------------------------------------------
+fn sk_loop() = loop_new_with({loop_options() with net: 0, run: 0})
+fn test_serial_pty_in_a_loop() =
+    if sk_pty() == false then skip_test("a pseudo-terminal as the port: Linux, macOS") else
+    let m = pty_open(80, 24) in
+    let p = sk_slave(m, serial_8n1(9600)) in
+    let l = sk_loop() in
+    let a = loop_fd(l, serial_fd(p), epoll_in(), (|st, ev| let r = serial_read(p, 64, 0, 0) in let z = loop_stop(l) in st + r.data)) in
+    let t = loop_after(l, 3000, (|st, ev| let z = loop_stop(l) in st + "!late")) in
+    let w = pty_write(m, "in the loop") in
+    let out = loop_run(l, "") in
+    let lc = loop_close(l) in
+    let c = sk_end(m, p) in
+    a >= 0 and out == "in the loop" and c == 1
+
+## --- a real port that is quiet (nothing sends to it), named by LUME_TEST_SERIAL_PORTS: the first of them that opens ------------------------
+fn sk_first_open(names, i, j, line) =
+    if i >= count(names) then serial_open("", line)
+    else if j < count(names) and at(names, j) != "," then sk_first_open(names, i, j + 1, line)
+    else
+        let p = serial_open(slice(names, i, j), line) in
+        if p.ok == 1 then p else sk_first_open(names, j + 1, j + 1, line)
+fn sk_win() = os_platform() == "windows"
+## Windows: the event of the port is a handle, not set while nothing came (WaitForSingleObject with 0 answers WAIT_TIMEOUT, 258), a
+## WaitCommEvent waits in the driver, and every wait ends at its time with nothing. RS-485: the answer and the DCB agree
+fn test_serial_a_quiet_port_waits_on_its_event() =
+    let want = skip_without("LUME_TEST_SERIAL_PORTS") in
+    if want == "" then true else
+    let p = sk_first_open(want, 0, 0, serial_8e1(19200)) in
+    if p.ok == 0 then skip_test("none of LUME_TEST_SERIAL_PORTS opens") else
+    let fl = serial_flush(p) in
+    let ev = serial_event(p) in
+    let sig = (if ev > 0 then srl_call(p.k.wfs, [ev, 0]) else 258) in
+    let t0 = os_monotonic_ns() in
+    let w = serial_wait(p, 80) in
+    let d0 = sk_ms(t0) in
+    let t1 = os_monotonic_ns() in
+    let r = serial_read(p, 16, 120, 0 - 1) in
+    let d1 = sk_ms(t1) in
+    let f = serial_read_frame(p, 16, 60, 2000) in
+    let av = serial_available(p) in
+    let pend = buf_get(p.st, 5) in
+    let rs = serial_rs485(p, 1, 1, 0, 0) in
+    let flags = (if sk_win() then srl_dcb_now(p) else 0) in
+    let rz = serial_rs485_state(p) in
+    let off = serial_rs485(p, 0, 1, 0, 0) in
+    let flags2 = (if sk_win() then srl_dcb_now(p) else 0) in
+    let g = serial_get_line(p) in
+    let c = serial_close(p) in
+    let say = os_setenv("LUME_TEST_SERIAL_PORT_SAID", p.name + ": event " + str(ev) + ", a wait in the driver " + str(pend) + ", RS-485 by " + rs.how + " " + rs.err) in
+    (sk_win() == false or (ev > 0 and sig == 258 and pend == 1)) and fl == 1 and w == 0 and d0 >= 80 and d0 < 1500 and r.n == 0 and r.err == "" and d1 >= 120 and d1 < 1500
+    and f.n == 0 and f.err == "" and av == 0
+    and ((rs.ok == 1 and (rs.how == "driver" or rs.how == "module") and rz.on == 1 and rz.how == rs.how) or (rs.ok == 0 and rs.how == "off" and rz.on == 0))
+    and (sk_win() == false or rs.how != "driver" or bit_and(flags, 12288) == 12288) and off.ok == 1 and (sk_win() == false or bit_and(flags2, 12288) != 12288)
+    and g.ok == 1 and g.line.baud == 19200 and c == 1 and serial_event(p) == 0 and serial_wait(p, 0) == 0 - 1
+fn sk_tasks_port(p) =
+    let on = cell(true)
+    let n = cell(0)
+    var ticks = 0
+    var empty = 0 - 9
+    var waited = 0 - 9
+    scope s
+        let t = s.spawn sk_ticker(on, n)
+        let r0 = serial_read(p, 16, 300, 0 - 1)
+        ticks = n.get()
+        empty = r0.n
+        waited = serial_wait(p, 100)
+        on.set(false)
+    let z = os_setenv("LUME_TEST_SERIAL_PORT_TICKS", str(ticks) + " in 300 ms, " + str(n.get()) + " at the end")
+    empty == 0 and waited == 0 and ticks >= 8 and n.get() > ticks
+fn test_serial_a_quiet_port_lets_the_tasks_go_on() =
+    let want = skip_without("LUME_TEST_SERIAL_PORTS") in
+    if want == "" then true else
+    let p = sk_first_open(want, 0, 0, serial_8e1(19200)) in
+    if p.ok == 0 then skip_test("none of LUME_TEST_SERIAL_PORTS opens") else
+    let ok = sk_tasks_port(p) in
+    let c = serial_close(p) in
+    ok and c == 1
+## in a loop: on Windows the event of the port is one of the handles the loop waits on (loop_window), elsewhere its descriptor (loop_fd).
+## Nothing comes, so only the timer speaks, at its time, and the loop reports no failure
+fn sk_loop_take(p, calls) = let k = calls.set(calls.get() + 1) in let r = serial_read(p, 64, 0, 0) in if r.n > 0 then [r.data] else Nil
+fn test_serial_a_quiet_port_in_a_loop() =
+    let want = skip_without("LUME_TEST_SERIAL_PORTS") in
+    if want == "" then true else
+    let p = sk_first_open(want, 0, 0, serial_8e1(19200)) in
+    if p.ok == 0 then skip_test("none of LUME_TEST_SERIAL_PORTS opens") else
+    let calls = cell(0) in
+    let l = sk_loop() in
+    let ev = serial_event(p) in
+    let a = (if ev > 0 then loop_window(l, (|u| sk_loop_take(p, calls)), [ev], (|st, e| st + e)) else loop_fd(l, serial_fd(p), epoll_in(), (|st, e| st + (serial_read(p, 64, 0, 0)).data))) in
+    let t = loop_after(l, 150, (|st, e| let z = loop_stop(l) in st + "|timer")) in
+    let t0 = os_monotonic_ns() in
+    let out = loop_run(l, "") in
+    let d = sk_ms(t0) in
+    let errs = loop_errors(l) in
+    let lc = loop_close(l) in
+    let c = serial_close(p) in
+    (sk_win() == false or ev > 0) and out == "|timer" and d >= 150 and d < 2000 and errs == Nil and c == 1
+
+## --- a real port, when the machine has one with its output joined to its input -------------------------------------------------------------
+fn test_serial_a_real_port_with_a_loopback() =
+    let name = skip_without("LUME_TEST_SERIAL") in
+    if name == "" then true else
+    let line = serial_8e1(19200) in
+    let p = serial_open(name, line) in
+    let fl = serial_flush(p) in
+    let msg = chr(1) + chr(3) + chr(0) + chr(0) + chr(0) + chr(2) + chr(196) + chr(11) in
+    let w = serial_write(p, msg) in
+    let d = serial_drain(p) in
+    let f = serial_read_frame(p, 256, 1000, serial_rtu_silence_us(line)) in
+    let w2 = serial_write(p, "ab") in
+    let wt = serial_wait(p, 1000) in
+    let av = serial_available(p) in
+    let r = serial_read(p, 16, 500, 30) in
+    let l = serial_lines(p) in
+    let r0 = serial_set_rts(p, 0) in
+    let l0 = serial_lines(p) in
+    let r1 = serial_set_rts(p, 1) in
+    let b = serial_break(p, 5) in
+    let e = serial_errors(p) in
+    let c = serial_close(p) in
+    p.ok == 1 and p.took == 1 and fl == 1 and w == 8 and d == 1 and f.data == msg and f.gap_us >= serial_rtu_silence_us(line) and w2 == 2 and wt == 1 and av >= 1 and r.data == "ab"
+    and l.ok == 1 and l.rts == 1 and l.dtr == 1 and r0 == 1 and l0.rts == 0 and r1 == 1 and b == 1 and (e.ok == 0 or e.ok == 1) and c == 1

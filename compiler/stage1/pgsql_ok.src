@@ -1,0 +1,202 @@
+## pgsql_ok.src -- std/pgsql against real servers. LUME_TEST_PGSQL names them, connection texts separated by a line break;
+## every test runs on each. LUME_TEST_PGSQL_REFUSED names connections that must NOT open (a wrong authority, a wrong
+## password ...), as "words expected in the reason|connection text", one in a line. Every test is true without a server.
+use pgsql
+use testing
+use std/date
+fn psq_lines(s, i, from) =
+    if i >= count(s) then
+        (if i > from then Cons(slice(s, from, i), Nil) else Nil)
+    else if at(s, i) == "\n" then
+        (if i > from then Cons(slice(s, from, i), psq_lines(s, i + 1, i + 1)) else psq_lines(s, i + 1, i + 1))
+    else
+        psq_lines(s, i + 1, from)
+fn psq_has(s, w, i) = if i + count(w) > count(s) then false else slice(s, i, i + count(w)) == w or psq_has(s, w, i + 1)
+fn psq_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => psq_len(t, n + 1)
+fn psq_row(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => "[" + h + "]" + psq_row(t)
+fn psq_rows(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => psq_row(h) + psq_rows(t)
+fn psq_trow(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.t + ":" + h.v + " " + psq_trow(t)
+fn psq_trows(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => psq_trow(h) + psq_trows(t)
+fn psq_rep(s, n) =
+    if n <= 0 then
+        ""
+    else if n == 1 then
+        s
+    else
+        let h = psq_rep(s, n / 2) in
+        h + h + (if n % 2 == 1 then s else "")
+fn psq_say(name, url, ok, why) = let w = if ok then 0 else os_fd_write(2, name + " [" + url + "]: " + why + "\n") in ok
+## body(db, url) on every server
+fn psq_each(name, urls, body) = match urls
+    Nil        => true
+    Cons(h, t) => let o = pgsql_open(h, 10000) in
+        let why = if o.ok == 1 then body(o.db, h) else "open: " + o.err in
+        let z = pgsql_close(o.db) in
+        let a = psq_say(name, h, why == "", why) in
+        psq_each(name, t, body) and a
+fn psq_urls() = psq_lines(skip_without("LUME_TEST_PGSQL"), 0, 0)
+fn psq_is(got, want) = if got == want then "" else "got " + slice(got, 0, 300) + " and not " + slice(want, 0, 300)
+fn psq_and(a, b) = if a != "" then a else b
+
+fn test_open_and_version() = psq_each("open", psq_urls(), fn(db, u) => if toint(slice(pgsql_version(db), 0, 2)) >= 10 and pgsql_status(db) == "idle" then "" else pgsql_version(db) + pgsql_status(db))
+fn psq_refused(xs) = match xs
+    Nil        => true
+    Cons(h, t) => let k = psq_bar(h, 0) in
+        let o = pgsql_open(slice(h, k + 1, count(h)), 10000) in
+        let good = o.ok == 0 and psq_has(o.err, slice(h, 0, k), 0) in
+        let a = psq_say("refused", h, good, if o.ok == 1 then "it opened" else o.err) in
+        let z = pgsql_close(o.db) in
+        psq_refused(t) and a
+fn psq_bar(s, i) = if i >= count(s) or at(s, i) == "|" then i else psq_bar(s, i + 1)
+fn test_refused_connections() = psq_refused(psq_lines(skip_without("LUME_TEST_PGSQL_REFUSED"), 0, 0))
+fn test_text_rows() = psq_each("rows", psq_urls(), fn(db, u) => let q = pgsql_query(db, "select n, 'v' || n, null::text from generate_series(1, 3) n where n > $1::int order by n", ["1"]) in psq_and(q.err, psq_is(psq_row(q.cols) + psq_rows(q.rows), "[n][?column?][text][2][v2][][3][v3][]")))
+fn test_typed_rows() = psq_each("typed", psq_urls(), fn(db, u) => let q = pgsql_query_args(db, "select $1::int + 1, $2::text, $3::bool, $4::bytea, $5::text, 1.50::numeric, date '2026-12-17', '\{\"a\":1}'::jsonb, 2.5::float8", [pgsql_int(41), pgsql_null(), pgsql_bool(true), pgsql_bytes("a\x00b"), pgsql_text("Ação\n'x'")]) in psq_and(q.err, psq_is(psq_trows(q.rows), "int:42 null: bool:t bytea:\\x610062 text:Ação\n'x' numeric:1.50 date:2026-12-17 json:\{\"a\": 1} float:2.5 ")))
+fn test_values_are_never_sql() = psq_each("values", psq_urls(), fn(db, u) => let a = pgsql_exec(db, "create temporary table p(id serial, name text)") in let evil = "x'); drop table p; --" in let i = pgsql_query(db, "insert into p(name) values($1) returning id", [evil]) in let q = pgsql_query(db, "select name from p", Nil) in psq_and(a.err + i.err + q.err, psq_is(str(i.changed) + psq_rows(i.rows) + psq_rows(q.rows), "1[1][" + evil + "]")))
+fn test_errors() = psq_each("errors", psq_urls(), fn(db, u) =>
+    let a = pgsql_exec(db, "select 1; select * from nowhere") in
+    let b = pgsql_query(db, "select 1 +", Nil) in
+    let c = pgsql_query(db, "select $1::int", ["x"]) in
+    let d = pgsql_query(db, "select $1::text", ["a\x00b"]) in
+    let e = pgsql_query(db, "copy p from stdin", Nil) in
+    let f = pgsql_query(db, "select 'still here'", Nil) in
+    psq_is(a.code + b.code + c.code + d.code + psq_rows(f.rows) + pgsql_status(db), "42P01" + "42601" + "22P02" + "22021" + "[still here]idle") + (if e.ok == 1 then "a copy without data" else "") + (if psq_has(a.err, "nowhere", 0) then "" else a.err))
+fn test_prepared() = psq_each("prepared", psq_urls(), fn(db, u) =>
+    let a = pgsql_prepared(db, "select $1::int * 2", [pgsql_int(4)]) in
+    let b = pgsql_prepared(db, "select $1::int * 2", [pgsql_int(5)]) in
+    let n = pgsql_query(db, "select count(*) from pg_prepared_statements", Nil) in
+    let z = pgsql_exec(db, "deallocate all") in
+    let c = pgsql_prepared(db, "select $1::int * 2", [pgsql_int(6)]) in
+    let d = pgsql_prepared(db, "select $1::int * 2", [pgsql_int(7)]) in
+    psq_and(a.err + b.err + c.err + d.err, psq_is(psq_trows(a.rows) + psq_trows(b.rows) + psq_rows(n.rows) + psq_trows(c.rows) + psq_trows(d.rows), "int:8 int:10 [1]int:12 int:14 ")))
+fn test_prepared_after_the_table_changed() = psq_each("prepared2", psq_urls(), fn(db, u) =>
+    let a = pgsql_exec(db, "create temporary table pc(a int); insert into pc values(1)") in
+    let b = pgsql_prepared(db, "select * from pc", Nil) in
+    let c = pgsql_exec(db, "alter table pc add b int default 9") in
+    let d = pgsql_prepared(db, "select * from pc", Nil) in
+    psq_and(a.err + b.err + c.err + d.err, psq_is(psq_trows(d.rows), "int:1 int:9 ")))
+fn test_transactions() = psq_each("tx", psq_urls(), fn(db, u) =>
+    let a = pgsql_exec(db, "create temporary table tt(n int primary key)") in
+    let t1 = pgsql_tx(db, fn(d) => pgsql_exec(d, "insert into tt values(1)")) in
+    let t2 = pgsql_tx(db, fn(d) => let i = pgsql_exec(d, "insert into tt values(2)") in pgsql_exec(d, "insert into tt values(1)")) in
+    let t3 = pgsql_tx(db, fn(d) => let i = pgsql_exec(d, "insert into tt values(3)") in {ok: 0}) in
+    let t4 = pgsql_tx(db, fn(d) => let i = pgsql_exec(d, "insert into tt values(4)") in let x = pgsql_tx(d, fn(e) => let j = pgsql_exec(e, "insert into tt values(5)") in pgsql_exec(e, "insert into tt values(4)")) in pgsql_exec(d, "insert into tt values(6)")) in
+    let t5 = pgsql_tx(db, fn(d) => let i = pgsql_exec(d, "select 1 / 0") in {ok: 1}) in
+    let q = pgsql_query(db, "select n from tt order by n", Nil) in
+    psq_and(a.err + t1.err + t4.err + q.err, psq_is(t2.code + "|" + t3.err + "|" + t5.code + psq_rows(q.rows) + pgsql_status(db), "23505|the body gave the transaction up|25P02[1][4][6]idle")))
+fn test_a_conflict_runs_again() = psq_each("conflict", psq_urls(), fn(db, u) =>
+    let o = pgsql_open(u, 10000) in
+    let d2 = o.db in
+    let a = pgsql_exec(db, "drop table if exists lume_conflict; create table lume_conflict(n int); insert into lume_conflict values(1)") in
+    let runs = buf_new(8) in
+    let t = pgsql_tx_level(db, "serializable", 3, fn(d) => let n = buf_set(runs, 0, buf_get(runs, 0) + 1) in let q = pgsql_query(d, "select n from lume_conflict", Nil) in let w = (if buf_get(runs, 0) == 1 then (pgsql_exec(d2, "update lume_conflict set n = n + 10")).ok else 1) in pgsql_exec(d, "update lume_conflict set n = n + 1")) in
+    let q = pgsql_query(db, "select n from lume_conflict", Nil) in
+    let z = pgsql_exec(db, "drop table lume_conflict") in
+    let c = pgsql_close(d2) in
+    psq_and(a.err + t.err, psq_is(str(buf_get(runs, 0)) + psq_rows(q.rows), "2[12]")))
+fn psq_many(i, n) =
+    if i > n then
+        Nil
+    else
+        Cons([pgsql_int(i), (if i % 7 == 0 then pgsql_null() else pgsql_text("v\t" + str(i) + "\\"))], psq_many(i + 1, n))
+fn test_many_and_copy() = psq_each("many", psq_urls(), fn(db, u) =>
+    let a = pgsql_exec(db, "create temporary table many(n int primary key, v text)") in
+    let m = pgsql_many(db, "insert into many values($1, $2)", psq_many(1, 1050)) in
+    let bad = pgsql_many(db, "insert into many values($1, $2)", psq_many(1040, 1300)) in
+    let c = pgsql_copy_rows(db, "many", ["n", "v"], psq_many(2001, 7000)) in
+    let badc = pgsql_copy_rows(db, "many", ["n", "v"], psq_many(6999, 9000)) in
+    let q = pgsql_query(db, "select count(*), count(v), sum(n), min(v) from many", Nil) in
+    let o = pgsql_copy_out(db, "copy (select n, v from many where n in (6, 7, 8) order by n) to stdout") in
+    let f = pgsql_copy_in(db, "select 1", "x") in
+    psq_and(a.err + m.err + c.err + o.err, psq_is(str(m.changed) + "," + bad.code + "," + str(c.changed) + "," + badc.code + "," + f.code + psq_rows(q.rows) + o.data, "1050,23505,5000,23505,42601[6050][5185][23054275][v\t1000\\]6\tv\\t6\\\\\n7\t\\N\n8\tv\\t8\\\\\n")))
+fn test_large_answers() = psq_each("large", psq_urls(), fn(db, u) =>
+    let big = psq_rep("0123456789abcdef", 200000) in
+    let q = pgsql_query(db, "select $1::text, md5($1::text)", [big]) in
+    let e = pgsql_each(db, "select n, repeat('x', 50) from generate_series(1, 100000) n", Nil, 0, fn(acc, row) => match row
+        Nil        => acc
+        Cons(h, t) => acc + toint(h.v)) in
+    psq_and(q.err + e.err, (if psq_rows(q.rows) == "[" + big + "][" + md5(big) + "]" then "" else "the large text came back different") + psq_is(str(e.acc), "5000050000")))
+fn psq_notes(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.channel + "=" + h.text + ";" + psq_notes(t)
+fn test_notifications() = psq_each("notify", psq_urls(), fn(db, u) =>
+    let o = pgsql_open(u, 10000) in
+    let l = pgsql_listen(db, "Lume.x") in
+    let none = pgsql_wait(db, 30) in
+    let n1 = pgsql_notify(o.db, "Lume.x", "one") in
+    let n2 = pgsql_notify(o.db, "Lume.x", "two; 'q'") in
+    let w = pgsql_wait(db, 5000) in
+    let w2 = (if psq_len(w.got, 0) < 2 then pgsql_wait(db, 5000) else {ok: 1, got: Nil, lost: 0, err: ""}) in
+    let n3 = pgsql_notify(o.db, "Lume.x", "three") in
+    let q = pgsql_query(db, "select pg_sleep(0.1)", Nil) in
+    let w3 = pgsql_wait(db, 5000) in
+    let c = pgsql_close(o.db) in
+    psq_and(l.err + n1.err + q.err, psq_is(str(none.ok) + psq_notes(none.got) + psq_notes(w.got) + psq_notes(w2.got) + psq_notes(w3.got), "1Lume.x=one;Lume.x=two; 'q';Lume.x=three;")))
+fn test_silence_cancels() = psq_each("silence", psq_urls(), fn(db, u) =>
+    let o = pgsql_open(u + (if psq_has(u, "//", 0) == false then " " else if psq_has(u, "?", 0) then "&" else "?") + "application_name=lume_silent", 400) in
+    let q = pgsql_query(o.db, "select pg_sleep(30)", Nil) in
+    let z = os_sleep_ms(300) in
+    let a = pgsql_query(db, "select count(*) from pg_stat_activity where application_name = 'lume_silent' and state = 'active'", Nil) in
+    let r = pgsql_reopen(o.db) in
+    let b = pgsql_query(o.db, "select 'again'", Nil) in
+    let c = pgsql_close(o.db) in
+    psq_and(a.err + r.err, psq_is(q.code + psq_rows(a.rows) + psq_rows(b.rows), "08006[0][again]")))
+fn test_the_server_ends_a_connection() = psq_each("ended", psq_urls(), fn(db, u) =>
+    let p = pgsql_pool(u, 2, 10000) in
+    let pid = pgsql_with(p, fn(d) => psq_rows((pgsql_query(d, "select pg_backend_pid()", Nil)).rows)) in
+    let k = pgsql_query(db, "select pg_terminate_backend($1::int)", [slice(pid, 1, count(pid) - 1)]) in
+    let z = os_sleep_ms(200) in
+    let b = pgsql_with(p, fn(d) => let i = pgsql_exec(d, "begin") in psq_rows((pgsql_query(d, "select 'alive'", Nil)).rows)) in
+    let c = pgsql_with(p, fn(d) => pgsql_status(d) + pgsql_with(p, fn(e) => psq_rows((pgsql_query(e, "select 2", Nil)).rows) + pgsql_with(p, fn(g) => (pgsql_query(g, "select 3", Nil)).err))) in
+    let n = pgsql_pool_close(p) in
+    psq_and(k.err, psq_is(b + c + str(n), "[alive]idle[2]every connection of the pool is in use2")))
+## the child's use of the handle leaves the parent's connection as it was
+fn test_a_child_process_has_no_connection() = psq_each("child", psq_urls(), fn(db, u) =>
+    let seen = (unsafe buf_shared(8)) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let q = pgsql_query(db, "select 1", Nil) in let r = pgsql_reopen(db) in let q2 = pgsql_query(db, "select 1", Nil) in let c = pgsql_close(db) in let w = buf_set(seen, 0, (if q.ok == 0 and r.ok == 1 and psq_rows(q2.rows) == "[1]" then 7 else 1)) in let e = os_exit(0) in "")
+    else
+        let s = os_waitpid(pid) in
+        let q = pgsql_query(db, "select 'parent'", Nil) in
+        psq_and(q.err, psq_is(str(buf_get(seen, 0)) + psq_rows(q.rows), "7[parent]")))
+fn test_collector_keeps_up() = psq_each("gc", psq_urls(), fn(db, u) => psq_is(str(psq_loop(db, 0, 3000, 0)), "8997000"))
+fn psq_first(xs) = match xs
+    Nil        => "0"
+    Cons(h, t) => h
+fn psq_firstrow(xs) = match xs
+    Nil        => "0"
+    Cons(h, t) => psq_firstcell(h)
+fn psq_firstcell(xs) = match xs
+    Nil        => "0"
+    Cons(h, t) => h.v
+fn psq_loop(db, i, n, acc) =
+    if i >= n then
+        acc
+    else
+        let q = pgsql_prepared(db, "select $1::int * 2, repeat('y', 1000)", [pgsql_int(i)]) in
+        psq_loop(db, i + 1, n, acc + toint(psq_firstrow(q.rows)))
+
+## a parameter goes under its own type (ledger 576): with every one a text, 10 > 9 was the comparison of two texts
+fn psq_vals(db) =
+    let q = pgsql_query(db, "select $1 > $2, $1 + $2, $3 * 2, $4 + 1, not $5, $6::text is null, $7, pg_typeof($7), $8 || 'x', $9 + 1", [10, 9, f64(5) / f64(2), 1.25, true, None, buf_from_str("a\x00\xff"), "tex", 5000000000]) in
+    if q.ok != 1 then q.err else psq_is(psq_rows(q.rows), "[t][19][5][2.25][f][t][\\x6100ff][bytea][texx][5000000001]")
+fn psq_text(db) = let q = pgsql_query(db, "select count(*) from generate_series(1, 40) as n where n > $1", ["30"]) in if q.ok != 1 then q.err else psq_is(psq_rows(q.rows), "[10]")
+fn psq_prep(db, v, want) = let q = pgsql_prepared(db, "select $1", [v]) in if q.ok != 1 then q.err else psq_is(psq_trows(q.rows), want)
+fn psq_vmany(db) =
+    let a = pgsql_exec(db, "create temporary table lt_kinds(id integer, x double precision, d numeric(12, 3), note text, raw bytea, day date)") in
+    let m = pgsql_many(db, "insert into lt_kinds values($1, $2, $3, $4, $5, $6)", [[1, None, 1.5, "one", None, 2026-10-24d], [2, f64(1) / f64(4), 2, None, buf_from_str("z"), None], [pgsql_int(3), 7, 0.125, "3", None, "2026-01-02"]]) in
+    let c = pgsql_copy_rows(db, "lt_kinds", ["id", "x", "d", "note", "raw"], [[4, 0.5, f64(3), "a\tb", buf_from_str("\x01")], [5, None, None, None, None]]) in
+    let q = pgsql_query(db, "select id, x, d, note, raw, day from lt_kinds where id >= $1 order by id", [1]) in
+    if a.ok != 1 or m.ok != 1 or c.ok != 1 or q.ok != 1 then a.err + m.err + c.err + q.err else psq_is(psq_rows(q.rows), "[1][][1.500][one][][2026-10-24][2][0.25][2.000][][\\x7a][][3][7][0.125][3][][2026-01-02][4][0.5][3.000][a\tb][\\x01][][5][][][][][]")
+fn psq_bad(db) = let q = pgsql_query(db, "select $1, $2", [1, [2]]) in if q.ok == 1 then "accepted" else psq_is(slice(q.err, 0, 21), "parameter 2 is a list")
+fn test_values_under_their_types() = psq_each("values", psq_urls(), fn(db, u) => psq_and(psq_vals(db), psq_and(psq_text(db), psq_and(psq_prep(db, 5, "int:5 "), psq_and(psq_prep(db, "5", "text:5 "), psq_and(psq_prep(db, 1.50, "numeric:1.50 "), psq_and(psq_prep(db, 5, "int:5 "), psq_and(psq_vmany(db), psq_bad(db)))))))))

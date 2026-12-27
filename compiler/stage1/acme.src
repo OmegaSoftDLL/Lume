@@ -1,0 +1,504 @@
+## acme.src -- certificates by themselves (`use std/acme`): the client of ACME (RFC 8555), which asks Let's Encrypt, or another authority that
+## speaks it, for the certificate of a server, proves that the names are of this server, and asks again before it ends.
+##
+##   let a = acme(["shop.example", "www.shop.example"], "ops@shop.example", "/var/lib/shop/acme")
+##   print httpd_run({httpd_options("0.0.0.0", 443) with acme: [a]}, app)
+##
+##   acme(names, mail, dir) -> a        one certificate for names, kept in dir (made, for this user only, when it is not there); mail: where the
+##                                      authority writes to, "" for none. To use it is to agree to the terms of the authority
+##   acme_with({acme_options(names, mail, dir) with ..}) -> a
+##       url                            the directory of the authority: acme_letsencrypt() (default), acme_staging() to try without limits
+##                                      (browsers do not trust what it gives), or that of another one
+##       kind                           how the names are proven: "tls-alpn-01" (default; the authority connects to port 443 of each name and
+##                                      `httpd` answers by itself), "http-01" (port 80: acme_http), "dns-01" (a record in the DNS; the
+##                                      only one for "*.shop.example")
+##       dns                            [fn(name, value, add) => err] for "dns-01": writes (add true) or removes the TXT record and comes
+##                                      back when the name servers answer it; "" when all is well
+##       eab_kid, eab_key               the account the authority gave you, when it asks for one (external account binding)
+##       ms                             ms for each answer of the authority (30000)
+##   acme_http(a, token) -> text        the answer of "http-01": httpd_route("GET", "/.well-known/acme-challenge/<t:str>",
+##                                      fn(q) => let s = acme_http(a, httpd_param(q, "t")) in httpd_text(if s == "" then 404 else 200, s))
+##   acme_renew(a) -> {err, made, next} one look, for a program without `httpd`: asks for the certificate if it is time to; made 1: there is a
+##                                      new one; next: when to look again (seconds of 1970)
+##   a.file                             the certificate, those that sign it and its key (EC P-256), in one file in PEM
+##   a.err                              why it cannot work ("" when it can): httpd_run says it and does not start
+##
+## With `httpd` one process of its own does the work: at the start, and when the authority says (RFC 9773: it is asked about the
+## certificate when it says, at least once a day) or, when it does not say, when a third of the life of the certificate is left. The others read the
+## new one without a restart. A failure is written to the standard error and tried again after 1, 5, 30 and 60 minutes and then every 6 hours,
+## also after a restart: the authorities count the failures. One server for each dir.
+use text
+use json
+use encoding
+use datetime
+use http
+use tlsd
+use tlspki
+use lcrypto_tls
+
+fn acme_letsencrypt() = "https://acme-v02.api.letsencrypt.org/directory"
+fn acme_staging() = "https://acme-staging-v02.api.letsencrypt.org/directory"
+fn acme_options(names, mail, dir) = {names: names, mail: mail, dir: dir, url: acme_letsencrypt(), kind: "tls-alpn-01", dns: Nil, eab_kid: "", eab_key: "", ms: 30000}
+fn acme(names, mail, dir) = acme_with(acme_options(names, mail, dir))
+## the functions inside know the options, so `httpd` needs nothing of this module
+fn acme_with(o0) =
+    let o = {o0 with names: ac_lows(o0.names)} in
+    let e = ac_wrong(o) in
+    let f = (if e == "" then o.dir + "/" + ac_fname(o.names[0]) + ".pem" else "") in
+    {file: f, err: e, dir: o.dir, look: fn(alive, say) => ac_look({o: o, file: f, alive: alive, say: say}), proof: fn(name) => ac_proof(o, name)}
+fn acme_renew(a) =
+    if a.err != "" then
+        {err: a.err, made: 0, next: 0}
+    else
+        let f = a.look in
+        f(fn(u) => true, fn(s) => 0)
+fn acme_http(a, token) =
+    if a.err != "" or not ac_token(token, 0) then
+        ""
+    else
+        let p = a.dir + "/http-" + token in
+        if fs_path_exists(p) == 1 then fs_read_file(p) else ""
+
+## --- what was asked ---------------------------------------------------------------------------------------------------------------
+fn ac_lows(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(pki_lc(h, 0, ""), ac_lows(t))
+fn ac_hostc(c) = c >= 97 and c <= 122 or c >= 48 and c <= 57 or c == 45 or c == 46
+fn ac_hostgo(s, i, dots) =
+    if i >= count(s) then
+        dots > 0
+    else
+        let c = ord_at(s, i) in
+        let edge = i == 0 or i + 1 == count(s) or ord_at(s, i - 1) == 46 in
+        ac_hostc(c) and not (c == 46 and edge) and not (c == 45 and edge) and ac_hostgo(s, i + 1, if c == 46 then dots + 1 else dots)
+fn ac_wild(s) = count(s) > 2 and slice(s, 0, 2) == "*."
+fn ac_base(s) = if ac_wild(s) then slice(s, 2, count(s)) else s
+fn ac_host(s) = count(s) < 254 and ac_hostgo(s, 0, 0) and pki_host_ip(s) == ""
+fn ac_fname(s) = if ac_wild(s) then "_" + slice(s, 1, count(s)) else s
+fn ac_badname(xs, kind) = match xs
+    Nil        => ""
+    Cons(h, t) => if not ac_host(ac_base(h)) then "not a name a certificate can have: " + h else if ac_wild(h) and kind != "dns-01" then h + " needs kind: \"dns-01\"" else ac_badname(t, kind)
+fn ac_blank(s, i) = i < count(s) and (ord_at(s, i) <= 32 or ord_at(s, i) == 127 or ord_at(s, i) == 44 or ac_blank(s, i + 1))
+fn ac_wrong(o) =
+    let n = ac_badname(o.names, o.kind) in
+    if o.names == Nil then
+        "no names"
+    else if count(o.names) > 100 then
+        "more than 100 names in one certificate"
+    else if n != "" then
+        n
+    else if o.kind != "tls-alpn-01" and o.kind != "http-01" and o.kind != "dns-01" then
+        "kind is tls-alpn-01, http-01 or dns-01, not " + o.kind
+    else if o.kind == "dns-01" and o.dns == Nil then
+        "dns-01 needs the function dns"
+    else if o.dir == "" then
+        "a directory for the certificate is expected"
+    else if ac_blank(o.mail, 0) then
+        "not one address of mail: " + o.mail
+    else if o.eab_kid != "" and not (base64url_decode(o.eab_key)).ok then
+        "eab_key is not in base64url"
+    else
+        ""
+
+## --- DER, as much as a request and a proof need ------------------------------------------------------------------------------------
+fn ac_t(tag, body) = let n = count(body) in pki_byte(tag) + (if n < 128 then pki_byte(n) else if n < 256 then pki_byte(129) + pki_byte(n) else pki_byte(130) + pki_byte(n / 256) + pki_byte(n % 256)) + body
+fn ac_seq(body) = ac_t(48, body)
+fn ac_oid(hex) = ac_t(6, lcs_unhex(hex))
+fn ac_bits(body) = ac_t(3, pki_zeros(1) + body)
+fn ac_ecdsa() = ac_seq(ac_oid("2a8648ce3d040302"))
+fn ac_p256() = ac_seq(ac_oid("2a8648ce3d0201") + ac_oid("2a8648ce3d030107"))
+fn ac_spki(d) = ac_seq(ac_p256() + ac_bits(lcs_p256_public(d)))
+fn ac_dns(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => ac_t(130, h) + ac_dns(t)
+fn ac_san(names, critical) = ac_seq(ac_oid("551d11") + critical + ac_t(4, ac_seq(ac_dns(names))))
+fn ac_yes() = ac_t(1, pki_byte(255))
+fn ac_signed(body, d) = let s = lcs_p256_sign(d, body) in if s == "" then "" else ac_seq(body + ac_ecdsa() + ac_bits(s))
+## the request of a certificate (PKCS #10), without a subject: the names are in the extension
+fn ac_csr(names, d) = ac_signed(ac_seq(ac_t(2, pki_zeros(1)) + ac_seq("") + ac_spki(d) + ac_t(160, ac_seq(ac_oid("2a864886f70d01090e") + ac_t(49, ac_seq(ac_san(names, "")))))), d)
+## the certificate that proves a name (RFC 8737): signed by itself, with the digest of the proof in an extension that is critical
+## the mark of critical is a parameter so that a test can read every other part with the reader of certificates, which refuses, as it must, a
+## critical extension it does not know (that refusal is what keeps this certificate from being taken for the one of the site)
+fn ac_alpncert(name, proof, d, now) = ac_proofcert(name, proof, d, now, ac_yes())
+fn ac_proofcert(name, proof, d, now, critical) =
+    let who = ac_seq(ac_t(49, ac_seq(ac_oid("550403") + ac_t(12, "acme")))) in
+    let xs = ac_san([name], "") + ac_seq(ac_oid("2b0601050507011f") + critical + ac_t(4, ac_t(4, lcs_sha256(proof)))) in
+    ac_signed(ac_seq(ac_t(160, ac_t(2, pki_byte(2))) + ac_t(2, pki_byte(1)) + ac_ecdsa() + who + ac_seq(ac_time(now - 86400) + ac_time(now + 604800)) + who + ac_spki(d) + ac_t(163, ac_seq(xs))), d)
+fn ac_time(t) = ac_t(23, dt_format(t, 0, "%y%m%d%H%M%SZ"))
+fn ac_lines(s, i) = if i >= count(s) then "" else slice(s, i, if i + 64 < count(s) then i + 64 else count(s)) + "\n" + ac_lines(s, i + 64)
+fn ac_pem(name, der) = "-----BEGIN " + name + "-----\n" + ac_lines(base64_encode(der), 0) + "-----END " + name + "-----\n"
+fn ac_keypem(d) = ac_pem("PRIVATE KEY", ac_seq(ac_t(2, pki_zeros(1)) + ac_p256() + ac_t(4, ac_seq(ac_t(2, pki_byte(1)) + ac_t(4, d) + ac_t(161, ac_bits(lcs_p256_public(d)))))))
+## a new key of P-256; "" when the system gives no random bytes
+fn ac_newkey(k) =
+    let r = lct_random_bytes_checked(32) in
+    let d = (if r.ok == 1 then lcs_l2s(r.bytes) else "") in
+    if d == "" or k == 0 then "" else if lcs_p256_public(d) == "" then ac_newkey(k - 1) else d
+
+## --- signed messages (RFC 7515, RFC 8555 section 6) -----------------------------------------------------------------------------------
+## st: {o, file, alive, d (the key of the account), kid, dirs (what the directory has), nonce}
+fn ac_b(s) = base64url_encode(s)
+fn ac_jwk(d) = let p = lcs_p256_public(d) in jv_obj([jv_field("crv", jv_str("P-256")), jv_field("kty", jv_str("EC")), jv_field("x", jv_str(ac_b(slice(p, 1, 33)))), jv_field("y", jv_str(ac_b(slice(p, 33, 65))))])
+## RFC 7638: the members in the order of their names and without blanks, as ac_jwk has them
+fn ac_thumb(d) = ac_b(lcs_sha256(json_write(ac_jwk(d))))
+fn ac_jws(head, payload, sign) =
+    let h = ac_b(json_write(jv_obj(head))) in
+    let p = ac_b(payload) in
+    jv_obj([jv_field("protected", jv_str(h)), jv_field("payload", jv_str(p)), jv_field("signature", jv_str(ac_b(sign(h + "." + p))))])
+fn ac_policy(o) = http_policy(o.ms, 1048576, "https+loopback")
+fn ac_agent() = {k: "User-Agent", v: "lume-acme/1"}
+## what came back: {st, ok, status, body, v (its JSON), loc, after (seconds to wait, 0: not said), err}
+fn ac_no(st, err) = {st: st, ok: false, status: 0, body: "", v: jv_null(), loc: "", after: 0, err: err}
+fn ac_digits(s, i) = if i >= count(s) then i > 0 and i < 7 else ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and ac_digits(s, i + 1)
+fn ac_clean(s, i, acc) = if i >= count(s) or i >= 600 then acc else let c = ord_at(s, i) in ac_clean(s, i + 1, acc + (if c < 32 or c == 127 then " " else at(s, i)))
+fn ac_subs(v, i) = if i >= json_len(v) then "" else let p = json_at(v, i) in "; " + json_str(json_pointer(p, "/identifier/value")) + ": " + json_str(json_get(p, "detail")) + ac_subs(v, i + 1)
+fn ac_why(v) =
+    let t = json_str(json_get(v, "type")) in
+    let i = str_find_last(t, ":") in
+    ac_clean(slice(t, i + 1, count(t)) + ": " + json_str(json_get(v, "detail")) + ac_subs(json_get(v, "subproblems"), 0), 0, "")
+fn ac_got(st, what, r) =
+    if r.ok != 1 then
+        ac_no(st, what + ": " + r.err)
+    else
+        let p = json_parse(r.body) in
+        let v = (if p.ok then p.value else jv_null()) in
+        let w = http_header(r, "retry-after") in
+        let good = r.status >= 200 and r.status < 300 in
+        let e = (if good then "" else what + ": " + (if json_kind(json_get(v, "type")) == "str" then ac_why(v) else "status " + str(r.status))) in
+        {st: {st with nonce: http_header(r, "replay-nonce")}, ok: good, status: r.status, body: r.body, v: v, loc: http_header(r, "location"), after: if ac_digits(w, 0) then toint(w) else 0, err: e}
+fn ac_post(st, what, url, payload) = ac_post1(st, what, url, payload, 4)
+## a nonce is good for one message: that of the last answer, or a new one
+fn ac_nonce(st) =
+    if st.nonce != "" then
+        {err: "", v: st.nonce}
+    else
+        let r = ht_go("HEAD", ac_js(st.dirs, "newNonce"), [ac_agent()], "", ac_policy(st.o), 5) in
+        {err: r.err, v: if r.ok == 1 then http_header(r, "replay-nonce") else ""}
+fn ac_post1(st, what, url, payload, left) =
+    let n = (if url == "" then {err: "", v: ""} else ac_nonce(st)) in
+    if url == "" then
+        ac_no(st, what + ": the authority gave no address for it")
+    else if n.v == "" then
+        ac_no(st, what + ": no nonce from the authority" + (if n.err == "" then "" else " (" + n.err + ")"))
+    else
+        let d = st.d in
+        let who = (if st.kid == "" then jv_field("jwk", ac_jwk(d)) else jv_field("kid", jv_str(st.kid))) in
+        let j = ac_jws([jv_field("alg", jv_str("ES256")), who, jv_field("nonce", jv_str(n.v)), jv_field("url", jv_str(url))], payload, fn(m) => lcs_p256_sign_raw(d, m)) in
+        let hs = [{k: "Content-Type", v: "application/jose+json"}, ac_agent()] in
+        let r = ac_got({st with nonce: ""}, what, ht_go("POST", url, hs, json_write(j), ac_policy(st.o), 5)) in
+        if not r.ok and left > 0 and str_contains(ac_js(r.v, "type"), "badNonce") == 1 then ac_post1(r.st, what, url, payload, left - 1) else r
+fn ac_js(v, name) = json_str(json_get(v, name))
+
+## --- the account and the order ----------------------------------------------------------------------------------------------------
+fn ac_account(st) =
+    let o = st.o in
+    let nw = ac_js(st.dirs, "newAccount") in
+    let m = (if o.mail == "" then Nil else [jv_field("contact", jv_arr([jv_str("mailto:" + o.mail)]))]) in
+    let e = (if o.eab_kid == "" then m else Cons(jv_field("externalAccountBinding", ac_eab(st, nw)), m)) in
+    let r = ac_post(st, "the account", nw, json_write(jv_obj(Cons(jv_field("termsOfServiceAgreed", jv_bool(true)), e)))) in
+    if not r.ok then r else if r.loc == "" then ac_no(r.st, "the account: the authority gave no address for it") else let s = r.st in {r with st: {s with kid: r.loc}}
+fn ac_eab(st, url) =
+    let o = st.o in
+    let k = base64url_decode(o.eab_key) in
+    let mac = k.bytes in
+    ac_jws([jv_field("alg", jv_str("HS256")), jv_field("kid", jv_str(o.eab_kid)), jv_field("url", jv_str(url))], json_write(ac_jwk(st.d)), fn(x) => lcs_hmac_sha256(mac, x))
+fn ac_ids(names) = match names
+    Nil        => Nil
+    Cons(h, t) => Cons(jv_obj([jv_field("type", jv_str("dns")), jv_field("value", jv_str(h))]), ac_ids(t))
+## waits ms, but not longer than `alive` says
+fn ac_sleep(st, ms) =
+    let f = st.alive in
+    if not f(0) then
+        false
+    else if ms <= 0 then
+        true
+    else
+        let z = os_sleep_ms(if ms < 200 then ms else 200) in
+        ac_sleep(st, ms - 200)
+fn ac_pause(r, k) = if r.after > 60 then 60000 else if r.after > 0 then r.after * 1000 else if k > 4 then 5000 else 500 * (k + 1)
+## asks for url until `status` is another than those in `wait`
+fn ac_until(st, what, url, wait, first, k, end) =
+    if not ac_sleep(st, ac_pause(first, k)) then
+        ac_no(st, "stopped")
+    else
+        let r = ac_post(st, what, url, "") in
+        let s = ac_js(r.v, "status") in
+        let again = (if r.ok then ac_has(wait, s) else r.status == 0 or r.status == 429 or r.status >= 500) in
+        if not again then
+            r
+        else if os_unix_time() > end then
+            ac_no(r.st, if r.ok then what + ": still " + ac_clean(s, 0, "") + " after 5 minutes" else r.err)
+        else
+            ac_until(r.st, what, url, wait, r, k + 1, end)
+fn ac_has(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or ac_has(t, x)
+fn ac_token(s, i) = if i >= count(s) then i > 0 and i < 200 else let c = ord_at(s, i) in (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 95) and ac_token(s, i + 1)
+fn ac_pick(v, kind, i) = if i >= json_len(v) then jv_null() else if ac_js(json_at(v, i), "type") == kind then json_at(v, i) else ac_pick(v, kind, i + 1)
+## the file a worker finds the proof of a name in
+fn ac_pfile(o, name) = o.dir + "/alpn-" + name + ".pem"
+## what `httpd` shows to the one that asks for the protocol acme-tls/1 and a name; only a name of this certificate is looked for
+fn ac_proof(o, name0) =
+    let name = pki_lc(name0, 0, "") in
+    let f = ac_pfile(o, name) in
+    if o.kind != "tls-alpn-01" or not ac_has(o.names, name) or fs_path_exists(f) == 0 then
+        Nil
+    else
+        let s = fs_read_file(f) in
+        let k = pki_proof(s, s) in
+        if k.ok == 1 then [k] else Nil
+fn ac_put(f, s) = if fs_write_private(f, s) == 1 then "" else "cannot write " + f
+fn ac_drop(f) = let z = fs_remove(f) in ""
+fn ac_show(st, name, token, proof, add) =
+    let o = st.o in
+    if o.kind == "http-01" then
+        let f = o.dir + "/http-" + token in
+        if add then ac_put(f, proof) else ac_drop(f)
+    else if o.kind == "tls-alpn-01" then
+        let d = (if add then ac_newkey(8) else "") in
+        let f = ac_pfile(o, name) in
+        if not add then ac_drop(f) else if d == "" then "no key: the system gives no random bytes" else ac_put(f, ac_pem("CERTIFICATE", ac_alpncert(name, proof, d, os_unix_time())) + ac_keypem(d))
+    else
+        let f = o.dns[0] in
+        f("_acme-challenge." + name, ac_b(lcs_sha256(proof)), add)
+fn ac_authz(st, url) =
+    let r = ac_post(st, "the proof", url, "") in
+    let name = pki_lc(json_str(json_pointer(r.v, "/identifier/value")), 0, "") in
+    let c = ac_pick(json_get(r.v, "challenges"), st.o.kind, 0) in
+    let token = ac_js(c, "token") in
+    if not r.ok or ac_js(r.v, "status") == "valid" then
+        r
+    else if not (ac_has(st.o.names, name) or ac_has(st.o.names, "*." + name)) then
+        ac_no(r.st, "the authority asks for the proof of a name that was not asked for: " + ac_clean(name, 0, ""))
+    else if not ac_token(token, 0) then
+        ac_no(r.st, name + ": the authority does not take " + st.o.kind)
+    else
+        let proof = token + "." + ac_thumb(st.d) in
+        let e = ac_show(st, name, token, proof, true) in
+        let a = (if e != "" then ac_no(r.st, name + ": " + e) else ac_post(r.st, name, ac_js(c, "url"), "\{}")) in
+        let w = (if a.ok then ac_until(a.st, name, url, ["pending", "processing"], a, 0, os_unix_time() + 300) else a) in
+        let z = ac_show(st, name, token, proof, false) in
+        if w.ok and ac_js(w.v, "status") != "valid" then ac_no(w.st, name + ": " + ac_why(json_get(ac_pick(json_get(w.v, "challenges"), st.o.kind, 0), "error"))) else w
+fn ac_authzs(st, v, i) =
+    if i >= json_len(v) then
+        {ac_no(st, "") with ok: true}
+    else
+        let r = ac_authz(st, json_str(json_at(v, i))) in
+        if r.ok then ac_authzs(r.st, v, i + 1) else r
+## the order says which certificate it takes the place of (RFC 9773, section 5): an authority may put that outside its limits. One that does not
+## take it (another one gave the certificate, or it was replaced already) gets the order without it
+fn ac_neworder(st, old) =
+    let ids = [jv_field("identifiers", jv_arr(ac_ids(st.o.names)))] in
+    let r = ac_post(st, "the order", ac_js(st.dirs, "newOrder"), json_write(jv_obj(if old == "" then ids else Cons(jv_field("replaces", jv_str(old)), ids)))) in
+    let t = ac_js(r.v, "type") in
+    if old != "" and not r.ok and (str_contains(t, "alreadyReplaced") == 1 or str_contains(t, "malformed") == 1) then ac_neworder(r.st, "") else r
+fn ac_order(st) =
+    let o = st.o in
+    let r = ac_neworder(st, if ac_js(st.dirs, "renewalInfo") == "" then "" else ac_certid(ac_leaf(st.file))) in
+    let p = (if r.ok and r.loc == "" then ac_no(r.st, "the order: the authority gave no address for it") else if r.ok then ac_authzs(r.st, json_get(r.v, "authorizations"), 0) else r) in
+    let d = (if p.ok then ac_newkey(8) else "") in
+    if not p.ok then p else if d == "" then ac_no(p.st, "no key: the system gives no random bytes") else ac_finish(p, r.loc, d)
+fn ac_finish(p, order, d) =
+    let o = p.st.o in
+    let q = ac_until(p.st, "the order", order, ["pending"], p, 0 - 1, os_unix_time() + 300) in
+    let f = (if q.ok and ac_js(q.v, "status") == "ready" then ac_post(q.st, "the request", ac_js(q.v, "finalize"), json_write(jv_obj([jv_field("csr", jv_str(ac_b(ac_csr(o.names, d))))]))) else q) in
+    let s = ac_js(f.v, "status") in
+    let w = (if f.ok and s != "valid" and s != "invalid" then ac_until(f.st, "the order", order, ["pending", "ready", "processing"], f, 0, os_unix_time() + 300) else f) in
+    if not w.ok then
+        w
+    else if ac_js(w.v, "status") != "valid" then
+        ac_no(w.st, "the order is " + ac_clean(ac_js(w.v, "status"), 0, "") + ": " + ac_why(json_get(w.v, "error")))
+    else
+        let c = ac_post(w.st, "the certificate", ac_js(w.v, "certificate"), "") in
+        if c.ok then ac_keep(c, d) else c
+## the chain is kept only when it is of our key, in its time and has every name
+fn ac_covers(ns, dns) = match ns
+    Nil        => true
+    Cons(h, t) => (ac_has(dns, h) or not ac_wild(h) and pki_anyhost(h, dns)) and ac_covers(t, dns)
+fn ac_certs(ds) = match ds
+    Nil        => ""
+    Cons(h, t) => ac_pem("CERTIFICATE", h) + ac_certs(t)
+fn ac_keep(c, d) =
+    let st = c.st in
+    let key = ac_keypem(d) in
+    let k = tlsd_key(c.body, key) in
+    if k.ok != 1 then
+        ac_no(st, "the certificate: " + k.err)
+    else if not ac_covers(st.o.names, k.leaf.dns) then
+        ac_no(st, "the certificate has not every name")
+    else if not pki_timeok(k.leaf, os_unix_time()) then
+        ac_no(st, "the certificate is not of this time: is the clock right?")
+    else
+        let e = ac_put(st.file, ac_certs(k.certs) + key) in
+        if e == "" then c else ac_no(st, e)
+
+## --- when -------------------------------------------------------------------------------------------------------------------------
+## when the certificate is to be asked for: 0 at once
+fn ac_due(o, file, now) =
+    let s = (if fs_path_exists(file) == 1 then fs_read_file(file) else "") in
+    let k = tlsd_key(s, s) in
+    if k.ok != 1 then 0 else if not ac_covers(o.names, k.leaf.dns) or k.leaf.nb > now then 0 else k.leaf.na - (k.leaf.na - k.leaf.nb) / 3
+## --- what the authority says about the time (RFC 9773) ---
+## the first certificate of the file, "" when there is none
+fn ac_leaf(file) = let cs = (if fs_path_exists(file) == 1 then pki_pem_certs(fs_read_file(file)) else Nil) in if cs == Nil then "" else cs[0]
+fn ac_kid(der, xs) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.tag == 128 then slice(der, h.start, h.end) else ac_kid(der, t)
+## the key of who signed it, in the extension authorityKeyIdentifier
+fn ac_aki(der, es) = match es
+    Nil        => ""
+    Cons(h, t) =>
+        let ks = der_kids(der, h.start, h.end) in
+        if oid_hex(der, der_nth(ks, 0)) == "551d23" then
+            (let v = der_nth(ks, der_len_list(ks) - 1) in let q = der_at(der, v.start) in if v.tag == 4 and q.tag == 48 then ac_kid(der, der_kids(der, q.start, q.end)) else "")
+        else
+            ac_aki(der, t)
+fn ac_exts(der, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.tag == 163 then (let q = der_at(der, h.start) in der_kids(der, q.start, q.end)) else ac_exts(der, t)
+## the name of a certificate there: the key of who signed it and its number, as they are in the certificate; "" when it has no such key
+fn ac_idof(aki, serial) = if aki == "" or serial == "" then "" else ac_b(aki) + "." + ac_b(serial)
+fn ac_certid(der) =
+    if der == "" or (x509_parse(der)).ok != 1 then
+        ""
+    else
+        let top = der_at(der, 0) in
+        let tbs = der_nth(der_kids(der, top.start, top.end), 0) in
+        let ks = der_kids(der, tbs.start, tbs.end) in
+        let n = der_nth(ks, if (der_nth(ks, 0)).tag == 160 then 1 else 0) in
+        ac_idof(ac_aki(der, ac_exts(der, ks)), slice(der, n.start, n.end))
+## a time in the window, by chance, so that not all the certificates come at once
+fn ac_inwin(a, b) =
+    let r = lct_random_bytes_checked(4) in
+    let s = (if r.ok == 1 then lcs_l2s(r.bytes) else pki_zeros(4)) in
+    a + (ord_at(s, 0) * 16777216 + ord_at(s, 1) * 65536 + ord_at(s, 2) * 256 + ord_at(s, 3)) % (b - a)
+## kept beside the certificate: "its name, when to ask for another (0: the authority does not say), when to ask about it again"
+fn ac_told(file, id) =
+    let p = file + ".renew" in
+    let ws = (if fs_path_exists(p) == 1 then str_split(str_trim(fs_read_file(p)), " ") else Nil) in
+    if count(ws) != 3 then {at: 0, again: 0} else if ws[0] != id then {at: 0, again: 0} else {at: ac_secs(ws[1]), again: ac_secs(ws[2])}
+fn ac_tell(file, id, at, again) = let z = fs_write_private(file + ".renew", id + " " + str(at) + " " + str(again) + "\n") in {at: at, again: again}
+fn ac_between(x, lo, hi) = if x < lo then lo else if x > hi then hi else x
+## {at, again} for the certificate in the file. An authority that does not answer, or answers nonsense, changes nothing: it is asked an hour later
+fn ac_info(x, now) =
+    let id = ac_certid(ac_leaf(x.file)) in
+    let t = ac_told(x.file, id) in
+    let f = x.alive in
+    if id == "" then
+        {at: 0, again: now + 86400}
+    else if t.again > now and t.again <= now + 86400 or not f(0) then
+        {at: t.at, again: if t.again > now then t.again else now + 60}
+    else
+        let st = {o: x.o, file: x.file, alive: x.alive, d: "", kid: "", dirs: jv_null(), nonce: ""} in
+        let d = ac_got(st, "the directory", http_request_policy("GET", x.o.url, [ac_agent()], "", ac_policy(x.o))) in
+        let u = ac_js(d.v, "renewalInfo") in
+        if not d.ok then
+            ac_tell(x.file, id, t.at, now + 3600)
+        else if u == "" then
+            ac_tell(x.file, id, 0, now + 86400)
+        else
+            ac_window(x, id, t, now, ac_got(st, "the time", http_request_policy("GET", u + "/" + id, [ac_agent()], "", ac_policy(x.o))))
+fn ac_window(x, id, t, now, r) =
+    let a = dt_parse_iso(json_str(json_pointer(r.v, "/suggestedWindow/start"))) in
+    let b = dt_parse_iso(json_str(json_pointer(r.v, "/suggestedWindow/end"))) in
+    if not r.ok or a < 1 or b <= a or b > 99999999999 then
+        ac_tell(x.file, id, t.at, now + (if r.after > 0 then ac_between(r.after, 60, 86400) else 3600))
+    else
+        let why = ac_clean(ac_js(r.v, "explanationURL"), 0, "") in
+        let same = t.at >= a and t.at < b in
+        let say = x.say in
+        let z = (if why == "" or same then 0 else say("acme: the authority says when to renew the certificate of " + x.o.names[0] + ": " + why)) in
+        ac_tell(x.file, id, if same then t.at else ac_inwin(a, b), now + (if r.after > 0 then ac_between(r.after, 60, 86400) else 21600))
+## when to ask for another, and when to look again. What the authority says counts, but not past the last tenth of the life of the certificate
+fn ac_when(x, now) =
+    let third = ac_due(x.o, x.file, now) in
+    if third == 0 then
+        {due: 0, look: 0}
+    else
+        let i = ac_info(x, now) in
+        let c = x509_parse(ac_leaf(x.file)) in
+        let last = c.na - (c.na - c.nb) / 10 in
+        let due = (if i.at == 0 then third else if i.at < last then i.at else last) in
+        {due: due, look: if due < i.again then due else i.again}
+
+## the failures, in a file beside the certificate: "what was asked, how many, not before"
+fn ac_what(o) = lcs_hex(lcs_sha256(o.url + " " + o.kind + " " + str_join(o.names, " ")))
+fn ac_secs(s) = if count(s) > 6 and count(s) < 13 and ac_digits(slice(s, 0, 6), 0) and ac_digits(slice(s, 6, count(s)), 0) then toint(s) else 0
+fn ac_fails(o, file) =
+    let p = file + ".wait" in
+    let ws = (if fs_path_exists(p) == 1 then str_split(str_trim(fs_read_file(p)), " ") else Nil) in
+    if count(ws) != 3 then
+        {n: 0, at: 0}
+    else if ws[0] != ac_what(o) or not ac_digits(ws[1], 0) then
+        {n: 0, at: 0}
+    else
+        {n: toint(ws[1]), at: ac_secs(ws[2])}
+fn ac_wait(n) = if n <= 1 then 60 else if n == 2 then 300 else if n == 3 then 1800 else if n == 4 then 3600 else 21600
+fn ac_accountkey(o) =
+    let f = o.dir + "/account.pem" in
+    if fs_path_exists(f) == 1 then
+        let k = pki_private_key(fs_read_file(f)) in
+        if k.kind == "ec" then {d: k.d, err: ""} else {d: "", err: f + " is not the key of an account"}
+    else
+        let d = ac_newkey(8) in
+        if d == "" then {d: "", err: "no key: the system gives no random bytes"} else {d: d, err: ac_put(f, ac_keypem(d))}
+fn ac_go(x) =
+    let o = x.o in
+    let m = (if fs_path_exists(o.dir) == 1 then 1 else fs_mkdir_private(o.dir)) in
+    let k = (if m == 1 then ac_accountkey(o) else {d: "", err: "cannot make the directory " + o.dir}) in
+    let st = {o: o, file: x.file, alive: x.alive, d: k.d, kid: "", dirs: jv_null(), nonce: ""} in
+    if k.err != "" then
+        ac_no(st, k.err)
+    else
+        let r = ac_got(st, "the directory", http_request_policy("GET", o.url, [ac_agent()], "", ac_policy(o))) in
+        let a = (if not r.ok then r else if ac_js(r.v, "newOrder") == "" then ac_no(st, o.url + " is not the directory of an ACME authority") else ac_account({st with dirs: r.v})) in
+        if a.ok then ac_order(a.st) else a
+## one look: {err, made, next: when to look again}
+fn ac_look(x) =
+    let now = os_unix_time() in
+    let w = ac_fails(x.o, x.file) in
+    let d = (if w.at > now then {due: w.at, look: w.at} else ac_when(x, now)) in
+    if d.due > now then {err: "", made: 0, next: d.look} else ac_ask(x, w.n + 1)
+fn ac_ask(x, n) =
+    let say = x.say in
+    let a = say("acme: asking " + x.o.url + " for the certificate of " + str_join(x.o.names, ", ")) in
+    let r = ac_go(x) in
+    let end = os_unix_time() in
+    if r.ok then
+        let z = fs_remove(x.file + ".wait") in
+        let y = say("acme: there is a new certificate in " + x.file) in
+        {err: "", made: 1, next: (ac_when(x, end)).look}
+    else if r.err == "stopped" then
+        {err: "stopped", made: 0, next: end}
+    else
+        let t = (if r.after > ac_wait(n) then r.after else ac_wait(n)) in
+        let z = fs_write_private(x.file + ".wait", ac_what(x.o) + " " + str(n) + " " + str(end + t) + "\n") in
+        let y = say("acme: no certificate: " + r.err + "; tried again in " + str((t + 59) / 60) + " min") in
+        {err: r.err, made: 0, next: end + t}
+
+## --- tests of the pieces (a whole authority: acme_ok.src) -----------------------------------------------------------------------------
+fn ac_tkey() = lcs_unhex("c9806898a0334916c860748880a541f093b579a9b1f32934d86c363c39800357")
+fn ac_terr(names, kind) = (acme_with({acme_options(names, "", "d") with kind: kind, dns: if kind == "dns-01" then [fn(n, v, a) => ""] else Nil})).err
+fn test_acme_names() =
+    ac_terr(["Shop.example", "a-b.c.example"], "tls-alpn-01") == "" and ac_terr(["*.shop.example"], "dns-01") == "" and ac_terr(["*.shop.example"], "http-01") != "" and ac_terr(["../x.example"], "http-01") != "" and ac_terr(["a..example"], "http-01") != "" and
+    ac_terr(["example"], "http-01") != "" and ac_terr(["10.0.0.1"], "http-01") != "" and ac_terr(["-a.example"], "http-01") != "" and ac_terr(["a.example."], "http-01") != "" and ac_terr(["a/b.example"], "http-01") != "" and ac_terr(Nil, "http-01") != "" and ac_terr(["a.example"], "x") != ""
+fn test_acme_proof_is_a_certificate_of_its_name() =
+    let d = ac_tkey() in
+    let now = 1797580000 in
+    let real = x509_parse(ac_alpncert("shop.example", "t.k", d, now)) in
+    let c = x509_parse(ac_proofcert("shop.example", "t.k", d, now, "")) in
+    real.ok == 0 and real.err == "unsupported critical extension 2b0601050507011f" and count(ac_alpncert("shop.example", "t.k", d, now)) > count(ac_proofcert("shop.example", "t.k", d, now, "")) and
+    c.ok == 1 and c.dns == ["shop.example"] and c.nb == now - 86400 and c.na == now + 604800 and c.key.pub == lcs_p256_public(d) and pki_sigcheck(c.key, c.sigalg, c.tbs, c.sig)
+## the server can load what it made for the proof, and takes it for nothing else
+fn test_acme_proof_can_be_shown() =
+    let s = ac_pem("CERTIFICATE", ac_alpncert("shop.example", "t.k", ac_tkey(), 1797580000)) + ac_keypem(ac_tkey()) in
+    let k = pki_proof(s, s) in
+    k.ok == 1 and k.leaf.dns == ["shop.example"] and (tlsd_key(s, s)).ok == 0
+fn test_acme_key_comes_back() = let k = pki_private_key(ac_keypem(ac_tkey())) in k.kind == "ec" and k.d == ac_tkey()
+fn test_acme_tokens() = ac_token("aZ09-_", 0) and not ac_token("", 0) and not ac_token("../x", 0) and not ac_token("a.b", 0) and acme_http(acme(["a.example"], "", "."), "../x") == ""
+fn test_acme_covers() = ac_covers(["a.x.example"], ["*.x.example"]) and not ac_covers(["*.x.example"], ["a.x.example"]) and ac_covers(["*.x.example", "x.example"], ["x.example", "*.x.example"]) and not ac_covers(["x.example"], ["*.x.example"])
+## the example of RFC 9773, section 4.1, and a certificate with both parts
+fn test_acme_name_of_a_certificate() =
+    ac_idof(lcs_unhex("69885b6b87464041e1b37b847ba0ae2cde01c8d4"), lcs_unhex("0087654321")) == "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE" and
+    ac_certid(ac_alpncert("shop.example", "t.k", ac_tkey(), 1797580000)) == "" and ac_certid("") == "" and ac_certid("no certificate") == ""
+fn ac_tin(n) = n == 0 or (let x = ac_inwin(1000, 1003) in x >= 1000 and x < 1003 and ac_tin(n - 1))
+fn test_acme_time_in_the_window() = ac_tin(50) and ac_inwin(7, 8) == 7 and ac_between(5, 60, 100) == 60 and ac_between(500, 60, 100) == 100

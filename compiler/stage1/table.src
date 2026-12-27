@@ -1,10 +1,62 @@
-## table.src — typed in-memory relations and strict CSV ingestion for ML-core.
-## A schema is a Cons-list of {name: str, type: "str" | "int" | "decimal"} records.
-## Rows are Cons-lists of tagged values, preserving the declared type of every column.
-use decimal
+## table.src — typed in-memory relations and strict CSV ingestion backed by `qtable`.
+## A schema is a Cons-list of {name: str, type: "str" | "int" | "decimal" | "f64" | "bool" | "date"} records.
+## Rows are Cons-lists of tagged values (including {kind: "null", value: None} for SQL NULL).
+use std/decimal
+use std/qtable
 
-fn table_error(message) = {ok: 0, error: message, schema: Nil, rows: Nil}
-fn table_success(schema, rows) = {ok: 1, error: "", schema: schema, rows: rows}
+fn table_any(x: any) -> any = x
+
+fn table_null() = {kind: "null", value: None}
+fn table_f64(v) = {kind: "f64", value: f64(v)}
+fn table_bool(v) = {kind: "bool", value: v}
+fn table_date(v) = {kind: "date", value: v}
+
+fn table_to_qt_schema(schema) = match schema
+    Nil        => Nil
+    Cons(c, r) => Cons(qt_col_def(c.name, c.type), table_to_qt_schema(r))
+
+fn table_from_qt_schema(qschema) = match qschema
+    Nil        => Nil
+    Cons(c, r) => Cons({name: c.name, type: c.dtype}, table_from_qt_schema(r))
+
+fn table_cell_to_qt(cell) =
+    if cell.kind == "null" or cell.value == None then qt_any(None)
+    else qt_any(cell.value)
+
+fn table_row_to_qt(row) = match row
+    Nil        => Nil
+    Cons(c, r) => Cons(table_cell_to_qt(c), table_row_to_qt(r))
+
+fn table_rows_to_qt_lp(qt, rows) = match rows
+    Nil        => qt
+    Cons(r, t) => table_rows_to_qt_lp(qt_push_row(qt, table_row_to_qt(r)), t)
+
+fn table_rows_to_qt(schema, rows) =
+    let qschema = table_to_qt_schema(schema) in
+    if not qt_schema_valid(qschema) then None
+    else table_rows_to_qt_lp(qt_new(qschema), rows)
+
+fn table_cell_from_qt(dtype, val) =
+    if val == None then {kind: "null", value: table_any(None)}
+    else {kind: dtype, value: table_any(val)}
+
+fn table_qt_row_cols(cols, ridx) = match cols
+    Nil        => Nil
+    Cons(c, r) =>
+        let v = if pc_vec_get(c.nulls, ridx) == 1 then table_any(None) else table_any(pc_vec_get(c.vals, ridx)) in
+        Cons(table_cell_from_qt(c.dtype, v), table_qt_row_cols(r, ridx))
+
+fn table_qt_rows_lp(qt, i, n, acc) =
+    if i >= n then list_reverse(acc)
+    else table_qt_rows_lp(qt, i + 1, n, Cons(table_qt_row_cols(qt.cols, i), acc))
+
+fn table_from_qt(qt) =
+    let schema = table_from_qt_schema(qt.schema) in
+    let rows = table_qt_rows_lp(qt, 0, qt.nrows, Nil) in
+    {ok: 1, error: "", schema: schema, rows: rows, qt: qt}
+
+fn table_error(message) = {ok: 0, error: message, schema: Nil, rows: Nil, qt: None}
+fn table_success(schema, rows) = {ok: 1, error: "", schema: schema, rows: rows, qt: table_rows_to_qt(schema, rows)}
 
 fn list_len(xs) = match xs
     Nil => 0
@@ -43,7 +95,7 @@ fn schema_names(schema) = match schema
 fn schema_valid(schema) = schema_valid_seen(schema, Nil)
 fn schema_valid_seen(schema, seen) = match schema
     Nil => 1
-    Cons(column, rest) => if column.name == "" or string_member(column.name, seen) == 1 then 0 else if column.type == "str" or column.type == "int" or column.type == "decimal" then schema_valid_seen(rest, Cons(column.name, seen)) else 0
+    Cons(column, rest) => if column.name == "" or string_member(column.name, seen) == 1 then 0 else if column.type == "str" or column.type == "int" or column.type == "decimal" or column.type == "f64" or column.type == "bool" or column.type == "date" then schema_valid_seen(rest, Cons(column.name, seen)) else 0
 fn string_member(value, values) = match values
     Nil => 0
     Cons(head, tail) => if value == head then 1 else string_member(value, tail)
@@ -63,7 +115,7 @@ fn csv_int_value_valid(s, start, sign) = {ok: 1, value: sign * csv_int_digits(s,
 fn csv_int_digits(s, i, value) = if i >= count(s) then value else csv_int_digits(s, i + 1, value * 10 + toint(at(s, i)))
 fn csv_decimal_bounds(s, i, sig_digits, frac_digits, past_point) = if i >= count(s) then (if sig_digits <= 18 and frac_digits <= 18 then 1 else 0) else let c = at(s, i) in if c == "-" or c == "+" then csv_decimal_bounds(s, i + 1, sig_digits, frac_digits, past_point) else if c == "." then csv_decimal_bounds(s, i + 1, sig_digits, frac_digits, 1) else let next_sig = if sig_digits == 0 and c == "0" then 0 else sig_digits + 1 in csv_decimal_bounds(s, i + 1, next_sig, frac_digits + past_point, past_point)
 fn csv_decimal_valid(s, i, point, digit) = if i >= count(s) then (if digit == 1 then csv_decimal_bounds(s, 0, 0, 0, 0) else 0) else if i == 0 and (at(s, i) == "-" or at(s, i) == "+") then csv_decimal_valid(s, i + 1, point, digit) else if at(s, i) >= "0" and at(s, i) <= "9" then csv_decimal_valid(s, i + 1, point, 1) else if at(s, i) == "." and point == 0 then csv_decimal_valid(s, i + 1, 1, digit) else 0
-fn csv_convert(value, kind) = if kind == "str" then {ok: 1, value: {kind: "str", value: value}} else if kind == "int" then csv_convert_int(csv_int_value(value)) else if kind == "decimal" then csv_convert_decimal(value, csv_decimal_valid(value, 0, 0, 0)) else {ok: 0, value: {kind: "error", value: "unsupported schema type"}}
+fn csv_convert(value, kind) = if kind == "str" then {ok: 1, value: {kind: "str", value: value}} else if kind == "int" then csv_convert_int(csv_int_value(value)) else if kind == "decimal" then csv_convert_decimal(value, csv_decimal_valid(value, 0, 0, 0)) else if kind == "f64" then let r = qt_parse_f64(value) in (if r.ok then {ok: 1, value: table_f64(r.val)} else {ok: 0, value: {kind: "error", value: "invalid f64"}}) else if kind == "bool" then let r = qt_parse_bool(value) in (if r.ok then {ok: 1, value: table_bool(r.val)} else {ok: 0, value: {kind: "error", value: "invalid bool"}}) else if kind == "date" then let r = qt_parse_date(value) in (if r.ok then {ok: 1, value: table_date(r.val)} else {ok: 0, value: {kind: "error", value: "invalid date"}}) else {ok: 0, value: {kind: "error", value: "unsupported schema type"}}
 fn csv_convert_int(parsed) = if parsed.ok == 1 then {ok: 1, value: {kind: "int", value: parsed.value}} else {ok: 0, value: {kind: "error", value: "invalid integer"}}
 fn csv_convert_decimal(value, valid) = if valid == 1 then {ok: 1, value: {kind: "decimal", value: decimal_parse(value)}} else {ok: 0, value: {kind: "error", value: "invalid decimal"}}
 
@@ -80,9 +132,15 @@ fn csv_typed_rows(rows, schema, acc) = match rows
     Cons(row, rest) => csv_typed_rows_step(rest, schema, list_len(acc), acc, csv_typed_row(row, schema, list_len(acc) + 1, Nil))
 fn csv_typed_rows_step(rest, schema, row_index, acc, typed) = if typed.ok == 0 then {ok: 0, rows: Nil, error: typed.error} else csv_typed_rows(rest, schema, Cons(typed.values, acc))
 
-## read_csv accepts CSV text and an explicit schema. It requires an exact header match,
-## rejects malformed quoting, wrong row widths, and invalid cells, and never guesses types.
-fn read_csv(text, schema) = if schema_valid(schema) == 0 then table_error("invalid CSV schema") else if count(text) == 0 then table_error("CSV input is empty") else read_csv_parsed(schema, csv_rows(text, 0, Nil))
+## read_csv accepts CSV text and an explicit schema, backed by `qtable.qt_read_csv`.
+## Supports str, int, decimal, f64, bool, date, explicit SQL NULL, exact header match,
+## and returns 1-based line:col errors on malformed quoting, widths, or values.
+fn read_csv(text, schema) =
+    if schema_valid(schema) == 0 then table_error("invalid CSV schema")
+    else
+        let r = qt_read_csv(text, table_to_qt_schema(schema)) in
+        if not r.ok then table_error(r.err)
+        else table_from_qt(r.table)
 fn read_csv_parsed(schema, parsed) = if parsed.ok == 0 then table_error("malformed CSV quoting") else read_csv_header(schema, parsed.rows)
 fn read_csv_header(schema, rows) = match rows
     Nil => table_error("CSV input has no header")
@@ -99,7 +157,26 @@ fn table_cell_at(row, column) = if column <= 0 then {ok: 1, error: "", value: li
 fn csv_needs_quote(s, i, n) = if i >= n then 0 else let c = at(s, i) in if c == "," or c == "\"" or c == "\n" or c == "\r" then 1 else csv_needs_quote(s, i + 1, n)
 fn csv_escape_quotes(s, i, n) = if i >= n then "" else let c = at(s, i) in (if c == "\"" then "\"\"" else c) + csv_escape_quotes(s, i + 1, n)
 fn csv_encode_str(s) = if csv_needs_quote(s, 0, count(s)) == 1 then "\"" + csv_escape_quotes(s, 0, count(s)) + "\"" else s
-fn csv_encode_cell(cell) = if cell.kind == "int" then str(cell.value) else if cell.kind == "decimal" then decimal_format(cell.value) else csv_encode_str(cell.value)
+fn table_f64_str(v) =
+    let s = f64_str(v, 10) in
+    table_trim_f64(s, count(s))
+
+fn table_trim_f64(s, n) =
+    if n <= 1 then s
+    else
+        let c = at(s, n - 1) in
+        if c == "0" then table_trim_f64(s, n - 1)
+        else if c == "." then slice(s, 0, n) + "0"
+        else slice(s, 0, n)
+
+fn csv_encode_cell(cell) =
+    if cell.kind == "null" or cell.value == None then "NULL"
+    else if cell.kind == "int" then str(cell.value)
+    else if cell.kind == "decimal" then decimal_format(cell.value)
+    else if cell.kind == "f64" then table_f64_str(cell.value)
+    else if cell.kind == "bool" then (if cell.value then "true" else "false")
+    else if cell.kind == "date" then cell.value
+    else csv_encode_str(cell.value)
 fn csv_encode_row(cells) = match cells
     Nil        => ""
     Cons(h, t) => let s = csv_encode_cell(h) in if list_len(t) == 0 then s else s + "," + csv_encode_row(t)
@@ -114,13 +191,30 @@ fn write_csv(table) = if table.ok == 0 then "" else csv_encode_header(table.sche
 fn table_append_rows(a, b) = match a
     Nil        => b
     Cons(h, t) => Cons(h, table_append_rows(t, b))
-fn table_insert_row(table, row) = if table.ok == 0 then table else if list_len(row) != list_len(table.schema) then table_error("inserted row width does not match schema") else table_success(table.schema, table_append_rows(table.rows, Cons(row, Nil)))
+fn table_row_matches_schema(row, schema) = match row
+    Nil        => match schema
+        Nil => true
+        _   => false
+    Cons(c, r) => match schema
+        Nil        => false
+        Cons(s, t) => (c.kind == "null" or c.kind == s.type) and table_row_matches_schema(r, t)
+
+fn table_insert_row(table, row) =
+    if table.ok == 0 then table
+    else if list_len(row) != list_len(table.schema) then table_error("inserted row width does not match schema")
+    else if not table_row_matches_schema(row, table.schema) then table_error("inserted row type does not match schema")
+    else
+        let qt2 = if table.qt == None then table_rows_to_qt(table.schema, table_append_rows(table.rows, Cons(row, Nil))) else qt_push_row(table.qt, table_row_to_qt(row)) in
+        {ok: 1, error: "", schema: table.schema, rows: table_append_rows(table.rows, Cons(row, Nil)), qt: qt2}
 
 ## Crash-safe durable on-disk WAL persistence (`persist table[T] ... at "path"`):
 ## Each committed snapshot carries a deterministic checksum over `<path>|<version>|<csv>` and is framed as
 ## `@tx|<version>|<committed>|<checksum>|<escaped_csv>|@endtx\n`, written to disk with `open` + `flock(LOCK_EX)`
 ## + `write` + `fsync` + `close` (`fs_write_sync` / `fs_append_sync`), and recovered from disk via `fs_read_file`.
 ## Torn, truncated, or corrupted writes are rejected on recovery and the store rolls back to the newest valid snapshot.
+## Every commit writes the whole table; `std/persist` writes the rows that changed and is the one to use for a table that lives in
+## a file. Here, `persist_open` starts a new log: one that exists at the path stays beside it as `<path>.old`.
+## A frame starts with a line break, so one that was cut before its end never takes the next one with it.
 fn persist_checksum_i(s, i, n, acc) = if i >= n then acc else let next = (acc * 131 + ord(at(s, i)) + i + 17) % 1000000007 in persist_checksum_i(s, i + 1, n, if next < 0 then 0 - next else next)
 fn persist_checksum(s) = str(persist_checksum_i(s, 0, count(s), 5381))
 fn persist_payload(path, ver, csv) = path + "|" + str(ver) + "|" + csv
@@ -129,7 +223,7 @@ fn persist_esc_i(s, i, n) = if i >= n then "" else let c = at(s, i) in let ec = 
 fn persist_esc_csv(s) = persist_esc_i(s, 0, count(s))
 fn persist_unesc_i(s, i, n) = if i >= n then "" else let c = at(s, i) in if c == "~" and i + 1 < n then (let nx = at(s, i + 1) in let dc = (if nx == "n" then "\n" else if nx == "r" then "\r" else if nx == "p" then "|" else "~") in dc + persist_unesc_i(s, i + 2, n)) else c + persist_unesc_i(s, i + 1, n)
 fn persist_unesc_csv(s) = persist_unesc_i(s, 0, count(s))
-fn persist_format_snap(snap) = "@tx|" + str(snap.version) + "|" + str(snap.committed) + "|" + snap.checksum + "|" + persist_esc_csv(snap.csv) + "|@endtx\n"
+fn persist_format_snap(snap) = "\n@tx|" + str(snap.version) + "|" + str(snap.committed) + "|" + snap.checksum + "|" + persist_esc_csv(snap.csv) + "|@endtx\n"
 fn persist_find_ch(s, ch, i, n) = if i >= n then n else if at(s, i) == ch then i else persist_find_ch(s, ch, i + 1, n)
 fn persist_split_ch_i(s, ch, i, n) = if i >= n then Nil else let e = persist_find_ch(s, ch, i, n) in Cons(slice(s, i, e), persist_split_ch_i(s, ch, if e >= n then n else e + 1, n))
 fn persist_split_ch(s, ch) = persist_split_ch_i(s, ch, 0, count(s))
@@ -138,7 +232,8 @@ fn persist_parse_lines(lines, acc) = match lines
     Nil        => acc
     Cons(l, r) => if count(l) == 0 then persist_parse_lines(r, acc) else let pl = persist_parse_line(l) in persist_parse_lines(r, if pl.ok == 1 then Cons(pl.snap, acc) else Cons({version: 0, csv: l, checksum: "torn_frame", committed: 0}, acc))
 fn persist_parse_wal_text(raw) = if count(raw) == 0 then Nil else persist_parse_lines(persist_split_ch(raw, "\n"), Nil)
-fn persist_open(path, schema, table) = if table.ok == 0 then {ok: 0, error: table.error, path: path, schema: schema, version: 0, wal: Nil, current: table} else let csv = write_csv(table) in let chk = persist_checksum(persist_payload(path, 1, csv)) in let snap = {version: 1, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(path) == 1 then fs_write_sync(path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to write WAL file: " + path, path: path, schema: schema, version: 1, wal: Cons(snap, Nil), current: table}
+fn persist_start(path, text) = let old = fs_read_file(path) in if old != "" and fs_write_sync(path + ".old", old) != 1 then 0 else fs_write_sync(path, text)
+fn persist_open(path, schema, table) = if table.ok == 0 then {ok: 0, error: table.error, path: path, schema: schema, version: 0, wal: Nil, current: table} else let csv = write_csv(table) in let chk = persist_checksum(persist_payload(path, 1, csv)) in let snap = {version: 1, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(path) == 1 then persist_start(path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to write WAL file: " + path, path: path, schema: schema, version: 1, wal: Cons(snap, Nil), current: table}
 fn persist_commit(store, next_table) = if store.ok == 0 then store else if next_table.ok == 0 then {ok: 0, error: next_table.error, path: store.path, schema: store.schema, version: store.version, wal: store.wal, current: store.current} else let v2 = store.version + 1 in let csv = write_csv(next_table) in let chk = persist_checksum(persist_payload(store.path, v2, csv)) in let snap = {version: v2, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(store.path) == 1 then fs_append_sync(store.path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to append WAL file: " + store.path, path: store.path, schema: store.schema, version: v2, wal: Cons(snap, store.wal), current: next_table}
 fn persist_append_torn(store, bad_csv) = let v2 = store.version + 1 in let snap = {version: v2, csv: bad_csv, checksum: "torn_uncommitted_write", committed: 0} in let w = (if persist_is_disk_path(store.path) == 1 then fs_append_sync(store.path, persist_format_snap(snap)) else 1) in {ok: store.ok, error: store.error, path: store.path, schema: store.schema, version: v2, wal: Cons(snap, store.wal), current: store.current}
 fn persist_recover_wal(path, schema, wal) = match wal
@@ -146,8 +241,12 @@ fn persist_recover_wal(path, schema, wal) = match wal
     Cons(s, r) => let exp_chk = persist_checksum(persist_payload(path, s.version, s.csv)) in if s.committed == 1 and s.checksum == exp_chk then (let tbl = read_csv(s.csv, schema) in if tbl.ok == 1 then {ok: 1, error: "", path: path, schema: schema, version: s.version, wal: Cons(s, r), current: tbl} else persist_recover_wal(path, schema, r)) else persist_recover_wal(path, schema, r)
 fn persist_recover_path(path, schema) = let raw = fs_read_file(path) in persist_recover_wal(path, schema, persist_parse_wal_text(raw))
 fn persist_recover(store) = if persist_is_disk_path(store.path) == 1 then (let raw = fs_read_file(store.path) in if count(raw) > 0 then persist_recover_wal(store.path, store.schema, persist_parse_wal_text(raw)) else persist_recover_wal(store.path, store.schema, store.wal)) else persist_recover_wal(store.path, store.schema, store.wal)
-fn persist_tx_insert_row(path, schema, row) = let rec = persist_recover_path(path, schema) in if rec.ok == 0 then rec else let next_tbl = table_insert_row(rec.current, row) in persist_commit(rec, next_tbl)
+fn persist_tx_insert_row(path, schema, row) = if persist_is_disk_path(path) == 0 then persist_tx_go(path, schema, row) else let l = persist_lock(path) in if l < 0 then {ok: 0, error: "cannot write " + path + ".lock", path: path, schema: schema, version: 0, wal: Nil, current: table_error("cannot write " + path + ".lock")} else let r = persist_tx_go(path, schema, row) in let z = (unsafe sys_call(3, l, 0, 0, 0, 0)) in r
+fn persist_tx_go(path, schema, row) = let rec = persist_recover_path(path, schema) in if rec.ok == 0 then rec else let next_tbl = table_insert_row(rec.current, row) in persist_commit(rec, next_tbl)
 
+## one program at a time reads, inserts and writes: <path>.lock, waited for with flock
+fn persist_lock(path) = let p = buf_from_str(path + ".lock" + chr(0)) in let fd = (unsafe sys_call(2, buf_addr(p), 66, 384, 0, 0)) in if fd < 0 then fd else persist_lockgo(fd)
+fn persist_lockgo(fd) = let r = (unsafe sys_call(73, fd, 2, 0, 0, 0)) in if r == 0 - 4 then persist_lockgo(fd) else if r < 0 then (let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in r) else fd
 ## Versioned tables (`versioned table[T]`): append-only log + snapshots & time-travel (`version_at`).
 fn versioned_new(table) = persist_open("memory://versioned", table.schema, table)
 fn versioned_commit(vstore, next_table) = persist_commit(vstore, next_table)
@@ -182,13 +281,42 @@ fn soa_find_col(cols, name) = match cols
     Cons(c, r) => if c.name == name then {ok: 1, type: c.type, values: c.values} else soa_find_col(r, name)
 fn soa_sum_ints(vals) = match vals
     Nil        => 0
-    Cons(v, r) => v.value + soa_sum_ints(r)
+    Cons(v, r) => (if v.kind == "null" then 0 else v.value) + soa_sum_ints(r)
 fn soa_sum_decs(vals) = match vals
     Nil        => decimal_make(0, 2)
-    Cons(v, r) => decimal_add(v.value, soa_sum_decs(r))
+    Cons(v, r) => if v.kind == "null" then soa_sum_decs(r) else decimal_add(v.value, soa_sum_decs(r))
+fn soa_sum_f64s(vals) = match vals
+    Nil        => 0.0
+    Cons(v, r) => (if v.kind == "null" then 0.0 else v.value) + soa_sum_f64s(r)
 fn soa_sum_int(soa, col_name) = let c = soa_find_col(soa.columns, col_name) in if c.ok == 0 or c.type != "int" then ctfail("lume: @soa vectorised int sum requires an 'int' column\n") else soa_sum_ints(c.values)
 fn soa_sum_decimal(soa, col_name) = let c = soa_find_col(soa.columns, col_name) in if c.ok == 0 or c.type != "decimal" then ctfail("lume: @soa vectorised decimal sum requires a 'decimal' column\n") else soa_sum_decs(c.values)
+fn soa_sum_f64(soa, col_name) = let c = soa_find_col(soa.columns, col_name) in if c.ok == 0 or c.type != "f64" then ctfail("lume: @soa vectorised f64 sum requires an 'f64' column\n") else soa_sum_f64s(c.values)
 fn soa_count_where_int(vals, op, target) = match vals
     Nil        => 0
-    Cons(v, r) => let hit = (if op == "==" then v.value == target else if op == "!=" then v.value != target else if op == ">" then v.value > target else if op == ">=" then v.value >= target else if op == "<" then v.value < target else if op == "<=" then v.value <= target else 0) in (if hit then 1 else 0) + soa_count_where_int(r, op, target)
+    Cons(v, r) => let hit = (if v.kind == "null" then false else if op == "==" then v.value == target else if op == "!=" then v.value != target else if op == ">" then v.value > target else if op == ">=" then v.value >= target else if op == "<" then v.value < target else if op == "<=" then v.value <= target else false) in (if hit then 1 else 0) + soa_count_where_int(r, op, target)
 fn soa_filter_count_int(soa, col_name, op, target) = let c = soa_find_col(soa.columns, col_name) in if c.ok == 0 or c.type != "int" then ctfail("lume: @soa vectorised filter requires an 'int' column\n") else soa_count_where_int(c.values, op, target)
+
+## --- unit tests (`lume test --own compiler/stage1/table.src`) ---
+fn test_table_qtable_types_and_nulls() =
+    let sch = [
+        {name: "id", type: "int"},
+        {name: "score", type: "f64"},
+        {name: "active", type: "bool"},
+        {name: "day", type: "date"},
+        {name: "note", type: "str"}
+    ] in
+    let csv = "id,score,active,day,note\n1,3.5,true,2024-02-29,ok\n2,NULL,false,2025-01-15,NULL\n3,1.25,,NULL,hi" in
+    let t = read_csv(csv, sch) in
+    let t_bad_date = read_csv("id,score,active,day,note\n1,3.5,true,2025-02-29,bad", sch) in
+    let t_rt = read_csv(write_csv(t), sch) in
+    t.ok == 1 and t.qt != None and table_row_count(t) == 3 and
+    table_cell(t, 0, 1).value.kind == "f64" and table_cell(t, 0, 1).value.value == 3.5 and
+    table_cell(t, 0, 2).value.kind == "bool" and table_cell(t, 0, 2).value.value == true and
+    table_cell(t, 0, 3).value.kind == "date" and table_cell(t, 0, 3).value.value == "2024-02-29" and
+    table_cell(t, 1, 1).value.kind == "null" and
+    table_cell(t, 2, 2).value.kind == "null" and
+    table_cell(t, 2, 3).value.kind == "null" and
+    t_bad_date.ok == 0 and
+    t_rt.ok == 1 and table_row_count(t_rt) == 3 and
+    table_cell(t_rt, 0, 1).value.value == 3.5 and
+    table_cell(t_rt, 1, 1).value.kind == "null"

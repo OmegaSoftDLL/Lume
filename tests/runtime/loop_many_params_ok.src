@@ -1,0 +1,60 @@
+# loop_many_params_ok.src -- a self-recursive loop with more than six parameters takes the integer fast path too
+# (the 7th parameter on is read from the stack by the guard). The answers must be the ones of the same loop written
+# through a function that is not a loop, for small values, for a value that leaves the fast path (past 63 bits) and
+# for a parameter that is not an integer.
+fn lm_step(a, b) = a * 3 + b
+fn lm_seven(i, n, a, b, c, d, acc) = if i >= n then acc else lm_seven(i + 1, n, a, b, c, d, (acc * 3 + a * i + b - c + d) % 1000003)
+fn lm_seven_ref(i, n, a, b, c, d, acc) = if i >= n then acc else lm_seven_ref(i + 1, n, a, b, c, d, (lm_step(acc, a * i) + b - c + d) % 1000003)
+fn lm_nine(i, n, a, b, c, d, e, f, acc) = if i >= n then acc else lm_nine(i + 1, n, b, c, d, e, f, a, acc + a * i - f)
+fn lm_nine_sum(i, n, xs, acc) = if i >= n then acc else lm_nine_sum(i + 1, n, xs, acc + lm_at(xs, i % 6) * i - lm_at(xs, (i + 5) % 6))
+fn lm_at(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if k == 0 then h else lm_at(t, k - 1)
+# the record is split into its fields: m, pa, pb, left, acc become seven words
+fn lm_dot(m, pa, pb, left, acc) = if left == 0 then acc else lm_dot(m, pa + 8, pb + 8 * m.n, left - 1, acc + buf_get_u64le(m.a, pa) * buf_get_u64le(m.b, pb))
+fn lm_fill(b, k, n) = if k >= n then b else lm_fill(buf_set_u64le(b, 8 * k, k * 7 + 1), k + 1, n)
+fn lm_grow(i, n, a, b, c, d, e, acc) = if i >= n then acc else lm_grow(i + 1, n, a, b, c, d, e, acc * 2 + e)
+fn lm_grow_ref(i, n, e, acc) = if i >= n then acc else lm_grow_ref(i + 1, n, e, lm_dbl(acc) + e)
+fn lm_dbl(x) = x + x
+fn lm_text(i, n, a, b, c, d, e, s) = if i >= n then s else lm_text(i + 1, n, a, b, c, d, e, s + str(i + e))
+fn test_seven_parameters() = lm_seven(0, 100000, 5, 7, 11, 13, 1) == lm_seven_ref(0, 100000, 5, 7, 11, 13, 1)
+fn test_nine_parameters_that_rotate() = lm_nine(0, 6000, 1, 2, 3, 4, 5, 6, 0) == lm_nine_sum(0, 6000, [1, 2, 3, 4, 5, 6], 0)
+fn test_a_record_split_into_fields() = let n = 4 in lm_dot({a: lm_fill(buf_new(8 * n * n), 0, n * n), b: lm_fill(buf_new(8 * n * n), 0, n * n), n: n}, 8 * n, 8, n, 0) == 29 * 8 + 36 * 36 + 43 * 64 + 50 * 92
+fn test_values_past_63_bits_leave_the_fast_path() = lm_grow(0, 62, 1, 2, 3, 4, 1, 1) == lm_grow_ref(0, 62, 1, 1) and lm_grow(0, 62, 1, 2, 3, 4, 1, 1) == 9223372036854775807
+fn test_a_seventh_parameter_that_is_a_text() = lm_text(0, 5, 1, 2, 3, 4, 10, "x") == "x1011121314"
+# buf_get_u64le is read in place: every offset around the ends of the buffer, a word past 63 bits (boxed by the
+# routine), a negative offset and a text in place of the buffer must answer what the call through a variable answers
+fn lm_w(b, o) = buf_get_u64le(b, o)
+fn lm_via(f, b, o) = f(b, o)
+fn lm_same(b, o, n) = if o > n then true else if lm_w(b, o) == lm_via(lm_w, b, o) then lm_same(b, o + 1, n) else false
+fn lm_sum(b, o, n, acc) = if o + 8 > n then acc else lm_sum(b, o + 8, n, acc + buf_get_u64le(b, o) % 1000003)
+fn lm_sum_ref(b, o, n, acc) = if o + 8 > n then acc else lm_sum_ref(b, o + 8, n, acc + lm_via(lm_w, b, o) % 1000003)
+fn lm_bytes(b, i, n) = if i >= n then b else lm_bytes(buf_set(b, i, (i * 37 + 11) % 256), i + 1, n)
+fn test_u64_words_inside_the_buffer() = let b = lm_bytes(buf_new(64), 0, 64) in lm_same(b, 0, 56) and lm_sum(b, 0, 64, 0) == lm_sum_ref(b, 0, 64, 0) and lm_sum(b, 3, 64, 0) == lm_sum_ref(b, 3, 64, 0)
+fn test_u64_word_of_all_ones_and_of_the_top_bit() = let b = buf_set_u64le(buf_set_u64le(buf_new(24), 0, 0 - 1), 8, 4611686018427387904) in buf_get_u64le(b, 0) == 0 - 1 and buf_get_u64le(b, 8) == 4611686018427387904 and buf_get_u64le(b, 16) == 0 and buf_get_u64le(b, 8) + 1 == 4611686018427387905
+fn test_u64_last_word_of_a_short_buffer() = let b = buf_set(buf_new(8), 7, 1) in buf_get_u64le(b, 0) == 72057594037927936
+# the same read inside a loop that carries the buffer along (the guard checks once that it is a buffer and the read
+# keeps only the range check): every offset up to the last word, a buffer of exactly one word, words past 63 bits
+fn lg_walk(b, o, hi, acc) = if o > hi then acc else lg_walk(b, o + 1, hi, acc + buf_get_u64le(b, o) % 1000003)
+fn lg_walk_ref(b, o, hi, acc) = if o > hi then acc else lg_walk_ref(b, o + 1, hi, acc + lm_via(lm_w, b, o) % 1000003)
+fn lg_ones(b, i, n) = if i >= n then b else lg_ones(buf_set(b, i, 255), i + 1, n)
+fn test_u64_in_a_loop_up_to_the_last_word() = let b = lm_bytes(buf_new(40), 0, 40) in lg_walk(b, 0, 32, 0) == lg_walk_ref(b, 0, 32, 0) and lg_walk(lm_bytes(buf_new(8), 0, 8), 0, 0, 0) == lg_walk_ref(lm_bytes(buf_new(8), 0, 8), 0, 0, 0)
+fn test_u64_in_a_loop_over_boxed_words() = let b = lg_ones(buf_new(32), 0, 32) in lg_walk(b, 0, 24, 0) == lg_walk_ref(b, 0, 24, 0)
+# a loop of up to 6 parameters that passes some of them on unchanged writes the others straight into their slots.
+# Values that leave the small range in the middle of the argument list (the fast body hands over to the general
+# one there), an argument the fast body cannot show small, and a swap of two parameters next to a kept one
+fn ls_bg(b, i) = buf_get(b, i)
+fn ls_grow(b, i, acc, n) = if i >= n then acc else ls_grow(b, i + 1, acc * 2 + buf_get(b, i), n)
+fn ls_grow_ref(i, b, n, acc) = if i >= n then acc else ls_grow_ref(i + 1, b, n, acc * 2 + lm_via(ls_bg, b, i))
+fn ls_far(b, i, n, acc) = if i >= n then acc else ls_far(b, i + 1, n, acc + buf_get_u64le(b, 8 * (i % 3)) / 3)
+fn ls_far_ref(i, acc, n, b) = if i >= n then acc else ls_far_ref(i + 1, acc + lm_via(lm_w, b, 8 * (i % 3)) / 3, n, b)
+fn ls_swap(k, x, y, n) = if n == 0 then x * 1000 + y else ls_swap(k, y + k, x, n - 1)
+fn ls_ones(b, i, n) = if i >= n then b else ls_ones(buf_set(b, i, 1), i + 1, n)
+fn test_slots_written_in_place_past_the_small_range() = let b = ls_ones(buf_new(70), 0, 70) in ls_grow(b, 0, 0, 62) == ls_grow_ref(0, b, 62, 0) and ls_grow(b, 0, 0, 63) == 9223372036854775807 and ls_grow(b, 0, 0, 20) == 1048575
+fn test_slots_written_in_place_with_boxed_words() = let b = lg_ones(buf_new(24), 0, 24) in ls_far(b, 0, 40, 0) == ls_far_ref(0, 0, 40, b)
+fn test_slots_written_in_place_swap_two_parameters() = ls_swap(1, 2, 3, 0) == 2003 and ls_swap(1, 2, 3, 1) == 4002 and ls_swap(1, 2, 3, 2) == 3004 and ls_swap(7, 2, 3, 5) == 24016
+# an argument the fast body cannot show small (a remainder by a variable) next to parameters passed on unchanged:
+# the slots are written and the registers loaded back before the guard runs again
+fn ls_ring(b, i, n, acc) = if acc > 4000 then acc * 100 + i else ls_ring(b, (i + 3) % n, n, acc + buf_get(b, i))
+fn ls_ring_ref(acc, i, b, n) = if acc > 4000 then acc * 100 + i else ls_ring_ref(acc + lm_via(ls_bg, b, i), (i + 3) % n, b, n)
+fn test_slots_written_then_the_guard_again() = let b = lm_bytes(buf_new(41), 0, 41) in ls_ring(b, 0, 41, 0) == ls_ring_ref(0, 0, b, 41) and ls_ring(b, 5, 7, 0) == ls_ring_ref(0, 5, b, 7)

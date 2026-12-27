@@ -1,0 +1,194 @@
+## pgschema_ok.src -- std/pgschema against real servers, the ones LUME_TEST_PGSQL names (as pgsql_ok.src). Each test works in
+## a schema of its own, which it removes; every test is true without a server.
+use pgschema
+use pgsql
+use sysinfo
+use testing
+
+fn mgt_lines(s, i, from) = if i >= count(s) then (if i > from then Cons(slice(s, from, i), Nil) else Nil) else if at(s, i) == "\n" then Cons(slice(s, from, i), mgt_lines(s, i + 1, i + 1)) else mgt_lines(s, i + 1, from)
+fn mgt_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + got + "\nwant: " + want + "\n") in false
+fn mgt_has(s, w, i) = if i + count(w) > count(s) then false else slice(s, i, i + count(w)) == w or mgt_has(s, w, i + 1)
+fn mgt_says(got, want) = if mgt_has(got, want, 0) then true else mgt_is(got, want)
+fn mgt_dir() = let t = os_getenv("TMPDIR") in let w = os_getenv("TEMP") in (if t != "" then t else if w != "" then w else "/tmp") + "/lume_pgschema_" + str(os_getpid())
+fn mgt_clean(d, names) = match names
+    Nil        => fs_rmdir(d)
+    Cons(h, t) => let z = (if h == "" then 0 else fs_remove(d + "/" + h)) in mgt_clean(d, t)
+fn mgt_all(urls, f) = match urls
+    Nil        => true
+    Cons(h, t) => if h == "" then mgt_all(t, f) else if mgt_one(h, f) then mgt_all(t, f) else let z = os_fd_write(2, "  with: " + h + "\n") in false
+fn mgt_one(u, f) =
+    let o = pgsql_open(u, 20000) in
+    let d = mgt_dir() in
+    let m = fs_mkdir(d) in
+    let s = pgsql_exec(o.db, "set client_min_messages to warning; drop schema if exists lume_mig cascade; create schema lume_mig; set search_path to lume_mig") in
+    let r = (if o.ok != 1 then mgt_is(o.err, "") else if s.ok != 1 then mgt_is(s.err, "") else f(o.db, d, u)) in
+    let e = pgsql_exec(o.db, "drop schema if exists lume_mig cascade") in
+    let c = pgsql_close(o.db) in
+    let z = mgt_clean(d, mgt_lines(fs_read_dir(d), 0, 0)) in
+    r
+fn mgt_each(f) = mgt_all(mgt_lines(skip_without("LUME_TEST_PGSQL"), 0, 0), f)
+fn mgt_put(d, name, up, down) = fs_write_sync(d + "/" + name, "-- up\n" + up + "\n-- down" + (if down == "none" then ": none\n" else "\n" + down + "\n"))
+fn mgt_names(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h + " " + mgt_names(t)
+fn mgt_states(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => str(h.n) + h.state + " " + mgt_states(t)
+fn mgt_probs(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => str(h.line) + ":" + str(h.col) + " " + h.err + "|" + mgt_probs(t)
+fn mgt_status(db, d) = let s = pgschema_status(db, d) in s.err + mgt_states(s.rows)
+fn mgt_res(r) = str(r.ok) + " " + mgt_names(r.done) + r.err
+fn mgt_base(d) =
+    let a = mgt_put(d, "1_person.sql", "create table person (id serial primary key, name text not null);\ncreate index person_name on person(name);", "drop table person;") in
+    let b = mgt_put(d, "02_age.sql", "alter table person add age int check (age >= 0);", "alter table person drop age;") in
+    mgt_put(d, "10_pet.sql", "create type kind as enum ('cat', 'dog');\ncreate table pet (id int primary key, owner int references person, kind kind);\ncreate view cats as select * from pet where kind = 'cat';", "drop view cats; drop table pet; drop type kind;")
+
+fn mgt_t_updown(db, d, u) =
+    let z = mgt_base(d) in
+    let s0 = mgt_status(db, d) in
+    let a = pgschema_up(db, d, 2) in
+    let s1 = mgt_status(db, d) in
+    let b = pgschema_up(db, d, 0) in
+    let c = pgschema_up(db, d, 0) in
+    let i = pgsql_exec(db, "insert into person(name, age) values ('Ana', 3); insert into pet values (1, 1, 'cat')") in
+    let q = pgsql_query(db, "select count(*) from cats", Nil) in
+    let e = pgschema_down(db, d, 2) in
+    let s2 = mgt_status(db, d) in
+    let k = pgsql_query(db, "select name from person", Nil) in
+    mgt_is(s0 + "/" + mgt_res(a) + "/" + s1 + "/" + mgt_res(b) + "/" + mgt_res(c) + "/" + str(i.ok) + str(q.ok) + str(k.ok) + "/" + mgt_res(e) + "/" + s2, "1pending 2pending 10pending /1 1_person 02_age /1applied 2applied 10pending /1 10_pet /1 /111/1 10_pet 02_age /1applied 2pending 10pending ")
+fn test_up_and_down() = mgt_each(mgt_t_updown)
+
+fn mgt_t_fails(db, d, u) =
+    let z = mgt_base(d) in
+    let y = mgt_put(d, "11_bad.sql", "create table half (id int);\ninsert into half\n  values (1, nope);", "drop table half;") in
+    let a = pgschema_up(db, d, 0) in
+    let h = pgsql_query(db, "select to_regclass('half') is null", Nil) in
+    mgt_says(a.err, "/11_bad.sql:4: ") and mgt_says(a.err, "[42703]") and mgt_is(mgt_names(a.done) + mgt_status(db, d) + str(h.ok) + str(h.rows), "1_person 02_age 10_pet 1applied 2applied 10applied 11pending 1[[t]]")
+fn test_a_file_that_fails_leaves_nothing() = mgt_each(mgt_t_fails)
+
+fn mgt_t_refused(db, d, u) =
+    let z = mgt_base(d) in
+    let a = pgschema_up(db, d, 0) in
+    let y = mgt_put(d, "5_late.sql", "create table late(id int);", "drop table late;") in
+    let b = pgschema_up(db, d, 0) in
+    let r = fs_remove(d + "/5_late.sql") in
+    let x = mgt_put(d, "02_age.sql", "alter table person add age bigint;", "alter table person drop age;") in
+    let c = pgschema_up(db, d, 0) in
+    let sc = mgt_status(db, d) in
+    let r2 = fs_remove(d + "/02_age.sql") in
+    let e = pgschema_up(db, d, 0) in
+    let se = mgt_status(db, d) in
+    let w = pgschema_down(db, d, 3) in
+    mgt_says(b.err, "5_late comes before one that is already applied") and mgt_says(c.err, "02_age changed after it was applied") and mgt_says(e.err, "02_age is in the database and not in the folder") and mgt_is(sc + "/" + se + "/" + mgt_res(w), "1applied 2changed 10applied /1applied 2missing 10applied /1 10_pet 02_age 1_person ")
+fn test_changed_missing_and_late_files() = mgt_each(mgt_t_refused)
+
+fn mgt_t_noway(db, d, u) =
+    let z = mgt_base(d) in
+    let y = mgt_put(d, "11_data.sql", "update person set name = lower(name);", "none") in
+    let a = pgschema_up(db, d, 0) in
+    let b = pgschema_down(db, d, 2) in
+    mgt_is(str(a.ok) + mgt_res(b) + mgt_status(db, d), "10 11_data has no way back (`-- down: none`): nothing was undone1applied 2applied 10applied 11applied ")
+fn test_no_way_back() = mgt_each(mgt_t_noway)
+
+fn mgt_t_notx(db, d, u) =
+    let z = mgt_base(d) in
+    let y = fs_write_sync(d + "/12_index.sql", "-- up: no transaction\ncreate index concurrently pet_owner on pet(owner);\n-- down\ndrop index concurrently pet_owner;\n") in
+    let c = pgschema_check(db, d) in
+    let a = pgschema_up(db, d, 0) in
+    let b = pgschema_down(db, d, 1) in
+    mgt_is(mgt_res(c) + mgt_names(c.skipped) + "/" + mgt_res(a) + "/" + mgt_res(b), "1 1_person 02_age 10_pet 12_index /1 1_person 02_age 10_pet 12_index /1 12_index ")
+fn test_outside_a_transaction() = mgt_each(mgt_t_notx)
+
+fn mgt_check1(db, d, name, up, down, want) =
+    let z = mgt_put(d, name, up, down) in
+    let c = pgschema_check(db, d) in
+    let r = fs_remove(d + "/" + name) in
+    mgt_is(str(c.ok), "0") and mgt_says(c.err, want)
+fn mgt_t_check(db, d, u) =
+    let z = mgt_base(d) in
+    let c = pgschema_check(db, d) in
+    mgt_is(mgt_res(c) + mgt_status(db, d), "1 1_person 02_age 10_pet 1pending 2pending 10pending ") and
+    mgt_check1(db, d, "11_a.sql", "create table a (id int); create index a_i on a(id); create table b (id int);", "drop table a;", "/11_a.sql:4: `down` does not bring the schema back: `column lume_mig.b.id integer false  = ` is left over") and
+    mgt_check1(db, d, "11_b.sql", "alter table person drop name;", "alter table person add name text;", "`column lume_mig.person.name text false  = ` is left over") and
+    mgt_check1(db, d, "11_c.sql", "create table c (id int);", "drop table cc;", "/11_c.sql:4: ") and
+    mgt_check1(db, d, "11_d.sql", "create table d1 (id int); commit;", "drop table d1;", "11_d.sql line 2: `commit` in a migration") and
+    mgt_check1(db, d, "11_e.sql", "create or replace function f() returns int language sql as 'select 1';", "select 1;", "`function ") and
+    mgt_check1(db, d, "11_f.sql", "alter table person enable row level security;", "alter table person disable row level security; comment on table person is 'x';", "`comment x on lume_mig.person 0` is left over")
+fn test_the_way_back_is_tried() = mgt_each(mgt_t_check)
+
+fn mgt_t_ends(db, d, u) =
+    let y = mgt_put(d, "1_a.sql", "create table one (id int);\ncommit;", "drop table one;") in
+    let a = pgschema_up(db, d, 0) in
+    mgt_says(a.err, "1_a.sql line 3: `commit` in a migration") and mgt_is(str((pgsql_query(db, "select to_regclass('one') is null", Nil)).rows), "[[t]]")
+fn test_a_file_that_commits_is_refused() = mgt_each(mgt_t_ends)
+
+fn mgt_q() = "\""
+fn mgt_src() = "use std/pgsql\nlet a = pgsql_query(db, " + mgt_q() + "select name, age from person where id = $1" + mgt_q() + ", [" + mgt_q() + "1" + mgt_q() + "])\n" +
+    "let b = pgsql_query(db, " + mgt_q() + "select name, agee from person" + mgt_q() + ", Nil)\n" +
+    "let c = pgsql_query(db, " + mgt_q() + "select name from person " + mgt_q() + " +\n    " + mgt_q() + "wher id = 1" + mgt_q() + ", Nil)\n" +
+    "let d = pgsql_prepared(db, " + mgt_q() + "insert into pet(id, kind) values ($1, $2)" + mgt_q() + ", [pgsql_int(1)])\n" +
+    "let e = pgsql_query_args(db, " + mgt_q() + "select 1 from person where name = $1 and id = $2" + mgt_q() + ", [pgsql_text(x), pgsql_bool(true)])\n" +
+    "let f = pgsql_query(db, " + mgt_q() + "select * from " + mgt_q() + " + table, Nil)\n" +
+    "let g = pgsql_exec(db, " + mgt_q() + "create table x(id int)" + mgt_q() + ")\n" +
+    "let h = pgsql_each(db, " + mgt_q() + "delete from gone" + mgt_q() + ", Nil, 0, f)\n"
+fn mgt_t_queries(db, d, u) =
+    let z = mgt_base(d) in
+    let r = pgschema_queries(db, d, [{path: "a.src", text: mgt_src()}]) in
+    let s = mgt_status(db, d) in
+    mgt_is(str(r.ok) + " " + str(r.checked) + " " + r.err + mgt_probs(r.problems), "0 6 3:39 column \"agee\" does not exist [hint: Perhaps you meant to reference the column \"person.age\".] [42703]|5:11 syntax error at or near \"id\" [42601]|6:73 the statement takes 2 values and the program gives 1|7:82 $2 is int and the program gives pgsql_bool|10:37 relation \"gone\" does not exist [42P01]|") and
+    mgt_is(mgt_probs(r.unchecked) + s, "8:25 the text is put together while the program runs|9:24 not one statement that reads or writes rows|1pending 2pending 10pending ")
+fn test_queries_of_a_program() = mgt_each(mgt_t_queries)
+
+fn mgt_t_lock(db, d, u) =
+    let z = mgt_base(d) in
+    let o = pgsql_open(u, 20000) in
+    let p0 = pgsql_exec(o.db, "set search_path to lume_mig") in
+    let p = pgsql_exec(o.db, "begin") in
+    let a = pgschema_up(o.db, d, 0) in
+    let k = pgsql_exec(o.db, "rollback") in
+    let b = pgschema_up(o.db, d, 0) in
+    let c = pgschema_up(db, d, 0) in
+    let y = pgsql_close(o.db) in
+    mgt_says(a.err, "starts outside a transaction") and mgt_is(mgt_res(b) + "/" + mgt_res(c), "1 1_person 02_age 10_pet /1 ")
+fn test_two_connections() = mgt_each(mgt_t_lock)
+
+## several programs that start together: each file is applied once, and every one of them ends well
+fn mgt_kids(n, u, d, seen) =
+    if n == 0 then
+        Nil
+    else
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            (let o = pgsql_open(u, 20000) in let p = pgsql_exec(o.db, "set client_min_messages to warning; set search_path to lume_mig") in let a = pgschema_up(o.db, d, 0) in let w = buf_set(seen, n, (if a.ok == 1 then 1 else 2)) in let e = os_exit(0) in Nil)
+        else
+            Cons(pid, mgt_kids(n - 1, u, d, seen))
+fn mgt_wait(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = os_waitpid(h) in mgt_wait(t)
+fn mgt_t_together(db, d, u) =
+    let z = mgt_base(d) in
+    let seen = (unsafe buf_shared(16)) in
+    let w = mgt_wait(mgt_kids(4, u, d, seen)) in
+    let q = pgsql_query(db, "select count(*) from lume_migrations", Nil) in
+    mgt_is(str(buf_get(seen, 1)) + str(buf_get(seen, 2)) + str(buf_get(seen, 3)) + str(buf_get(seen, 4)) + str(q.rows), "1111[[3]]")
+fn test_programs_that_start_together() = mgt_each(mgt_t_together)
+
+## migrations held by the program: the same rules and the same table as the files of a folder
+fn mgt_held() = [{name: "1_person.sql", text: "-- up\ncreate table person (id serial primary key, name text not null);\n-- down\ndrop table person;\n"},
+                 {name: "2_age.sql", text: "-- up\nalter table person add age int;\n-- down\nalter table person drop age;\n"}]
+fn mgt_t_held(db, d, u) =
+    let c = pgschema_check_from(db, mgt_held()) in
+    let a = pgschema_up_from(db, mgt_held(), 1) in
+    let b = pgschema_up_from(db, mgt_held(), 0) in
+    let again = pgschema_up_from(db, mgt_held(), 0) in
+    let i = pgsql_exec(db, "insert into person(name, age) values ('Ana', 3)") in
+    let w = pgschema_up_from(db, [{name: "1_person.sql", text: "-- up\ncreate table person (id int);\n-- down\ndrop table person;\n"}], 0) in
+    mgt_is(mgt_res(c) + "/" + mgt_res(a) + "/" + mgt_res(b) + "/" + mgt_res(again) + "/" + str(i.ok), "1 1_person 2_age /1 1_person /1 2_age /1 /1") and
+    mgt_says(w.err, "1_person")
+fn test_migrations_held_by_the_program() = mgt_each(mgt_t_held)
+fn test_migrations_held_are_read_as_files() =
+    (pgschema_from(mgt_held())).ok == 1 and count((pgschema_from(mgt_held())).items) == 2 and
+    mgt_is((pgschema_from([{name: "person.sql", text: "-- up\na;\n-- down\nb;\n"}])).err, "person.sql: the name of a migration is NUMBER_name.sql") and
+    mgt_is((pgschema_from([{name: "1_a.sql", text: "-- up\na;\n"}])).err, "1_a.sql: it has no `-- down` (write `-- down: none` when there is no way back)") and
+    mgt_says((pgschema_from([{name: "1_a.sql", text: "-- up\na;\n-- down\nb;\n"}, {name: "01_b.sql", text: "-- up\na;\n-- down\nb;\n"}])).err, "two migrations have the number 1")

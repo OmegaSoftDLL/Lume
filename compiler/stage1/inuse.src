@@ -1,0 +1,98 @@
+## inuse.src -- an installation is never changed under a command that uses it. The installer marks the folder, says which commands run from it, waits for
+## them to end, and only then writes; a command that begins meanwhile waits for the mark to go. `previous` and `versions` are not touched by
+## an installation, so what runs from there does not count.
+##
+##   iu_hold(prefix, seconds) -> {ok, list}    1 the folder is marked and nothing runs from it; 0 somebody still did after that time, and the mark is gone
+##   iu_free(prefix)                           the installation is over
+##   iu_wait(root)                             what a command does first: 0 at once when the folder has no mark
+## The mark is the file INSTALLING; one older than ten minutes is what an installer that was stopped left, and counts for nothing.
+## A command that waits is a process of the folder too: it says so with the file INSTALLING.<pid>, and the installer does not wait for it.
+use sysinfo
+
+const IU_OLD: int = 600000000000
+
+fn iu_mark(prefix) = prefix + "/INSTALLING"
+fn iu_waits(prefix, pid) = iu_mark(prefix) + "." + str(pid)
+## one way to write a path: `/` only, `/c/` for `C:/`, small letters on Windows (its file names do not tell them apart)
+fn iu_norm(p) = if os_platform() != "windows" then p else let q = iu_map(p, 0, 0, "") in if count(q) >= 2 and at(q, 1) == ":" then "/" + at(q, 0) + slice(q, 2, count(q)) else q
+fn iu_map(p, a, i, acc) =
+    if i >= count(p) then acc + slice(p, a, i)
+    else let c = ord_at(p, i) in
+        if c == 92 then iu_map(p, i + 1, i + 1, acc + slice(p, a, i) + "/")
+        else if c >= 65 and c <= 90 then iu_map(p, i + 1, i + 1, acc + slice(p, a, i) + chr(c + 32))
+        else iu_map(p, a, i + 1, acc)
+fn iu_under(path, dir) = let p = iu_norm(path) in let d = iu_norm(dir) + "/" in count(p) > count(d) and slice(p, 0, count(d)) == d
+fn iu_tool(path, prefix) = iu_under(path, prefix + "/bin") or iu_under(path, prefix + "/build/bin")
+## the process and those that started it: an installer that was itself started from the folder does not wait for itself
+fn iu_line(pid, n, acc) = if pid <= 1 or n <= 0 or iu_in(acc, pid) then acc else iu_line((process_info(pid)).parent, n - 1, Cons(pid, acc))
+fn iu_in(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => if h == x then true else iu_in(t, x)
+## the tools that run from the folder, as "name (pid)"
+fn iu_users(prefix, mine) = iu_users_go(process_names(), iu_real(prefix), mine, "")
+fn iu_users_go(ps, prefix, mine, acc) = match ps
+    Nil        => acc
+    Cons(h, t) =>
+        let c = (if count(h.name) == 0 then 0 else ord_at(h.name, 0)) in
+        ## the tools of Lume: l.., native_installer, amalgamate
+        let like = c == 108 or c == 76 or c == 110 or c == 97 in
+        iu_users_go(t, prefix, mine, if like and not iu_in(mine, h.pid) and iu_tool(iu_real((process_info(h.pid)).path), prefix) and fs_path_exists(iu_waits(prefix, h.pid)) != 1 then acc + (if acc == "" then "" else ", ") + h.name + " (" + str(h.pid) + ")" else acc)
+## how the system writes a name; the name itself when it has none
+fn iu_real(p) = let r = fs_real_path(p) in if r == "" then p else r
+fn iu_hold(prefix, seconds) =
+    let w = fs_write_sync(iu_mark(prefix), str(os_getpid()) + "\n") in
+    let mine = iu_line(os_getpid(), 32, Nil) in
+    let u = iu_users(prefix, mine) in
+    if u == "" then {ok: 1, list: ""}
+    else
+        let z = os_fd_write(2, "lume: in use now: " + u + "\nlume: nothing was changed yet; waiting up to " + str(seconds) + " s for them to end\n") in
+        iu_hold_go(prefix, mine, os_monotonic_ns(), seconds)
+fn iu_hold_go(prefix, mine, t0, seconds) =
+    let z = os_sleep_ms(500) in
+    let w = fs_write_sync(iu_mark(prefix), str(os_getpid()) + "\n") in
+    let u = iu_users(prefix, mine) in
+    if u == "" then {ok: 1, list: ""}
+    else if os_monotonic_ns() - t0 >= seconds * 1000000000 then (let y = iu_free(prefix) in {ok: 0, list: u})
+    else iu_hold_go(prefix, mine, t0, seconds)
+fn iu_free(prefix) =
+    let z = (if fs_path_exists(iu_mark(prefix)) == 1 then fs_remove(iu_mark(prefix)) else 1) in
+    ## what a command that was killed while it waited left; one that still waits sees that the mark is gone
+    let y = iu_sweep(prefix, fs_read_dir(prefix), 0, 0) in
+    z
+fn iu_sweep(prefix, names, a, i) =
+    if i >= count(names) then 0
+    else if ord_at(names, i) != 10 then iu_sweep(prefix, names, a, i + 1)
+    else let z = (if slice(names, a, a + 11) == "INSTALLING." then fs_remove(prefix + "/" + slice(names, a, i)) else 0) in iu_sweep(prefix, names, i + 1, i + 1)
+
+fn iu_marked(root) = if fs_path_exists(iu_mark(root)) != 1 then false else let t = fs_mtime_ns(iu_mark(root)) in t > 0 and os_unix_time() * 1000000000 - t < IU_OLD
+## LUME_INSIDE names the folder for the commands that a command starts: the installer waits for the first one, so the others go on
+fn iu_wait(root) =
+    ## LUME_INSTALL_HELD: what the installation itself runs, to see that the new tools answer
+    if os_getenv("LUME_INSIDE") == root or os_getenv("LUME_INSTALL_HELD") != "" then 0
+    else
+        let w = (if iu_marked(root) then (let z = os_fd_write(2, "lume: this installation is being replaced; waiting for it to end\n") in iu_wait_go(root)) else 0) in
+        let s = os_setenv("LUME_INSIDE", root) in
+        w
+fn iu_wait_go(root) =
+    let f = iu_waits(root, os_getpid()) in
+    if iu_marked(root) then
+        (let w = (if fs_path_exists(f) == 1 then 1 else fs_write_sync(f, "")) in let z = os_sleep_ms(200) in iu_wait_go(root))
+    else
+        ## the file goes first, then the mark is looked at again: another installer may have begun between the two
+        let z = (if fs_path_exists(f) == 1 then fs_remove(f) else 1) in
+        if iu_marked(root) then iu_wait_go(root) else 1
+
+
+fn test_iu_paths() = iu_tool("/x/lume/bin/lume", "/x/lume") and iu_tool("/x/lume/build/bin/lasm", "/x/lume") and not iu_tool("/x/lume/previous/bin/lume", "/x/lume") and not iu_tool("/x/lume2/bin/lume", "/x/lume") and not iu_tool("", "/x/lume")
+    and (os_platform() != "windows" or iu_tool("C:\\Lume\\Build\\bin\\lasm.exe", "/c/lume"))
+fn test_iu_mark_comes_and_goes() =
+    let d = fs_current_dir() + "/inuse_" + str(os_getpid()) in
+    let m = fs_mkdir(d) in
+    let a = iu_marked(d) in
+    let h = iu_hold(d, 1) in
+    let b = iu_marked(d) in
+    let f = iu_free(d) in
+    let c = iu_marked(d) in
+    let z = fs_rmdir(d) in
+    not a and h.ok == 1 and b and not c
+fn test_iu_the_own_line() = iu_in(iu_line(os_getpid(), 32, Nil), os_getpid())

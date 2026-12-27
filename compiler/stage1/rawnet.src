@@ -1,0 +1,1033 @@
+## rawnet.src -- raw Ethernet frames (layer 2) on a chosen interface, written in Lume (`use std/rawnet`).
+## For the protocols that have no IP under them: IEC 61850 GOOSE (EtherType 0x88B8 = 35000), Sampled Values (0x88BA =
+## 35002), PTP over Ethernet (0x88F7 = 35063). A frame is a byte buffer that begins with the destination address: the
+## 14 bytes of the Ethernet header (18 with an 802.1Q tag, 22 with two), then the payload. No preamble, no frame check sequence.
+##
+##   Linux:   a packet socket (AF_PACKET, SOCK_RAW) bound to the interface, through sys_call. The kernel drops what the
+##            filter refuses (a classic BPF program, SO_ATTACH_FILTER). It needs CAP_NET_RAW (root, or
+##            `setcap cap_net_raw+ep program`); without it rawnet_open answers the reason, it never stops the program.
+##   Windows: the system has NO socket for raw Ethernet frames: Winsock sends and receives nothing below IP, and
+##            the only documented way is a kernel packet driver (an NDIS protocol or filter driver). rawnet uses Npcap
+##            when it is ALREADY installed (wpcap.dll and Packet.dll in System32\Npcap, loaded only through the chameleon:
+##            signed files in System32), found when the program runs, never required and never installed from here.
+##            Without it rawnet_open answers "needs a packet driver: ...". What needs no driver works always:
+##            rawnet_interfaces, rawnet_ifinfo and every function that only builds or reads bytes.
+##   macOS:   a /dev/bpf device bound to the interface (root, or the right to open /dev/bpf*), with the same filter
+##            program. Run on a Mac on 2026-12-24 as a user: the interfaces, the bytes and the refusal
+##            without the right. NOT RUN THERE: frames on a device, which only root opens (LUME_TEST_RAWNET_IF, rawnet_ok.src).
+##
+## Every function that answers a text answers "" when it is done, else the reason; every call on a handle that is not
+## open answers "the handle is closed". What each function takes and answers is written above it (`lume manual ai rawnet`).
+use winsys
+use sysinfo
+use lchameleon
+
+## --- bytes --------------------------------------------------------------------------------------------------------
+priv fn rn_zero(b, i, n) = if i >= n then b else rn_zero(buf_set(b, i, 0), i + 1, n)
+priv fn rn_buf(n) = rn_zero(buf_new(n), 0, n)
+priv fn rn_put16le(b, o, v) = let x = buf_set(b, o, v % 256) in buf_set(b, o + 1, (v / 256) % 256)
+priv fn rn_put32le(b, o, v) = let x = rn_put16le(b, o, v % 65536) in rn_put16le(b, o + 2, (v / 65536) % 65536)
+priv fn rn_put16be(b, o, v) = let x = buf_set(b, o, (v / 256) % 256) in buf_set(b, o + 1, v % 256)
+priv fn rn_u16le(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1)
+priv fn rn_u32le(b, o) = rn_u16le(b, o) + 65536 * rn_u16le(b, o + 2)
+priv fn rn_u16be(b, o) = 256 * buf_get(b, o) + buf_get(b, o + 1)
+priv fn rn_u32be(b, o) = 65536 * rn_u16be(b, o) + rn_u16be(b, o + 2)
+priv fn rn_bs() = chr(92)
+priv fn rn_cstr(b, o, lim, acc) = if o >= lim or buf_get(b, o) == 0 then acc else rn_cstr(b, o + 1, lim, acc + chr(buf_get(b, o)))
+priv fn rn_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rn_rev(t, Cons(h, acc))
+priv fn rn_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => rn_len(t, n + 1)
+
+## --- addresses ----------------------------------------------------------------------------------------------------
+priv fn rn_hexv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+priv fn rn_mac_go(s, k, b) =
+    if k >= 6 then
+        b
+    else
+        let hi = rn_hexv(ord_at(s, 3 * k)) in
+        let lo = rn_hexv(ord_at(s, 3 * k + 1)) in
+        let sep = (if k == 5 then 58 else ord_at(s, 3 * k + 2)) in
+        if hi < 0 or lo < 0 or (sep != 58 and sep != 45) then buf_new(0) else rn_mac_go(s, k + 1, buf_set(b, k, hi * 16 + lo))
+## a buffer of the 6 bytes of "aa:bb:cc:dd:ee:ff" or "aa-bb-cc-dd-ee-ff"; a buffer of 0 bytes when text is not an address
+fn rawnet_mac(text) = if count(text) != 17 then buf_new(0) else rn_mac_go(text, 0, buf_new(6))
+priv fn rn_hex2(v) = at("0123456789abcdef", v / 16) + at("0123456789abcdef", v % 16)
+priv fn rn_mac_txt(b, o, k) = if k >= 6 then "" else rn_hex2(buf_get(b, o + k)) + (if k < 5 then ":" else "") + rn_mac_txt(b, o, k + 1)
+## "aa:bb:cc:dd:ee:ff" from 6 bytes of a buffer; "" when they are not inside it
+fn rawnet_mac_text(b, off) = if off < 0 or off + 6 > buf_len(b) then "" else rn_mac_txt(b, off, 0)
+
+## --- frames -------------------------------------------------------------------------------------------------------
+## what rawnet_frame takes for the tags: tagged 0 = none, 1 = one 802.1Q tag (pcp, dei, vid), 2 = two (QinQ, 802.1ad):
+## the outer one (spcp, sdei, svid) with TPID 0x88A8, then the inner one with TPID 0x8100
+
+## what rawnet_frame takes for a frame without a VLAN tag
+fn rawnet_untagged() = {tagged: 0, pcp: 0, dei: 0, vid: 0, spcp: 0, sdei: 0, svid: 0}
+## what rawnet_frame takes for one 802.1Q tag (TPID 0x8100): priority 0..7, drop-eligible 0..1, VLAN 0..4094 (VLAN 0 is a priority tag)
+fn rawnet_vlan(pcp, dei, vid) = {tagged: 1, pcp: pcp, dei: dei, vid: vid, spcp: 0, sdei: 0, svid: 0}
+## what rawnet_frame takes for two tags (QinQ, 802.1ad): the outer one of the provider (TPID 0x88A8) with the first three numbers, then the inner one (TPID 0x8100) with the last three
+fn rawnet_qinq(spcp, sdei, svid, pcp, dei, vid) = {tagged: 2, pcp: pcp, dei: dei, vid: vid, spcp: spcp, sdei: sdei, svid: svid}
+priv fn rn_frame_fail(why) = {ok: 0, err: why, data: buf_new(0), n: 0}
+priv fn rn_tci_bad(p, d, v) = p < 0 or p > 7 or d < 0 or d > 1 or v < 0 or v > 4094
+priv fn rn_vlan_bad(v) = v.tagged < 0 or v.tagged > 2 or (v.tagged != 0 and rn_tci_bad(v.pcp, v.dei, v.vid)) or (v.tagged == 2 and rn_tci_bad(v.spcp, v.sdei, v.svid))
+priv fn rn_tci(p, d, v) = p * 8192 + d * 4096 + v
+priv fn rn_frame_tags(f, vlan) =
+    if vlan.tagged == 2 then
+        rn_put16be(rn_put16be(rn_put16be(rn_put16be(f, 12, 34984), 14, rn_tci(vlan.spcp, vlan.sdei, vlan.svid)), 16, 33024), 18, rn_tci(vlan.pcp, vlan.dei, vlan.vid))
+    else if vlan.tagged == 1 then
+        rn_put16be(rn_put16be(f, 12, 33024), 14, rn_tci(vlan.pcp, vlan.dei, vlan.vid))
+    else
+        f
+priv fn rn_frame_put(d, s, vlan, ethertype, payload, n) =
+    let h = 14 + 4 * vlan.tagged in
+    let f = rn_buf(h + n) in
+    let a = buf_copy(f, 0, d, 0, 6) in
+    let b = buf_copy(f, 6, s, 0, 6) in
+    let c = rn_frame_tags(f, vlan) in
+    let e = rn_put16be(f, h - 2, ethertype) in
+    let g = (if n > 0 then buf_copy(f, h, payload, 0, n) else 0) in
+    {ok: 1, err: "", data: f, n: h + n}
+## {ok, err, data, n}: the frame as bytes: the two addresses (texts), the tags of vlan (rawnet_untagged, rawnet_vlan, rawnet_qinq), the EtherType, the first n bytes of the buffer payload. The header has 14 bytes, 18 with one tag, 22 with two. ok 0 and err when an address, the EtherType, a tag or n is not one
+fn rawnet_frame(dst, src, vlan, ethertype, payload, n) =
+    let d = rawnet_mac(dst) in
+    let s = rawnet_mac(src) in
+    if buf_len(d) != 6 then
+        rn_frame_fail("the destination is not an address aa:bb:cc:dd:ee:ff: " + dst)
+    else if buf_len(s) != 6 then
+        rn_frame_fail("the source is not an address aa:bb:cc:dd:ee:ff: " + src)
+    else if ethertype < 0 or ethertype > 65535 then
+        rn_frame_fail("the EtherType is not in 0..65535: " + str(ethertype))
+    else if rn_vlan_bad(vlan) then
+        rn_frame_fail("the VLAN tag is not priority 0..7, drop-eligible 0..1, VLAN 0..4094")
+    else if n < 0 or n > buf_len(payload) then
+        rn_frame_fail("the payload has not " + str(n) + " bytes")
+    else
+        rn_frame_put(d, s, vlan, ethertype, payload, n)
+## the same frame with zeros up to 60 bytes, the least an Ethernet frame has on the wire (the adapter adds them itself when it sends; for who needs the bytes)
+fn rawnet_pad(fr) =
+    if fr.ok != 1 or fr.n >= 60 then
+        fr
+    else
+        let f = rn_buf(60) in
+        let c = buf_copy(f, 0, fr.data, 0, fr.n) in
+        {ok: 1, err: "", data: f, n: 60}
+## the bytes before the payload: 14, 18 with one tag (TPID 0x8100 or 0x88A8), 22 with two (the second one 0x8100)
+priv fn rn_istag(t) = t == 33024 or t == 34984
+priv fn rn_hdr(data, n) = if n < 14 or not rn_istag(rn_u16be(data, 12)) then 14 else if n >= 18 and rn_u16be(data, 16) == 33024 then 22 else 18
+priv fn rn_parse_fail(why) = {ok: 0, err: why, dst: "", src: "", tagged: 0, tags: 0, tpid: 0, pcp: 0, dei: 0, vid: 0, stpid: 0, spcp: 0, sdei: 0, svid: 0, ethertype: 0, off: 0, len: 0}
+priv fn rn_parse_tag(data, n, t) =
+    let tci = rn_u16be(data, 14) in
+    {ok: 1, err: "", dst: rawnet_mac_text(data, 0), src: rawnet_mac_text(data, 6), tagged: 1, tags: 1, tpid: t, pcp: tci / 8192, dei: (tci / 4096) % 2, vid: tci % 4096, stpid: 0, spcp: 0, sdei: 0, svid: 0, ethertype: rn_u16be(data, 16), off: 18, len: n - 18}
+priv fn rn_parse_two(data, n, t) =
+    let stci = rn_u16be(data, 14) in
+    let tci = rn_u16be(data, 18) in
+    {ok: 1, err: "", dst: rawnet_mac_text(data, 0), src: rawnet_mac_text(data, 6), tagged: 1, tags: 2, tpid: 33024, pcp: tci / 8192, dei: (tci / 4096) % 2, vid: tci % 4096, stpid: t, spcp: stci / 8192, sdei: (stci / 4096) % 2, svid: stci % 4096, ethertype: rn_u16be(data, 20), off: 22, len: n - 22}
+## {ok, err, dst, src, tagged, tags, tpid, pcp, dei, vid, stpid, spcp, sdei, svid, ethertype, off, len}: what the first n bytes of a frame say. off and len are where the payload is; tags = how many tags (0, 1, 2), tagged = 1 when any. One tag (TPID 0x8100 or 0x88A8) is in tpid, pcp, dei, vid. Of two (the second one 0x8100) the inner one is there and the outer one in stpid, spcp, sdei, svid. ethertype is always the one of the payload
+fn rawnet_parse(data, n) =
+    if n < 14 or n > buf_len(data) then
+        rn_parse_fail("shorter than an Ethernet header (14 bytes)")
+    else
+        let t = rn_u16be(data, 12) in
+        if not rn_istag(t) then
+            {ok: 1, err: "", dst: rawnet_mac_text(data, 0), src: rawnet_mac_text(data, 6), tagged: 0, tags: 0, tpid: 0, pcp: 0, dei: 0, vid: 0, stpid: 0, spcp: 0, sdei: 0, svid: 0, ethertype: t, off: 14, len: n - 14}
+        else if n < 18 then
+            rn_parse_fail("a VLAN tag cut short")
+        else if rn_u16be(data, 16) != 33024 then
+            rn_parse_tag(data, n, t)
+        else if n < 22 then
+            rn_parse_fail("a second VLAN tag cut short")
+        else
+            rn_parse_two(data, n, t)
+## which way a frame went, from its two addresses and the address of the interface: "outgoing" when this interface is
+## its source, else "host", "broadcast", "multicast" or "other" by its destination. What Linux tells for each frame;
+## Windows and macOS do not, and rawnet works it out with this.
+priv fn rn_dir_dst(data, m) =
+    if rn_u32be(data, 0) == 4294967295 and rn_u16be(data, 4) == 65535 then
+        "broadcast"
+    else if buf_get(data, 0) % 2 == 1 then
+        "multicast"
+    else if buf_len(m) == 6 and rn_u32be(data, 0) == rn_u32be(m, 0) and rn_u16be(data, 4) == rn_u16be(m, 4) then
+        "host"
+    else
+        "other"
+## which way a frame went for the interface whose address is mac, from the two addresses of the frame: "outgoing" (the interface is its source), "host" (sent to it), "broadcast", "multicast", "other"; "" for less than a header
+fn rawnet_dir(data, n, mac) =
+    let m = rawnet_mac(mac) in
+    if n < 14 or n > buf_len(data) then
+        ""
+    else if buf_len(m) == 6 and rn_u32be(data, 6) == rn_u32be(m, 0) and rn_u16be(data, 10) == rn_u16be(m, 4) then
+        "outgoing"
+    else
+        rn_dir_dst(data, m)
+
+## --- the filter: a classic BPF program -------------------------------------------------------------------------------
+## One instruction is 8 bytes: code (16 bits), jump when true, jump when false (8 bits each), k (32 bits), in the order
+## of the machine. The program made here:
+##     ldh [12]                 the EtherType, or the TPID of a tag
+##     jeq #0x88A8, +1, +0      a tag of a provider (the outer one of two)
+##     jeq #0x8100, +0, +3      no tag: what was loaded is the EtherType
+##     ldh [16]                 after one tag: the EtherType, or the TPID of a second tag
+##     jeq #0x8100, +0, +1
+##     ldh [20]                 after two tags
+##     jeq #ethertype, +0, drop
+##     ld  [0]                  the first four bytes of the destination
+##     jeq #dst[0..3], +0, drop
+##     ldh [4]                  its last two
+##     jeq #dst[4..5], +0, drop
+##     ret #262144              accept (up to that many bytes)
+##     ret #0                   drop
+## Without an EtherType the first seven are left out, without a destination the next four. The EtherType matched is
+## the inner one: of the payload, behind one tag or two. On Linux a received frame reaches the filter with its first
+## tag already taken out by the kernel, so a frame of two tags is seen there as a frame of one; the whole of the
+## program serves the frames that keep their tags in their bytes (Windows, macOS, an outgoing frame on Linux).
+priv fn rn_ins(code, jt, jf, k) = {code: code, jt: jt, jf: jf, k: k}
+priv fn rn_bpf_et(et, rest) = if et <= 0 then rest else Cons(rn_ins(40, 0, 0, 12), Cons(rn_ins(21, 1, 0, 34984), Cons(rn_ins(21, 0, 3, 33024), Cons(rn_ins(40, 0, 0, 16), Cons(rn_ins(21, 0, 1, 33024), Cons(rn_ins(40, 0, 0, 20), Cons(rn_ins(21, 0, 0 - 1, et), rest)))))))
+priv fn rn_bpf_dst(m) = if buf_len(m) != 6 then Nil else Cons(rn_ins(32, 0, 0, 0), Cons(rn_ins(21, 0, 0 - 1, rn_u32be(m, 0)), Cons(rn_ins(40, 0, 0, 4), Cons(rn_ins(21, 0, 0 - 1, rn_u16be(m, 4)), Nil))))
+priv fn rn_bpf_put(b, xs, i, n) = match xs
+    Nil        => b
+    Cons(h, t) =>
+        let o = 8 * i in
+        let a = rn_put16le(b, o, h.code) in
+        let c = buf_set(b, o + 2, h.jt) in
+        let d = buf_set(b, o + 3, if h.jf < 0 then n - 2 - i else h.jf) in
+        let e = rn_put32le(b, o + 4, h.k) in
+        rn_bpf_put(b, t, i + 1, n)
+priv fn rn_bpf_of(et, m) =
+    let checks = rn_bpf_et(et, rn_bpf_dst(m)) in
+    let n = rn_len(checks, 0) + 2 in
+    let b = rn_bpf_put(rn_buf(8 * n), checks, 0, n) in
+    let a = rn_put32le(rn_put16le(b, 8 * (n - 2), 6), 8 * (n - 2) + 4, 262144) in
+    rn_put16le(b, 8 * (n - 1), 6)
+## the filter as a classic BPF program, 8 bytes an instruction: frames of that EtherType (0 = every one) behind no tag, one tag or two, sent to that address ("" = any). What rawnet_open and rawnet_filter give the kernel
+fn rawnet_bpf(ethertype, dst) = rn_bpf_of(ethertype, rawnet_mac(dst))
+## the kernel's rule for these instructions: a load past the end of the frame drops it
+priv fn rn_bpf_step(p, np, d, n, pc, a, fuel) =
+    if pc < 0 or pc >= np or fuel <= 0 then
+        0 - 1
+    else
+        let o = 8 * pc in
+        let code = rn_u16le(p, o) in
+        let k = rn_u32le(p, o + 4) in
+        if code == 6 then
+            k
+        else if code == 22 then
+            a
+        else if code == 40 then
+            if k + 2 > n then 0 else rn_bpf_step(p, np, d, n, pc + 1, rn_u16be(d, k), fuel - 1)
+        else if code == 32 then
+            if k + 4 > n then 0 else rn_bpf_step(p, np, d, n, pc + 1, rn_u32be(d, k), fuel - 1)
+        else if code == 48 then
+            if k + 1 > n then 0 else rn_bpf_step(p, np, d, n, pc + 1, buf_get(d, k), fuel - 1)
+        else if code == 21 then
+            rn_bpf_step(p, np, d, n, pc + 1 + (if a == k then buf_get(p, o + 2) else buf_get(p, o + 3)), a, fuel - 1)
+        else if code == 5 then
+            rn_bpf_step(p, np, d, n, pc + 1 + k, a, fuel - 1)
+        else
+            0 - 1
+## what a filter program answers for the first n bytes of a frame, by the kernel's rule run here in Lume: 0 = dropped, more = accepted (that many bytes), -1 = not a program rawnet makes
+fn rawnet_bpf_run(prog, data, n) = if n < 0 or n > buf_len(data) or buf_len(prog) % 8 != 0 then 0 - 1 else rn_bpf_step(prog, buf_len(prog) / 8, data, n, 0, 0, 4096)
+
+## --- what every system shares ----------------------------------------------------------------------------------------
+priv fn rn_if_fail(name, why) = {ok: 0, err: why, name: name, index: 0, mac: "", mtu: 0, up: 0, running: 0, ether: 0, id: ""}
+priv fn rn_nolib() = {ok: 0, h: 0, err: ""}
+priv fn rn_fail(why) = {ok: 0, err: why, sys: os_platform(), name: "", index: 0, mac: "", mtu: 0, dev: "", st: rn_buf(128), w: buf_new(0), lib: rn_nolib(), fns: buf_new(0)}
+priv fn rn_rd_fail(why) = {ok: 0, err: why, n: 0, data: buf_new(0), ts_ns: 0, ts_src: "", sys_ns: 0, dir: "", tag: ""}
+priv fn rn_rd_none() = rn_rd_fail("")
+## the state of a handle, in h.st: byte 0 = 1 while open; 8 = the descriptor (Linux) or the pcap handle (Windows);
+## 16 = the event to wait on (Windows); 24 = the EtherType of the filter; 32 = 1 when promiscuous; 33 = 1 when the
+## frames this machine sends are wanted too; 34 = 1 when Npcap refused to keep them out and rawnet does it by their
+## source address; 40..45 = the destination of the filter and 46 = 1 when there is one; 48 = the unit of the clock in
+## nanoseconds; 56 = 1 when Npcap took the precise system time as its clock; 57 = 1 when the clock is the adapter's
+## (Linux); 64 = the number of that clock + 1; 72 and 80 = where the frames not yet given begin and end in h.w (macOS)
+priv fn rn_live(h) = h.ok == 1 and buf_len(h.st) == 128 and buf_get(h.st, 0) == 1
+priv fn rn_fd(h) = buf_get_u64le(h.st, 8)
+priv fn rn_closed() = "the handle is closed"
+priv fn rn_filter_bad(ethertype, dst) =
+    if ethertype < 0 or ethertype > 65535 then
+        "the EtherType is not in 0..65535: " + str(ethertype)
+    else if dst != "" and buf_len(rawnet_mac(dst)) != 6 then
+        "the destination is not an address aa:bb:cc:dd:ee:ff: " + dst
+    else
+        ""
+priv fn rn_filter_keep(h, ethertype, dst) =
+    let m = rawnet_mac(dst) in
+    let a = buf_set_u64le(h.st, 24, ethertype) in
+    let b = buf_set(h.st, 46, if buf_len(m) == 6 then 1 else 0) in
+    let c = (if buf_len(m) == 6 then buf_copy(h.st, 40, m, 0, 6) else 0) in
+    ""
+priv fn rn_filter_dst(h) = if buf_get(h.st, 46) == 1 then rawnet_mac_text(h.st, 40) else ""
+
+## --- Linux -----------------------------------------------------------------------------------------------------------
+## calls: read 0, close 3, poll 7, ioctl 16, socket 41, sendto 44, recvmsg 47, bind 49, setsockopt 54
+priv fn rn_errno(r) =
+    let e = 0 - r in
+    " (errno " + str(e) + (if e == 1 or e == 13 then ": needs CAP_NET_RAW, run as root or give the program the capability with setcap cap_net_raw+ep" else if e == 19 or e == 6 then ": no such interface" else if e == 100 then ": the interface is down" else if e == 90 then ": longer than the interface takes" else if e == 97 then ": this kernel has no packet sockets" else if e == 9 then ": not an open descriptor" else if e == 105 then ": the send queue of the interface is full" else "") + ")"
+priv fn rn_ifreq(name) = let b = rn_buf(40) in let c = buf_copy(b, 0, name, 0, count(name)) in b
+priv fn rn_ioctl(s, req, q) = (unsafe sys_call(16, s, req, buf_addr(q), 0, 0))
+## SIOCGIFINDEX 0x8933, SIOCGIFHWADDR 0x8927 (the kind of link at 16: 1 Ethernet, 772 the loopback, whose frames have
+## an Ethernet header too), SIOCGIFMTU 0x8921, SIOCGIFFLAGS 0x8913 (IFF_UP 1, IFF_RUNNING 64)
+priv fn rn_lx_ask(s, name) =
+    let qi = rn_ifreq(name) in
+    let ri = rn_ioctl(s, 35123, qi) in
+    let qh = rn_ifreq(name) in
+    let rh = rn_ioctl(s, 35111, qh) in
+    let qm = rn_ifreq(name) in
+    let rm = rn_ioctl(s, 35105, qm) in
+    let qf = rn_ifreq(name) in
+    let rf = rn_ioctl(s, 35091, qf) in
+    if ri < 0 then
+        rn_if_fail(name, if ri == 0 - 19 then "no such interface: " + name else "the system did not tell the index of " + name + rn_errno(ri))
+    else if rh < 0 or rm < 0 or rf < 0 then
+        rn_if_fail(name, "the system did not tell the address, the MTU or the state of " + name + rn_errno(if rh < 0 then rh else if rm < 0 then rm else rf))
+    else
+        let fl = rn_u16le(qf, 16) in
+        let ht = rn_u16le(qh, 16) in
+        {ok: 1, err: "", name: name, index: rn_u32le(qi, 16), mac: rawnet_mac_text(qh, 18), mtu: rn_u32le(qm, 16), up: fl % 2, running: (fl / 64) % 2, ether: (if ht == 1 or ht == 772 then 1 else 0), id: name}
+priv fn rn_lx_info(name) =
+    if count(name) < 1 or count(name) > 15 then
+        rn_if_fail(name, "not the name of an interface (1 to 15 bytes): " + name)
+    else
+        let s = (unsafe sys_call(41, 2, 524290, 0, 0, 0)) in
+        if s < 0 then
+            rn_if_fail(name, "no socket to ask the system about the interface" + rn_errno(s))
+        else
+            let r = rn_lx_ask(s, name) in
+            let c = (unsafe sys_call(3, s, 0, 0, 0, 0)) in
+            r
+## what the interface can do about time: SIOCETHTOOL (0x8946) with ETHTOOL_GET_TS_INFO (0x41). struct ethtool_ts_info:
+## the command at 0, the SOF_TIMESTAMPING_ bits at 4 (1 sent by the adapter, 2 sent by the kernel, 4 received by the
+## adapter, 8 received by the kernel, 16 the kernel's time is told, 64 the adapter's time is told), the number of the
+## adapter's clock (/dev/ptpN; -1 = none) at 8, the kinds of sent frames at 12, the filters of received frames at 28
+## (bit 1 = every frame, bit 12 = PTP version 2 events). No right is needed to ask.
+priv fn rn_ts_fail(name, why) = {ok: 0, err: why, name: name, flags: 0, phc: 0 - 1, tx_types: 0, rx_filters: 0, hw_rx: 0, hw_tx: 0, sw_rx: 0}
+priv fn rn_bit(v, b) = (v / b) % 2
+priv fn rn_lx_ts_ask(s, name) =
+    let e = rn_put32le(rn_buf(64), 0, 65) in
+    let q = buf_set_u64le(rn_ifreq(name), 16, buf_addr(e)) in
+    let r = rn_ioctl(s, 35142, q) in
+    if r < 0 then
+        rn_ts_fail(name, if r == 0 - 19 then "no such interface: " + name else "the system did not tell what " + name + " can do about time" + rn_errno(r))
+    else
+        let fl = rn_u32le(e, 4) in
+        let ph = rn_u32le(e, 8) in
+        {ok: 1, err: "", name: name, flags: fl, phc: (if ph >= 2147483648 then ph - 4294967296 else ph), tx_types: rn_u32le(e, 12), rx_filters: rn_u32le(e, 28), hw_rx: rn_bit(fl, 4) * rn_bit(fl, 64), hw_tx: rn_bit(fl, 1) * rn_bit(fl, 64), sw_rx: rn_bit(fl, 8) * rn_bit(fl, 16)}
+priv fn rn_lx_tsinfo(name) =
+    if count(name) < 1 or count(name) > 15 then
+        rn_ts_fail(name, "not the name of an interface (1 to 15 bytes): " + name)
+    else
+        let s = (unsafe sys_call(41, 2, 524290, 0, 0, 0)) in
+        if s < 0 then
+            rn_ts_fail(name, "no socket to ask the system about the interface" + rn_errno(s))
+        else
+            let r = rn_lx_ts_ask(s, name) in
+            let c = (unsafe sys_call(3, s, 0, 0, 0, 0)) in
+            r
+## the adapter stamps received frames when its filter is not 0. SIOCGHWTSTAMP (0x89b1) reads struct hwtstamp_config
+## {flags, the kind of sent frames, the filter of received frames}; when the filter is 0, SIOCSHWTSTAMP (0x89b0, it
+## needs CAP_NET_ADMIN) asks for every frame (1), then for the PTP version 2 events (12) when the adapter stamps only
+## those. A filter somebody set (ptp4l, another handle) is left as it is, and nothing is put back at the close: another
+## program may count on it. 1 when the adapter stamps something.
+priv fn rn_lx_hw_set(fd, name, cfg, f) =
+    let a = rn_put32le(cfg, 8, f) in
+    let q = buf_set_u64le(rn_ifreq(name), 16, buf_addr(cfg)) in
+    rn_ioctl(fd, 35248, q)
+priv fn rn_lx_hw_on(fd, name) =
+    let cfg = rn_buf(12) in
+    let q = buf_set_u64le(rn_ifreq(name), 16, buf_addr(cfg)) in
+    let g = rn_ioctl(fd, 35249, q) in
+    if g >= 0 and rn_u32le(cfg, 8) != 0 then
+        1
+    else if rn_lx_hw_set(fd, name, cfg, 1) >= 0 then
+        1
+    else if rn_lx_hw_set(fd, name, cfg, 12) >= 0 then
+        1
+    else
+        0
+## the time of each frame: SO_TIMESTAMPING (level 1, option 37) with the kernel's time for received frames (8 + 16)
+## and, when the adapter has a clock and stamps, its time too (4 + 64). SO_TIMESTAMPNS (option 35) is asked for as
+## well. Measured on Linux 6.18: with SO_TIMESTAMPING alone, a frame that arrived right after the handle opened had
+## no time at all (the kernel begins to stamp frames a moment after a socket asks); with this option too such a frame
+## has a time, the one at which it is read. Answers "" or the reason; byte 57 of the state is 1 when the adapter's
+## time was asked for.
+priv fn rn_lx_time(fd, name, st) =
+    let tsi = rn_lx_tsinfo(name) in
+    let hw = (if tsi.ok == 1 and tsi.hw_rx == 1 then rn_lx_hw_on(fd, name) else 0) in
+    let v = rn_put32le(rn_buf(4), 0, 24 + 68 * hw) in
+    let r = (unsafe sys_call(54, fd, 1, 37, buf_addr(v), 4)) in
+    let sw = rn_put32le(rn_buf(4), 0, 24) in
+    let r2 = (if r < 0 and hw == 1 then (unsafe sys_call(54, fd, 1, 37, buf_addr(sw), 4)) else r) in
+    let one = rn_put32le(rn_buf(4), 0, 1) in
+    let r3 = (unsafe sys_call(54, fd, 1, 35, buf_addr(one), 4)) in
+    let k = buf_set_u64le(buf_set(st, 57, if r >= 0 and hw == 1 then 1 else 0), 64, tsi.phc + 1) in
+    if r3 < 0 and r2 < 0 then "the system gave no arrival times (SO_TIMESTAMPING, SO_TIMESTAMPNS)" + rn_errno(r3) else ""
+## /proc/net/dev: two lines of titles, then "  name: counters" for each interface
+priv fn rn_lx_name(s, i, start) = if i >= count(s) then "" else if at(s, i) == ":" then slice(s, start, i) else if at(s, i) == " " and start == i then rn_lx_name(s, i + 1, i + 1) else rn_lx_name(s, i + 1, start)
+priv fn rn_lx_names(s, i, start, acc) =
+    if i >= count(s) then
+        rn_rev(acc, Nil)
+    else if at(s, i) == chr(10) then
+        let nm = rn_lx_name(slice(s, start, i), 0, 0) in
+        rn_lx_names(s, i + 1, i + 1, if nm == "" or nm == "face |bytes" or nm == "Inter-|   Receive" then acc else Cons(nm, acc))
+    else
+        rn_lx_names(s, i + 1, start, acc)
+priv fn rn_lx_list(ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => let i = rn_lx_info(h) in if i.ok == 1 then Cons(i, rn_lx_list(t)) else rn_lx_list(t)
+priv fn rn_lx_all() = rn_lx_list(rn_lx_names(fs_read_file("/proc/net/dev"), 0, 0, Nil))
+## SO_ATTACH_FILTER (level 1, option 26) takes {a 16-bit count, the address of the instructions}: the new program
+## takes the place of the old one in one step.
+priv fn rn_lx_filter(h, ethertype, dst) =
+    let prog = rawnet_bpf(ethertype, dst) in
+    let fp = buf_set_u64le(rn_put16le(rn_buf(16), 0, buf_len(prog) / 8), 8, buf_addr(prog)) in
+    let r = (unsafe sys_call(54, rn_fd(h), 1, 26, buf_addr(fp), 16)) in
+    if r < 0 or buf_len(prog) == 0 then "the system refused the filter" + rn_errno(r) else rn_filter_keep(h, ethertype, dst)
+## The socket is bound with sockaddr_ll = family 17, the protocol ETH_P_ALL (3) in network order, the interface index.
+## ETH_P_ALL whatever the EtherType asked for, and the filter does the choosing: a socket of one EtherType gets a
+## tagged frame with its tag gone for good (the kernel clears it before it serves the sockets of one protocol,
+## and PACKET_AUXDATA is empty there; measured on Linux 6.18), while the sockets of every protocol are served before.
+priv fn rn_lx_bind(h) =
+    let sll = rn_put32le(rn_put16be(rn_put16le(rn_buf(20), 0, 17), 2, 3), 4, h.index) in
+    let b = (unsafe sys_call(49, rn_fd(h), buf_addr(sll), 20, 0, 0)) in
+    if b < 0 then "the socket could not be bound to " + h.name + rn_errno(b) else ""
+## the frames this machine sends on the interface are shown to such a socket too: PACKET_IGNORE_OUTGOING (level 263,
+## option 23, Linux 4.20) keeps them out in the kernel; rn_lx_read drops them as well, for a kernel without it
+priv fn rn_lx_outgoing(h, on) =
+    let v = rn_put32le(rn_buf(4), 0, if on != 0 then 0 else 1) in
+    let r = (unsafe sys_call(54, rn_fd(h), 263, 23, buf_addr(v), 4)) in
+    let k = buf_set(h.st, 33, if on != 0 then 1 else 0) in
+    ""
+priv fn rn_lx_begin(h, ethertype, dst) =
+    let o = rn_lx_outgoing(h, 0) in
+    let f = rn_lx_filter(h, ethertype, dst) in
+    if f != "" then f else rn_lx_bind(h)
+## the options of the socket: PACKET_AUXDATA (level 263, option 8) gives back the VLAN tag the kernel takes out of a
+## received frame; the arrival time of each frame is asked for by rn_lx_time
+priv fn rn_lx_setup(fd, info, ethertype, dst) =
+    let one = rn_put32le(rn_buf(4), 0, 1) in
+    let a = (unsafe sys_call(54, fd, 263, 8, buf_addr(one), 4)) in
+    let cap = (if info.mtu > 65535 then 65535 else info.mtu) + 64 in
+    let st = buf_set_u64le(buf_set_u64le(buf_set(rn_buf(128), 0, 1), 8, fd), 48, 1) in
+    let t = rn_lx_time(fd, info.name, st) in
+    let h = {ok: 1, err: "", sys: "linux", name: info.name, index: info.index, mac: info.mac, mtu: info.mtu, dev: info.id, st: st, w: rn_buf(256 + cap), lib: rn_nolib(), fns: buf_new(0)} in
+    let e = (if a < 0 then "the system refused PACKET_AUXDATA" + rn_errno(a) else if t != "" then t else rn_lx_begin(h, ethertype, dst)) in
+    if e == "" then
+        h
+    else
+        let c = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+        rn_fail(e)
+priv fn rn_lx_open(iface, ethertype, dst) =
+    let info = rn_lx_info(iface) in
+    if info.ok != 1 then
+        rn_fail(info.err)
+    else if info.ether != 1 then
+        rn_fail("not an Ethernet interface: " + iface)
+    else if info.up != 1 then
+        rn_fail("the interface is down: " + iface)
+    else
+        let fd = (unsafe sys_call(41, 17, 524291, 0, 0, 0)) in
+        if fd < 0 then rn_fail("no raw socket" + rn_errno(fd)) else rn_lx_setup(fd, info, ethertype, dst)
+## struct packet_mreq: the interface index, the kind (0 one multicast address, 1 promiscuous), the length of the
+## address, the address. PACKET_ADD_MEMBERSHIP 1, PACKET_DROP_MEMBERSHIP 2 (level 263).
+priv fn rn_lx_member(h, opt, kind, m) =
+    let q = rn_put16le(rn_put16le(rn_put32le(rn_buf(16), 0, h.index), 4, kind), 6, buf_len(m)) in
+    let c = (if buf_len(m) == 6 then buf_copy(q, 8, m, 0, 6) else 0) in
+    let r = (unsafe sys_call(54, rn_fd(h), 263, opt, buf_addr(q), 16)) in
+    if r < 0 then "the system refused" + rn_errno(r) else ""
+priv fn rn_lx_send(h, data, n) =
+    let r = (unsafe sys_call(44, rn_fd(h), buf_addr(data), n, 0, 0)) in
+    if r == n then "" else if r < 0 then "the frame was not sent" + rn_errno(r) else "only " + str(r) + " of " + str(n) + " bytes were sent"
+## poll for POLLIN (1): 1 when something can be read, 0 when the time ended, the negative errno otherwise
+priv fn rn_lx_poll(fd, ms, until) =
+    let p = rn_put16le(rn_put32le(rn_buf(8), 0, fd), 4, 1) in
+    let r = (unsafe sys_call(7, buf_addr(p), 1, ms, 0, 0)) in
+    if r == 0 - 4 then
+        if ms < 0 then
+            rn_lx_poll(fd, ms, until)
+        else
+            let left = until - os_monotonic_ns() / 1000000 in
+            if left <= 0 then 0 else rn_lx_poll(fd, left, until)
+    else if r > 0 then
+        1
+    else
+        r
+## the messages beside a frame: each is {a 64-bit length, level, kind} then its bytes, in steps of 8.
+## (1, 35) = a timespec, seconds and nanoseconds; (1, 37) = three of them: the kernel's time, one no longer used, the
+## adapter's time (zeros when the adapter did not stamp the frame); (263, 8) = tpacket_auxdata: the status at 0 (bit 16 = there is a
+## tag, bit 64 = there is a TPID), the tag at 16, its TPID at 18
+priv fn rn_cm_none() = {ts: 0, hw: 0, vl: 0, tci: 0, tpid: 33024}
+priv fn rn_tspec(w, o) = buf_get_u64le(w, o) * 1000000000 + buf_get_u64le(w, o + 8)
+priv fn rn_cm_aux(w, o, acc) =
+    let stt = rn_u32le(w, o + 16) in
+    if (stt / 16) % 2 == 1 then {ts: acc.ts, hw: acc.hw, vl: 1, tci: rn_u16le(w, o + 32), tpid: (if (stt / 64) % 2 == 1 then rn_u16le(w, o + 34) else 33024)} else acc
+priv fn rn_cmsg(w, o, lim, acc) =
+    if o + 16 > lim then
+        acc
+    else
+        let len = buf_get_u64le(w, o) in
+        let lvl = rn_u32le(w, o + 8) in
+        let ty = rn_u32le(w, o + 12) in
+        if len < 16 or o + len > lim then
+            acc
+        else if lvl == 1 and ty == 35 and len >= 32 then
+            rn_cmsg(w, o + ((len + 7) / 8) * 8, lim, {ts: rn_tspec(w, o + 16), hw: acc.hw, vl: acc.vl, tci: acc.tci, tpid: acc.tpid})
+        else if lvl == 1 and ty == 37 and len >= 64 then
+            rn_cmsg(w, o + ((len + 7) / 8) * 8, lim, {ts: (if rn_tspec(w, o + 16) != 0 then rn_tspec(w, o + 16) else acc.ts), hw: rn_tspec(w, o + 48), vl: acc.vl, tci: acc.tci, tpid: acc.tpid})
+        else if lvl == 263 and ty == 8 and len >= 36 then
+            rn_cmsg(w, o + ((len + 7) / 8) * 8, lim, rn_cm_aux(w, o, acc))
+        else
+            rn_cmsg(w, o + ((len + 7) / 8) * 8, lim, acc)
+priv fn rn_lx_dir(k) = if k == 0 then "host" else if k == 1 then "broadcast" else if k == 2 then "multicast" else if k == 3 then "other" else if k == 4 then "outgoing" else "kind " + str(k)
+priv fn rn_ts_src(cm) = if cm.hw != 0 then "hardware" else if cm.ts != 0 then "software" else ""
+## the frame as it was on the wire: with the tag the kernel took out put back after the two addresses
+priv fn rn_lx_frame(w, got, cm, dir) =
+    if cm.vl == 1 and got >= 12 then
+        let f = rn_buf(got + 4) in
+        let a = buf_copy(f, 0, w, 256, 12) in
+        let b = rn_put16be(rn_put16be(f, 12, cm.tpid), 14, cm.tci) in
+        let c = (if got > 12 then buf_copy(f, 16, w, 268, got - 12) else 0) in
+        {ok: 1, err: "", n: got + 4, data: f, ts_ns: (if cm.hw != 0 then cm.hw else cm.ts), ts_src: rn_ts_src(cm), sys_ns: cm.ts, dir: dir, tag: "aux"}
+    else
+        let f = rn_buf(got) in
+        let a = (if got > 0 then buf_copy(f, 0, w, 256, got) else 0) in
+        let t = (if got >= 14 then rn_u16be(f, 12) else 0) in
+        {ok: 1, err: "", n: got, data: f, ts_ns: (if cm.hw != 0 then cm.hw else cm.ts), ts_src: rn_ts_src(cm), sys_ns: cm.ts, dir: dir, tag: (if rn_istag(t) then "frame" else "")}
+## recvmsg with MSG_DONTWAIT | MSG_TRUNC (96). In h.w: the msghdr at 0 (56 bytes), its one iovec at 56, the sender
+## (sockaddr_ll, the kind of frame at 10) at 72, the messages at 96 (160 bytes), the frame from 256.
+priv fn rn_lx_recv(h, fd) =
+    let w = h.w in
+    let base = buf_addr(w) in
+    let cap = buf_len(w) - 256 in
+    let z = rn_zero(w, 0, 256) in
+    let a = buf_set_u64le(buf_set_u64le(buf_set_u64le(w, 0, base + 72), 8, 20), 16, base + 56) in
+    let b = buf_set_u64le(buf_set_u64le(buf_set_u64le(w, 24, 1), 32, base + 96), 40, 160) in
+    let c = buf_set_u64le(buf_set_u64le(w, 56, base + 256), 64, cap) in
+    let r = (unsafe sys_call(47, fd, base, 96, 0, 0)) in
+    if r == 0 - 11 or r == 0 - 4 then
+        rn_rd_none()
+    else if r < 0 then
+        rn_rd_fail("no frame could be read" + rn_errno(r))
+    else
+        let clen = buf_get_u64le(w, 40) in
+        rn_lx_frame(w, if r > cap then cap else r, rn_cmsg(w, 96, 96 + (if clen > 160 then 160 else clen), rn_cm_none()), rn_lx_dir(buf_get(w, 82)))
+priv fn rn_lx_read(h, ms, until) =
+    let fd = rn_fd(h) in
+    let rdy = rn_lx_poll(fd, ms, until) in
+    if rdy < 0 then
+        rn_rd_fail("the wait for a frame failed" + rn_errno(rdy))
+    else if rdy == 0 then
+        rn_rd_none()
+    else
+        let r = rn_lx_recv(h, fd) in
+        if r.ok == 1 and r.dir == "outgoing" and buf_get(h.st, 33) != 1 then
+            let left = (if ms <= 0 then ms else until - os_monotonic_ns() / 1000000) in
+            if ms > 0 and left <= 0 then rn_rd_none() else rn_lx_read(h, left, until)
+        else
+            r
+
+## --- Windows: what needs no driver (the IP Helper) -----------------------------------------------------------------
+## GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH on x64: the index at 4, the next at 8, the adapter's name (its GUID,
+## bytes) at 16, the friendly name (wide) at 72, the address at 80 and its length at 88, the MTU at 96, the kind at 100
+## (6 Ethernet, 71 Wi-Fi, which the system shows with Ethernet headers), the state at 104 (1 = the link is up).
+## An adapter the administrator turned off is not listed at all.
+priv fn rn_w_off(b, ptr, lim) = let o = ptr - buf_addr(b) in if ptr == 0 or o < 0 or o > lim - 8 then 0 - 1 else o
+priv fn rn_w_ad(b, o, lim) =
+    let ml = rn_u32le(b, o + 88) in
+    let ty = rn_u32le(b, o + 100) in
+    let fo = rn_w_off(b, buf_get_u64le(b, o + 72), lim) in
+    let no = rn_w_off(b, buf_get_u64le(b, o + 16), lim) in
+    let run = (if rn_u32le(b, o + 104) == 1 then 1 else 0) in
+    {ok: 1, err: "", name: (if fo < 0 then "" else ws_wtext(b, fo, lim)), index: rn_u32le(b, o + 4), mac: (if ml == 6 then rawnet_mac_text(b, o + 80) else ""), mtu: rn_u32le(b, o + 96), up: 1, running: run, ether: (if ml == 6 and (ty == 6 or ty == 71) then 1 else 0), id: (if no < 0 then "" else rn_bs() + "Device" + rn_bs() + "NPF_" + rn_cstr(b, no, lim, ""))}
+priv fn rn_w_ads(b, o, lim) = if o < 0 or o + 112 > lim then Nil else Cons(rn_w_ad(b, o, lim), rn_w_ads(b, rn_w_off(b, buf_get_u64le(b, o + 8), lim), lim))
+priv fn rn_w_all(cap) =
+    let b = rn_buf(cap) in
+    let sz = buf_set_u64le(rn_buf(8), 0, cap) in
+    let r = (unsafe ws_call("iphlpapi.dll", "GetAdaptersAddresses", ws_l5(0, 14, 0, buf_addr(b), buf_addr(sz)))) in
+    if r == 111 and cap < 4194304 then rn_w_all(rn_u32le(sz, 0) + 4096) else if r != 0 then Nil else rn_w_ads(b, 0, cap)
+priv fn rn_find(xs, name) = match xs
+    Nil        => rn_if_fail(name, "no such interface: " + name)
+    Cons(h, t) => if h.name == name or (h.id == name and name != "") then h else rn_find(t, name)
+
+## --- Windows: Npcap, when the machine has it -----------------------------------------------------------------------
+## wpcap.dll and Packet.dll come in only through chameleon_c_open (lchameleon): absolute paths inside System32, a valid
+## Authenticode signature. Packet.dll is opened first so that wpcap.dll finds it already loaded. When Npcap was
+## installed for administrators only and the process is not elevated nothing is loaded: Npcap would start its helper
+## with a consent prompt on the user's screen.
+priv fn rn_w_dir() = os_getenv("SystemRoot") + rn_bs() + "System32" + rn_bs() + "Npcap" + rn_bs()
+priv fn rn_w_none() = "needs a packet driver: Windows has no socket for raw Ethernet frames, and Npcap is not installed on this machine (" + rn_w_dir() + "wpcap.dll)"
+priv fn rn_w_driver() =
+    if fs_path_exists(rn_w_dir() + "wpcap.dll") != 1 or fs_path_exists(rn_w_dir() + "Packet.dll") != 1 then
+        rn_w_none()
+    else if reg_get_dword("HKLM", "SYSTEM" + rn_bs() + "CurrentControlSet" + rn_bs() + "Services" + rn_bs() + "npcap" + rn_bs() + "Parameters", "AdminOnly") == 1 and win_is_elevated() != 1 then
+        "needs a packet driver: Npcap on this machine is installed for administrators only and this process is not elevated"
+    else
+        ""
+priv fn rn_pc(lib, name, xs) = (unsafe chameleon_c_call(chameleon_c_sym(lib, name), xs))
+priv fn rn_pci(lib, name, xs) = chameleon_c_int32(rn_pc(lib, name, xs))
+priv fn rn_fcall(h, slot, xs) = (unsafe chameleon_c_call(buf_get_u64le(h.fns, slot), xs))
+priv fn rn_nz(p) = if p != 0 then 1 else 0
+## the functions of the frame path, found once: pcap_next_ex 0, pcap_sendpacket 8, pcap_setfilter 16, pcap_close 24,
+## pcap_geterr 32, pcap_getevent 40
+priv fn rn_w_fns(lib) =
+    let f = rn_buf(48) in
+    let a = buf_set_u64le(f, 0, chameleon_c_sym(lib, "pcap_next_ex")) in
+    let b = buf_set_u64le(f, 8, chameleon_c_sym(lib, "pcap_sendpacket")) in
+    let c = buf_set_u64le(f, 16, chameleon_c_sym(lib, "pcap_setfilter")) in
+    let d = buf_set_u64le(f, 24, chameleon_c_sym(lib, "pcap_close")) in
+    let e = buf_set_u64le(f, 32, chameleon_c_sym(lib, "pcap_geterr")) in
+    let g = buf_set_u64le(f, 40, chameleon_c_sym(lib, "pcap_getevent")) in
+    f
+priv fn rn_w_fns_ok(f) = buf_get_u64le(f, 0) != 0 and buf_get_u64le(f, 8) != 0 and buf_get_u64le(f, 16) != 0 and buf_get_u64le(f, 24) != 0 and buf_get_u64le(f, 32) != 0 and buf_get_u64le(f, 40) != 0
+priv fn rn_w_err(h) = let p = rn_fcall(h, 32, ws_l1(rn_fd(h))) in if chameleon_verify_boundary(rn_nz(p), 1, 1, 0, 0) != 1 then "" else (unsafe chameleon_c_str_at(p, 255))
+## struct bpf_program: the count (32 bits), then at 8 the address of the same 8-byte instructions Linux takes
+priv fn rn_w_filter(h, ethertype, dst) =
+    let prog = rawnet_bpf(ethertype, dst) in
+    let bp = buf_set_u64le(rn_put32le(rn_buf(16), 0, buf_len(prog) / 8), 8, buf_addr(prog)) in
+    let r = chameleon_c_int32(rn_fcall(h, 16, ws_l2(rn_fd(h), buf_addr(bp)))) in
+    if r != 0 or buf_len(prog) == 0 then "Npcap refused the filter: " + rn_w_err(h) else rn_filter_keep(h, ethertype, dst)
+## one pcap handle on the adapter: all of the frame (65535 bytes), frames given at once (immediate mode), the clock
+## in nanoseconds when the library can (precision 1) from the precise system time (kind 2), reads that never wait
+## (the wait is on the event). pcap_activate answers 0, a warning above 0, or an error below; the link must be
+## Ethernet (1). The handle goes to h.st at 8, its event at 16.
+priv fn rn_w_start(h, promisc) =
+    let lib = h.lib in
+    let eb = rn_buf(512) in
+    let dev = ws_cz(h.dev) in
+    let p = rn_pc(lib, "pcap_create", ws_l2(buf_addr(dev), buf_addr(eb))) in
+    if chameleon_verify_boundary(rn_nz(p), 1, 1, 0, 0) != 1 or buf_len(dev) == 0 then
+        "needs a packet driver that answers: Npcap could not open " + h.dev + ": " + rn_cstr(eb, 0, 256, "")
+    else
+        let s1 = rn_pci(lib, "pcap_set_snaplen", ws_l2(p, 65535)) in
+        let s2 = rn_pci(lib, "pcap_set_promisc", ws_l2(p, promisc)) in
+        let s3 = rn_pci(lib, "pcap_set_timeout", ws_l2(p, 1)) in
+        let s4 = rn_pci(lib, "pcap_set_immediate_mode", ws_l2(p, 1)) in
+        let tp = rn_pci(lib, "pcap_set_tstamp_precision", ws_l2(p, 1)) in
+        let tt = rn_pci(lib, "pcap_set_tstamp_type", ws_l2(p, 2)) in
+        let k = buf_set_u64le(buf_set_u64le(buf_set(buf_set(h.st, 32, promisc), 56, if tt == 0 then 1 else 0), 8, p), 48, if tp == 0 then 1 else 1000) in
+        let a = rn_pci(lib, "pcap_activate", ws_l1(p)) in
+        if a < 0 or s1 != 0 or s4 != 0 then
+            let why = rn_w_err(h) in
+            let c = rn_fcall(h, 24, ws_l1(p)) in
+            "needs a packet driver that answers: Npcap could not start on " + h.name + " (pcap_activate " + str(a) + "): " + why
+        else if rn_pci(lib, "pcap_datalink", ws_l1(p)) != 1 then
+            let c = rn_fcall(h, 24, ws_l1(p)) in
+            "not an Ethernet interface for Npcap: " + h.name
+        else
+            let dr = rn_pci(lib, "pcap_setdirection", ws_l2(p, if buf_get(h.st, 33) == 1 then 0 else 1)) in
+            let dk = buf_set(h.st, 34, if dr != 0 then 1 else 0) in
+            let nb = rn_pci(lib, "pcap_setnonblock", ws_l3(p, 1, buf_addr(eb))) in
+            let ev = rn_fcall(h, 40, ws_l1(p)) in
+            let e = buf_set_u64le(h.st, 16, ev) in
+            if nb != 0 or ev == 0 then
+                let c = rn_fcall(h, 24, ws_l1(p)) in
+                "Npcap gave no way to wait for a frame: " + rn_cstr(eb, 0, 256, "")
+            else
+                ""
+priv fn rn_w_begin(h, promisc, ethertype, dst) =
+    let e = rn_w_start(h, promisc) in
+    if e != "" then
+        e
+    else
+        let f = rn_w_filter(h, ethertype, dst) in
+        if f == "" then
+            let o = buf_set(h.st, 0, 1) in
+            ""
+        else
+            let c = rn_fcall(h, 24, ws_l1(rn_fd(h))) in
+            f
+priv fn rn_w_open2(info, lib, ethertype, dst) =
+    let f = rn_w_fns(lib) in
+    let h = {ok: 1, err: "", sys: "windows", name: info.name, index: info.index, mac: info.mac, mtu: info.mtu, dev: info.id, st: rn_buf(128), w: rn_buf(16), lib: lib, fns: f} in
+    if not rn_w_fns_ok(f) then
+        rn_fail("needs a packet driver: this wpcap.dll has not the functions of Npcap (pcap_next_ex, pcap_sendpacket, pcap_setfilter, pcap_close, pcap_geterr, pcap_getevent)")
+    else
+        let e = rn_w_begin(h, 0, ethertype, dst) in
+        if e == "" then h else rn_fail(e)
+priv fn rn_w_open(iface, ethertype, dst) =
+    let info = rn_find(rn_w_all(65536), iface) in
+    let drv = rn_w_driver() in
+    if info.ok != 1 then
+        rn_fail(info.err)
+    else if info.ether != 1 then
+        rn_fail("not an Ethernet interface: " + iface)
+    else if drv != "" then
+        rn_fail(drv)
+    else
+        let lp = (unsafe chameleon_c_open(rn_w_dir() + "Packet.dll")) in
+        if lp.ok != 1 then
+            rn_fail("needs a packet driver: Npcap's Packet.dll was not let in: " + lp.err)
+        else
+            let lib = (unsafe chameleon_c_open(rn_w_dir() + "wpcap.dll")) in
+            if lib.ok != 1 then rn_fail("needs a packet driver: Npcap's wpcap.dll was not let in: " + lib.err) else rn_w_open2(info, lib, ethertype, dst)
+## the same adapter opened again in another mode, with the filter it had
+priv fn rn_w_again(h, promisc) =
+    let et = buf_get_u64le(h.st, 24) in
+    let dst = rn_filter_dst(h) in
+    let c = rn_fcall(h, 24, ws_l1(rn_fd(h))) in
+    let z = buf_set(h.st, 0, 0) in
+    rn_w_begin(h, promisc, et, dst)
+## pcap_setdirection (1 = only what arrives, 0 = both ways) may be refused by a driver. Refused at the open, rawnet
+## keeps the frames this machine sends out by itself (their source is the address of the adapter), which
+## rawnet_note tells; refused afterwards, the caller is told.
+priv fn rn_w_outgoing(h, on) =
+    let r = (if buf_get(h.st, 34) == 1 then 0 else rn_pci(h.lib, "pcap_setdirection", ws_l2(rn_fd(h), if on != 0 then 0 else 1))) in
+    if r != 0 then
+        "Npcap refused to change which frames are shown: " + rn_w_err(h)
+    else
+        let k = buf_set(h.st, 33, if on != 0 then 1 else 0) in
+        ""
+priv fn rn_w_send(h, data, n) =
+    let r = chameleon_c_int32(rn_fcall(h, 8, ws_l3(rn_fd(h), buf_addr(data), n))) in
+    if r == 0 then "" else "the frame was not sent: " + rn_w_err(h)
+priv fn rn_w_wait(h, ms) = if (unsafe ws_call("kernel32.dll", "WaitForSingleObject", ws_l2(buf_get_u64le(h.st, 16), if ms < 0 then 4294967295 else ms))) == 0 then 1 else 0
+## pcap_next_ex gives the address of a header (seconds and the fraction as two 32-bit numbers, the bytes kept, the
+## bytes on the wire) and the address of the bytes, both good until the next call: they are copied out at once
+priv fn rn_w_take(h) =
+    let hp = h.w in
+    let r = chameleon_c_int32(rn_fcall(h, 0, ws_l3(rn_fd(h), buf_addr(hp), buf_addr(hp) + 8))) in
+    if r == 0 then
+        rn_rd_none()
+    else if r != 1 then
+        rn_rd_fail("no frame could be read: " + rn_w_err(h))
+    else
+        let ha = buf_get_u64le(hp, 0) in
+        let da = buf_get_u64le(hp, 8) in
+        let hd = (if ha != 0 then (unsafe chameleon_c_bytes_at(ha, 16)) else rn_buf(16)) in
+        let n = rn_u32le(hd, 8) in
+        if chameleon_verify_boundary(rn_nz(ha) * rn_nz(da), 1, 1, n, 65535) != 1 then
+            rn_rd_fail("Npcap answered a frame that cannot be: " + str(n) + " bytes")
+        else
+            let f = (unsafe chameleon_c_bytes_at(da, n)) in
+            let t = (if n >= 14 then rn_u16be(f, 12) else 0) in
+            let ts = rn_u32le(hd, 0) * 1000000000 + rn_u32le(hd, 4) * buf_get_u64le(h.st, 48) in
+            {ok: 1, err: "", n: n, data: f, ts_ns: ts, ts_src: "software", sys_ns: ts, dir: rawnet_dir(f, n, h.mac), tag: (if rn_istag(t) then "frame" else "")}
+## a wait that woke for nothing is followed by a pause of a millisecond, so that an event left set cannot spin
+priv fn rn_w_read(h, ms, until, woke) =
+    let r = rn_w_take(h) in
+    if r.ok == 1 and r.dir == "outgoing" and buf_get(h.st, 33) != 1 then
+        rn_w_read(h, ms, until, 0)
+    else if r.ok == 1 or r.err != "" or ms == 0 then
+        r
+    else
+        let z = (if woke == 1 then os_sleep_ms(1) else 0) in
+        let left = (if ms < 0 then 1000 else until - os_monotonic_ns() / 1000000) in
+        if left <= 0 then
+            r
+        else
+            let w = rn_w_wait(h, left) in
+            rn_w_read(h, ms, until, w)
+
+## --- macOS: /dev/bpf ---------------------------------------------------------------------------------------------------
+## Written from the system's headers (net/bpf.h, net/if.h, net/route.h). What runs without the right was run on a Mac (the list of the
+## interfaces, the refusal of the open); sending and reading frames was not, which needs root.
+## The system's own calls (0x2000000 + the number; the layer turns an error into the negative number Linux has for
+## it): read 3, write 4, open 5, close 6, ioctl 54, select 93.
+## The interfaces come from the routing table's list (sysctl NET_RT_IFLIST, read by std/sysinfo): one message of kind
+## 14 per interface, with the flags at 8 (1 = up, 64 = running), the index at 12, the kind at 16 (6 = Ethernet), the
+## MTU at 24, then a link address (family 18): the length of the name at 117, of the address at 118, both from 120.
+priv fn rn_mc_if(b, o) =
+    let nl = buf_get(b, o + 117) in
+    let al = buf_get(b, o + 118) in
+    let fl = rn_u32le(b, o + 8) in
+    let nm = sid_text(b, o + 120, 0, nl) in
+    {ok: 1, err: "", name: nm, index: rn_u16le(b, o + 12), mac: (if al == 6 then rawnet_mac_text(b, o + 120 + nl) else ""), mtu: rn_u32le(b, o + 24), up: fl % 2, running: (fl / 64) % 2, ether: (if al == 6 and buf_get(b, o + 16) == 6 then 1 else 0), id: nm}
+priv fn rn_mc_ifs(b, n, ms) = match ms
+    Nil        => Nil
+    Cons(o, t) => if o + 126 <= n and buf_get(b, o + 3) == 14 and buf_get(b, o + 113) == 18 then Cons(rn_mc_if(b, o), rn_mc_ifs(b, n, t)) else rn_mc_ifs(b, n, t)
+priv fn rn_mc_all() = let d = sid_dump() in rn_mc_ifs(d.b, d.n, sid_msgs(d.b, 0, d.n))
+priv fn rn_mc_call(nr, a, b, c, d, e) = (unsafe sys_call(33554432 + nr, a, b, c, d, e))
+priv fn rn_mc_err(r) =
+    let e = 0 - r in
+    " (error " + str(e) + " in the numbers of Linux" + (if e == 1 or e == 13 then ": needs root, or the right to read and write /dev/bpf*" else if e == 2 then ": no /dev/bpf device is free" else if e == 6 or e == 19 then ": no such interface" else if e == 100 then ": the interface is down" else if e == 90 then ": longer than the interface takes" else "") + ")"
+priv fn rn_cz(s) = let b = rn_buf(count(s) + 1) in let c = (if count(s) > 0 then buf_copy(b, 0, s, 0, count(s)) else 0) in b
+## /dev/bpf0, /dev/bpf1, ...: the first one no other program holds (a held one answers EBUSY, 16)
+priv fn rn_mc_dev(k) =
+    let p = rn_cz("/dev/bpf" + str(k)) in
+    let r = rn_mc_call(5, buf_addr(p), 2, 0, 0, 0) in
+    if r == 0 - 16 and k < 255 then rn_mc_dev(k + 1) else r
+priv fn rn_mc_io(fd, req, b) = rn_mc_call(54, fd, req, buf_addr(b), 0, 0)
+priv fn rn_mc_int(fd, req, v) = let b = rn_put32le(rn_buf(4), 0, v) in rn_mc_io(fd, req, b)
+## BIOCSETF (0x80104267) takes struct bpf_program: the count (32 bits), then at 8 the address of the same 8-byte
+## instructions Linux takes
+priv fn rn_mc_filter(h, ethertype, dst) =
+    let prog = rawnet_bpf(ethertype, dst) in
+    let bp = buf_set_u64le(rn_put32le(rn_buf(16), 0, buf_len(prog) / 8), 8, buf_addr(prog)) in
+    let r = rn_mc_io(rn_fd(h), 2148549223, bp) in
+    if r < 0 or buf_len(prog) == 0 then "the system refused the filter" + rn_mc_err(r) else rn_filter_keep(h, ethertype, dst)
+## the filter first, so that no frame it refuses can come in; then BIOCSETIF (0x8020426c, the name in a struct ifreq),
+## BIOCGDLT (0x4004426a: 1 = Ethernet), BIOCIMMEDIATE (0x80044270: a frame is given when it arrives, not when the
+## buffer is full), BIOCSHDRCMPLT (0x80044275: the source address of a sent frame is the one written in it),
+## BIOCSSEESENT (0x80044277) 0: the frames this machine sends are not read, FIONBIO (0x8004667e): a read never waits
+priv fn rn_mc_begin(h, fd, ethertype, dst) =
+    let f = rn_mc_filter(h, ethertype, dst) in
+    let q = rn_ifreq(h.name) in
+    let s = (if f == "" then rn_mc_io(fd, 2149597804, q) else 0) in
+    let dl = rn_buf(4) in
+    let g = (if f == "" and s >= 0 then rn_mc_io(fd, 1074020970, dl) else 0) in
+    if f != "" then
+        f
+    else if s < 0 then
+        "/dev/bpf could not be bound to " + h.name + rn_mc_err(s)
+    else if g < 0 or rn_u32le(dl, 0) != 1 then
+        "not an Ethernet interface for BPF: " + h.name
+    else
+        let i = rn_mc_int(fd, 2147762800, 1) in
+        let c = rn_mc_int(fd, 2147762805, 1) in
+        let o = rn_mc_int(fd, 2147762807, 0) in
+        let nb = rn_mc_int(fd, 2147772030, 1) in
+        if i < 0 or c < 0 or o < 0 or nb < 0 then "the system refused an option of /dev/bpf (BIOCIMMEDIATE, BIOCSHDRCMPLT, BIOCSSEESENT or FIONBIO)" + rn_mc_err(if i < 0 then i else if c < 0 then c else if o < 0 then o else nb) else ""
+## the buffer of the device: BIOCSBLEN (0xc0044266) asks for 128 KiB before the interface is named, BIOCGBLEN
+## (0x40044266) tells what was given; a read must ask for exactly that many bytes
+priv fn rn_mc_setup(fd, info, ethertype, dst) =
+    let want = rn_put32le(rn_buf(4), 0, 131072) in
+    let a = rn_mc_io(fd, 3221504614, want) in
+    let got = rn_buf(4) in
+    let b = rn_mc_io(fd, 1074020966, got) in
+    let blen = rn_u32le(got, 0) in
+    let st = buf_set_u64le(buf_set_u64le(buf_set(rn_buf(128), 0, 1), 8, fd), 48, 1000) in
+    let h = {ok: 1, err: "", sys: "macos", name: info.name, index: info.index, mac: info.mac, mtu: info.mtu, dev: info.id, st: st, w: rn_buf(if b < 0 or blen < 1 or blen > 16777216 then 1 else blen), lib: rn_nolib(), fns: buf_new(0)} in
+    let e = (if b < 0 or blen < 1 or blen > 16777216 then "the system did not tell the size of the buffer of /dev/bpf" + rn_mc_err(b) else if blen < info.mtu + 64 then "the buffer of /dev/bpf (" + str(blen) + " bytes) is shorter than a frame of " + info.name else rn_mc_begin(h, fd, ethertype, dst)) in
+    if e == "" then
+        h
+    else
+        let c = rn_mc_call(6, fd, 0, 0, 0, 0) in
+        rn_fail(e)
+priv fn rn_mc_open(iface, ethertype, dst) =
+    let info = rn_find(rn_mc_all(), iface) in
+    if info.ok != 1 then
+        rn_fail(info.err)
+    else if info.ether != 1 then
+        rn_fail("not an Ethernet interface: " + iface)
+    else if info.up != 1 then
+        rn_fail("the interface is down: " + iface)
+    else
+        let fd = rn_mc_dev(0) in
+        if fd < 0 then rn_fail("no /dev/bpf device could be opened" + rn_mc_err(fd)) else rn_mc_setup(fd, info, ethertype, dst)
+## BIOCPROMISC (0x20004269) has no opposite: the interface leaves that mode when the handle is closed
+priv fn rn_mc_promisc(h) =
+    let r = rn_mc_call(54, rn_fd(h), 536887913, 0, 0, 0) in
+    if r < 0 then
+        "the system refused the promiscuous mode" + rn_mc_err(r)
+    else
+        let k = buf_set(h.st, 32, 1) in
+        ""
+priv fn rn_mc_outgoing(h, on) =
+    let r = rn_mc_int(rn_fd(h), 2147762807, if on != 0 then 1 else 0) in
+    if r < 0 then
+        "the system refused to change which frames are shown" + rn_mc_err(r)
+    else
+        let k = buf_set(h.st, 33, if on != 0 then 1 else 0) in
+        ""
+priv fn rn_mc_send(h, data, n) =
+    let r = rn_mc_call(4, rn_fd(h), buf_addr(data), n, 0, 0) in
+    if r == n then "" else if r < 0 then "the frame was not sent" + rn_mc_err(r) else "only " + str(r) + " of " + str(n) + " bytes were sent"
+## select: the descriptors to read as bits (1024 of them), the time as {seconds, microseconds}; no time = for ever.
+## 1 when something can be read, 0 when the time ended, the negative error otherwise.
+priv fn rn_p2(k) = if k <= 0 then 1 else 2 * rn_p2(k - 1)
+priv fn rn_mc_sel(fd, ms) =
+    let s = buf_set(rn_buf(128), fd / 8, rn_p2(fd % 8)) in
+    let tv = buf_set_u64le(buf_set_u64le(rn_buf(16), 0, (if ms < 0 then 0 else ms) / 1000), 8, ((if ms < 0 then 0 else ms) % 1000) * 1000) in
+    rn_mc_call(93, fd + 1, buf_addr(s), 0, 0, if ms < 0 then 0 else buf_addr(tv))
+priv fn rn_mc_poll(fd, ms, until) =
+    let r = (if fd < 0 or fd >= 1024 then 0 - 9 else rn_mc_sel(fd, ms)) in
+    if r == 0 - 4 then
+        if ms < 0 then
+            rn_mc_poll(fd, ms, until)
+        else
+            let left = until - os_monotonic_ns() / 1000000 in
+            if left <= 0 then 0 else rn_mc_poll(fd, left, until)
+    else if r > 0 then
+        1
+    else
+        r
+## one read gives every frame the device holds, each behind a header: the time as seconds and microseconds (two
+## 32-bit numbers), the bytes kept at 8, the bytes on the wire at 12, the length of the header at 16; the next
+## header begins at the next multiple of 4. They stay in h.w, from where they are given one at a time.
+priv fn rn_mc_left(h) = buf_get_u64le(h.st, 72) + 18 <= buf_get_u64le(h.st, 80)
+priv fn rn_mc_take(h) =
+    let w = h.w in
+    let p = buf_get_u64le(h.st, 72) in
+    let e = buf_get_u64le(h.st, 80) in
+    let cap = rn_u32le(w, p + 8) in
+    let hl = rn_u16le(w, p + 16) in
+    if hl < 18 or p + hl + cap > e then
+        let k = buf_set_u64le(h.st, 72, e) in
+        rn_rd_fail("/dev/bpf answered a frame that cannot be: " + str(cap) + " bytes behind a header of " + str(hl))
+    else
+        let f = rn_buf(cap) in
+        let c = (if cap > 0 then buf_copy(f, 0, w, p + hl, cap) else 0) in
+        let k = buf_set_u64le(h.st, 72, p + ((hl + cap + 3) / 4) * 4) in
+        let ts = rn_u32le(w, p) * 1000000000 + rn_u32le(w, p + 4) * 1000 in
+        let t = (if cap >= 14 then rn_u16be(f, 12) else 0) in
+        {ok: 1, err: "", n: cap, data: f, ts_ns: ts, ts_src: "software", sys_ns: ts, dir: rawnet_dir(f, cap, h.mac), tag: (if rn_istag(t) then "frame" else "")}
+priv fn rn_mc_fill(h) =
+    let r = rn_mc_call(3, rn_fd(h), buf_addr(h.w), buf_len(h.w), 0, 0) in
+    let k = buf_set_u64le(buf_set_u64le(h.st, 72, 0), 80, if r > 0 then r else 0) in
+    if r == 0 - 11 or r == 0 - 4 then 0 else r
+priv fn rn_mc_read(h, ms, until) =
+    if rn_mc_left(h) then
+        rn_mc_take(h)
+    else
+        let rdy = rn_mc_poll(rn_fd(h), ms, until) in
+        if rdy < 0 then
+            rn_rd_fail("the wait for a frame failed" + rn_mc_err(rdy))
+        else if rdy == 0 then
+            rn_rd_none()
+        else
+            let n = rn_mc_fill(h) in
+            if n < 0 then
+                rn_rd_fail("no frame could be read" + rn_mc_err(n))
+            else if n > 0 and rn_mc_left(h) then
+                rn_mc_take(h)
+            else
+                let z = os_sleep_ms(1) in
+                let left = (if ms <= 0 then ms else until - os_monotonic_ns() / 1000000) in
+                if ms == 0 or (ms > 0 and left <= 0) then rn_rd_none() else rn_mc_read(h, left, until)
+
+## --- the API ---------------------------------------------------------------------------------------------------------
+priv fn rn_sys() = os_platform()
+priv fn rn_other() = "raw Ethernet frames are written for Linux, Windows and macOS; on " + os_platform() + " they are not"
+## [{ok, err, name, index, mac, mtu, up, running, ether, id}]: the interfaces of the machine. No right and no driver needed. mac "aa:bb:cc:dd:ee:ff" ("" when it has none); mtu = the longest payload (header and tags not counted); up = turned on by the administrator; running = the link is there (a cable, a carrier); ether = its frames have an Ethernet header; id = what the system calls it (Linux, macOS: the name; Windows: the device Npcap knows, and name is the friendly name, "Ethernet 2")
+fn rawnet_interfaces() = if rn_sys() == "linux" then rn_lx_all() else if rn_sys() == "windows" then rn_w_all(65536) else if rn_sys() == "macos" then rn_mc_all() else Nil
+## the record of rawnet_interfaces for one interface; ok 0 and err when there is none of that name
+fn rawnet_ifinfo(name) = if rn_sys() == "linux" then rn_lx_info(name) else if rn_sys() == "windows" then rn_find(rn_w_all(65536), name) else if rn_sys() == "macos" then rn_find(rn_mc_all(), name) else rn_if_fail(name, rn_other())
+## {ok, err, name, flags, phc, tx_types, rx_filters, hw_rx, hw_tx, sw_rx}: what the interface can do about time (Linux, ETHTOOL_GET_TS_INFO, no right needed; ok 0 on the other systems). hw_rx 1 = the adapter stamps received frames with a clock of its own, which is /dev/ptp<phc>; phc -1 = it has none (the loopback, a veth end); sw_rx 1 = the kernel stamps them; flags, tx_types and rx_filters are the system's bits as given
+fn rawnet_tsinfo(name) = if rn_sys() == "linux" then rn_lx_tsinfo(name) else rn_ts_fail(name, "what an interface can do about time is asked of Linux only (ETHTOOL_GET_TS_INFO); on " + os_platform() + " the time of a frame is the system's")
+## {ok, err, name, index, mac, mtu, ..}: the interface open for frames of that EtherType (0 = every one; it is found behind no tag, one tag or two) sent to that address ("" = any). The filter is in the kernel before the first frame can come in. Frames this machine sends are not read (rawnet_outgoing).
+## Linux: a packet socket; needs CAP_NET_RAW (root, or `setcap cap_net_raw+ep program`), else err is "no raw socket (errno 1: needs CAP_NET_RAW ..)". Windows: needs the Npcap driver already on the machine, else err begins with "needs a packet driver"; nothing is ever installed. macOS: /dev/bpf, needs root (written, not yet run)
+fn rawnet_open(iface, ethertype, dst) =
+    let bad = rn_filter_bad(ethertype, dst) in
+    if bad != "" then
+        rn_fail(bad)
+    else if rn_sys() == "linux" then
+        rn_lx_open(iface, ethertype, dst)
+    else if rn_sys() == "windows" then
+        rn_w_open(iface, ethertype, dst)
+    else if rn_sys() == "macos" then
+        rn_mc_open(iface, ethertype, dst)
+    else
+        rn_fail(rn_other())
+## another filter on the open handle. Frames the old filter let in before the change may still be read
+fn rawnet_filter(h, ethertype, dst) =
+    let bad = rn_filter_bad(ethertype, dst) in
+    if not rn_live(h) then
+        rn_closed()
+    else if bad != "" then
+        bad
+    else if h.sys == "linux" then
+        rn_lx_filter(h, ethertype, dst)
+    else if h.sys == "macos" then
+        rn_mc_filter(h, ethertype, dst)
+    else
+        rn_w_filter(h, ethertype, dst)
+priv fn rn_group(h, mac, opt) =
+    let m = rawnet_mac(mac) in
+    if not rn_live(h) then
+        rn_closed()
+    else if buf_len(m) != 6 or buf_get(m, 0) % 2 != 1 then
+        "not the address of a multicast group (the first byte is odd): " + mac
+    else if h.sys == "linux" then
+        rn_lx_member(h, opt, 0, m)
+    else if opt == 1 and buf_get(h.st, 32) != 1 then
+        if h.sys == "macos" then rn_mc_promisc(h) else rn_w_again(h, 1)
+    else
+        ""
+## ask the adapter for the frames of a multicast group (an address whose first byte is odd). Linux: PACKET_ADD_MEMBERSHIP, that group only, given back at the close. Windows, macOS: there is no call for one group; the first join puts the adapter in promiscuous mode and the filter does the choosing
+fn rawnet_join(h, mac) = rn_group(h, mac, 1)
+## give a multicast group back (Linux). On Windows and macOS the adapter stays as rawnet_join left it
+fn rawnet_leave(h, mac) = rn_group(h, mac, 2)
+## on 1: every frame the adapter sees, whoever it is for (the filter still chooses); 0: back. macOS cannot go back before the close and says so
+fn rawnet_promisc(h, on) =
+    let want = (if on != 0 then 1 else 0) in
+    if not rn_live(h) then
+        rn_closed()
+    else if buf_get(h.st, 32) == want then
+        ""
+    else if h.sys == "linux" then
+        let e = rn_lx_member(h, if want == 1 then 1 else 2, 1, buf_new(0)) in
+        let k = (if e == "" then buf_set(h.st, 32, want) else h.st) in
+        e
+    else if h.sys == "macos" then
+        if want == 1 then rn_mc_promisc(h) else "on macOS the interface leaves the promiscuous mode when the handle is closed, not before"
+    else
+        rn_w_again(h, want)
+## on 1, the frames this machine sends on the interface are read too, with dir "outgoing" (their time is when they were sent). Off when a handle opens: what is read is what arrived
+fn rawnet_outgoing(h, on) = if not rn_live(h) then rn_closed() else if h.sys == "linux" then rn_lx_outgoing(h, on) else if h.sys == "macos" then rn_mc_outgoing(h, on) else rn_w_outgoing(h, on)
+## the first n bytes of data as one frame, as written (the source address is not changed). Refused before the system is asked: under 14 bytes, more than the buffer has, a payload longer than the MTU of the interface
+fn rawnet_send(h, data, n) =
+    if not rn_live(h) then
+        rn_closed()
+    else if n < 14 or n > buf_len(data) then
+        "not a frame: " + str(n) + " bytes (an Ethernet header has 14, and the buffer has " + str(buf_len(data)) + ")"
+    else if n - rn_hdr(data, n) > h.mtu then
+        "the frame is longer than the MTU of " + h.name + ": a payload of " + str(n - rn_hdr(data, n)) + " bytes, " + str(h.mtu) + " at most"
+    else if h.sys == "linux" then
+        rn_lx_send(h, data, n)
+    else if h.sys == "macos" then
+        rn_mc_send(h, data, n)
+    else
+        rn_w_send(h, data, n)
+## {ok, err, n, data, ts_ns, ts_src, sys_ns, dir, tag}: ok 1 = one frame, n bytes in data, as it was on the wire. ok 0 with err "" = none within ms milliseconds (0 = do not wait, -1 = wait for ever); ok 0 with err = it failed.
+## ts_ns = when it arrived, in nanoseconds; ts_src = "software" (the system's clock, since 1970 UTC) or "hardware" (the adapter's own clock, in whatever time that clock was set to: a PTP clock usually counts TAI); sys_ns = the system's time of the same frame, always. See rawnet_clock.
+## dir = "host", "broadcast", "multicast", "other" (for another station; on Linux also a tag of a VLAN this machine has no interface for) or "outgoing". Linux is told by the kernel; Windows and macOS are not, and rawnet works it out as rawnet_dir does.
+## tag = "" no VLAN tag, "frame" the tag came in the bytes, "aux" the kernel had taken the first tag out (Linux always does on receive) and rawnet put it back from PACKET_AUXDATA. On Windows the adapter's driver decides whether a tag reaches the program
+fn rawnet_read(h, ms) =
+    if not rn_live(h) then
+        rn_rd_fail(rn_closed())
+    else if h.sys == "linux" then
+        rn_lx_read(h, ms, os_monotonic_ns() / 1000000 + ms)
+    else if h.sys == "macos" then
+        rn_mc_read(h, ms, os_monotonic_ns() / 1000000 + ms)
+    else
+        rn_w_read(h, ms, os_monotonic_ns() / 1000000 + ms, 0)
+## 1 when a frame can be read, 0 when none within ms milliseconds (-1 = wait for ever)
+fn rawnet_wait(h, ms) =
+    if not rn_live(h) then
+        0
+    else if h.sys == "linux" then
+        if rn_lx_poll(rn_fd(h), ms, os_monotonic_ns() / 1000000 + ms) == 1 then 1 else 0
+    else if h.sys == "macos" then
+        if rn_mc_left(h) or rn_mc_poll(rn_fd(h), ms, os_monotonic_ns() / 1000000 + ms) == 1 then 1 else 0
+    else
+        rn_w_wait(h, ms)
+## Linux: the descriptor of the handle, for net_wait(fd, epoll_in(), ms), epoll_add and loop_fd of std/evloop. -1 on Windows and macOS, where the wait is rawnet_wait or rawnet_read with a time
+fn rawnet_fd(h) = if rn_live(h) and h.sys == "linux" then rn_fd(h) else 0 - 1
+priv fn rn_clock_lx(h) =
+    if buf_get(h.st, 57) == 1 then
+        {source: "hardware: the clock of the adapter (/dev/ptp" + str(buf_get_u64le(h.st, 64) - 1) + ", in whatever time it was set to) read by the adapter when the frame arrives (SO_TIMESTAMPING); a frame the adapter did not stamp has the kernel's time, and ts_src of each frame tells which", unit_ns: 1, hardware: 1, phc: buf_get_u64le(h.st, 64) - 1}
+    else
+        {source: "software: the kernel's clock (CLOCK_REALTIME) read when the driver hands the frame to the network stack (SO_TIMESTAMPING); not the clock of the adapter", unit_ns: 1, hardware: 0, phc: buf_get_u64le(h.st, 64) - 1}
+## {source, unit_ns, hardware, phc}: where ts_ns comes from on this handle; source is a text that begins with "software" or "hardware", unit_ns the size of one step.
+## Linux (SO_TIMESTAMPING): when the adapter has a clock and stamps received frames (rawnet_tsinfo; when it stamps none yet rawnet_open asks it to, with SIOCSHWTSTAMP, which needs CAP_NET_ADMIN and is left so at the close) hardware is 1, phc the number of the clock, and each frame the adapter stamped has the adapter's time. Otherwise, and for a frame it did not stamp: the kernel's clock (CLOCK_REALTIME) read when the driver hands the frame to the network stack. Windows: Npcap's driver, when NDIS shows it the frame (1 ns asked for, 1000 when refused). macOS: the kernel's time of day when the driver hands the frame to BPF (1000 ns)
+fn rawnet_clock(h) =
+    if not rn_live(h) then
+        {source: rn_closed(), unit_ns: 0, hardware: 0, phc: 0 - 1}
+    else if h.sys == "linux" then
+        rn_clock_lx(h)
+    else if h.sys == "macos" then
+        {source: "software: the kernel's clock (the time of day) read when the driver hands the frame to BPF; not the clock of the adapter", unit_ns: 1000, hardware: 0, phc: 0 - 1}
+    else
+        {source: (if buf_get(h.st, 56) == 1 then "software: Npcap, the precise system time (KeQuerySystemTimePrecise) read by the driver when NDIS shows it the frame; not the clock of the adapter" else "software: Npcap, the driver's own clock (the performance counter, set from the system time when the driver started) read when NDIS shows it the frame; not the clock of the adapter"), unit_ns: buf_get_u64le(h.st, 48), hardware: 0, phc: 0 - 1}
+## "" or what the handle does in another way than asked. Windows: Npcap refused pcap_setdirection at the open, so the frames this machine sends are told, and kept out, by their source address
+fn rawnet_note(h) =
+    if not rn_live(h) then
+        rn_closed()
+    else if h.sys == "windows" and buf_get(h.st, 34) == 1 then
+        "Npcap refused pcap_setdirection on this adapter: the frames this machine sends are told, and kept out, by their source address"
+    else
+        ""
+## the handle is closed: the descriptor or the driver's handle is given back, the groups of the handle with it. A second close answers "the handle is closed"
+fn rawnet_close(h) =
+    if not rn_live(h) then
+        rn_closed()
+    else
+        let z = buf_set(h.st, 0, 0) in
+        if h.sys == "linux" then
+            let r = (unsafe sys_call(3, rn_fd(h), 0, 0, 0, 0)) in
+            if r < 0 then "the descriptor was not closed" + rn_errno(r) else ""
+        else if h.sys == "macos" then
+            let r = rn_mc_call(6, rn_fd(h), 0, 0, 0, 0) in
+            if r < 0 then "the descriptor was not closed" + rn_mc_err(r) else ""
+        else
+            let c = rn_fcall(h, 24, ws_l1(rn_fd(h))) in
+            ""

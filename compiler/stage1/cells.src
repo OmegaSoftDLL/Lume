@@ -1,0 +1,737 @@
+## cells.src -- a program made of cells (`use std/cells`): parts that share no memory, take messages, and may end without taking the others with them.
+##
+##   let count = cells_kind("count", |z| 0, |n, m| cells_reply(n + m, n + m))
+##   let body = cells_open(cells_options(), [count])
+##   let r = cells_ask(body, "count", 5, 1000)        {ok: true, v: 5, err: ""}
+##
+##   cells_kind(name, init, take)      what a cell is. init(0) makes its first state, inside the cell; take(state, message) answers cells_reply(state, answer).
+##   cells_kind_with(name, init, make) the same when `take` needs something that cannot be sent (a connection, a file that is open, a module that was loaded): make(0) runs
+##                                     inside the cell, once each time it starts, and answers `take`
+##        {.. with takes: |m| ..}      the contract of what goes in: a message for which it is not true is refused and never sent
+##        {.. with gives: |m, a| ..}   the contract of what comes out: an answer for which it is not true is an error, not an answer
+##        {.. with most: 60000}        the milliseconds one message may take; a cell that takes longer is ended, and started again
+##        {.. with box: confine_limits(3600000)}   the cell lives in a box the system enforces (std/confine): no network, and no file but its own folder. The
+##                                     program is started again for it, so it must begin with cells_main (below). The rest of the source stays as it is
+##        {.. with far: cells_there([..])}        the cell lives on another machine (std/cellnet)
+##   cells_open(options, kinds) -> body          starts them
+##   cells_options()     {.. with ..}  size (16 MiB): the most bytes of one message; tries (5) ends within `seconds` (60) are too many: the cell stays down
+##   cells_ask(body, name, message, ms) -> {ok, v, err}       sends and waits for the answer, ms milliseconds at most
+##   cells_call(body, kind, message, ms), cells_tell(body, kind, message)      the same with the kind in the place of its name: `lume check` then refuses
+##                                     a message that this cell does not take, and knows the type of `v` ([T0616])
+##   cells_send(body, name, message) -> id       goes on at once; the answer comes from cells_next
+##   cells_next(body, ms) -> {id, name, ok, v, err}           the next answer of any cell; id 0: none in that time
+##   cells_forget(body, id)            nobody waits for that answer any more
+##   cells_look(body, name) -> {up, pid, ends, waiting, why, watched, back}  how it is; ends: how many times it was started again; back: why a new version was sent away
+##   cells_replace(body, kind, options) -> {ok, err}          another version of the cell of that name, while the others work: it goes on from the state of the old one, and
+##                                     what was waiting goes to it. Refused, and nothing changes, when it asks for more or promises less than the old one
+##   cells_replace_options()     {.. with ..}  moves: |s| ..   the state of the new version made from the one of the old; watch (20): for so many messages
+##                                     the old version stays asleep: when the new one ends, or breaks one of the two contracts, the old one comes back, does
+##                                     those messages again and answers. samples: [{m: .., a: ..}], more to compare the contracts with; ms (60000)
+##   cells_compare(old, new, samples) -> str                  "" or what the new version asks for more, or promises less, as far as the samples show
+##   cells_close(body)                 lets each end what it does, five seconds at most, and waits for it
+##   cells_main(kinds)                 the first thing a program with a boxed cell does. In the box it serves the cell and does not come back; elsewhere it is nothing
+##
+## A cell does one message at a time, in the order they were sent. When it ends in the middle of one (a failed check, a kill), who waits gets the
+## reason, the message is not sent again, and the cell starts again from init: nothing it held is kept, and nothing the program has changed since cells_open is
+## seen. What had not reached it yet goes to the new one. The program looks at its cells inside cells_send, cells_ask and cells_next, and in no other moment.
+##
+## A cell with no box is a process with the rights of the program (os_fork). Its messages, and those of a box, are bytes that are checked word by word: what
+## arrives is never an address.
+use confine
+use netctl
+use winsys
+use text
+use lumewire
+
+pub type CellReply[S, A] = {state: S, answer: A}
+pub type CellSaid[A] = {ok: bool, v: A, err: str}
+## a cell with the state S, that takes messages of M and answers with values of A
+pub type CellKind[S, M, A] = {name: str, init: fn(int) -> S, take: fn(S, M) -> CellReply[S, A], takes: fn(M) -> bool, gives: fn(M, A) -> bool, most: int, box: any, far: any, inside: any}
+fn cells_reply[S, A](state: S, answer: A) -> CellReply[S, A] = CellReply(state: state, answer: answer)
+fn cells_kind[S, M, A](name: str, init: fn(int) -> S, take: fn(S, M) -> CellReply[S, A]) -> CellKind[S, M, A] = CellKind(name: name, init: __lume_p_cross(init), take: __lume_p_cross(take), takes: |m| true, gives: |m, a| true, most: 60000, box: Nil, far: Nil, inside: Nil)
+fn cells_kind_with[S, M, A](name: str, init: fn(int) -> S, make: fn(int) -> fn(S, M) -> CellReply[S, A]) -> CellKind[S, M, A] = CellKind(name: name, init: __lume_p_cross(init), take: __lume_p_cross(|s, m| (make(0))(s, m)), takes: |m| true, gives: |m, a| true, most: 60000, box: Nil, far: Nil, inside: __lume_p_cross(make))
+fn cells_options() = {size: 16777216, tries: 5, seconds: 60}
+fn cz_win() = os_platform() == "windows"
+fn cz_ms() = os_monotonic_ns() / 1000000
+fn cz_none() = {id: 0, m: 0, since: 0, lost: false, ctl: 0, n: 0}
+
+## --- frames: 24 bytes (a mark, the number of the message, 4 times it is, plus what it is: 0 a message, 1 an answer, 2 why it failed, 3 the cell is ready; the length),
+## then a value as bytes ---------------------------------------------------------------------------------------------------------
+fn cz_mark() = 1819635045
+fn cz_head(id: int, what: int, n: int) -> any
+    let h = buf_new(24)
+    buf_set_u64le(h, 0, cz_mark())
+    buf_set_u64le(h, 8, id * 4 + what)
+    buf_set_u64le(h, 16, n)
+    h
+## what f(0) answers, or its error
+fn cz_try(f: any) -> any
+    if (unsafe __lume_try_begin()) == 0
+        let v = f(0)
+        __lume_try_end()
+        return {ok: true, v: v, err: ""}
+    {ok: false, v: 0, err: str_trim(__lume_try_msg())}
+
+## --- inside the cell: it waits for one message, does it, answers -------------------------------------------------------------------
+fn cz_in(fd: int, b: any, n: int) -> bool
+    var at = 0
+    while at < n
+        let r = (unsafe sys_call(0, fd, buf_addr(b) + at, n - at, 0, 0))
+        if r <= 0 and r != 0 - 4
+            return false
+        if r > 0
+            at = at + r
+    buf_len(b) >= n
+fn cz_out(fd: int, b: any) -> bool
+    let n = buf_len(b)
+    var at = 0
+    while at < n
+        let r = (unsafe sys_call(1, fd, buf_addr(b) + at, n - at, 0, 0))
+        if r <= 0 and r != 0 - 4
+            return false
+        if r > 0
+            at = at + r
+    buf_len(b) == n
+## what the program asks of the cell, beside a message: 1 its state, 2 to go on from this state
+fn cz_say(fd: int, id: int, what: int, v: any) -> bool
+    let p = (unsafe __lume_p_vpack(v))
+    cz_out(fd, cz_head(id, what, buf_len(p))) and cz_out(fd, p)
+## a failure is told, and ends the cell: what a half-done message left in it is not kept
+fn cz_serve(k0: any, from: int, to: int) -> int
+    let first = cz_try(|z| (k0.init)(0))
+    if not first.ok
+        cz_say(to, 0, 2, "init: " + first.err)
+        os_exit(3)
+    let made = if k0.inside == Nil then {ok: true, v: k0.take, err: ""} else cz_try(k0.inside)
+    if not made.ok
+        cz_say(to, 0, 2, "init: " + made.err)
+        os_exit(3)
+    let k = {take: made.v}
+    cz_say(to, 0, 3, 0)
+    var state = first.v
+    let h = buf_new(24)
+    while cz_in(from, h, 24)
+        let id = buf_get_u64le(h, 8) / 4
+        let what = buf_get_u64le(h, 8) % 4
+        let n = buf_get_u64le(h, 16)
+        let p = buf_new(n)
+        if not cz_in(from, p, n)
+            os_exit(0)
+        let r = cz_try(|z| cz_do(k, state, p, what))
+        if not r.ok
+            cz_say(to, id, 2, r.err)
+            os_exit(3)
+        state = r.v.state
+        if not cz_out(to, cz_head(id, 1, buf_len(r.v.p))) or not cz_out(to, r.v.p)
+            os_exit(0)
+    os_exit(0)
+fn cz_do(k: any, state: any, p: any, what: int) -> any
+    let m = (unsafe __lume_p_vunpack(p))
+    if what == 1
+        return {state: state, p: (unsafe __lume_p_vpack(state))}
+    if what == 2
+        return {state: m, p: (unsafe __lume_p_vpack(0))}
+    let r = (k.take)(state, m)
+    {state: r.state, p: (unsafe __lume_p_vpack(r.answer))}
+
+## --- the ends the program has: descriptors, and on Windows the handles behind them, which can be asked without waiting ---------------------
+fn cz_k32(name: str, xs: any) -> int = (unsafe ws_call("kernel32.dll", name, xs))
+fn cz_hand(fd: int) -> int = if cz_win() then (unsafe sys_call(1013, fd, 0, 0, 0, 0)) else fd
+## a write never waits: who does not read is found out
+fn cz_easy(h: int)
+    if cz_win()
+        let m = buf_new(4)
+        buf_set(m, 0, 1)
+        cz_k32("SetNamedPipeHandleState", [h, buf_addr(m), 0, 0])
+        buf_len(m)
+    else
+        let f = (unsafe sys_call(72, h, 3, 0, 0, 0))
+        (unsafe sys_call(72, h, 4, bit_or(f, 2048), 0, 0))
+## up to n bytes into b at `at`: how many, 0: nothing there, -1: the cell has ended
+fn cz_read(h: int, b: any, at: int, n: int) -> int
+    if cz_win()
+        let av = buf_new(8)
+        let ok = cz_k32("PeekNamedPipe", [h, 0, 0, 0, buf_addr(av), 0])
+        let there = bit_and(buf_get_u64le(av, 0), 4294967295)
+        if ok == 0
+            return 0 - 1
+        if there == 0
+            return 0
+        let ok2 = cz_k32("ReadFile", [h, buf_addr(b) + at, if there < n then there else n, buf_addr(av), 0])
+        let got = bit_and(buf_get_u64le(av, 0), 4294967295)
+        return if ok2 == 0 or got == 0 or buf_len(b) < at + got then 0 - 1 else got
+    let r = (unsafe sys_call(0, h, buf_addr(b) + at, n, 0, 0))
+    if r > 0 and buf_len(b) >= at + r then r else if r == 0 - 11 or r == 0 - 4 then 0 else 0 - 1
+fn cz_write(h: int, b: any, at: int, n: int) -> int
+    if cz_win()
+        ## a pipe takes a piece whole or not at all: the pieces are smaller than the pipe
+        let wr = buf_new(8)
+        let ok = cz_k32("WriteFile", [h, buf_addr(b) + at, if n > 4096 then 4096 else n, buf_addr(wr), 0])
+        return if ok == 0 or buf_len(b) < at + n then 0 - 1 else bit_and(buf_get_u64le(wr, 0), 4294967295)
+    let r = (unsafe sys_call(44, h, buf_addr(b) + at, n, 16384, 0))
+    if r > 0 and buf_len(b) >= at + r then r else if r == 0 - 11 or r == 0 - 4 then 0 else 0 - 1
+
+## --- a cell as the program sees it ------------------------------------------------------------------------------------------------
+## l.seal: init and take as they were at cells_open, in bytes: what they hold may be changed by the program later, and a cell that starts again must not see it
+## l.at: where it lives {pid, win, rout, fds, box, p}; got: the frame that is coming {h, hn, b, n}; queue: what waits to be sent; now: what it does
+fn cz_frame() = {h: buf_new(24), hn: 0, b: Nil, n: 0}
+fn cz_nowhere() = {pid: 0, win: 0, rout: 0, fds: Nil, box: Nil, p: Nil, link: Nil}
+## what the ends of a cell give and take, wherever it lives
+fn cz_get(at: any, b: any, o: int, n: int) -> int = match at.link
+    Cons(l, t) => (l.read)(b, o, n)
+    Nil        => cz_read(at.rout, b, o, n)
+fn cz_put(at: any, b: any, o: int, n: int) -> int = match at.link
+    Cons(l, t) => (l.write)(b, o, n)
+    Nil        => cz_write(at.win, b, o, n)
+## a value as bytes for a cell of this kind: one on another machine may be of another program, so there the names go with the value
+fn cz_pack(k: any, v: any) -> any
+    if k.far == Nil
+        return (unsafe __lume_p_vpack(v))
+    let r = wire_bytes(v)
+    if r.ok then r.b else ctfail("cells: " + r.err + "\n")
+fn cz_unpack(k: any, p: any) -> any
+    if k.far == Nil
+        return (unsafe __lume_p_vunpack(p))
+    let r = wire_value(p, buf_len(p) / 8)
+    if r.ok then r.v else ctfail(r.err + "\n")
+fn cells_open(o: any, kinds: any) -> any
+    let b = {o: o, cs: cz_places(kinds, Nil), id: cell(0), ready: cell(Nil)}
+    cz_twice(kinds)
+    cz_start_all(b, b.cs)
+    b
+fn cz_places(ks: any, acc: any) -> any = match ks
+    Nil        => cz_rev(acc, Nil)
+    Cons(k, t) => cz_places(t, Cons(cell({k: k, seal: cz_seal(k), log: Nil, said: Nil, prev: Nil, back: "", up: false, ready: false, at: cz_nowhere(), got: cz_frame(), queue: Nil, now: cz_none(), ends: Nil, n: 0, why: "", born: 0}), acc))
+fn cz_seal(k: any) -> any = if k.box == Nil and k.far == Nil then (unsafe __lume_p_vpack({init: k.init, take: k.take, inside: k.inside})) else Nil
+fn cz_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cz_rev(t, Cons(h, acc))
+fn cz_app(a, b) = cz_rev(cz_rev(a, Nil), b)
+fn cz_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => cz_len(t, n + 1)
+fn cz_named(ks, name) = match ks
+    Nil        => Nil
+    Cons(k, t) => if k.name == name then [k] else cz_named(t, name)
+fn cz_twice(ks) = match ks
+    Nil        => 0
+    Cons(k, t) => if cz_named(t, k.name) != Nil then ctfail("cells: two cells have the name " + k.name + "\n") else cz_twice(t)
+fn cz_start_all(b, cs) = match cs
+    Nil        => 0
+    Cons(c, t) => let z = cz_start(b, c) in cz_start_all(b, t)
+fn cz_find(cs, name) = match cs
+    Nil        => ctfail("cells: no cell has the name " + name + "\n")
+    Cons(c, t) => if (c.get()).k.name == name then c else cz_find(t, name)
+
+## a new cell closes the ends of the others: each sees that the program is gone, and the program that each has ended
+fn cz_shut(fds) = match fds
+    Nil        => 0
+    Cons(f, t) => let z = net_close(f) in cz_shut(t)
+fn cz_shut_all(cs) = match cs
+    Nil        => 0
+    Cons(c, t) => let l = c.get() in let z = cz_shut(l.at.fds) in let y = (if l.prev != Nil then cz_shut(l.prev[0].at.fds) else 0) in cz_shut_all(t)
+fn cz_fork(b: any, seal: any) -> any
+    let sv = buf_new(8)
+    if not cz_win() and (unsafe sys_call(53, 1, 1, 0, buf_addr(sv), 0)) != 0
+        return {err: "cannot make a pair of sockets", at: cz_nowhere()}
+    let pair = buf_get_u64le(sv, 0)
+    let a = if cz_win() then os_pipe_new() else 0
+    let z = if cz_win() then os_pipe_new() else 0
+    ## mine: what the program keeps; its: what the cell keeps. A pipe is {what is read * 10000 + what is written}
+    let mine_w = if cz_win() then a % 10000 else pair % 4294967296
+    let mine_r = if cz_win() then z / 10000 else mine_w
+    let its_r = if cz_win() then a / 10000 else pair / 4294967296
+    let its_w = if cz_win() then z % 10000 else its_r
+    let pid = (unsafe os_fork())
+    if pid == 0
+        if os_platform() == "linux"
+            (unsafe sys_call(157, 1, 9, 0, 0, 0))
+        cz_shut_all(b.cs)
+        net_close(mine_w)
+        if mine_r != mine_w
+            net_close(mine_r)
+        cz_serve((unsafe __lume_p_vunpack(seal)), its_r, its_w)
+    net_close(its_r)
+    if its_w != its_r
+        net_close(its_w)
+    let fds = if mine_r == mine_w then [mine_w] else [mine_w, mine_r]
+    if pid < 0
+        cz_shut(fds)
+        return {err: "cannot start a process", at: cz_nowhere()}
+    let at = {cz_nowhere() with pid: pid, win: cz_hand(mine_w), rout: cz_hand(mine_r), fds: fds}
+    cz_easy(at.win)
+    {err: "", at: at}
+
+fn cz_arg() = "--lume-cell="
+fn cz_self() -> str
+    let os = os_platform()
+    if os == "windows"
+        return ws_self_exe()
+    if os == "linux"
+        return "/proc/self/exe"
+    let p = os_arg_at(0)
+    if str_find(p, "/", 0) < 0 then "" else cf_real(p)
+fn cz_boxed(k: any) -> any
+    let box = confine_box()
+    if box.ok != 1
+        return {err: box.err, at: cz_nowhere()}
+    let exe = confine_give(box, cz_self())
+    let p = if exe == "" then {ok: 0, err: "cannot copy this program into the box"} else confine_start(box, exe, [cz_arg() + k.name], k.box)
+    if p.ok != 1
+        confine_box_close(box)
+        return {err: p.err, at: cz_nowhere()}
+    cz_easy(p.win)
+    {err: "", at: {cz_nowhere() with pid: p.pid, win: p.win, rout: p.rout, fds: (if cz_win() then Nil else [p.win]), box: [box], p: [p]}}
+## another number for a standard one, which goes on to the same place when the standard one is given a file (Windows leaves the first handle open)
+fn cz_apart(fd: int) -> int = if cz_win() then ws_fd_of(ws_handle_of(fd)) else (unsafe sys_call(32, fd, 0, 0, 0, 0))
+fn cells_main(kinds: any) -> int
+    let a = os_arg_at(1)
+    let w = cz_arg()
+    if count(a) <= count(w) or slice(a, 0, count(w)) != w
+        return 0
+    match cz_named(kinds, slice(a, count(w), count(a)))
+        Cons(k, t) =>
+            ## what the cell prints, and its last words, go to a file of its box: its output is for frames only
+            let from = cz_apart(0)
+            let to = cz_apart(1)
+            fs_write_sync("said.txt", "")
+            let f = buf_from_str("said.txt" + chr(0))
+            let fd = (unsafe sys_call(2, buf_addr(f), 1025, 384, 0, 0))
+            if fd < 0 or buf_len(f) == 0 or from < 0 or to < 0
+                os_exit(4)
+            (unsafe sys_call(33, fd, 1, 0, 0, 0))
+            (unsafe sys_call(33, fd, 2, 0, 0, 0))
+            cz_serve(k, from, to)
+        Nil => os_exit(5)
+
+fn cz_new(b: any, k: any, seal: any) -> any
+    if k.far != Nil
+        let r = (k.far)(k.name)
+        return if r.err != "" then {err: r.err, at: cz_nowhere()} else {err: "", at: {cz_nowhere() with link: [r.link], rout: r.link.fd, fds: [r.link.fd]}}
+    if k.box == Nil then cz_fork(b, seal) else cz_boxed(k)
+fn cz_start(b: any, c: any)
+    let l = c.get()
+    let r = cz_new(b, l.k, l.seal)
+    if r.err != ""
+        c.set({l with up: false, why: "cannot start: " + r.err})
+        cz_all_fail(b, c)
+    else
+        c.set({l with up: true, ready: false, at: r.at, got: cz_frame(), now: cz_none(), born: cz_ms()})
+## its last words, when it lives in a box
+fn cz_words(at: any) -> str = match at.box
+    Cons(x, t) => (let s = str_trim(fs_read_file(x.dir + cf_sep() + "said.txt")) in if count(s) > 2000 then slice(s, count(s) - 2000, count(s)) else s)
+    Nil        => ""
+fn cz_reap(pid: int) -> int
+    let st = buf_new(8)
+    let r = (unsafe sys_call(61, pid, buf_addr(st), 0, 0, 0))
+    if r == 0 - 4 then cz_reap(pid) else if r == pid then buf_get(st, 0) + buf_get(st, 1) * 256 else 0
+## ends it for good. now: true: at once; else it is given time to come to its end by itself
+fn cz_end(at: any, now: bool)
+    match at.link
+        Cons(l, t) => (l.close)(0)
+        Nil        => cz_end_here(at, now)
+fn cz_end_here(at: any, now: bool)
+    match at.p
+        Cons(p, t) =>
+            confine_stop(at.box[0], p)
+            confine_box_close(at.box[0])
+        Nil =>
+            if at.pid > 0
+                if now
+                    os_kill(at.pid, 9)
+                    cz_shut(at.fds)
+                    cz_reap(at.pid)
+                else
+                    cz_shut(at.fds)
+                    cz_leave(at.pid, cz_ms() + 5000)
+fn cz_leave(pid: int, till: int)
+    let st = buf_new(8)
+    while cz_ms() < till
+        let r = (unsafe sys_call(61, pid, buf_addr(st), 1, 0, 0))
+        if r != 0 and r != 0 - 4
+            return buf_len(st)
+        os_sleep_ms(5)
+    os_kill(pid, 9)
+    cz_reap(pid)
+
+fn cz_tell(b: any, id: int, name: str, r: any) = b.ready.set(Cons({id: id, name: name, ok: r.ok, v: r.v, err: r.err}, b.ready.get()))
+fn cz_fail(b: any, id: int, name: str, why: str) = cz_tell(b, id, name, {ok: false, v: 0, err: why})
+fn cz_all_fail(b: any, c: any)
+    let l = c.get()
+    c.set({l with queue: Nil})
+    cz_fail_each(b, l.queue, l.k.name, l.why)
+fn cz_fail_each(b, qs, name, why) = match qs
+    Nil        => 0
+    Cons(q, t) => let z = cz_fail(b, q.id, name, why) in cz_fail_each(b, t, name, why)
+fn cz_recent(ts, since) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h >= since then Cons(h, cz_recent(t, since)) else Nil
+## the cell is over: who waits is told, and there is another one, unless this happens too often
+fn cz_over(b: any, c: any, why0: str)
+    let l = c.get()
+    let words = cz_words(l.at)
+    let why = if words == "" then why0 else why0 + ": " + words
+    if l.prev != Nil
+        return cz_went_back(b, c, why)
+    cz_end(l.at, true)
+    let t = cz_ms()
+    let ends = Cons(t, cz_recent(l.ends, t - b.o.seconds * 1000))
+    let many = cz_len(ends, 0) >= b.o.tries
+    c.set({l with up: false, at: cz_nowhere(), now: cz_none(), ends: ends, n: l.n + 1, why: if many then "the cell ended {cz_len(ends, 0)} times in {b.o.seconds} s and stays down; the last time: " + why else why})
+    if l.now.id > 0 and not l.now.lost
+        cz_fail(b, l.now.id, l.k.name, why)
+    if many
+        cz_all_fail(b, c)
+    else
+        cz_start(b, c)
+
+## --- one look at a cell: true when something moved ------------------------------------------------------------------------------------
+fn cz_turn(b: any, c: any) -> bool
+    let l = c.get()
+    if not l.up
+        return false
+    if l.now.id > 0 and cz_ms() - l.now.since > l.k.most
+        cz_over(b, c, "the message took more than {l.k.most} ms")
+        return true
+    if not l.ready and cz_ms() - l.born > 30000
+        cz_over(b, c, if l.k.far != Nil then "no word from the other machine in 30 s" else if l.k.box == Nil then "init took more than 30 s" else "no word from the box in 30 s: does the program begin with cells_main?")
+        return true
+    if cz_silent(l.at)
+        cz_over(b, c, "the other machine is silent")
+        return true
+    let r = cz_hear(b, c)
+    let m = c.get()
+    if m.up and m.ready and m.now.id == 0
+        match m.queue
+            Cons(q, t) =>
+                c.set({m with queue: t, now: {id: q.id, m: q.m, since: cz_ms(), lost: q.lost, ctl: q.ctl, n: buf_len(q.p)}})
+                cz_deliver(b, c, q)
+                return true
+            Nil => 0
+    r
+fn cz_silent(at: any) -> bool = match at.link
+    Cons(l, t) => (l.silent)(0)
+    Nil        => false
+## the cell is waiting for a message now, so it reads this one at once; if it does not, it is stuck
+fn cz_deliver(b: any, c: any, q: any)
+    let l = c.get()
+    let h = cz_head(q.id, q.ctl, buf_len(q.p))
+    let till = cz_ms() + l.k.most
+    if not (cz_push(l.at, h, till) and cz_push(l.at, q.p, till))
+        ## it may have said why
+        cz_hear(b, c)
+        let m = c.get()
+        if m.now.id == q.id and m.n == l.n
+            cz_over(b, c, "the cell ended before it had the message")
+fn cz_push(to: any, p: any, till: int) -> bool
+    let n = buf_len(p)
+    var at = 0
+    var turns = 0
+    while at < n
+        let r = cz_put(to, p, at, n - at)
+        if r < 0
+            return false
+        if r > 0
+            at = at + r
+            turns = 0
+        else
+            if cz_ms() > till
+                return false
+            turns = turns + 1
+            os_sleep_ms(if turns < 200 then 0 else 1)
+    true
+## reads what is there, and acts on every whole frame
+fn cz_hear(b: any, c: any) -> bool
+    var moved = false
+    while true
+        let l = c.get()
+        if not l.up
+            return moved
+        let g = l.got
+        let want = if g.hn < 24 then 24 - g.hn else buf_len(g.b) - g.n
+        let r = if want == 0 then 0 else if g.hn < 24 then cz_get(l.at, g.h, g.hn, want) else cz_get(l.at, g.b, g.n, want)
+        if r < 0
+            cz_over(b, c, "the cell ended")
+            return true
+        if r == 0 and want > 0
+            return moved
+        moved = true
+        if g.hn < 24
+            if g.hn + r == 24
+                let n = buf_get_u64le(g.h, 16)
+                if buf_get_u64le(g.h, 0) != cz_mark() or n < 0 or n > b.o.size
+                    cz_over(b, c, if buf_get_u64le(g.h, 0) == cz_mark() then "an answer of {n} bytes; the most is {b.o.size}" else "the cell said something that is not an answer")
+                    return true
+                c.set({l with got: {g with hn: 24, b: buf_new(n), n: 0}})
+            else
+                c.set({l with got: {g with hn: g.hn + r}})
+        else if g.n + r < buf_len(g.b)
+            c.set({l with got: {g with n: g.n + r}})
+        else
+            c.set({l with got: cz_frame()})
+            cz_said(b, c, buf_get_u64le(g.h, 8), g.b)
+    moved
+fn cz_said(b: any, c: any, w: int, p: any)
+    let l = c.get()
+    let u = cz_try(|z| cz_unpack(l.k, p))
+    let id = w / 4
+    if not u.ok
+        cz_over(b, c, if l.k.far == Nil then "the cell said something that is not a value" else "the answer cannot be read: " + u.err)
+    else if w == 3
+        c.set({l with ready: true})
+    else if w % 4 == 2 and (id == l.now.id or id == 0)
+        cz_over(b, c, "" + u.v)
+    else if w % 4 == 1 and id > 0 and id == l.now.id
+        if l.now.ctl > 0
+            c.set({l with now: cz_none(), said: [u.v]})
+            return 0
+        let g = cz_gives(l.k, l.now.m, u.v)
+        let g0 = match l.prev
+            Cons(o, t) => cz_gives(o.k, l.now.m, u.v)
+            Nil        => ""
+        if l.prev != Nil and (g != "" or g0 != "")
+            cz_went_back(b, c, if g != "" then g else "the new version breaks the contract of the old one")
+            return 0
+        ## what a new version of this cell is compared with
+        let small = l.now.n + buf_len(p) < 4096
+        c.set({cz_watched(l) with now: cz_none(), log: if small and g == "" then Cons({m: l.now.m, a: u.v}, cz_first(l.log, 31)) else l.log})
+        if not l.now.lost
+            if g != ""
+                cz_fail(b, id, l.k.name, g)
+            else
+                cz_tell(b, id, l.k.name, {ok: true, v: u.v, err: ""})
+    else
+        cz_over(b, c, "the cell answered a message it was not doing")
+
+## "" when the answer keeps the contract
+fn cz_gives(k: any, m: any, a: any) -> str
+    let g = cz_try(|z| (k.gives)(m, a))
+    if not g.ok then "the contract of the answer failed: " + g.err else if g.v == true then "" else "the answer breaks the contract of the cell"
+fn cz_first(xs, n) = if n <= 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, cz_first(t, n - 1))
+
+## --- another version of a cell, while the others work ----------------------------------------------------------------------------------
+## prev: the version before, asleep in the state it had, for the first `watch` messages of the new one: {k, seal, at, got, left, done}; done: those messages
+fn cz_watched(l: any) -> any = match l.prev
+    Nil        => l
+    Cons(o, t) => if o.left <= 1 then (let z = cz_end(o.at, false) in {l with prev: Nil}) else {l with prev: [{o with left: o.left - 1, done: Cons({id: l.now.id, m: l.now.m}, o.done)}]}
+fn cz_again(k: any, ds: any, acc: any) -> any = match ds
+    Nil        => acc
+    Cons(d, t) => cz_again(k, t, Cons({id: d.id, m: d.m, p: cz_pack(k, d.m), lost: true, ctl: 0}, acc))
+fn cz_queue_for(k: any, qs: any) -> any = match qs
+    Nil        => Nil
+    Cons(q, t) => Cons({q with p: cz_pack(k, q.m)}, cz_queue_for(k, t))
+## the new version failed: the old one wakes up, does again what the new one had done, and then what the new one could not do
+fn cz_went_back(b: any, c: any, why: str)
+    let l = c.get()
+    let o = l.prev[0]
+    cz_end(l.at, true)
+    let now = if l.now.id > 0 and l.now.ctl == 0 then [{id: l.now.id, m: l.now.m, p: cz_pack(o.k, l.now.m), lost: l.now.lost, ctl: 0}] else Nil
+    c.set({l with k: o.k, seal: o.seal, at: o.at, got: o.got, prev: Nil, up: true, ready: true, now: cz_none(), said: Nil, back: why, queue: cz_app(cz_again(o.k, o.done, Nil), cz_app(now, cz_queue_for(o.k, l.queue)))})
+## asks the cell for its state (1) or gives it one (2): [what it said], or Nil
+fn cz_ctl(b: any, c: any, what: int, v: any, ms: int) -> any
+    let l = c.get()
+    let id = b.id.get() + 1
+    b.id.set(id)
+    c.set({l with said: Nil, queue: Cons({id: id, m: 0, p: cz_pack(l.k, v), lost: true, ctl: what}, l.queue)})
+    let till = cz_ms() + ms
+    let n = l.n
+    var turns = 0
+    while true
+        let m = c.get()
+        if m.said != Nil
+            c.set({m with said: Nil})
+            return m.said
+        if m.n != n or not m.up or cz_ms() > till
+            c.set({m with queue: cz_drop(m.queue, id)})
+            return Nil
+        if cz_turn(b, c)
+            turns = 0
+        else
+            cz_rest(b, turns, 20)
+            turns = turns + 1
+    Nil
+## waits for the end of the message the cell is doing
+fn cz_idle(b: any, c: any, till: int) -> bool
+    var turns = 0
+    while true
+        let l = c.get()
+        if l.up and l.ready and l.now.id == 0
+            return true
+        if not l.up or cz_ms() > till
+            return false
+        let waits = l.queue
+        ## nothing new is begun meanwhile
+        c.set({l with queue: Nil})
+        let moved = cz_turn(b, c)
+        let m = c.get()
+        c.set({m with queue: cz_app(m.queue, waits)})
+        if not moved
+            cz_rest(b, turns, 20)
+            turns = turns + 1
+    false
+fn cz_near(v: any) -> any = if __lume_kind(v) == 0 then [v, 0, 0 - 1, v - 1, v + 1, 0 - v] else if __lume_kind(v) == 1 then [v, ""] else [v]
+fn cz_yes(f: any) -> bool = let r = cz_try(f) in r.ok and r.v == true
+## cells_compare(old, new, samples) -> "" or what the new version asks for more, or promises less. samples: [{m: message, a: answer}]; near them whole numbers and
+## texts are tried too. It finds what these show; a `law` about the two contracts, with `lume prove`, is for all values
+fn cells_compare(old: any, new: any, samples: any) -> str
+    for s in samples
+        for m in cz_near(s.m)
+            if cz_yes(|z| (old.takes)(m)) and not cz_yes(|z| (new.takes)(m))
+                return "the new version asks for more: it refuses the message " + cz_text(m)
+            for t in samples
+                for a in cz_near(t.a)
+                    if cz_yes(|z| (old.takes)(m)) and cz_yes(|z| (new.gives)(m, a)) and not cz_yes(|z| (old.gives)(m, a))
+                        return "the new version promises less: to " + cz_text(m) + " it may answer " + cz_text(a)
+    ""
+fn cz_text(v: any) -> str = let t = "" + str(v) in if count(t) > 200 then slice(t, 0, 200) + ".." else t
+fn cells_replace_options() = {moves: |s| s, watch: 20, samples: Nil, ms: 60000}
+fn cells_replace(b: any, k: any, o: any) -> any
+    let c = cz_find(b.cs, k.name)
+    let no = |why| {ok: false, err: why}
+    let l0 = c.get()
+    let bad = cells_compare(l0.k, k, cz_app(l0.log, o.samples))
+    if bad != ""
+        return no(bad)
+    if l0.prev != Nil
+        return no("the version before this one is still watched")
+    if not cz_idle(b, c, cz_ms() + o.ms)
+        return no("the cell does not come to the end of its message")
+    let s = cz_ctl(b, c, 1, 0, o.ms)
+    if s == Nil
+        return no("the cell did not give its state")
+    let moved = cz_try(|z| (o.moves)(s[0]))
+    if not moved.ok
+        return no("the state cannot be moved: " + moved.err)
+    ## the new one begins in a place of its own; the old one goes on being the cell until it is ready
+    let l = c.get()
+    let seal = cz_seal(k)
+    let r = cz_new(b, k, seal)
+    if r.err != ""
+        return no("cannot start: " + r.err)
+    let d = cell({l with k: k, seal: seal, at: r.at, got: cz_frame(), queue: Nil, now: cz_none(), prev: Nil, log: Nil, said: Nil, ready: false, born: cz_ms(), up: true})
+    let one = {b with ready: cell(Nil), cs: [d], o: {b.o with tries: 1}}
+    let ok = cz_idle(one, d, cz_ms() + o.ms) and cz_ctl(one, d, 2, moved.v, o.ms) != Nil
+    let n = d.get()
+    if not ok
+        if n.up
+            cz_end(n.at, true)
+        return no("the new version did not begin: " + (if n.why == "" then "no answer in {o.ms} ms" else n.why))
+    let waits = cz_try(|z| cz_queue_for(k, l.queue))
+    if not waits.ok
+        cz_end(n.at, true)
+        return no("what waits cannot be sent to the new version: " + waits.err)
+    let old = {k: l.k, seal: l.seal, at: l.at, got: l.got, left: o.watch, done: Nil}
+    if o.watch <= 0
+        cz_end(l.at, false)
+    c.set({n with queue: waits.v, prev: if o.watch <= 0 then Nil else [old], n: l.n, ends: l.ends, why: "", back: ""})
+    {ok: true, err: ""}
+
+fn cz_turns(b, cs, moved) = match cs
+    Nil        => moved
+    Cons(c, t) => let m = cz_turn(b, c) in cz_turns(b, t, moved or m)
+## nothing moved: wait until a cell says something, ms milliseconds at most
+fn cz_rest(b: any, turns: int, ms: int)
+    if cz_win()
+        os_sleep_ms(if turns < 400 then 0 else 1)
+    else
+        let n = cz_len(b.cs, 0)
+        let pf = buf_new(8 * n + 8)
+        let k = cz_polls(b.cs, pf, 0)
+        (unsafe sys_call(7, buf_addr(pf), k, if ms > 100 then 100 else if ms < 1 then 1 else ms, 0, 0))
+        buf_len(pf)
+fn cz_polls(cs, pf, k) = match cs
+    Nil        => k
+    Cons(c, t) => let l = c.get() in if l.up then (let z = buf_set_u64le(pf, k * 8, l.at.rout + 4294967296) in cz_polls(t, pf, k + 1)) else cz_polls(t, pf, k)
+
+## a cell on another machine that could not begin is tried again when somebody wants it: a cable comes back. `tries` times in `seconds`, as for any end
+fn cz_look_again(b: any, c: any)
+    let l = c.get()
+    let t = cz_ms()
+    let ends = cz_recent(l.ends, t - b.o.seconds * 1000)
+    if l.up or l.k.far == Nil or cz_len(ends, 0) >= b.o.tries
+        return 0
+    c.set({l with ends: Cons(t, ends)})
+    cz_start(b, c)
+
+## --- what a program calls ---------------------------------------------------------------------------------------------------------
+fn cells_send(b: any, name: str, message: any) -> int
+    let c = cz_find(b.cs, name)
+    cz_look_again(b, c)
+    let l = c.get()
+    let id = b.id.get() + 1
+    b.id.set(id)
+    let m = __lume_p_cross(message)
+    if (l.k.takes)(m) != true
+        cz_fail(b, id, name, "the message breaks the contract of the cell")
+    else if not l.up
+        cz_fail(b, id, name, l.why)
+    else
+        let u = cz_try(|z| cz_pack(l.k, m))
+        let p = if u.ok then u.v else buf_new(0)
+        if not u.ok
+            cz_fail(b, id, name, "the message cannot be sent: " + u.err)
+        else if buf_len(p) > b.o.size
+            cz_fail(b, id, name, "a message of {buf_len(p)} bytes; the most is {b.o.size}")
+        else
+            c.set({l with queue: cz_app(l.queue, [{id: id, m: m, p: p, lost: false, ctl: 0}])})
+            cz_turn(b, c)
+    id
+## the answer with that number (0: the oldest) and the others
+fn cz_pick(rs, id, acc) = match rs
+    Nil        => {it: Nil, rest: cz_rev(acc, Nil)}
+    Cons(r, t) => if id == r.id or id == 0 and t == Nil then {it: [r], rest: cz_app(cz_rev(acc, Nil), t)} else cz_pick(t, id, Cons(r, acc))
+fn cz_wait(b: any, id: int, ms: int) -> any
+    let till = cz_ms() + ms
+    var turns = 0
+    while true
+        let r = cz_pick(b.ready.get(), id, Nil)
+        if r.it != Nil
+            b.ready.set(r.rest)
+            return r.it
+        if cz_turns(b, b.cs, false)
+            turns = 0
+        else
+            let left = till - cz_ms()
+            if left <= 0
+                return Nil
+            cz_rest(b, turns, left)
+            turns = turns + 1
+    Nil
+fn cells_next(b: any, ms: int) -> any = match cz_wait(b, 0, ms)
+    Cons(r, t) => r
+    Nil        => {id: 0, name: "", ok: false, v: 0, err: ""}
+fn cells_ask(b: any, name: str, message: any, ms: int) -> any
+    let id = cells_send(b, name, message)
+    match cz_wait(b, id, ms)
+        Cons(r, t) => {ok: r.ok, v: r.v, err: r.err}
+        Nil =>
+            cells_forget(b, id)
+            {ok: false, v: 0, err: "no answer in {ms} ms"}
+fn cells_call[S, M, A](b: any, k: CellKind[S, M, A], message: M, ms: int) -> CellSaid[A] = let r = cells_ask(b, k.name, message, ms) in CellSaid(ok: r.ok, v: r.v, err: r.err)
+fn cells_tell[S, M, A](b: any, k: CellKind[S, M, A], message: M) -> int = cells_send(b, k.name, message)
+fn cz_drop(qs, id) = match qs
+    Nil        => Nil
+    Cons(q, t) => if q.id == id then t else Cons(q, cz_drop(t, id))
+fn cz_forget(cs, id) = match cs
+    Nil        => 0
+    Cons(c, t) => let l = c.get() in let z = c.set({l with queue: cz_drop(l.queue, id), now: (if l.now.id == id then {l.now with lost: true} else l.now)}) in cz_forget(t, id)
+fn cells_forget(b: any, id: int)
+    b.ready.set(cz_drop(b.ready.get(), id))
+    cz_forget(b.cs, id)
+fn cells_look(b: any, name: str) -> any
+    let c = cz_find(b.cs, name)
+    cz_turn(b, c)
+    let l = c.get()
+    {up: l.up, pid: l.at.pid, ends: l.n, waiting: cz_len(l.queue, 0) + (if l.now.id > 0 then 1 else 0), why: l.why, watched: l.prev != Nil, back: l.back}
+fn cells_close(b: any)
+    cz_close_all(b.cs)
+fn cz_close_all(cs) = match cs
+    Nil        => 0
+    Cons(c, t) =>
+        let l = c.get() in
+        let z = c.set({l with k: {l.k with far: Nil}, up: false, why: "the cells were closed", queue: Nil, now: cz_none(), at: cz_nowhere()}) in
+        let y = (if l.up then cz_end(l.at, false) else 0) in
+        let x = (if l.prev != Nil then cz_end(l.prev[0].at, false) else 0) in
+        cz_close_all(t)

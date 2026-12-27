@@ -50,8 +50,8 @@ Notation: `code` for syntax; *italics* for metavariables; "MUST/SHOULD" as in RF
 - **Strings**: `"text"` with escapes `\n \t \r \b \f \\ \" \' \$ \{ \}` and **interpolation** `{expr}` and
   `{expr:fmt}`; raw `r"…"` (no escapes, no interpolation); multi-line `"""…"""` (indentation of the
   closing quotes is stripped); bytes `b"…"` (type `[u8]`). Type `str` (owned, UTF-8).
-- **Regex**: `re"pattern"` — validated at compile time; named groups become record fields
-  **[Stage 3]**.
+- **Regex**: `re"pattern"` — validated at compile time; named groups become record fields (`T?` when the group may be
+  missing). An expression that cannot be read is `P0005`. Also a pattern of `match`; matching takes time that grows with the text.
 
 ### 1.5 Layout: indentation
 - Blocks are delimited by indentation. The lexer emits `NEWLINE`, `INDENT`, `DEDENT` as in Python:
@@ -99,8 +99,8 @@ pub use self.types.*        # re-export
 | `bool` | `true`/`false` |
 | `i8 i16 i32 i64 i128 isize`, `u8 u16 u32 u64 u128 usize` | fixed-width integers; `int` = `i64`, `uint` = `u64` |
 | `f16 f32 f64` | IEEE 754 floats; `float` = `f64` |
-| `decimal(p, s)` | exact decimal, *p* digits, *s* after the point; `decimal` = `decimal(34, 6)` |
-| `char` | Unicode scalar value |
+| `decimal(p, s)` | exact decimal, *p* digits, *s* after the point. A quotient is exact when it ends within 18 digits; when it does not, it has 6 places more than the finer operand, the last one rounded half to even (`1.0 / 3.0` is `0.3333333`) |
+| `char` | Unicode scalar value, written as the character; its number next to an operator or where an `int` is asked |
 | `str` | owned UTF-8 string; `&str`-like views are `str` borrows (see §6) |
 | `()` | unit |
 | `never` | the type of expressions that do not return (`fail`, `panic`, `return`, infinite `loop`) |
@@ -113,9 +113,9 @@ Integer arithmetic is **checked** (panics on overflow) in debug and test builds 
 `@overflow(wrap)` or uses the explicit operators `+%` (wrapping), `+|` (saturating),
 `+?` (checked, returns `T?`). Division by zero is an error value for `checked_div` and a panic for `/`.
 
-Implemented today in native code: `+`, `-` and `*` stop the program on overflow in every build, and `+%`, `-%`, `*%`
-wrap. `@overflow(wrap)` is rejected with `[P0002]` rather than ignored, and `+|` and `+?` do not exist yet. The Stage-0
-seed wraps: it only runs the bootstrap.
+Native code: `+`, `-` and `*` stop the program on overflow in every build, also when the result does not fit the declared
+size of the numbers; the other operators and `@overflow(wrap)` are as above. The Stage-0 seed wraps: it only runs the
+bootstrap.
 
 ### 3.2 Compound types
 | Syntax | Type |
@@ -167,11 +167,14 @@ type Pair[T] = record                               # generic
 - **`error`** — an enum used as an error set; error sets compose: `type AppError = IoError | ParseError`.
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Serde)` on any type generates trait impls.
   Records and enums derive `Eq, Show, Clone` automatically unless `@derive(none)`.
+  `Serde` gives `to_json`, `from_json`, `to_value`, `from_value` and, for a type of plain fields, `from_row`; reading
+  answers `T ! str` with the place of the first value that does not fit. `impl Serde for T` replaces the derived form.
 
 ### 3.4 Generics
 `fn max[T: Ord](a: T, b: T) -> T`. Type parameters in square brackets; bounds with `:`; multiple
 bounds `T: Ord + Show`; `where` clauses for complex bounds. Generics are **monomorphised**.
-Comptime values are parameters too: `fn zeros[T, n: usize]() -> [T; n]`.
+Comptime values are parameters too: `fn zeros[T, n: usize]() -> [T; n]`, called as `zeros[int, 3]()`; a length is told by the
+argument (`fn dot[n: usize](a: [int; n], b: [int; n])`). `f[int]` is the function of one type, as a value.
 
 ### 3.5 Type inference
 Local inference everywhere (`let x = 3` ⇒ `int`); bidirectional checking lets literals adopt
@@ -294,7 +297,8 @@ const MAX: int = 100      # comptime constant (module level)
 - `return expr`; a function body's last expression is its value if the function is written in
   expression form (`fn sq(x: int) -> int = x * x`).
 - `defer expr` runs at scope exit (LIFO); `errdefer expr` runs only when the scope exits with an
-  error.
+  error. A failure that a `try` takes leaves every scope between the two: their `defer`s, `errdefer`s and `Drop`s run, the last
+  one first, each once, before the code after the `try`. A cleanup that fails does not stop the others, and the first failure is the one told.
 - `fail Variant(args)` returns the error value from a function with an error-union return type.
 - `panic "message"` — unrecoverable bug; aborts the task (not the process) in `scope`-managed
   tasks; never caught by `match` or `catch`.
@@ -334,12 +338,21 @@ fn consume(file: own File)                   # ownership moves in
   expression creates an exclusive borrow explicitly where inference needs help.
 
 ### 6.3 Shared ownership tiers
-- `rc[T]` single-threaded reference count; `arc[T]` atomic (`lock incq` / `lock xaddq` with `mfence`); `weak[T]` non-owning; `cell[T]`
-  interior mutability (single-threaded); `mutex[T]`, `rwlock[T]`, `atomic[T]` in `std.sync`.
-  Literal syntax: `rc(value)`, `arc(value)`. Deref is automatic for field access (`r.field`) and UFCS (`r.method()`), and built-in tier methods `.clone()`, `.drop()`, `.strong_count()`, `.downgrade()`, `.upgrade(fallback)`, and `.get()` operate on native heap control blocks with compile-time `[O0001]` use-after-drop and `[S0001]` non-`Send` `rc[T]` capture enforcement.
+- `rc[T]` is a value with several owners in one task, `arc[T]` the same for tasks and threads (its count is atomic), `weak[T]` sees a value and does not hold it, `cell[T]` is a place whose value changes.
+  They are made with `rc(value)`, `arc(value)`, `r.downgrade()` and `cell(value)`.
+- The count goes up where a name is given to another name, a list or a record (or with `.clone()`), and goes down where the name ends; with the last one the value inside is dropped, by its
+  `impl Drop` too. `r.drop()` does it before the end, and the name may not be used after it (`O0001`). `r.strong_count()` tells the count. `w.upgrade(other)` gives the value, or `other` when it is gone.
+- A field, a method, an index, a loop, a comparison and a text take the value inside (`r.field`, `r.area()`, `r[0]`); `.get()` gives it. An `rc` may not go into a task: `S0001`.
+- With `use std/sync`: `mutex[T]` (one task at a time: `m.with(f)`, `m.update(f)`, `using g = m.lock()` with `g.get()` and `g.set(v)`), `rwlock[T]` (many that read, `l.read()`, or one that
+  writes, `l.write()`) and `atomic[int]` (`add`, `sub`, `swap`, `cas`, `load`, `store`), which the processes of `par for` change too.
 - `@gc` on a type declaration places *that type's* values under a tracing collector for the
   region they are allocated in: `@gc type Node = record …`. GC'd values may form cycles freely;
   they cannot be moved across a `pub` API without the type's `@gc` being visible **[Stage 3]**.
+
+### 6.3.1 Collections that are never changed
+With `use std/persistent`: `pvec[1, 2]`, `pmap{"a": 1}` and `pset{1, 2}`. `v.push(x)`, `v.set(i, x)`, `m.set(k, x)`, `m.remove(k)` give a new collection that shares almost everything with
+the old one, which stays as it was. `atom(value)` is a place for one of them: `get`, `set`, `swap(f)` (asks `f` again when another task changed the place meanwhile), `cas(old, new)` and
+`watch(f)`.
 
 ### 6.4 Allocators
 Heap-allocating types and functions take an allocator implicitly from the current **context**
@@ -398,7 +411,9 @@ fn biggest[S: Shape](shapes: [S]) -> S     # static, monomorphised
 - Traits are nominal (`impl … for …`). **`shape` types** are structural: `shape HasName = { name: str }`
   is satisfied by any record with a `name: str` field, for interop and duck typing **[Stage 2]**.
 - Operator overloading only via `std.ops` traits (`Add`, `Mul`, `Index`, …). Comparison via
-  `Eq`/`Ord`. Formatting via `Show`/`Format`. Destruction via `Drop`. Iteration via `Iter`.
+  `Eq`/`Ord`. Formatting via `Show`/`Format`. Destruction via `Drop`. Iteration via `Iter` (`fn next(mut self) -> T?`) and
+  `IntoIter` (`fn iter(self)`, which gives a list or another such value): `for`, `[.. for ..]` and the operations of lists take a value of these types, also when its type is seen only
+  while the program runs.
 - Multiple dispatch: `impl Mul[Matrix, Vector] for Matrix` — trait parameters select on more than
   `Self` **[Stage 2]**.
 - Coherence: an `impl` lives in the module of the trait or of the type (orphan rule), except
@@ -418,7 +433,7 @@ type Account = record
 ## 8. Errors, effects and panics
 
 ### 8.1 Error unions
-- `T ! E` where `E` is an error set. `fn f() -> int !` infers `E` from the `fail`s and `?`s in the
+- `T ! E` where `E` is an error set. `T ! str` carries a text, `T ! int` a number, `T ! Error` any error. `fn f() -> int !` infers `E` from the `fail`s and `?`s in the
   body (private functions only; `pub` must write it).
 - `fail E.Variant(…)` returns the error. `expr?` propagates. `expr catch |e| fallback` handles
   inline; `expr catch default` for a value; `match expr` with `ok(v)`/`err(e)` arms.
@@ -434,8 +449,10 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 ```
 - The effect row `/ {…}` lists what a function may do. Built-in effects: `alloc`, `io`, `fs`,
   `net`, `env`, `time`, `rand`, `async`, `panic`, `unsafe`, `ffi`, `gpu`, `prob`, `llm`,
-  `interrupt`, `realtime`, `comptime`. User effects can be declared (`effect Logger …`) with
-  handlers **[Stage 3]**.
+  `interrupt`, `realtime`, `global`, `comptime`. User effects can be declared (`effect Logger …`) with
+  handlers: `handle e with`, where an arm goes on with `resume(v)`, once, several times or never.
+- `io` allows `env` too (reading the environment), and `llm` allows what asking a model does: the network, the clock, the files
+  of kept answers.
 - Effects are **inferred** for private functions and **required** on `pub` signatures (the
   compiler suggests the row). A caller's effects must include its callees' effects unless it
   *handles* them (`with handler … `).
@@ -447,11 +464,30 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 - `interrupt` forbids `alloc`, blocking and `panic`; `realtime` forbids `alloc`, unbounded loops
   (the compiler requires `for` over finite ranges or `@bound(n)` on `while`) and makes `lume
   prove` attempt a WCET bound **[Stage 5]**.
+  Both are checked: a call whose effects the row forbids is `[E0200]`, also through functions without a declared row.
+- `global`: the function reads or changes a value of the top level that can change: a `let` that holds a cell, a signal, a buffer or an
+  arena, a record, list or closure that holds one, or the answer of a function that makes one. A value of the top level that cannot change
+  has no effect. A `var` of the top level cannot be used in a function (`[R0209]`). A cell that a function is given, or that it makes and gives
+  out, is `alloc`, as a buffer is; one it makes and uses only itself is no effect. `shard`, `par for` and `kernel fn` do not take `global`.
+- What a contract or a law says of a function is only taken for mathematics when its answer is made of its parameters alone. The answer of any
+  other function (state, clock, files, random numbers, memory that is written) is another value at each call: `f() == f()` is not proven of it.
+  The prover and the kernel that checks certificates decide this each by itself, from the source.
 
 ### 8.3 Panics
 `panic` is for bugs. It unwinds the current **task**, running `defer`s and `Drop`s, and is reported
 to the task's `scope` as a failure. Processes with one task exit non-zero. `@panic(abort)` builds
 abort immediately (kernels).
+- A failure (a `panic`, `ctfail`, a contract that does not hold, a place outside a list, a division by zero, a number out of range) runs
+  every `defer`, `errdefer` and `Drop` of the blocks it leaves, the last one written first, each one once.
+- A failure that a `try` takes: they run before the code after the `try`. Its message is the message of the first failure.
+- A failure nobody takes: the message (and the stack trace) is written first, then they run, and the process ends with
+  status 3. A cleanup that fails does not stop the others, does not run again, and changes neither the message nor the status; one that
+  never ends keeps the process alive, but the message is already out.
+- Not run, because the program cannot go on safely: when a failure nobody takes is out of memory (`LUME_HEAP_CAP` too) or a stack
+  overflow (both status 12), at a fault of the processor (an address that is not there, status 139), and at `os_exit`, which
+  ends the process where it is called. A stack overflow that a `try` takes does run them.
+- A kernel (`@freestanding`) has no unwinding: it stops where it is.
+- What waits costs a few writes in the frame of the function: no memory is allocated and nothing is called.
 
 ---
 
@@ -498,11 +534,14 @@ par for i in 0..n                             # data parallel
     out[i] = f(inp[i])
 ```
 - **Structured concurrency**: tasks are spawned inside a `scope`; the scope waits for all of
-  them; cancellation and errors propagate to the scope; no task outlives its scope (no leaks).
-- `chan[T]` channels (bounded/unbounded), `select` over channels and timers.
-- Data-race freedom from ownership: a value sent to another task must be `Send`; shared values
-  must be `Sync` (`arc[mutex[T]]`). The compiler proves it; no runtime race detector needed for
-  safe code.
+  them; cancellation and errors propagate to the scope; no task outlives its scope (no leaks). `spawn(e)` is a
+  task whose value is waited for where it is used; `shard i in a..b => e` is the sum of `e` over `a <= i < b`, worked out in processes.
+- `chan[T]` channels (bounded/unbounded), `select` over channels and timers. `let (tx, rx) = chan[T]()` names the two
+  ends; a channel is also one value that sends and receives.
+- No data race: the tasks of a process take turns and change only at `await`, `send`, `recv`, `select` and `sleep`, so
+  nothing between two of them is seen half done. The turns of a `par for` and other processes share no memory: what a
+  turn changes comes back in order, and reading what another turn changes is refused when the program is compiled.
+  A value that is not `Send` does not go to another shard or process (`S0001`). Safe code needs no race detector.
 - `std.actor`: `actor` types with typed mailboxes, `supervisor` with restart strategies (Erlang).
 - `par for`, `par map`, `reduce` for data parallelism (work-stealing runtime); `kernel fn` for
   accelerators (§13).
@@ -513,16 +552,16 @@ par for i in 0..n                             # data parallel
 ## 11. Data: records, tables, queries, persistence **[Stage 2]**
 
 ```lume
-use std.data (table, query, index)
+use std/data
 
 let customers = table[Customer].read_csv("customers.csv")?
-index customers by id                       # unique index
-index customers by (city, name)
+unique index customers by id                # two rows with one id are refused
+index customers by city, name
 
 let vip = query customers
     where balance > 10_000 and city == "Curitiba"
     order by balance desc
-    select (name, balance)                  # projection → table[(str, decimal)]
+    select (name, balance)                  # a list of (str, decimal)
     limit 50
 
 let by_city = query customers
@@ -536,18 +575,32 @@ let orders_with_names = query orders
 for c in vip
     io.println("{c.name}: {c.balance}")
 
-persist table[Customer] customers at "data/customers"     # ACID, crash-safe, concurrent
-customers.insert(Customer(id: 1, name: "Ana", …))?
-customers.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
+persist table[Customer] store at "data/customers" key id     # ACID, crash-safe, concurrent
+store.insert(Customer(id: 1, name: "Ana", …))?
+store.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
 ```
-- `table[T]` — typed, columnar in memory (`@soa` default), with indexes; implements `Iter[T]`.
-- `query` is an expression with clauses in **logical order**: `from`-source first (`query src`),
-  then `join`, `where`, `group by`, `having`, `order by`, `select`, `limit`/`offset`. Clause
-  expressions are type-checked against the record type; field names resolve to the current row.
-  Result type is derived from `select`. Compiles to vectorised in-memory plans, or to the backend's
-  native query for external sources (PostgreSQL, SQLite, DuckDB adapters) — same syntax.
-- `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`).
-- `rule` blocks (Datalog) over tables **[Stage 4]**: `rule ancestor(x, z) when parent(x, y), ancestor(y, z)`.
+- `table[T]`: typed, kept by columns, with indexes; `for row in t`. Made empty (`table[T]()`), of a list (`.of(rows)`), of a CSV (`.read_csv(path)?`) or of a table of a
+  database (below). `insert`, `insert_all`, `update(where:, set:)` and `delete(where:)` answer `T ! str`; a change that breaks a unique index changes nothing.
+- `index t by a, b` and `unique index t by a`: an index answers `a == value` in a `where` and the rows of a `join`.
+- `query` is an expression with clauses in **logical order**: the source first (`query src`, a table or a list), then `join`, `where`, `group by`, `having`, `order by`, `select`, `limit` / `offset`.
+  The names of the clauses are the columns of the row; they are checked against its type, and a name that is a column and also a name of the program is refused ([T0612]), as is one that two
+  tables have: `customers.id` says which. Aggregates: `count()`, `count(x)`, `count_distinct(x)`, `sum`, `avg`, `min`, `max`. What is wrong in the words is [P0009].
+- The result is a list: of the rows, or of records with the names of `select` (`sum(balance) as total`); with one column without a name, of its values.
+- `table[T].in_db(source, "name")` is a table of a database, with `pgsql_source(db)`, `sqlite_source(db)` or `duckdb_source(db)`. A `query` over it is one command of that database, with every
+  value of the program as a parameter; what the database cannot say (a function of the program, for example) is worked out here, over the rows that the rest of the `where` lets through.
+  Both give the same answer, with one difference that is of databases: without `order by` the rows have no order. `index` makes the index there; `update` and `delete` find each row by all the
+  values it had, and either every row changes or none does.
+- `persist table[T] name at "path" key a`: the table in a file; each change is whole or is not there, also when the machine stops in the middle. `key` is the column that tells rows apart.
+- `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`). `relation placed_by: Order.customer_id -> Customer.id`; also `.parent(row, parents)`,
+  `.children(row, children)` and `.orphans(children, parents)`.
+- `index t by a, b desc` where a value goes is a `TableIndex[T]`: `seek`, `seek_soft`, `range`, `rows`, `for`, and a `Cursor` that moves over it as over the records of a `.dbf`.
+- `report name(params)` (`std/report`) is a function that answers a `Report`; its lines are `of`, `title`, `page`, `group` (with `header`, `footer` and groups inside), `column` and `footer`.
+- `form name for T` (`std/ui`) is a value of type `Form`; its lines are `title`, `field` and `check`. What `read` takes from the outside is only what the form lets be filled in.
+- `rule` (Datalog), with `use std/rules`: `rule ancestor(x, z) when PARENT(x, y), ancestor(y, z)`. The rules of one name are one function; `ancestor()` gives the list of what they find, each
+  answer once, and goes on until nothing is new. After `when`: a condition over another rule, a list of the program or a function without parameters that gives a list (a record by name:
+  `people(name: n, age: a)`), `_` for what does not matter, `not p(x, _)`, any condition (`a > 50`) and `let d = a + b`. A name that is nowhere in the program is a parameter of the function:
+  `reach(start: [1], road: [(1, 2, 5)])`. Refused with `P0007`: a name in the head, in a `not` or in a condition that nothing binds, rules of one name with different sizes, and a
+  `not` that goes through the rule itself.
 - Types: `decimal(p,s)`, `date`, `time`, `datetime`, `duration`, `money[CUR]` (decimal with
   currency unit), `uuid`. Literals: `2026-10-24d`, `14:30t`, `1.5h`, `250ms`, `R$ 10.50`.
 - `report` blocks (declarative headers/groups/footers) and `form` descriptions live in `std.report`
@@ -580,7 +633,13 @@ type Row = schema "orders.sql"                       # type provider: types from
   result. Macros cannot perform effects other than `comptime` (reading schema files is allowed
   through the `schema`/`embed` builtins, which are tracked as build inputs).
 - `when` compile-time branching: `when target.os == "linux" …`.
-- `embed "file"` includes bytes at compile time.
+- `type T = schema "file"` (or `"file#name"`) takes the fields from a table of SQL, a message of Protocol Buffers, a JSON
+  Schema, an example in JSON or a CSV with a header. What may be missing is `T?`; a type inside another is `T_field`;
+  an attribute before the declaration holds for both. A file that does not fit is `R0211`.
+- `embed "file"` is the bytes of a file of the folder of the source (a `[u8]` buffer), and a build input.
+- `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32` and `fn Pair(comptime T: type) -> type = ..` are names of types.
+- A macro call takes a block in place of its last argument. `lume expand <file>` prints the program after macros, `when` and `comptime`;
+  what is wrong in them is `P0006`.
 
 ---
 
@@ -607,11 +666,25 @@ pub fn _start() -> never / {interrupt} …
 - Layout attributes are contracts (P18). Default record layout is compiler-chosen (reordered for
   size) unless `@repr(c)`.
 - `import c "header.h"` makes C declarations available as `extern "C"` items with mapped types;
+  `as z` puts them behind a name (`z.crc32(..)`, `z.z_stream`, `z.Z_OK`), `link "z"` links the library, `(crc32, Z_OK)` takes
+  only those. Structs keep the offsets of C and go by value or by `ptr[z.T]`; a `char *` is a text; only what the program uses
+  is declared, and using what has no form in Lume (a `long double`) is refused where it is used, with the line of the header.
   `@export("C")` exposes Lume functions to C.
 - `kernel fn` compiles for the active accelerator target; `@gpu` memory spaces in tensor types;
   `@schedule(…)` / `@autotune`.
 - Capability types for kernel resources (`cap[Page]`, `cap[Port]`): linear (must be used exactly
   once, cannot be copied), from `std.os.cap`.
+- `@soa type P = record {..}`: `P.soa(xs)` keeps each field in an array of its own; `ps[i]`, `ps[i] = p`, `ps.x`, `ps.x.sum()`
+  and `for p in ps` work as with a list.
+- `var x: T = undefined`: no first value; reading it before `x = ..` is `[T0614]`, or stops with the line where the compiler cannot tell.
+- A chain of `map`, `filter`, `sum` and `fold` with simple functions walks the list once.
+- The heap of a kernel (almost 2 MiB) is never used again by itself: a full one stops the kernel with a message. `mem.turns(state, step)` is the loop of a kernel that never ends: `step(state)` answers `Some(next)` or `None`, and what a turn made and did not leave in the state is given back. `unsafe mem.settle(v)` keeps only v. Images up to 416 KiB, and a stack of 64 KiB with a page that nothing has below it.
+- `@stack_bound(N)` before a function: with everything it calls it needs at most N bytes of stack, or the build fails with the number it
+  needs (`[E0211]`). The function is `@no_alloc` too, has at most 6 parameters, and stops with a message when it is given a number that does
+  not fit 63 bits. The number is read from the machine code of the program: x86-64 for Linux, Windows and macOS, and kernels. The other targets
+  and `--protect` refuse the attribute (`[E0212]`). The frames of signals and interrupts, and the path of a program that is ending with a
+  message, are not in the number. `lume check` does not measure.
+- A library (`-o x.dll`, `.so`, `.dylib`) runs its top level once, at the first call of one of its functions.
 
 ---
 
@@ -638,7 +711,7 @@ fn coin(prior: Beta) -> f64 / {prob}
     p
 let post = infer coin(Beta(1, 1)) with mcmc(steps: 10_000)
 
-extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
+extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
     """Extract invoice fields. Dates ISO-8601, amounts decimal."""
     ensures result.total == result.items.sum(.amount)
 ```
@@ -647,12 +720,20 @@ extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
 - `tensor[T, dims…]`: dims are comptime integers or symbolic names unified across a function.
   `@` is matrix multiplication (`std.ops.MatMul`); broadcasting operators `.+ .* ./`; `einsum`
   typed. Shape mismatch is error `T0300`.
+- A tensor is a value of `std/tensor`. A list becomes one where a `tensor[..]` is asked; `tensor[f32](list)` makes one anywhere, `tensor[f32, 2, 3].zeros()` (and `ones`, `full(v)`, `eye(n)`, `arange`,
+  `linspace`, `rand`, `randn`) without a list. Number types: `f32 f64 i8 i16 i32 i64 u8 u16 u32 bool`. Two tensors of different number types do not mix without `.cast("f32")`.
+- An index has one part for each dimension: a number (from the end when it is under 0), a piece `a..b`, `a..=b`, `a..b step k`, `..` for all of the dimension, `...` for all that are not named, a list of places
+  or a tensor of bools. A piece shares the memory of the tensor; an assignment to a `var` never changes another name.
+- `+ - * /` and the dotted operators spread a size of 1 and the missing dimensions at the left. The dotted ones work on lists also, element by element.
+- The shape is checked by the compiler where the sizes are known, with the names bound for the whole function, and by the program where a value enters a declared `tensor[..]`.
 - `grad`, `vjp`, `jvp`, `vmap`, `jit`, `shard` are compiler intrinsics on pure functions with
-  tensor types (including control flow).
-- `prob` effect: `sample`, `observe`, `infer … with algorithm` as handlers.
+  tensor types (including control flow). `shard(f)(x, ..)` divides the first dimension among the processors and joins the answers along it.
+- `prob` effect (`std/prob`): `sample d`, `observe x ~ d`, `infer e with mcmc(..) | importance(..) | exact()`. A distribution is a type with the trait `Dist`. A run that the data
+  make impossible ends where it became so; the same seed gives the same answer.
 - `extern llm fn`: the docstring is the instruction; the signature is the schema (constrained
   decoding); `ensures` validates; retries/budget/model in the `llm` handler configuration;
-  `test llm` cases in the test runner.
+  `test llm f with "cases/*.txt" expect E` cases in the test runner, over answers kept in a file.
+  The text of an answer that does not read as the type, or breaks an `ensures`, goes back to the model with the reason.
 
 ---
 
@@ -665,6 +746,27 @@ extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
 `std.regex`, `std.alloc`, `std.mem`, `std.os`, `std.os.cap`, `std.ffi`, `std.simd`, `std.tensor`,
 `std.nn`, `std.prob`, `std.llm`, `std.rules`, `std.neuro`, `std.test`, `std.bench`, `std.prove`,
 `std.build`.
+
+### 15.1 Pipelines of programs (`use std/sh`)
+
+```lume
+use std/sh
+for f in run "git ls-files {folder}" | lines | filter it.ends_with(".src") | take 10
+    println(f)
+let n = run "cat access.log" | run "grep {word}" | lines | count
+run "sort -u" < "names.txt" > "sorted.txt" catch |e| println("{e}")
+let branch = run "git rev-parse --abbrev-ref HEAD" | text | trim
+```
+- The text after `run` is cut into a program and its arguments at the blanks, with `'..'` and `".."` around an argument that has some. It is cut **before** its holes are filled: a hole is one
+  argument (or a part of one) whatever it holds. No shell reads it. `~` at the beginning of an argument is the home folder.
+- `| run ".."` joins two programs with a pipe of the system; all run at the same time. `< path` and `<<< text` are what the first reads, `> path` and `>> path` where the last writes.
+- With no stage after it, the value is that of `run(..)`: `Ok({stdout, stderr, code})` or `Err(e)`, `e` a `ShError` (`NotFound`, `Failed(prog, code, stderr)`, `TimedOut`).
+- Stages on values: `lines` (what it is without saying so), `text`, `words`, `ok` (a bool), `code` (an int), `save path`, `append path`, and every function and method on lists, with its arguments after
+  its name. An argument with `it` is a function of it: `filter it != ""`; `map |x| x.len()` is the same thing in full. While the stages are `filter`, `map`, `take`, `drop`, `take_while`, `drop_while`,
+  `flat_map` and `enumerate`, the value is lazy: each line comes when the program writes it, and the programs are ended when the loop stops.
+- A program that ends with a status that is not 0 stops this one with its message. With `catch` or `?` after the stages the value is `Ok(value)` or `Err(e)`. A program cut because the next one had
+  enough (`yes | head`) did not fail.
+- A stage may begin the next line. Refused with `P0008`: a text with no program, a program after a stage on values, a stage with no name, `<` with no path, and `run ".."` without `use std/sh`.
 
 ---
 
@@ -699,7 +801,8 @@ streams them.
 
 - `edition = "2026"` in `lume.toml`. The conformance suite `tests/conformance/` is normative: an
   implementation conforms to v0.1 if it passes the Stage-tagged subset for its stage.
-- Reserved for future editions: `yield` semantics, `shape` types, `effect` declarations,
+- `yield e` makes a function a generator (`gen[T]`); `lazy e` is a value worked out when it is first asked for (`force`).
+- Reserved for future editions: `shape` types, `effect` declarations,
   `@gc` regions, `realtime` WCET, hardware generation (`std.hw`).
 
 ---
@@ -771,6 +874,8 @@ of a `law` whose parameters are all annotated) `int`, `bool` and `str` do not co
 | `T0605` | `let x: T = v` where `v` is not a `T` |
 | `T0606` | the branches of an `if` / `match` have different types |
 | `T0607` | a `requires` / `ensures` / `law` clause is not a `bool` |
+| `T0615` | a field is read from an option or a result (`Some(..)`, `None`, `Ok(..)`, `Err(..)`) |
+| `T0616` | the parameters of two types differ (`Bx[str]` given for `Bx[int]`, `fn(str) -> str` for `fn(int) -> int`) |
 
 The types are read from what is written: literals, the annotated parameters and `let`s, the declared return type of a
 callee, the operators, `count` / `ord` / `toint` (`int`) and `str` / `chr` (`str`); a `type N = int` alias or
@@ -781,7 +886,7 @@ an `int` into a `bool`. Tests: `w14_strict_types`.
 
 ### 19.6 Attributes
 An attribute is `@name` or `@name(args)` on the line(s) before the item. The names with a meaning in `lumec`:
-`@bound(cycles: n)`, `@no_alloc`, `@secret`, `@freestanding`, `@interrupt`, `@export`, `@protect` (before `fn`,
+`@bound(cycles: n)`, `@no_alloc`, `@stack_bound(n)`, `@secret`, `@freestanding`, `@interrupt`, `@export`, `@protect` (before `fn`,
 `pub fn`, `total fn`, `pub total fn` and `extern .. fn`), `@gc` / `@soa` (before `type`), `@capability` / `@grant`,
 `@link` / `@need` (module level). The names this specification reserves for later stages are read and have no
 effect in Stage 1: `@repr @schedule @autotune @derive @inline @noinline @cold @deprecated @test @bench @target @mmio

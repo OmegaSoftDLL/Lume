@@ -14,30 +14,57 @@ fn __lume_heap_peak_used() = let a = __rt_peak() in mkint(load64(sym_addr(".Lrt_
 fn __lume_gc_collect() =
     let a = (if load64(sym_addr("__gc_off")) == 0 then __gc_collect() else 0) in
     mkint(load64(sym_addr(".Lrt_heap_used")) + load64(sym_addr(".Lrt_heap_arena_used")))
+## a library called by another program: its host keeps no pointer into Lume memory between two calls, so the collector,
+## off since __lume_lib_init (2), may run. 1 when it is on (a program always), 0 under LUME_GC=off. It stays off when the
+## stack top the collector would scan to is not above the stack of the caller (a call from a thread the export stub did
+## not see first): the collector would scan memory that is no stack, or stop the process with status 12
+fn __lume_gc_library() =
+    let x = __rt_x_gclib() in
+    let a = (if load64(sym_addr("__gc_off")) == 2 and __gc_stack_ok(frame_ptr()) == 1 then store64(sym_addr("__gc_off"), 0) else 0) in
+    mkint(if load64(sym_addr("__gc_off")) == 0 then 1 else x)
 fn __lume_gc_count() = mkint(load64(sym_addr("__gc_count")))
-fn rta_free(k) = if k >= 4 then 0 - 1 else if load64(rta_tab(k) + 16) == 0 then k else rta_free(k + 1)
+## the limit, in milliseconds, of a pause of the collector (rt_gc.src, a collection in pieces): 0 takes it away (each collection is then whole, in
+## one pause), at most 60000. It answers the limit there was, and the measure of the pauses begins again
+fn __lume_gc_pause_limit(ms) =
+    let n = __rl_int(ms) in
+    let old = load64(sym_addr("__gc_pms")) / 1000000 in
+    let a = store64(sym_addr("__gc_pms"), if n <= 0 then 0 else if n > 60000 then 60000000000 else n * 1000000) in
+    let b = store64(sym_addr("__gc_pmax"), 0) in
+    let c = store64(sym_addr("__gc_pall"), 0) in
+    let d = store64(sym_addr("__gc_pn"), 0) in
+    mkint(old)
+## the longest pause since then and the sum of all of them, in nanoseconds, and how many there were
+fn __lume_gc_pause_longest() = mkint(load64(sym_addr("__gc_pmax")))
+fn __lume_gc_pause_total() = mkint(load64(sym_addr("__gc_pall")))
+fn __lume_gc_pause_count() = mkint(load64(sym_addr("__gc_pn")))
+fn __rta_free(k) = if k >= 4 then 0 - 1 else if load64(__rta_tab(k) + 16) == 0 then k else __rta_free(k + 1)
 fn __lume_arena_new(sz) =
-    let k = rta_free(0) in
+    let k = __rta_free(0) in
     if k < 0 then
-        rta_die("lume: arena error: too many live arenas (the runtime supports 4)\n")
+        __rta_die("lume: arena error: too many live arenas (the runtime supports 4)\n")
     else
-        let a = store64(rta_az(k) + 40, 0) in
-        let n0 = rt_int(sz) in
-        rta_new2(k, if n0 > 0 then n0 else 1048576)
-fn rta_new2(k, n) =
+        let a = store64(__rta_az(k) + 40, 0) in
+        let n0 = __rl_int(sz) in
+        ## no system maps 2^47 bytes: a size past that ends here, before a sum with it can overflow
+        if n0 > 140737488355328 then __rt_alloc_oom() else __rta_new2(k, if n0 > 0 then n0 else 1048576)
+fn __rta_new2(k, n) =
     let a = store64(sym_addr("__gc_retry"), 0) in
-    let b = (if load64(sym_addr(".Lrt_heap_cap")) != 0 then rta_capck(n) else 0) in
+    let b = (if load64(sym_addr(".Lrt_heap_cap")) != 0 then __rta_capck(n) else 0) in
     let p = sys_call(9, 0, n, 3, 34, -1) in
     if p < 0 then
         __rt_alloc_oom()
     else
         let c = store64(sym_addr("__gc_arena_mapped"), load64(sym_addr("__gc_arena_mapped")) + n) in
-        let d = store64(rta_tab(k), p) in
-        let f = store64(rta_tab(k) + 8, p) in
-        let g = store64(rta_tab(k) + 16, p + n) in
-        mkint(k + 1)
+        let d = store64(__rta_tab(k), p) in
+        let f = store64(__rta_tab(k) + 8, p) in
+        let g = store64(__rta_tab(k) + 16, p + n) in
+        let i = store64(__rta_tag(k), load64(__rta_tag(k)) + 1) in
+        let j = store64(__rta_tag(k) + 16, 0) in
+        let q = store64(__rta_tag(k) + 24, 0) in
+        let l = __rta_epoch(k) in
+        mkint(load64(__rta_tag(k)) * 4 + k)
 ## under LUME_HEAP_CAP: the chunks in use + the arenas + n must fit, after one collection at most
-fn rta_capck(n) =
+fn __rta_capck(n) =
     if (load64(sym_addr("__gc_nchunks")) - load64(sym_addr("__gc_nfree"))) * 65536 + load64(sym_addr("__gc_arena_mapped")) + n <= load64(sym_addr(".Lrt_heap_cap")) then
         0
     else if load64(sym_addr("__gc_off")) != 0 or load64(sym_addr("__gc_retry")) != 0 then
@@ -45,53 +72,287 @@ fn rta_capck(n) =
     else
         let a = store64(sym_addr("__gc_retry"), 1) in
         let b = __gc_collect() in
-        rta_capck(n)
+        __rta_capck(n)
 fn __lume_arena_alloc(h, sz) =
-    let k = rta_k(h) in
-    let a = rta_live(k) in
-    let n = rt_int(sz) in
+    let k = __rta_k(h) in
+    let a = __rta_live(k) in
+    let n = __rl_int(sz) in
     if n <= 0 then
-        rta_die("lume: arena error: arena_alloc size must be positive\n")
+        __rta_die("lume: arena error: arena_alloc size must be positive\n")
     else
-        rta_alloc2(rta_tab(k), n)
-fn rta_alloc2(e, n) =
+        let b = store64(__rta_tag(k) + 24, 1) in
+        mkint(__rta_bump(k, n))
+## n bytes more of the arena: their address, always a multiple of 8. The collector reads an arena 8 bytes at a time, so the
+## address of a heap value kept in memory that is not aligned would be invisible to it and the value freed while in use
+fn __rta_bump(k, n) =
+    let e = __rta_tab(k) in
     let cur = load64(e + 8) in
-    if n > load64(e + 16) - cur then
-        rta_die("lume: arena error: arena capacity exceeded (arena_new cap_hint is a hard budget)\n")
+    let pad = (if n == 0 then 0 else bit_and(0 - cur, 7)) in
+    if n > load64(e + 16) - cur - pad then
+        __rta_die("lume: arena error: arena capacity exceeded (arena_new cap_hint is a hard budget)\n")
     else
-        let a = store64(e + 8, cur + n) in
+        let a = store64(e + 8, cur + pad + n) in
         let b = store64(sym_addr(".Lrt_heap_allocs"), load64(sym_addr(".Lrt_heap_allocs")) + 1) in
-        let c = rta_addused(n) in
+        let c = __rta_addused(pad + n) in
         let d = __rt_peak() in
-        mkint(cur)
+        let f = __rta_sync(k) in
+        cur + pad
 fn __lume_arena_reset(h) =
-    let k = rta_k(h) in
-    let a = rta_drop(k) in
+    let k = __rta_k(h) in
+    let a = __rta_drop(k) in
     let b = __rt_peak() in
-    let e = rta_tab(k) in
-    let c = rta_addused(0 - (load64(e + 8) - load64(e))) in
+    let e = __rta_tab(k) in
+    let w = (if load64(__rta_az(k) + 40) != 0 then __rta_wipe(load64(e), load64(e + 8)) else 0) in
+    let c = __rta_addused(0 - (load64(e + 8) - load64(e))) in
+    let f = (if load64(e + 8) > load64(__rta_tag(k) + 16) then store64(__rta_tag(k) + 16, load64(e + 8)) else 0) in
     let d = store64(e + 8, load64(e)) in
+    let g = __rta_epoch(k) in
+    let i = store64(__rta_tag(k) + 24, 0) in
     h
 fn __lume_arena_destroy(h) =
-    let k = rta_k(h) in
-    let a = rta_drop(k) in
+    let k = __rta_k(h) in
+    let a = __rta_drop(k) in
     let b = __rt_peak() in
-    let e = rta_tab(k) in
+    let e = __rta_tab(k) in
     let base = load64(e) in
     let len = load64(e + 16) - base in
-    let c = rta_addused(0 - (load64(e + 8) - base)) in
+    let c = __rta_addused(0 - (load64(e + 8) - base)) in
     let d = store64(sym_addr("__gc_arena_mapped"), load64(sym_addr("__gc_arena_mapped")) - len) in
     let f = store64(e, 0) in
     let g = store64(e + 8, 0) in
     let i = store64(e + 16, 0) in
+    let l = __rta_epoch(k) in
     let j = sys_call(11, base, len, 0, 0, 0) in
     h
 fn __lume_arena_freeze(h) =
-    let k = rta_k(h) in
-    if load64(rta_az(k) + 40) != 0 then
-        rta_die("lume: arena error: a secret arena is never compressed (decompression timing leaks it, [C0009])\n")
+    let k = __rta_k(h) in
+    if load64(__rta_az(k) + 40) != 0 then
+        __rta_die("lume: arena error: a secret arena is never compressed (decompression timing leaks it, [C0009])\n")
     else
-        mkint(__rt_az_freeze(rta_tab(k), rta_az(k)))
-fn __lume_arena_thaw(h) = let k = rta_k(h) in let a = __rt_az_thaw(rta_tab(k), rta_az(k), 0) in h
-fn __lume_arena_secret(h) = let k = rta_k(h) in let a = store64(rta_az(k) + 40, 1) in h
-fn __lume_arena_frozen(h) = let k = rta_k(h) in mkint(load64(rta_az(k) + 32))
+        mkint(__rt_az_freeze(__rta_tab(k), __rta_az(k), 1))
+fn __lume_arena_thaw(h) = let k = __rta_k(h) in let a = __rt_az_thaw(__rta_tab(k), __rta_az(k), 0) in h
+## a frozen arena comes back first: what is secret is never kept compressed
+fn __lume_arena_secret(h) = let k = __rta_k(h) in let b = __rta_live(k) in let a = store64(__rta_az(k) + 40, 1) in h
+fn __lume_arena_frozen(h) = let k = __rta_k(h) in mkint(load64(__rta_az(k) + 32))
+## the bytes of a secret arena are zeroed when it is reset (destroy gives its pages back to the system)
+fn __rta_wipe(p, e) = if p + 8 <= e then (let z = store64(p, 0) in __rta_wipe(p + 8, e)) else if p < e then (let z = store8(p, 0) in __rta_wipe(p + 1, e)) else 0
+## --- references: what `arena_take` gives, checked at every use (std/arena keeps the three parts in a record) --------------
+## off = where the reference begins in the arena, len = its bytes, and the key is a SEAL: a cell of the heap that only arena_take
+## and arena_sub make (kind 19, header 6163; then epoch * 4 + slot, off and len, the three as Lume numbers). A use passes when the
+## key is such a cell and the off and the len beside it are the ones written in it: no program writes a cell of this kind, and a
+## cell is never changed, so a record made up by hand (another off, another len, a number or the seal of another reference in the
+## place of the key) stops, and so does one that reaches bytes its reference was not given. The check and the access are one
+## routine, so nothing runs between them: no Lume code, no collection and no reset; the collector never moves an arena
+## (all it may do is freeze it, and rta_at brings the pages back after the last allocation). Whoever makes the three
+## numbers up reaches a stop.
+fn __rta_seal(c, t, off, len) =
+    let a = store64(c, 6163) in
+    let b = store64(c + 8, 2 * t + 1) in
+    let d = store64(c + 16, 2 * off + 1) in
+    let e = store64(c + 24, 2 * len + 1) in
+    c
+fn __rta_isseal(s) = if bit_and(s, 7) != 0 or s == 0 then 0 else if load64(s) == 6163 then 1 else 0
+fn __rta_forged() = __rta_die("lume: arena error: this reference was not made by arena_take or arena_sub (its numbers were changed)\n")
+## the key (epoch * 4 + slot) of the seal s, when off and len (Lume numbers, as they were given) are the ones it was made with
+fn __rta_open(s, off, len) =
+    if __rta_isseal(s) == 0 then
+        __rta_forged()
+    else if load64(s + 16) != off or load64(s + 24) != len then
+        __rta_forged()
+    else
+        bit_shr(load64(s + 8), 1)
+## where a reference begins, read from its seal
+fn __lume_arena_off(s) = if __rta_isseal(s) == 0 then __rta_forged() else load64(s + 16)
+fn __lume_arena_take(h, sz) =
+    let k = __rta_k(h) in
+    let n = __rl_int(sz) in
+    if n < 0 then
+        __rta_die("lume: arena error: the size of arena_take is negative\n")
+    else
+        ## the seal first: its allocation may collect, and a collection may freeze an idle arena
+        let s = alloc(32) in
+        let a = __rta_live(k) in
+        let c = load64(__rta_tab(k) + 8) in
+        let p = __rta_bump(k, n) in
+        let z = __rta_fresh(c, p + n, load64(__rta_tag(k) + 16)) in
+        __rta_seal(s, load64(__rta_tag(k) + 8) * 4 + k, p - load64(__rta_tab(k)), n)
+## the bytes an earlier epoch wrote (below top) are zeroed; the system gives the others zeroed
+fn __rta_fresh(p, e, top) = if p >= top then 0 else __rta_wipe(p, if e < top then e else top)
+fn __lume_arena_key(h) = let k = __rta_k(h) in mkint(load64(__rta_tag(k) + 8) * 4 + k)
+fn __lume_arena_alive(t) = if __rta_isseal(t) == 0 then mkint(0) else __rta_alive(bit_shr(load64(t + 8), 1))
+fn __rta_alive(v) =
+    let k = bit_and(v, 3) in
+    mkint(if load64(__rta_tab(k) + 16) != 0 and bit_shr(v, 2) == load64(__rta_tag(k) + 8) then 1 else 0)
+## the address of w bytes at i of the reference (t, off, len); plain numbers, every sum is made after its parts are known
+## to lie inside, so none can overflow
+fn __rta_at(t, off, len, i, w) =
+    let k = bit_and(t, 3) in
+    let e = sym_addr(".Lrt_ar_table") + 24 * k in
+    if load64(e + 16) == 0 or bit_shr(t, 2) != load64(sym_addr("__rt_az_tag") + 32 * k + 8) then
+        __rta_die("lume: arena error: this reference is dead (its arena was reset or destroyed)\n")
+    else
+        let used = load64(e + 8) - load64(e) in
+        if off < 0 or len < 0 or off > used or len > used - off then
+            __rta_die("lume: arena error: this reference is not inside the used part of its arena\n")
+        else if i < 0 or w < 0 or i > len or w > len - i then
+            __rta_die("lume: arena error: access outside of the reference\n")
+        else
+            let z = sym_addr("__rt_az") + 64 * k in
+            let c = store64(__rta_win(k) + 24, 0) in
+            let p = load64(e) + off + i in
+            if load64(z + 32) != 0 and w > 0 then __rta_back(e, z, p, bit_shr(p - load64(e), 12), bit_shr(p - load64(e) + w - 1, 12)) else p
+## the pages i..j of a frozen arena are back in place, then p; a program with no fault handler of ours needs it too
+fn __rta_back(e, z, p, i, j) = if i > j then p else let a = __rt_az_in(e, z, i) in __rta_back(e, z, p, i + 1, j)
+## the same check in one piece for small numbers and an arena that is not frozen: the address, or 0 when rta_at has to look
+## (it answers, or says what is wrong). A slot without an arena has 0 used bytes, so nothing passes here
+fn __rta_quick(s, off, len, i, w) =
+    if __rta_isseal(s) == 0 then
+        0
+    else if load64(s + 16) != off or load64(s + 24) != len then
+        0
+    else
+        __rta_quick2(load64(s + 8), off, len, i, w)
+fn __rta_quick2(t, off, len, i, w) =
+    let q = sym_addr("__rt_az_win") + bit_shl(bit_and(t, 6), 4) in
+    if load64(q) != t or bit_and(bit_and(off, bit_and(len, i)), 1) == 0 or bit_or(off, bit_or(len, i)) < 0 then
+        0
+    else if len > load64(q + 16) - off or w > bit_shr(len - i, 1) then
+        0
+    else
+        let c = store64(q + 24, 0) in
+        load64(q + 8) + bit_shr(off + i, 1) - 1
+fn __rta_place(t, off, len, i, w) =
+    let p = __rta_quick(t, off, len, i, w) in
+    if p != 0 then p else __rta_at(__rta_open(t, off, len), __rl_int(off), __rl_int(len), __rl_int(i), w)
+fn __lume_arena_get(t, off, len, i, w) =
+    let n = __rl_int(w) in
+    if n < 1 then
+        __rta_width()
+    else
+        __rta_get(__rta_place(t, off, len, i, n), n)
+fn __rta_get(p, n) =
+    if n == 1 then
+        mkint(load8(p))
+    else if n == 8 then
+        mkint(load64(p))
+    else if n == 4 then
+        mkint(load8(p) + bit_shl(load8(p + 1), 8) + bit_shl(load8(p + 2), 16) + bit_shl(load8(p + 3), 24))
+    else if n == 2 then
+        mkint(load8(p) + bit_shl(load8(p + 1), 8))
+    else
+        __rta_width()
+fn __rta_width() = __rta_die("lume: arena error: a number has 1, 2, 4 or 8 bytes\n")
+fn __lume_arena_put(t, off, len, i, w, v) =
+    let n = __rl_int(w) in
+    let x = __rl_int(v) in
+    if n != 1 and n != 2 and n != 4 and n != 8 then
+        __rta_width()
+    else
+        __rta_put(__rta_place(t, off, len, i, n), n, x, v)
+fn __rta_put(p, n, x, v) =
+    if n == 8 then
+        let a = store64(p, x) in
+        v
+    else if x < 0 or bit_shr(x, 8 * n) != 0 then
+        __rta_die("lume: arena error: the value does not fit in the bytes it is written to\n")
+    else if n == 1 then
+        let a = store8(p, x) in
+        v
+    else if n == 4 then
+        let a = store32(p, x) in
+        v
+    else
+        let a = store8(p, bit_and(x, 255)) in
+        let b = store8(p + 1, bit_shr(x, 8)) in
+        v
+## the n bytes at i of a reference: the seal of a reference to them alone
+fn __lume_arena_sub(t, off, len, i, n) =
+    let k = __rta_open(t, off, len) in
+    let p = __rta_at(k, __rl_int(off), __rl_int(len), __rl_int(i), __rl_int(n)) in
+    __rta_seal(alloc(32), k, __rl_int(off) + __rl_int(i), __rl_int(n))
+## n bytes at o of the buffer b into the reference (t, off) of n bytes, and out of it
+fn __lume_arena_in(t, off, b, ov, nv) =
+    let n = __rl_int(nv) in
+    let o = __rl_int(ov) in
+    let r = __rtb_rng(__rtb_ck(b), o, n) in
+    let c = __rl_copyn(__rta_at(__rta_open(t, off, nv), __rl_int(off), n, 0, n), b + 8 + o, 0, n) in
+    b
+fn __lume_arena_out(t, off, b, ov, nv) =
+    let n = __rl_int(nv) in
+    let o = __rl_int(ov) in
+    let r = __rtb_rng(__rtb_ck(b), o, n) in
+    let c = __rl_copyn(b + 8 + o, __rta_at(__rta_open(t, off, nv), __rl_int(off), n, 0, n), 0, n) in
+    b
+fn __lume_arena_put_text(t, off, s) =
+    let n = __rl_slen(s) in
+    let c = __rl_copyn(__rta_at(__rta_open(t, off, 2 * n + 1), __rl_int(off), n, 0, n), __rl_sptr(s, sym_addr("__rt_sb2")), 0, n) in
+    s
+## the text is allocated before the address is asked for the last time: a collection may freeze an idle arena
+fn __lume_arena_text(t, off, nv) =
+    let n = __rl_int(nv) in
+    let k = __rta_open(t, off, nv) in
+    let p = __rta_at(k, __rl_int(off), n, 0, n) in
+    if n <= 7 then
+        __rt_mkstrn(p, n)
+    else
+        let c = __rt_stralloc(n) in
+        let d = __rl_copyn(c + 8, __rta_at(k, __rl_int(off), n, 0, n), 0, n) in
+        c
+fn __lume_arena_fill(t, off, nv, v) =
+    let n = __rl_int(nv) in
+    let x = __rl_int(v) in
+    if x < 0 or x > 255 then
+        __rta_die("lume: arena error: the value does not fit in the bytes it is written to\n")
+    else
+        let p = __rta_at(__rta_open(t, off, nv), __rl_int(off), n, 0, n) in
+        __rta_fill(p, p + n, x)
+fn __rta_fill(p, e, x) = if p >= e then 3 else let a = store8(p, x) in __rta_fill(p + 1, e, x)
+
+## heap_copies(b): how many times the bytes of the buffer b are in the memory of the program besides b itself: every
+## chunk in use and the used part of each arena that is not frozen. A free chunk holds only zeros (the collector zeroes it or gives its pages
+## back), so it is not looked at: reading a page that was given back would bring it into memory again. A test
+## of secrets: after the last use of a key and a collection, a copy of it the program made is 0 (ledger 352)
+fn __lume_heap_copies(b) =
+    if b == 0 or bit_and(b, 7) != 0 or load8(b) != 15 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_nbuf_msg"))
+    else
+        let n = bit_shr(load64(b), 8) in
+        if n == 0 then
+            mkint(0)
+        else
+            let lo = load64(sym_addr("__gc_lo")) in
+            let g = __rhc_heap(0, lo, b, n, 0) in
+            mkint(__rhc_arenas(0, b, n, g))
+## chunk i on: a large object is one stretch from its first chunk, a small chunk is looked at alone
+fn __rhc_heap(i, lo, b, n, c) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        c
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        let p = lo + i * 65536 in
+        if e == 0 or e < 0 then
+            __rhc_heap(i + 1, lo, b, n, c)
+        else if e == 2 then
+            __rhc_heap(i + load64(p + 56), lo, b, n, __rhc_scan(p + load64(p + 24), p + load64(p + 24) + load64(p), b, n, c))
+        else
+            __rhc_heap(i + 1, lo, b, n, __rhc_scan(p + load64(p + 24), p + 65536, b, n, c))
+fn __rhc_arenas(k, b, n, c) =
+    if k >= 4 then
+        c
+    else
+        let e = __rta_tab(k) in
+        if load64(e + 16) == 0 or load64(__rta_az(k) + 32) != 0 then
+            __rhc_arenas(k + 1, b, n, c)
+        else
+            __rhc_arenas(k + 1, b, n, __rhc_scan(load64(e), load64(e + 8), b, n, c))
+## p walks [p, e - n]; the bytes of b itself (b + 8 .. b + 8 + n) are not counted
+fn __rhc_scan(p, e, b, n, c) =
+    if p + n > e then
+        c
+    else if load8(p) == load8(b + 8) and (p < b + 8 or p >= b + 8 + n) and __rhc_same(p, b + 8, n, 1) == 1 then
+        __rhc_scan(p + 1, e, b, n, c + 1)
+    else
+        __rhc_scan(p + 1, e, b, n, c)
+fn __rhc_same(p, q, n, i) = if i >= n then 1 else if load8(p + i) != load8(q + i) then 0 else __rhc_same(p, q, n, i + 1)
+## a cleanup that failed ends the process (rt_cell.src has the rest; a kernel stops instead, rt_krn.src)
+fn __lume_cu_quit() = let f = flush() in sys_call(231, 3, 0, 0, 0, 0)

@@ -1,0 +1,130 @@
+## vault.src -- secrets kept in HashiCorp Vault or OpenBao, and the keys that never leave it (`use std/vault`), over std/http and std/tls.
+##
+##   vault_open(address, token) -> v                      nothing is sent. {v with ns: "team"}: a namespace
+##   vault_kubernetes(address, role) -> a                 the token of a program that runs in Kubernetes (its service account)
+##   vault_approle(address, id, pass) -> a                role_id and secret_id
+##   vault_login(address, path, body) -> a                any other way: path "auth/NAME/login", body a value of std/json
+##        a = {ok, v, seconds, renewable, err}            seconds: how long the token lives
+##   vault_token_renew(v) -> {ok, seconds, err}
+##
+##   vault_get(v, mount, path) -> {ok, data, version, status, err}       the secret kept at mount ("secret") and path ("shop/db"), an
+##                                                        object of std/json; status 404: there is none
+##   vault_put(v, mount, path, data, after) -> the same   a new version; after: the version it must come after (0: there is none yet), so
+##                                                        that two programs do not undo one another; -1: whatever there is
+##   vault_config(v, mount, path)                         a source for std/config: {"db": {"url": ..}} or {"db.url": ..} is db.url
+##
+##   vault_read(v, path) -> {ok, data, lease, seconds, err}      anything else, such as "database/creds/shop": a user of the database made
+##                                                        for this program, that ends after `seconds`
+##   vault_renew(v, lease, seconds) -> {ok, seconds, err}        vault_revoke(v, lease) -> {ok, seconds, err}
+##
+##   vault_encrypt(v, key, text) -> {ok, text, err}       with the key of that name of the transit engine: the text becomes "vault:v1:.."
+##   vault_decrypt(v, key, text) -> {ok, text, err}
+##
+##   vault_forget(v) -> 1                                 the token is zeroed: after the last call
+##
+## v is a Vault: {base, token, ns}. Its token is a secret[str]: it is kept in locked memory, no print or log shows it, and it is zeroed by
+## vault_forget, or when the last name of the client goes. secret_len(v.token) == 0: the client has no token.
+##
+## The token goes only over https, or plain http to this machine. Redirects are not followed.
+use http
+use json
+use text
+use encoding
+use s3
+use config
+
+type Vault = {base: str, token: secret[str], ns: str}
+
+fn vu_err(j, i, n, acc) = if i >= n then acc else vu_err(j, i + 1, n, acc + (if acc == "" then "" else "; ") + str_trim(json_str(json_at(j, i))))
+fn vu_bad(status, err) = {ok: false, status: status, j: jv_null(), err: err}
+fn vu_call(v: Vault, method, path, body) =
+    let u = http_parse_url(v.base) in
+    if u.ok != 1 then
+        vu_bad(0, "bad address: " + v.base)
+    else if not ht_allowed(u, http_policy(0, 0, "https+loopback")) then
+        vu_bad(0, "the token goes only over https")
+    else
+        let h1 = (if secret_len(v.token) == 0 then Nil else [{k: "X-Vault-Token", v: (unsafe secret_declassify(v.token))}]) in
+        let h2 = Cons({k: "X-Vault-Request", v: "true"}, if v.ns == "" then h1 else Cons({k: "X-Vault-Namespace", v: v.ns}, h1)) in
+        let hs = (if body == "" then h2 else Cons({k: "Content-Type", v: "application/json"}, h2)) in
+        let r = ht_go(method, v.base + "/v1/" + s3_enc(path, 0, true, ""), hs, body, http_policy(15000, 16777216, "https+loopback"), 5) in
+        if r.ok != 1 then
+            vu_bad(0, r.err)
+        else
+            let p = (if r.body == "" then {ok: true, value: jv_null()} else let q = json_parse(r.body) in {ok: q.ok, value: q.value}) in
+            let said = (if p.ok then (let e = json_get(p.value, "errors") in vu_err(e, 0, json_len(e), "")) else "") in
+            if r.status >= 200 and r.status < 300 then
+                (if p.ok then {ok: true, status: r.status, j: p.value, err: ""} else vu_bad(r.status, "the answer is not JSON"))
+            else
+                {ok: false, status: r.status, j: p.value, err: "status " + str(r.status) + (if said != "" then ": " + said else if r.status == 503 then ": it is sealed, or it is being maintained" else if r.status == 404 then ": there is nothing there" else "")}
+
+fn vu_bare(a) = if count(a) > 0 and at(a, count(a) - 1) == "/" then vu_bare(slice(a, 0, count(a) - 1)) else a
+fn vault_open(address, token) -> Vault = Vault{base: vu_bare(address), token: secret_seal(token), ns: ""}
+## the client is done: its token is zeroed (the text that was given to vault_open is the caller's: text_wipe, inside `unsafe`, zeroes that one)
+fn vault_forget(v: Vault) = let z = secret_wipe(v.token) in 1
+fn vu_with(v: Vault, t: str) -> Vault = Vault{base: v.base, token: secret_seal(t), ns: v.ns}
+fn vault_login(address, path, body) =
+    let v = vault_open(address, "") in
+    let r = vu_call(v, "POST", path, json_write(body)) in
+    let a = json_get(r.j, "auth") in
+    let t = json_str(json_get(a, "client_token")) in
+    if not r.ok then
+        {ok: false, v: v, seconds: 0, renewable: false, err: r.err}
+    else if t == "" then
+        {ok: false, v: v, seconds: 0, renewable: false, err: "the answer has no token: a second step is asked for"}
+    else
+        {ok: true, v: vu_with(v, t), seconds: json_int(json_get(a, "lease_duration")), renewable: json_bool(json_get(a, "renewable")), err: ""}
+fn vault_approle(address, id, pass) = vault_login(address, "auth/approle/login", jv_obj([jv_field("role_id", jv_str(id)), jv_field("secret_id", jv_str(pass))]))
+fn vu_kubefile() = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+fn vault_kubernetes(address, role) = vu_kube(address, role, vu_kubefile())
+fn vu_kube(address, role, path) =
+    if fs_path_exists(path) != 1 then
+        {ok: false, v: vault_open(address, ""), seconds: 0, renewable: false, err: "this program does not run in Kubernetes: there is no " + path}
+    else
+        vault_login(address, "auth/kubernetes/login", jv_obj([jv_field("role", jv_str(role)), jv_field("jwt", jv_str(str_trim(fs_read_file(path))))]))
+fn vault_token_renew(v) = let r = vu_call(v, "POST", "auth/token/renew-self", "\{}") in {ok: r.ok, seconds: json_int(json_get(json_get(r.j, "auth"), "lease_duration")), err: r.err}
+
+fn vault_get(v, mount, path) =
+    let r = vu_call(v, "GET", mount + "/data/" + path, "") in
+    let d = json_get(r.j, "data") in
+    let data = json_get(d, "data") in
+    let n = json_int(json_get(json_get(d, "metadata"), "version")) in
+    if r.ok and data.k != "obj" then
+        {ok: false, data: jv_null(), version: 0, status: r.status, err: "no secret in the answer: is " + mount + " a kv engine of version 2?"}
+    else
+        {ok: r.ok, data: data, version: n, status: r.status, err: r.err}
+fn vault_put(v, mount, path, data, after) =
+    let o = (if after < 0 then Nil else [jv_field("options", jv_obj([jv_field("cas", jv_int(after))]))]) in
+    let r = vu_call(v, "POST", mount + "/data/" + path, json_write(jv_obj(Cons(jv_field("data", data), o)))) in
+    {ok: r.ok, data: data, version: json_int(json_get(json_get(r.j, "data"), "version")), status: r.status, err: r.err}
+fn vault_config(v, mount, path) =
+    let name = "vault " + mount + "/" + path in
+    let r = vault_get(v, mount, path) in
+    if r.ok then cf_of_json(name, r.data) else cf_none(name, name + ": " + r.err)
+
+fn vault_read(v, path) =
+    let r = vu_call(v, "GET", path, "") in
+    {ok: r.ok, data: json_get(r.j, "data"), lease: json_str(json_get(r.j, "lease_id")), seconds: json_int(json_get(r.j, "lease_duration")), err: r.err}
+fn vu_lease(v, path, fs) = let r = vu_call(v, "POST", path, json_write(jv_obj(fs))) in {ok: r.ok, seconds: json_int(json_get(r.j, "lease_duration")), err: r.err}
+fn vault_renew(v, lease, seconds) = vu_lease(v, "sys/leases/renew", [jv_field("lease_id", jv_str(lease)), jv_field("increment", jv_int(seconds))])
+fn vault_revoke(v, lease) = vu_lease(v, "sys/leases/revoke", [jv_field("lease_id", jv_str(lease))])
+
+fn vault_encrypt(v, key, text) =
+    let r = vu_call(v, "POST", "transit/encrypt/" + key, json_write(jv_obj([jv_field("plaintext", jv_str(base64_encode(text)))]))) in
+    {ok: r.ok, text: json_str(json_get(json_get(r.j, "data"), "ciphertext")), err: r.err}
+fn vault_decrypt(v, key, text) =
+    let r = vu_call(v, "POST", "transit/decrypt/" + key, json_write(jv_obj([jv_field("ciphertext", jv_str(text))]))) in
+    let d = base64_decode(json_str(json_get(json_get(r.j, "data"), "plaintext"))) in
+    {ok: r.ok and d.ok, text: if r.ok and d.ok then d.bytes else "", err: if r.ok and not d.ok then "the answer is not base64" else r.err}
+
+fn test_the_token_of_a_client_is_a_secret() =
+    let v = vault_open("https://vault.example:8200", "hvs.a-token-of-the-test") in
+    let n = secret_len(v.token) in
+    let same = secret_eq(v.token, secret_seal("hvs.a-token-of-the-test")) in
+    let f = vault_forget(v) in
+    n == 23 and same == 1 and f == 1 and secret_live(v.token) == 0 and secret_len((vault_open("https://v", "")).token) == 0
+
+fn test_vault_stays_home() =
+    let v = vault_open("http://vault.example:8200/", "t") in
+    let r = vault_get(v, "secret", "a") in
+    r.err == "the token goes only over https" and not (vu_kube("https://v", "shop", "/none/token")).ok and v.base == "http://vault.example:8200"

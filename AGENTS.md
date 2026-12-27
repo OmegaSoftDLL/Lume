@@ -17,6 +17,14 @@ is the short version.
   step while a bug, a correction or an improvement found in the current one is still open: close it, test it on
   every system, then advance.** The Windows port and its
   remaining work are in `docs/42-windows-native-toolchain.md` (§9).
+- **The one exception (owner, 2026-12-22): `formal/`.** Lume is 100 % Lume. The certifier from outside, written in Lean,
+  in `formal/`, is the only piece of this repository that is not Lume. It only checks: no build, installation or
+  program needs it, and nothing of it goes into what Lume generates (compiler, runtime, library, tools, packages).
+  It is not Lume on purpose, so that the judge is not made with the thing it judges. The exception is that folder
+  and nothing wider: no other file that is not Lume is committed, anywhere. The certifier of Rattle is discarded by
+  order of the owner (2026-12-22): there are two certifiers, `lcert` (Lume) and Lean (from outside). Installing Lean
+  on a machine of the owner needs his approval first. `formal/README.md` says what the outside certifier covers
+  and what it does not.
 - **Golden rules (owner, 2026-11-21), binding on every person and agent:** (1) while a test or battery runs, keep
   working on every item that does not depend on it, never idle; (2) install everything that is ready at once (the
   Linux homes and C:\Lume, through native_installer / update_install.ps1); (3) Lume generates Lume, 100 % Lume, for

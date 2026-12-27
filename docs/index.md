@@ -145,4 +145,4 @@ lume qualify --verify              # Re-verify Ed25519 + X.509v3 signed Qualific
 
 ---
 
-*Licensed under **Apache-2.0**. Source repository: [`https://github.com/OmegaSoftDLL/lume`](https://github.com/OmegaSoftDLL/lume).*
+*Licensed under **MIT OR Apache-2.0**, at your option. Source repository: [`https://github.com/OmegaSoftDLL/lume`](https://github.com/OmegaSoftDLL/lume).*

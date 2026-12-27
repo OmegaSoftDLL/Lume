@@ -1,0 +1,482 @@
+## rt_wasm_x87.src -- the 80-bit floating point of the x86-64 runtime, for WebAssembly, which has only 64-bit floats.
+## rt_f64.src prints, reads and computes its functions in the extended format of the x87 unit; the same steps in plain
+## f64 would give other last digits. So the format itself is here: 64 bits of mantissa (the top one always 1) in the
+## first word, sign * 32768 + exponent + 16383 in the second, rounded to nearest even after each operation.
+##
+## Functions (logarithm, power of two, sine, cosine, tangent, arc tangent) are computed with 126 bits after the point
+## (two words, high first: a number below 4) and rounded once at the end. Sine and cosine reduce their argument with
+## the 66-bit pi of the hardware, so that large arguments agree too.
+
+## --- words without sign -----------------------------------------------------------------------------------------------------
+fn __x_min() = 0 - 9223372036854775807 - 1
+fn __x_ltu(a, b) = if bit_xor(a, __x_min()) < bit_xor(b, __x_min()) then 1 else 0
+fn __x_lsr(x, k) = if k <= 0 then x else if k >= 64 then 0 else bit_and(bit_shr(x, k), bit_shl(1, 64 - k) - 1)
+fn __x_shl(x, k) = if k >= 64 then 0 else bit_shl(x, k)
+fn __x_mulhu(a, b) = __x_mh2(bit_and(a, 4294967295), __x_lsr(a, 32), bit_and(b, 4294967295), __x_lsr(b, 32))
+fn __x_mh2(al, ah, bl, bh) =
+    let u = ah * bl + __x_lsr(al * bl, 32) in
+    let v = al * bh + bit_and(u, 4294967295) in
+    ah * bh + __x_lsr(u, 32) + __x_lsr(v, 32)
+fn __x_put(d, hi, lo) = let a = store64(d, hi) in store64(d + 8, lo)
+
+## --- two words ------------------------------------------------------------------------------------------------------------------
+fn __x_add(d, a, b) =
+    let lo = load64(a + 8) + load64(b + 8) in
+    __x_put(d, load64(a) + load64(b) + __x_ltu(lo, load64(a + 8)), lo)
+fn __x_sub(d, a, b) =
+    let c = __x_ltu(load64(a + 8), load64(b + 8)) in
+    __x_put(d, load64(a) - load64(b) - c, load64(a + 8) - load64(b + 8))
+fn __x_lt(a, b) = if load64(a) == load64(b) then __x_ltu(load64(a + 8), load64(b + 8)) else __x_ltu(load64(a), load64(b))
+fn __x_shr(d, a, k) =
+    if k <= 0 then
+        __x_put(d, load64(a), load64(a + 8))
+    else if k >= 64 then
+        __x_put(d, 0, __x_lsr(load64(a), k - 64))
+    else
+        __x_put(d, __x_lsr(load64(a), k), bit_or(__x_lsr(load64(a + 8), k), __x_shl(load64(a), 64 - k)))
+## the product of two numbers with 126 bits after the point
+fn __x_mul(d, a, b) =
+    let h = load64(a) * load64(b + 8) in
+    let k = load64(a + 8) * load64(b) in
+    let l0 = load64(a) * load64(b) in
+    let l1 = l0 + __x_mulhu(load64(a), load64(b + 8)) in
+    let l2 = l1 + __x_mulhu(load64(a + 8), load64(b)) in
+    let w = h + k in
+    let l3 = l2 + __x_ltu(w, h) in
+    let hi = __x_mulhu(load64(a), load64(b)) + __x_ltu(l1, l0) + __x_ltu(l2, l1) + __x_ltu(l3, l2) in
+    __x_put(d, bit_or(bit_shl(hi, 2), __x_lsr(l3, 62)), bit_or(bit_shl(l3, 2), __x_lsr(w, 62)))
+## the quotient by a small number
+fn __x_divi(d, a, n) =
+    let q1 = __x_lsr(load64(a), 32) / n in
+    let t2 = bit_or(bit_shl(__x_lsr(load64(a), 32) - q1 * n, 32), bit_and(load64(a), 4294967295)) in
+    let q2 = t2 / n in
+    let t3 = bit_or(bit_shl(t2 - q2 * n, 32), __x_lsr(load64(a + 8), 32)) in
+    let q3 = t3 / n in
+    let t4 = bit_or(bit_shl(t3 - q3 * n, 32), bit_and(load64(a + 8), 4294967295)) in
+    __x_put(d, bit_or(bit_shl(q1, 32), q2), bit_or(bit_shl(q3, 32), t4 / n))
+## a / b for 0 <= a < b < 2: 126 bits of the quotient. a is lost; d, a and b are three different places
+fn __x_div(d, a, b) = let z = __x_put(d, 0, 0) in __x_divl(d, a, b, 126)
+fn __x_divl(d, a, b, n) =
+    if n == 0 then
+        0
+    else
+        let t = __x_dbl(a, 0) in
+        let g = 1 - __x_lt(a, b) in
+        let s = if g == 1 then __x_sub(a, a, b) else 0 in
+        let u = __x_dbl(d, g) in
+        __x_divl(d, a, b, n - 1)
+fn __x_dbl(a, bit) = __x_put(a, bit_or(bit_shl(load64(a), 1), __x_lsr(load64(a + 8), 63)), bit_or(bit_shl(load64(a + 8), 1), bit))
+
+## --- the extended format -----------------------------------------------------------------------------------------------------------
+fn __x_exp(a) = bit_and(load64(a + 8), 32767)
+fn __x_sg(a) = bit_and(bit_shr(load64(a + 8), 15), 1)
+fn __x_raw(d, s, e, m) = let a = store64(d, m) in store64(d + 8, s * 32768 + e)
+fn __x_zero(d, s) = __x_raw(d, s, 0, 0)
+fn __x_inf(d, s) = __x_raw(d, s, 32767, __x_min())
+fn __x_nan(d) = __x_raw(d, 1, 32767, 0 - 4611686018427387904)
+fn __x_copy(d, a) = let m = load64(a) in let e = load64(a + 8) in __x_put(d, m, e)
+fn __x_isnan(a) = if __x_exp(a) == 32767 and load64(a) != __x_min() then 1 else 0
+fn __x_isinf(a) = if __x_exp(a) == 32767 and load64(a) == __x_min() then 1 else 0
+fn __x_is0(a) = if load64(a) == 0 then 1 else 0
+## the 128-bit magnitude hi:lo, whose first bit weighs 2^e, rounded to 64 bits
+fn __x_pack(d, s, e, hi, lo) =
+    if hi < 0 then
+        __x_pack2(d, s, e, hi, lo)
+    else if hi == 0 then
+        (if lo == 0 then __x_zero(d, s) else __x_pack(d, s, e - 64, lo, 0))
+    else
+        __x_packn(d, s, e, hi, lo, __x_clz(hi, 0))
+fn __x_clz(x, n) = if x < 0 then n else if __x_lsr(x, 32) == 0 then __x_clz(bit_shl(x, 32), n + 32) else if __x_lsr(x, 48) == 0 then __x_clz(bit_shl(x, 16), n + 16) else if __x_lsr(x, 56) == 0 then __x_clz(bit_shl(x, 8), n + 8) else __x_clz(bit_shl(x, 1), n + 1)
+fn __x_packn(d, s, e, hi, lo, k) = __x_pack2(d, s, e - k, bit_or(bit_shl(hi, k), __x_lsr(lo, 64 - k)), bit_shl(lo, k))
+fn __x_pack2(d, s, e, hi, lo) =
+    if lo < 0 and (lo != __x_min() or bit_and(hi, 1) == 1) then
+        (if hi == 0 - 1 then __x_pack3(d, s, e + 1, __x_min()) else __x_pack3(d, s, e, hi + 1))
+    else
+        __x_pack3(d, s, e, hi)
+fn __x_pack3(d, s, e, m) = if e > 16383 then __x_inf(d, s) else if e < 0 - 16382 then __x_zero(d, s) else __x_raw(d, s, e + 16383, m)
+
+fn x87_ldi(d, i) = if i == 0 then __x_zero(d, 0) else if i < 0 then __x_pack(d, 1, 63, 0 - i, 0) else __x_pack(d, 0, 63, i, 0)
+fn x87_ldd(d, bits) =
+    let s = __x_lsr(bits, 63) in
+    let e = bit_and(bit_shr(bits, 52), 2047) in
+    let f = bit_and(bits, 4503599627370495) in
+    if e == 2047 then
+        __x_raw(d, s, 32767, bit_or(__x_min(), bit_shl(f, 11)))
+    else if e == 0 then
+        __x_pack(d, s, 0 - 1011, f, 0)
+    else
+        __x_raw(d, s, e + 15360, bit_or(__x_min(), bit_shl(f, 11)))
+fn x87_std(a) =
+    let s = bit_shl(__x_sg(a), 63) in
+    let e = __x_exp(a) - 16383 in
+    if __x_isnan(a) == 1 then
+        bit_or(s, bit_or(9221120237041090560, __x_lsr(bit_shl(load64(a), 1), 12)))
+    else if __x_is0(a) == 1 then
+        s
+    else if e > 1023 then
+        bit_or(s, 9218868437227405312)
+    else if e >= 0 - 1022 then
+        bit_or(s, bit_shl(e + 1022, 52) + __x_rsh(load64(a), 11))
+    else
+        bit_or(s, __x_rsh(load64(a), 0 - 1011 - e))
+## m / 2^k to nearest even, k >= 1
+fn __x_rsh(m, k) =
+    if k > 64 then
+        0
+    else
+        let q = __x_lsr(m, k) in
+        let half = bit_and(__x_lsr(m, k - 1), 1) in
+        let rest = if k == 1 then 0 else __x_shl(m, 65 - k) in
+        if half == 1 and (rest != 0 or bit_and(q, 1) == 1) then q + 1 else q
+fn x87_getcw() = let w = load64(sym_addr("__w_cw")) in if w == 0 then 895 else w
+fn x87_setcw(w) = store64(sym_addr("__w_cw"), w)
+## the integer of a magnitude below 2^63 by the rounding of the control word (0 nearest, 1 down, 2 up, 3 to zero)
+fn __x_rint(a, e) =
+    let m = load64(a) in
+    let q = if e < 0 then 0 else __x_lsr(m, 63 - e) in
+    let rest = if e < 0 then 1 else __x_shl(m, e + 1) in
+    let rc = bit_and(bit_shr(x87_getcw(), 10), 3) in
+    if rest == 0 or rc == 3 then
+        q
+    else if rc == 0 then
+        (if e < 0 - 1 then 0 else __x_rsh(m, 63 - e))
+    else if rc == 1 then
+        q + __x_sg(a)
+    else
+        q + 1 - __x_sg(a)
+fn x87_sti(a) =
+    let e = __x_exp(a) - 16383 in
+    if __x_is0(a) == 1 then
+        0
+    else if e >= 63 then
+        __x_min()
+    else
+        let q = __x_rint(a, e) in
+        if q < 0 then __x_min() else if __x_sg(a) == 1 then 0 - q else q
+fn x87_rnd(d, a) =
+    let e = __x_exp(a) - 16383 in
+    if __x_is0(a) == 1 or e >= 63 then
+        __x_copy(d, a)
+    else
+        let s = __x_sg(a) in
+        let q = __x_rint(a, e) in
+        if q == 0 then __x_zero(d, s) else __x_pack(d, s, 63, q, 0)
+fn x87_const(d, k) =
+    if k == 0 then
+        __x_zero(d, 0)
+    else if k == 1 then
+        __x_raw(d, 0, 16383, __x_min())
+    else if k == 2 then
+        __x_raw(d, 0, 16383, 0 - 5140230975865229124)
+    else if k == 3 then
+        __x_raw(d, 0, 16381, 0 - 7340697496662837351)
+    else
+        __x_raw(d, 0, 16382, 0 - 5660435428506895956)
+
+## --- the four operations ----------------------------------------------------------------------------------------------------------
+fn x87_mul(d, a, b) =
+    let s = bit_xor(__x_sg(a), __x_sg(b)) in
+    if __x_isnan(a) == 1 or __x_isnan(b) == 1 then
+        __x_nan(d)
+    else if __x_isinf(a) == 1 or __x_isinf(b) == 1 then
+        (if __x_is0(a) == 1 or __x_is0(b) == 1 then __x_nan(d) else __x_inf(d, s))
+    else if __x_is0(a) == 1 or __x_is0(b) == 1 then
+        __x_zero(d, s)
+    else
+        __x_pack(d, s, __x_exp(a) + __x_exp(b) - 32765, __x_mulhu(load64(a), load64(b)), load64(a) * load64(b))
+fn x87_div(d, a, b) =
+    let s = bit_xor(__x_sg(a), __x_sg(b)) in
+    if __x_isnan(a) == 1 or __x_isnan(b) == 1 then
+        __x_nan(d)
+    else if __x_isinf(a) == 1 then
+        (if __x_isinf(b) == 1 then __x_nan(d) else __x_inf(d, s))
+    else if __x_isinf(b) == 1 then
+        __x_zero(d, s)
+    else if __x_is0(b) == 1 then
+        (if __x_is0(a) == 1 then __x_nan(d) else __x_inf(d, s))
+    else if __x_is0(a) == 1 then
+        __x_zero(d, s)
+    else
+        let g = 1 - __x_ltu(load64(a), load64(b)) in
+        __x_dv(d, s, __x_exp(a) - __x_exp(b), (if g == 1 then load64(a) - load64(b) else load64(a)), load64(b), g)
+fn __x_dv(d, s, e, r, m, q) = __x_dv2(d, s, e, r, m, q, 63)
+fn __x_dv2(d, s, e, r, m, q, n) =
+    if n == 0 then
+        __x_dv3(d, s, e, r, m, q)
+    else
+        let r2 = bit_shl(r, 1) in
+        if r < 0 or __x_ltu(r2, m) == 0 then
+            __x_dv2(d, s, e, r2 - m, m, bit_or(bit_shl(q, 1), 1), n - 1)
+        else
+            __x_dv2(d, s, e, r2, m, bit_shl(q, 1), n - 1)
+## two bits more and whether anything is left
+fn __x_dv3(d, s, e, r, m, q) =
+    let b1 = if r < 0 or __x_ltu(bit_shl(r, 1), m) == 0 then 1 else 0 in
+    let r1 = bit_shl(r, 1) - b1 * m in
+    let b2 = if r1 < 0 or __x_ltu(bit_shl(r1, 1), m) == 0 then 1 else 0 in
+    let r2 = bit_shl(r1, 1) - b2 * m in
+    __x_pack(d, s, e, q, bit_or(bit_or(bit_shl(b1, 63), bit_shl(b2, 62)), if r2 == 0 then 0 else 1))
+fn x87_add(d, a, b) = __x_as(d, a, b, __x_sg(b))
+fn x87_sub(d, a, b) = __x_as(d, a, b, 1 - __x_sg(b))
+fn __x_as(d, a, b, sb) =
+    if __x_isnan(a) == 1 or __x_isnan(b) == 1 then
+        __x_nan(d)
+    else if __x_isinf(a) == 1 then
+        (if __x_isinf(b) == 1 and sb != __x_sg(a) then __x_nan(d) else __x_inf(d, __x_sg(a)))
+    else if __x_isinf(b) == 1 then
+        __x_inf(d, sb)
+    else if __x_is0(b) == 1 then
+        (if __x_is0(a) == 1 then __x_zero(d, bit_and(__x_sg(a), sb)) else __x_copy(d, a))
+    else if __x_is0(a) == 1 then
+        __x_raw(d, sb, __x_exp(b), load64(b))
+    else if __x_exp(a) > __x_exp(b) or (__x_exp(a) == __x_exp(b) and __x_ltu(load64(a), load64(b)) == 0) then
+        __x_as2(d, __x_sg(a), __x_exp(a), load64(a), bit_xor(__x_sg(a), sb), load64(b), __x_exp(a) - __x_exp(b) + 1)
+    else
+        __x_as2(d, sb, __x_exp(b), load64(b), bit_xor(__x_sg(a), sb), load64(a), __x_exp(b) - __x_exp(a) + 1)
+## the larger magnitude (s, e, m) with the smaller one (n) moved k bits to the right, added or (op 1) taken away
+fn __x_as2(d, s, e, m, op, n, k) =
+    let t = sym_addr("__w_fx") in
+    let a = __x_put(t, __x_lsr(m, 1), bit_shl(m, 63)) in
+    let b = if k >= 128 then __x_put(t + 16, 0, 1) else __x_as3(t + 16, n, k) in
+    let c = if op == 1 then __x_sub(t, t, t + 16) else __x_add(t, t, t + 16) in
+    if load64(t) == 0 and load64(t + 8) == 0 then
+        __x_zero(d, 0)
+    else
+        __x_pack(d, s, e - 16382, load64(t), load64(t + 8))
+fn __x_as3(t, n, k) =
+    let a = __x_put(t, n, 0) in
+    let b = __x_shr(t, t, k) in
+    let lost = if k <= 64 then 0 else __x_shl(n, 128 - k) in
+    store64(t + 8, bit_or(load64(t + 8), if lost == 0 then 0 else 1))
+fn x87_scale(d, a, b) =
+    if load64(a) == 0 or __x_exp(a) == 32767 then
+        __x_copy(d, a)
+    else if __x_isnan(b) == 1 then
+        __x_nan(d)
+    else
+        let e = __x_exp(b) - 16383 in
+        let n = if __x_is0(b) == 1 or e < 0 then 0 else if e > 16 then 70000 else __x_lsr(load64(b), 63 - e) in
+        __x_pack(d, __x_sg(a), __x_exp(a) - 16383 + (if __x_sg(b) == 1 then 0 - n else n), load64(a), 0)
+
+## --- the functions ------------------------------------------------------------------------------------------------------------------
+## a mantissa m with exponent e <= 1 as a number with 126 bits after the point
+fn __x_fix(d, m, e) = let a = __x_put(d, m, 0) in __x_shr(d, d, 1 - e)
+## t + t^3 / 3 + t^5 / 5 ...: p the power (t at the start), q = t^2, the sum in d, n the next odd number; alt 1: the signs alternate
+fn __x_ser(d, p, q, n, alt, neg) =
+    let w = sym_addr("__w_fx") + 112 in
+    let a = __x_mul(p, p, q) in
+    let b = __x_divi(w, p, n) in
+    if load64(w) == 0 and load64(w + 8) == 0 then
+        0
+    else
+        let c = if neg == 1 then __x_sub(d, d, w) else __x_add(d, d, w) in
+        __x_ser(d, p, q, n + 2, alt, if alt == 1 then 1 - neg else 0)
+## y log2 x
+fn x87_yl2x(d, y, x) =
+    let sy = __x_sg(y) in
+    let big = if __x_exp(x) >= 16383 then 1 else 0 in
+    let one = if __x_exp(x) == 16383 and load64(x) == __x_min() then 1 else 0 in
+    if __x_isnan(x) == 1 or __x_isnan(y) == 1 then
+        __x_nan(d)
+    else if __x_is0(x) == 1 then
+        (if __x_is0(y) == 1 then __x_nan(d) else __x_inf(d, 1 - sy))
+    else if __x_sg(x) == 1 then
+        __x_nan(d)
+    else if __x_isinf(x) == 1 then
+        (if __x_is0(y) == 1 then __x_nan(d) else __x_inf(d, sy))
+    else if one == 1 then
+        (if __x_isinf(y) == 1 then __x_nan(d) else __x_zero(d, sy))
+    else if __x_isinf(y) == 1 then
+        __x_inf(d, if big == 1 then sy else 1 - sy)
+    else if __x_is0(y) == 1 then
+        __x_zero(d, if big == 1 then sy else 1 - sy)
+    else if __x_ltu(load64(x), 0 - 5402926248376769404) == 1 then
+        __x_yl2(d, sy, __x_exp(y) - 16383, load64(y), __x_exp(x) - 16383, __x_l2(load64(x), 0))
+    else
+        __x_yl2(d, sy, __x_exp(y) - 16383, load64(y), __x_exp(x) - 16382, __x_l2(load64(x), 1))
+## log2 of the mantissa m (over 2 when h is 1): the magnitude is left at __w_fx + 64, the answer is its sign
+fn __x_l2(m, h) =
+    let t = sym_addr("__w_fx") in
+    let a = __x_fix(t + 16, m, 0 - h - 1) in
+    let b = __x_put(t, 2305843009213693952, 0) in
+    let neg = h in
+    let n = if neg == 1 then __x_sub(t + 32, t, t + 16) else __x_sub(t + 32, t + 16, t) in
+    let e = __x_add(t + 48, t, t + 16) in
+    let s = __x_div(t + 64, t + 32, t + 48) in
+    let p = __x_copy(t + 32, t + 64) in
+    let q = __x_mul(t + 80, t + 64, t + 64) in
+    let r = __x_ser(t + 64, t + 32, t + 80, 3, 0, 0) in
+    let c = __x_put(t + 96, 6653256548922161245, 0 - 2358760956788564156) in
+    let f = __x_mul(t + 64, t + 64, t + 96) in
+    let g = __x_dbl(t + 64, 0) in
+    neg
+## y (sy, ey, my) times (e + or - the fraction at __w_fx + 64)
+fn __x_yl2(d, sy, ey, my, e, neg) =
+    let t = sym_addr("__w_fx") in
+    if e == 0 then
+        __x_yl3(d, bit_xor(sy, neg), ey + 1, my, t + 64)
+    else
+        let a = __x_shr(t + 64, t + 64, 15) in
+        let b = __x_put(t + 48, bit_shl(__x_abs(e), 47), 0) in
+        let c = if neg == (if e < 0 then 1 else 0) then __x_add(t + 64, t + 48, t + 64) else __x_sub(t + 64, t + 48, t + 64) in
+        __x_yl3(d, bit_xor(sy, if e < 0 then 1 else 0), ey + 16, my, t + 64)
+fn __x_abs(n) = if n < 0 then 0 - n else n
+fn __x_yl3(d, s, e, my, p) =
+    let k = __x_clz2(load64(p), load64(p + 8)) in
+    let z = __x_shl128(p, k) in
+    let lo0 = load64(p) * my in
+    let lo = lo0 + __x_mulhu(load64(p + 8), my) in
+    __x_pack(d, s, e - k + 1, __x_mulhu(load64(p), my) + __x_ltu(lo, lo0), lo)
+fn __x_clz2(hi, lo) = if hi == 0 then (if lo == 0 then 0 else 64 + __x_clz(lo, 0)) else __x_clz(hi, 0)
+fn __x_shl128(p, k) = if k == 0 then 0 else if k >= 64 then __x_put(p, __x_shl(load64(p + 8), k - 64), 0) else __x_put(p, bit_or(bit_shl(load64(p), k), __x_lsr(load64(p + 8), 64 - k)), bit_shl(load64(p + 8), k))
+## 2^a - 1 for -1 <= a <= 1
+fn x87_f2xm1(d, a) =
+    if __x_is0(a) == 1 or __x_exp(a) >= 16383 + 1 then
+        __x_copy(d, a)
+    else if __x_exp(a) < 16383 - 100 then
+        let c = x87_const(sym_addr("__w_fx") + 128, 4) in
+        x87_mul(d, a, sym_addr("__w_fx") + 128)
+    else
+        let t = sym_addr("__w_fx") in
+        let s = __x_sg(a) in
+        let x = __x_fix(t, load64(a), __x_exp(a) - 16383) in
+        let l = __x_put(t + 16, 3196577161300663914, 0 - 974768846722515541) in
+        let m = __x_mul(t, t, t + 16) in
+        let p = __x_copy(t + 16, t) in
+        let q = __x_copy(t + 32, t) in
+        let r = __x_fac(t + 16, t + 32, t, 2, 1, s, s) in
+        __x_pack(d, s, 1, load64(t + 16), load64(t + 24))
+## x^n / n! on: the sum in d, the last term in p, x in x, the next n, its step (1: every power, 2: every other one, and
+## then x is the square), alt 1: the signs alternate
+fn __x_fac(d, p, x, n, step, alt, neg) =
+    let a = __x_mul(p, p, x) in
+    let b = __x_divi(p, p, if step == 1 then n else n * (n + 1)) in
+    if load64(p) == 0 and load64(p + 8) == 0 then
+        0
+    else
+        let c = if neg == 1 then __x_sub(d, d, p) else __x_add(d, d, p) in
+        __x_fac(d, p, x, n + step, step, alt, if alt == 1 then 1 - neg else 0)
+## the angle of a: |a| = q (pi / 2) + r with the pi of the hardware; r in __w_fx, the answer is q mod 4
+fn __x_red(a) =
+    let t = sym_addr("__w_fx") in
+    let e = __x_exp(a) - 16383 in
+    let h = __x_put(t + 16, 7244019458077122842, 6917529027641081856) in
+    if e <= 0 - 1 then
+        let f = __x_fix(t, load64(a), e) in
+        0
+    else
+        let f = __x_fix(t, load64(a), 0) in
+        __x_red2(t, e, 0)
+fn __x_red2(t, e, q) =
+    let g = 1 - __x_lt(t, t + 16) in
+    let s = if g == 1 then __x_sub(t, t, t + 16) else 0 in
+    if e == 0 then
+        bit_and(q + g, 3)
+    else
+        let b = __x_dbl(t, 0) in
+        __x_red2(t, e - 1, bit_and((q + g) * 2, 3))
+## sine (k 0) or cosine (k 1) of the r of __x_red, r below pi / 2, in __w_fx + 32
+fn __x_sc(k) =
+    let t = sym_addr("__w_fx") in
+    if __x_lt(t + 160, t) == 1 then
+        let a = __x_sub(t + 144, t + 16, t) in
+        __x_sc2(1 - k, t + 144, t)
+    else
+        let a = __x_copy(t + 144, t) in
+        __x_sc2(k, t + 144, t)
+fn __x_sc2(k, r, t) =
+    let q = __x_mul(t + 48, r, r) in
+    if k == 0 then
+        let a = __x_copy(t + 32, r) in
+        let b = __x_copy(t + 64, r) in
+        __x_fac(t + 32, t + 64, t + 48, 2, 2, 1, 1)
+    else
+        let a = __x_put(t + 32, 4611686018427387904, 0) in
+        let b = __x_put(t + 64, 4611686018427387904, 0) in
+        __x_fac(t + 32, t + 64, t + 48, 1, 2, 1, 1)
+fn __x_q4() = __x_put(sym_addr("__w_fx") + 160, 3622009729038561421, 3544782207031117620)
+## what the functions of an angle answer without computing: not a number, infinity, zero, out of range, very small
+fn __x_easy(a) = if __x_exp(a) == 32767 or __x_is0(a) == 1 or __x_exp(a) >= 16383 + 63 or __x_exp(a) < 16383 - 33 then 1 else 0
+fn x87_sin(d, a) =
+    if __x_easy(a) == 1 then
+        (if __x_exp(a) == 32767 then __x_nan(d) else __x_copy(d, a))
+    else
+        let z = __x_q4() in
+        let q = __x_red(a) in
+        let r = __x_sc(bit_and(q, 1)) in
+        __x_pack(d, bit_xor(__x_sg(a), bit_shr(q, 1)), 1, load64(sym_addr("__w_fx") + 32), load64(sym_addr("__w_fx") + 40))
+fn x87_cos(d, a) =
+    if __x_easy(a) == 1 then
+        (if __x_exp(a) == 32767 then __x_nan(d) else if __x_exp(a) > 16383 then __x_copy(d, a) else x87_const(d, 1))
+    else
+        let z = __x_q4() in
+        let q = __x_red(a) in
+        let r = __x_sc(1 - bit_and(q, 1)) in
+        __x_pack(d, bit_xor(bit_shr(q, 1), bit_and(q, 1)), 1, load64(sym_addr("__w_fx") + 32), load64(sym_addr("__w_fx") + 40))
+fn x87_tan(d, a) =
+    if __x_easy(a) == 1 then
+        (if __x_exp(a) == 32767 then __x_nan(d) else __x_copy(d, a))
+    else
+        let z = __x_q4() in
+        let q = __x_red(a) in
+        let t = sym_addr("__w_fx") in
+        let r = __x_sc(bit_and(q, 1)) in
+        let p1 = __x_pack(t + 176, bit_xor(__x_sg(a), bit_and(q, 1)), 1, load64(t + 32), load64(t + 40)) in
+        let s = __x_sc(1 - bit_and(q, 1)) in
+        let p2 = __x_pack(t + 192, 0, 1, load64(t + 32), load64(t + 40)) in
+        x87_div(d, t + 176, t + 192)
+## the angle of the point (x, y)
+fn x87_atan2(d, y, x) =
+    let t = sym_addr("__w_fx") in
+    if __x_isnan(x) == 1 or __x_isnan(y) == 1 then
+        __x_nan(d)
+    else if __x_is0(y) == 1 then
+        (if __x_sg(x) == 1 then __x_ang(d, __x_sg(y), 4) else __x_zero(d, __x_sg(y)))
+    else if __x_isinf(y) == 1 then
+        __x_ang(d, __x_sg(y), if __x_isinf(x) == 0 then 2 else if __x_sg(x) == 1 then 3 else 1)
+    else if __x_is0(x) == 1 then
+        __x_ang(d, __x_sg(y), 2)
+    else if __x_isinf(x) == 1 then
+        (if __x_sg(x) == 1 then __x_ang(d, __x_sg(y), 4) else __x_zero(d, __x_sg(y)))
+    else if __x_exp(y) < __x_exp(x) or (__x_exp(y) == __x_exp(x) and __x_ltu(load64(y), load64(x)) == 1) then
+        __x_at(d, __x_sg(y), __x_sg(x), 0, y, x)
+    else
+        __x_at(d, __x_sg(y), __x_sg(x), 1, x, y)
+## k quarters of pi
+fn __x_ang(d, s, k) = if k == 4 then __x_raw(d, s, 16384, 0 - 3958705157555305931) else if k == 2 then __x_raw(d, s, 16383, 0 - 3958705157555305931) else if k == 1 then __x_raw(d, s, 16382, 0 - 3958705157555305931) else __x_pack(d, s, 1, 0 - 7580714886593867353, 0 - 7812397452616198756)
+## u / v <= 1; sw 1: the quotient is x / y, so the angle is pi / 2 - atan; sx 1: the point is on the left
+fn __x_at(d, sy, sx, sw, u, v) =
+    let e = __x_exp(u) - __x_exp(v) in
+    if e < 0 - 33 and sw == 0 and sx == 0 then
+        let a = x87_div(d, u, v) in
+        __x_raw(d, sy, __x_exp(d), load64(d))
+    else
+        let t = sym_addr("__w_fx") in
+        let one = if e == 0 and load64(u) == load64(v) then 1 else 0 in
+        let a = __x_put(t + 16, __x_lsr(load64(u), 2), bit_shl(load64(u), 62)) in
+        let a2 = __x_shr(t + 16, t + 16, 0 - e) in
+        let b = __x_put(t + 32, __x_lsr(load64(v), 2), bit_shl(load64(v), 62)) in
+        let q = if one == 1 then __x_put(t, 4611686018427387904, 0) else __x_div(t, t + 16, t + 32) in
+        let r = __x_atan(t) in
+        let h = __x_put(t + 16, 7244019458077122842, 7089564414062235240) in
+        let w = if sw == 1 then __x_sub(t, t + 16, t) else 0 in
+        let g = __x_put(t + 16, 0 - 3958705157555305932, 0 - 4267615245585081135) in
+        let z = if sx == 1 then __x_sub(t, t + 16, t) else 0 in
+        __x_pack(d, sy, 1, load64(t), load64(t + 8))
+## the arc tangent of the number at t (0 .. 1), in place: above tan(pi / 8) it is pi / 4 - atan((1 - q) / (1 + q))
+fn __x_atan(t) =
+    if __x_ltu(load64(t), 1910222901811217869) == 1 then
+        __x_atn(t)
+    else
+        let o = __x_put(t + 16, 2305843009213693952, 0) in
+        let h = __x_shr(t + 32, t, 1) in
+        let n = __x_sub(t + 48, t + 16, t + 32) in
+        let m = __x_add(t + 64, t + 16, t + 32) in
+        let q = __x_div(t, t + 48, t + 64) in
+        let r = __x_atn(t) in
+        let p = __x_put(t + 16, 3622009729038561421, 3544782207031117620) in
+        __x_sub(t, t + 16, t)
+fn __x_atn(t) =
+    let p = __x_copy(t + 32, t) in
+    let q = __x_mul(t + 48, t, t) in
+    __x_ser(t, t + 32, t + 48, 3, 1, 1)

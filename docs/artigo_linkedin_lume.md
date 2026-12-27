@@ -3,9 +3,9 @@
 ![Lume v1.0.0 LinkedIn Cover Banner](C:/Users/Ricardo.Bueno/.gemini/antigravity-cli/brain/baa17f21-fb1f-41cd-9609-fc61e26e74ec/lume_linkedin_cover.png)
 
 > [!TIP]
-> - **Imagem de Capa (`1920x1080` PNG):** salva em [`C:\Users\Ricardo.Bueno\lume\docs\lume_linkedin_cover.png`](file:///C:/Users/Ricardo.Bueno/lume/docs/lume_linkedin_cover.png)
-> - **Artigo em Inglês (para postar):** salvo em [`C:\Users\Ricardo.Bueno\lume\docs\LUME_TECHNICAL_PAPER.md`](file:///C:/Users/Ricardo.Bueno/lume/docs/LUME_TECHNICAL_PAPER.md)
-> - **Tradução Fiel em Português (para você ler como ficou):** salva em [`C:\Users\Ricardo.Bueno\lume\docs\LUME_TECHNICAL_PAPER_PT_BR.md`](file:///C:/Users/Ricardo.Bueno/lume/docs/LUME_TECHNICAL_PAPER_PT_BR.md)
+> - **Imagem de Capa (`1920x1080` PNG):** salva em [`C:\Users\Ricardo.Bueno\lume\docs\lume_linkedin_cover.png`](lume_linkedin_cover.png)
+> - **Artigo em Inglês (para postar):** salvo em [`C:\Users\Ricardo.Bueno\lume\docs\LUME_TECHNICAL_PAPER.md`](LUME_TECHNICAL_PAPER.md)
+> - **Tradução Fiel em Português (para você ler como ficou):** salva em [`C:\Users\Ricardo.Bueno\lume\docs\LUME_TECHNICAL_PAPER_PT_BR.md`](LUME_TECHNICAL_PAPER_PT_BR.md)
 
 ---
 

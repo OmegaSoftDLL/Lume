@@ -1,0 +1,222 @@
+## http_real_ok.src -- the stream of std/http against servers that others wrote: the server of Lume (std/httpd: HTTP/2 and gzip), Node when it is
+## installed (its http2 and its zlib, which flushes after each event), and with LUME_TEST_NET=1 public servers (nothing of this machine or of its
+## user goes in a request: an address and the headers of the client, no account, no key)
+use http
+use sse
+use httpd
+use lchameleon
+use hash
+use text
+use testing
+
+fn hr_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn hr_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn hr_key() = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDgA8P+mJF2VGtiVX0QxhimNerD7F0l76+jOGdm/mxGAoAoGCCqGSM49
+AwEHoUQDQgAE3myCygWJSd7i7tjzraIR36TnbjA7+Du2YNR3WbyAB4FCvSDLuK/6
+TCH5PYMLLSIL+MWamGfNY5SEMmLWZBGLXg==
+-----END EC PRIVATE KEY-----
+"""
+
+fn hr_say(what) = let z = os_fd_write(2, "http_real_ok: " + what + "\n") in false
+fn hr_is(name, got, want) = if got == want then true else hr_say(name + "\n  got:  " + slice(got, 0, 300) + "\n  want: " + slice(want, 0, 300))
+fn hr_dir(k) = cham_tmp_dir() + "/lume_http_real_" + k + "_" + str(os_getpid())
+fn hr_files(dir) = fs_mkdir(dir) + fs_write_sync(dir + "/leaf.pem", hr_leaf()) + fs_write_sync(dir + "/leaf.key", hr_key())
+fn hr_sweep(dir) = fs_remove(dir + "/leaf.pem") + fs_remove(dir + "/leaf.key") + fs_remove(dir + "/port") + fs_remove(dir + "/server.cjs") + fs_rmdir(dir)
+fn hr_ready(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in hr_ready(f, n - 1)
+fn hr_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + hr_rep(s, n - 1) else let h = hr_rep(s, n / 2) in h + h
+fn hr_o() = {http_options() with roots: hr_ca(), ms: 20000}
+fn hr_o1() = {hr_o() with protocols: "http/1.1"}
+## the whole answer: {ok, status, proto, enc, body, end ("end" or the word of the error), most (the longest piece)}
+fn hr_all(method, url, hs, body, o) =
+    let s = http_open_with(method, url, hs, body, o) in
+    if s.ok == 0 then
+        {ok: 0, status: 0, proto: "", enc: "", body: s.err, end: s.why, most: 0}
+    else
+        let r = hr_read(s, Nil, 0) in
+        let z = http_close(s) in
+        {ok: 1, status: s.status, proto: http_protocol(s), enc: http_header(s, "content-encoding"), body: r.body, end: r.end, most: r.most}
+fn hr_cat(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => hr_cat(t, h + acc)
+fn hr_read(s, acc, most) =
+    let r = http_read(s, 20000) in
+    if r.k == "data" then hr_read(s, Cons(r.data, acc), if count(r.data) > most then count(r.data) else most) else {body: hr_cat(acc, ""), end: (if r.k == "error" then r.why else r.k), most: most}
+
+## --- the server of Lume ------------------------------------------------------------------------------------------------------------------------
+fn hr_page() = hr_rep("a line of the page that the server compresses, with a number in it: 1234567890\n", 4000)
+fn hr_app() = httpd_app([
+    httpd_route("GET", "/page", fn(q) => httpd_text(200, hr_page())),
+    httpd_route("GET", "/small", fn(q) => httpd_text(200, "small\n")),
+    httpd_route("POST", "/count", fn(q) => httpd_text(200, str(count(q.body)) + " " + str(crc32(q.body))))], [])
+fn hr_lume(b) =
+    let two = hr_all("GET", b + "/page", Nil, "", hr_o()) in
+    let one = hr_all("GET", b + "/page", Nil, "", hr_o1()) in
+    let raw = hr_all("GET", b + "/page", Nil, "", {hr_o() with encoding: "identity"}) in
+    let small = hr_all("GET", b + "/small", Nil, "", hr_o()) in
+    let body = hr_rep("0123456789abcdef", 40000) in
+    let post = hr_all("POST", b + "/count", [{k: "Content-Type", v: "application/octet-stream"}], body, hr_o()) in
+    hr_is("httpd h2", two.proto + " " + two.enc + " " + two.end + " " + str(two.status), "h2 gzip end 200") and two.body == hr_page() and
+    hr_is("httpd h1", one.proto + " " + one.enc + " " + one.end + " " + str(one.status), "http/1.1 gzip end 200") and one.body == hr_page() and
+    hr_is("httpd as it is", raw.proto + " " + raw.enc + " " + raw.end, "h2  end") and raw.body == hr_page() and
+    hr_is("httpd small", small.proto + " " + small.body + small.end, "h2 small\nend") and
+    hr_is("httpd post", post.proto + " " + post.body + " " + post.end, "h2 640000 " + str(crc32(body)) + " end")
+fn test_the_server_of_lume_over_http2_with_gzip() =
+    let dir = hr_dir("l") in
+    let m = hr_files(dir) in
+    let o = {httpd_options("127.0.0.1", 0) with workers: 1, log: 0, tls: [httpd_cert(dir + "/leaf.pem", dir + "/leaf.key")], ready: fn(p) => fs_write_sync(dir + "/port", str(p))} in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = httpd_run(o, hr_app()) in let z = os_fd_write(2, r + "\n") in let e = os_exit(1) in false)
+    else
+        let port = hr_ready(dir + "/port", 400) in
+        let ok = (if port > 0 then hr_lume("https://127.0.0.1:" + str(port)) else hr_say("the server of Lume did not start")) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + hr_sweep(dir) in
+        ok
+
+## --- Node: http2.createSecureServer, which also speaks HTTP/1.1, and zlib ----------------------------------------------------------------------------
+fn hr_js() = """
+const http2 = require('http2'), zlib = require('zlib'), fs = require('fs'), crypto = require('crypto');
+const [dir] = process.argv.slice(2);
+const srv = http2.createSecureServer({cert: fs.readFileSync(dir + '/leaf.pem'), key: fs.readFileSync(dir + '/leaf.key'), allowHTTP1: true});
+const NL = String.fromCharCode(10);
+const tick = (i) => 'id: ' + i + NL + 'data: tick ' + i + NL + NL;
+srv.on('request', (req, res) => {
+  const p = req.url;
+  if (p === '/proto') { res.end(req.httpVersion); return; }
+  if (p === '/sse') {
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    let i = 0; const t = setInterval(() => { i++; res.write(tick(i)); if (i === 10) { clearInterval(t); res.end(); } }, 60); return;
+  }
+  if (p === '/ssegz' || p === '/ssedeflate') {
+    const gz = p === '/ssegz' ? zlib.createGzip() : zlib.createDeflate();
+    res.writeHead(200, {'content-type': 'text/event-stream', 'content-encoding': p === '/ssegz' ? 'gzip' : 'deflate'});
+    gz.pipe(res);
+    let i = 0; const t = setInterval(() => { i++; gz.write(tick(i)); gz.flush(); if (i === 10) { clearInterval(t); gz.end(); } }, 60); return;
+  }
+  if (p === '/big' || p === '/biggz') {
+    const out = p === '/big' ? res : zlib.createGzip();
+    res.writeHead(200, p === '/big' ? {'content-type': 'application/octet-stream'} : {'content-type': 'text/plain', 'content-encoding': 'gzip'});
+    if (out !== res) out.pipe(res);
+    const b = Buffer.alloc(65536, 'the quick brown fox ');
+    let n = 0; const go = () => { while (n < 160) { n++; if (!out.write(b)) { out.once('drain', go); return; } } out.end(); }; go(); return;
+  }
+  if (p === '/post') {
+    let n = 0; const h = crypto.createHash('sha256');
+    req.on('data', (d) => { n += d.length; h.update(d); }); req.on('end', () => res.end(n + ' ' + h.digest('hex'))); return;
+  }
+  if (p === '/quit') { res.end('bye'); setTimeout(() => process.exit(0), 100); return; }
+  res.writeHead(404); res.end();
+});
+srv.listen(0, '127.0.0.1', () => fs.writeFileSync(dir + '/port', String(srv.address().port)));
+"""
+fn hr_ticks(i, n) = if i > n then "" else "message:tick " + str(i) + "#" + str(i) + ";" + hr_ticks(i + 1, n)
+## the events of a stream and when the first one came: {first (ms from the open), all (ms), got}
+fn hr_events(url, o) =
+    let t = os_monotonic_ns() in
+    let s = sse_open("GET", url, Nil, "", {sse_options() with roots: hr_ca(), protocols: o.protocols}) in
+    let a = sse_next(s, 20000) in
+    let first = (os_monotonic_ns() - t) / 1000000 in
+    let rest = hr_evs(s, if a.k == "event" then a.event + ":" + a.data + "#" + a.id + ";" else "!" + a.why + ";") in
+    let z = sse_close(s) in
+    {first: first, all: (os_monotonic_ns() - t) / 1000000, got: rest}
+fn hr_evs(s, acc) = let r = sse_next(s, 20000) in if r.k == "event" then hr_evs(s, acc + r.event + ":" + r.data + "#" + r.id + ";") else acc + (if r.k == "end" then "." else "!" + r.why)
+fn hr_sha(s) = lcs_hex(pki_sha256(s))
+fn hr_big() = hr_rep(slice(hr_rep("the quick brown fox ", 3277), 0, 65536), 160)
+## an event is given when it came: the first of ten, 60 ms apart, is there at least 300 ms before the last
+fn hr_stream(name, e) = hr_is(name, e.got, hr_ticks(1, 10) + ".") and (if e.all - e.first >= 300 then true else hr_say(name + ": the first event came after " + str(e.first) + " ms of " + str(e.all)))
+fn hr_node(b) =
+    let p2 = hr_all("GET", b + "/proto", Nil, "", hr_o()) in
+    let p1 = hr_all("GET", b + "/proto", Nil, "", hr_o1()) in
+    let big = hr_all("GET", b + "/big", Nil, "", hr_o()) in
+    let biggz = hr_all("GET", b + "/biggz", Nil, "", hr_o()) in
+    let biggz1 = hr_all("GET", b + "/biggz", Nil, "", hr_o1()) in
+    let body = hr_rep("0123456789abcdef", 100000) in
+    let post = hr_all("POST", b + "/post", Nil, body, hr_o()) in
+    let post1 = hr_all("POST", b + "/post", Nil, body, hr_o1()) in
+    let want = hr_big() in
+    let ok = hr_is("node h2", p2.proto + " " + p2.body + " " + p2.end, "h2 2.0 end") and
+        hr_is("node h1", p1.proto + " " + p1.body + " " + p1.end, "http/1.1 1.1 end") and
+        hr_stream("node events h2", hr_events(b + "/sse", hr_o())) and
+        hr_stream("node events h1", hr_events(b + "/sse", hr_o1())) and
+        hr_stream("node events in gzip, h2", hr_events(b + "/ssegz", hr_o())) and
+        hr_stream("node events in gzip, h1", hr_events(b + "/ssegz", hr_o1())) and
+        hr_stream("node events in deflate, h2", hr_events(b + "/ssedeflate", hr_o())) and
+        hr_is("node big", big.proto + " " + big.end + " " + str(count(big.body)), "h2 end 10485760") and big.body == want and
+        hr_is("node big in gzip", biggz.proto + " " + biggz.enc + " " + biggz.end + " " + str(count(biggz.body)), "h2 gzip end 10485760") and biggz.body == want and biggz.most <= 262144 + 258 and
+        hr_is("node big in gzip, h1", biggz1.proto + " " + biggz1.enc + " " + biggz1.end + " " + str(count(biggz1.body)), "http/1.1 gzip end 10485760") and biggz1.body == want and
+        hr_is("node post", post.proto + " " + post.body + " " + post.end, "h2 1600000 " + hr_sha(body) + " end") and
+        hr_is("node post h1", post1.proto + " " + post1.body + " " + post1.end, "http/1.1 1600000 " + hr_sha(body) + " end") in
+    let q = hr_all("GET", b + "/quit", Nil, "", hr_o()) in
+    ok
+fn test_node_over_http2_with_events_and_zlib() =
+    let node = chameleon_runtime("node") in
+    if node == "" then
+        skip_test("Node is not installed")
+    else
+        let dir = hr_dir("n") in
+        let m = hr_files(dir) + fs_write_sync(dir + "/server.cjs", hr_js()) in
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            os_exit(os_run(node, [dir + "/server.cjs", dir]))
+        else
+            let port = hr_ready(dir + "/port", 400) in
+            let ok = (if port > 0 then hr_node("https://127.0.0.1:" + str(port)) else hr_say("Node did not start")) in
+            let k = (if ok then 0 else os_kill(pid, 9)) in
+            let w = os_waitpid(pid) in
+            let z = hr_sweep(dir) in
+            ok
+
+## --- public servers (only with LUME_TEST_NET=1) ----------------------------------------------------------------------------------------------------
+## two public test servers of Server-Sent Events (both have HTTP/2): three events of each, then the stream is given up
+fn hr_three(s, n, acc) = if n == 0 then acc else let r = sse_next(s, 30000) in if r.k == "event" then hr_three(s, n - 1, acc + (if count(r.data) > 0 then 1 else 0)) else 0 - 1
+fn hr_public(url) =
+    let s = sse_open("GET", url, Nil, "", sse_options()) in
+    let n = (if s.ok == 1 then hr_three(s, 3, 0) else 0 - 1) in
+    let p = sse_protocol(s) in
+    let z = sse_close(s) in
+    let y = os_fd_write(2, "  " + url + ": " + p + ", status " + str(s.status) + ", " + str(n) + " events" + (if s.ok == 1 then "" else ", " + s.err) + "\n") in
+    s.ok == 1 and s.status == 200 and n == 3
+fn test_public_streams_of_events() =
+    if os_getenv("LUME_TEST_NET") != "1" then
+        skip_test("LUME_TEST_NET is not 1")
+    else
+        let a = hr_public("https://postman-echo.com/server-events/3") in
+        let b = hr_public("https://echo.websocket.org/.sse") in
+        a and b
+## a page of the web by pieces, over HTTP/2 and over HTTP/1.1, in gzip: the text of the document is what is read
+fn hr_page_of(url, o) =
+    let r = hr_all("GET", url, Nil, "", {o with ms: 20000}) in
+    let low = ht_lower(slice(r.body, 0, 2000)) in
+    let y = os_fd_write(2, "  " + url + ": " + r.proto + ", status " + str(r.status) + ", " + (if r.enc == "" then "not compressed" else r.enc) + ", " + str(count(r.body)) + " bytes, " + r.end + "\n") in
+    r.ok == 1 and r.end == "end" and r.status == 200 and str_contains(low, "<html") == 1
+fn test_public_pages_by_pieces() =
+    if os_getenv("LUME_TEST_NET") != "1" then
+        skip_test("LUME_TEST_NET is not 1")
+    else
+        let a = hr_all("GET", "https://www.wikipedia.org/", Nil, "", http_options()) in
+        hr_page_of("https://www.wikipedia.org/", http_options()) and a.proto == "h2" and a.enc == "gzip" and
+        hr_page_of("https://www.wikipedia.org/", {http_options() with protocols: "http/1.1"}) and
+        hr_page_of("https://example.com/", http_options())

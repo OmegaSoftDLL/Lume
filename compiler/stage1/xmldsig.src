@@ -1,0 +1,279 @@
+## xmldsig.src -- signatures inside XML (`use std/xmldsig`): XML-DSig (W3C, 2nd edition) in its enveloped form, the one of SAML and of
+## electronic invoices. It is made for the question that matters: WHAT did the owner of this key sign?
+##
+##   let doc = xml_parse(text) in
+##   let r = xmldsig_verify(doc, doc.root, xmldsig_keys(certificate_pem)) in
+##   if r.ok then use(r.signed) else log(r.err)
+##
+##   xmldsig_verify(doc, e, keys) -> {ok, err, signed, bytes, id, name, uri, alg, digest, key}
+##        e is an element of doc with one Signature right inside it, over e itself. signed: the element, READ AGAIN FROM THE VERY BYTES THAT
+##        WERE SIGNED (bytes): take everything from it and nothing from doc, and no trick with the rest of the document can matter (signature
+##        wrapping). id, name, uri: which element that is. key: the place in `keys` of the key that signed. err is for the log
+##   xmldsig_keys(text) -> [key]     of certificates or public keys in PEM (several in one text), or of one certificate in base64 alone, as
+##                                   metadata has it. RSA of 2048 to 8192 bits, EC P-256 and P-384; what is none of them is left out.
+##                                   A certificate is read for its key alone: who trusts it, and until when, is for the caller to know
+##   xmldsig_signer(key_pem, cert_pem) -> {ok, err, ..}       a private key, RSA (2048 bits or more) or EC P-256; cert_pem goes into KeyInfo, "" for none
+##   xmldsig_sign(text, id, signer, after) -> {ok, err, text}  signs the element whose ID, Id or id is `id` (RSA-SHA256 or ECDSA-SHA256, exclusive
+##                                   canonicalisation) and puts the Signature inside it: after its first child of the namespace and name of
+##                                   after = {uri, name} (SAML: after the Issuer), first of all when after is xmldsig_first(), last with xmldsig_last()
+##
+##   Taken: RSA (PKCS #1 v1.5) and ECDSA with SHA-256, 384, 512; the transform enveloped-signature and one canonicalisation after it
+##   (exclusive or Canonical XML 1.0, with or without comments, InclusiveNamespaces). REFUSED: SHA-1 and MD5, HMAC (a public key used as a secret), every other
+##   transform (XPath, XSLT, base64), a reference to another element or another document, two references or two signatures in one element, an
+##   ID that is there twice, an <Object>. A key or certificate inside the signature (KeyInfo) is never used, only the keys of the caller.
+##   A reference by ID or URI="" never covers comments, whatever its transform says (XML-DSig 4.4.3.3): they are not in `signed`.
+use xml
+use text
+use encoding
+use lcrypto_tls
+use tlspki
+
+fn xmldsig_ns() = "http://www.w3.org/2000/09/xmldsig#"
+priv fn xd_exc() = "http://www.w3.org/2001/10/xml-exc-c14n#"
+priv fn xd_inc() = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
+priv fn xd_env() = xmldsig_ns() + "enveloped-signature"
+priv fn xd_more() = "http://www.w3.org/2001/04/xmldsig-more#"
+## the name used here for an algorithm; "" when it is not taken
+fn xmldsig_alg(uri) =
+    if uri == xd_more() + "rsa-sha256" then "rsa-sha256"
+    else if uri == xd_more() + "rsa-sha384" then "rsa-sha384"
+    else if uri == xd_more() + "rsa-sha512" then "rsa-sha512"
+    else if uri == xd_more() + "ecdsa-sha256" then "ecdsa-sha256"
+    else if uri == xd_more() + "ecdsa-sha384" then "ecdsa-sha384"
+    else if uri == xd_more() + "ecdsa-sha512" then "ecdsa-sha512"
+    else ""
+priv fn xd_digest(uri) = if uri == "http://www.w3.org/2001/04/xmlenc#sha256" then "sha256" else if uri == xd_more() + "sha384" then "sha384" else if uri == "http://www.w3.org/2001/04/xmlenc#sha512" then "sha512" else ""
+priv fn xd_weak(uri) = str_contains(uri, "sha1") == 1 or str_contains(uri, "md5") == 1
+## {ok, e, c}: exclusive or not, with comments or not
+priv fn xd_method(uri) =
+    if uri == xd_exc() then {ok: true, e: true, c: false}
+    else if uri == xd_exc() + "WithComments" then {ok: true, e: true, c: true}
+    else if uri == xd_inc() then {ok: true, e: false, c: false}
+    else if uri == xd_inc() + "#WithComments" then {ok: true, e: false, c: true}
+    else {ok: false, e: false, c: false}
+
+## --- keys -----------------------------------------------------------------------------------------------------------------
+fn xmldsig_key_ok(k) = k.kind == "rsa" and count(k.n) >= 256 and count(k.n) <= 1024 and count(k.e) >= 1 and count(k.e) <= 4 and ord_at(k.e, count(k.e) - 1) % 2 == 1 and not (count(k.e) == 1 and ord_at(k.e, 0) == 1) or k.kind == "ec" and (k.curve == "p256" and count(k.pub) == 65 or k.curve == "p384" and count(k.pub) == 97)
+priv fn xd_only(ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if xmldsig_key_ok(h) then Cons(h, xd_only(t)) else xd_only(t)
+priv fn xd_certkeys(ds) = match ds
+    Nil        => Nil
+    Cons(h, t) => let c = x509_parse(h) in if c.ok == 1 then Cons(c.key, xd_certkeys(t)) else xd_certkeys(t)
+priv fn xd_pubs(t, i) =
+    let a = str_find(t, "-----BEGIN PUBLIC KEY-----", i) in
+    if a < 0 then
+        Nil
+    else
+        let d = pki_pem_body(slice(t, a, count(t)), "PUBLIC KEY") in
+        let r = xd_pubs(t, a + 26) in
+        if d == "" then r else Cons(x509_key(d, der_at(d, 0)), r)
+fn xmldsig_keys(text) =
+    if str_find(text, "-----BEGIN ", 0) >= 0 then
+        xd_only(seq_app(xd_certkeys(pki_pem_certs(text)), xd_pubs(text, 0)))
+    else
+        let d = base64_decode_mime(text) in
+        if d.ok and d.bytes != "" then xd_only(xd_certkeys([d.bytes])) else Nil
+priv fn seq_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, seq_app(t, b))
+## r | s, both of n bytes, as the DER that ecdsa_verify reads
+priv fn xd_int(s) = let a = pki_strip0(s) in let b = (if ord_at(a, 0) >= 128 then chr(0) + a else a) in chr(2) + chr(count(b)) + b
+priv fn xd_der(sig, n) = let a = xd_int(slice(sig, 0, n)) + xd_int(slice(sig, n, 2 * n)) in chr(48) + chr(count(a)) + a
+## alg "rsa-sha256", ..; a signature of ECDSA is r | s here (RFC 4050, XML-DSig 6.4.3), not DER
+fn xmldsig_check(k, alg, msg, sig) =
+    let dash = str_find(alg, "-", 0) in
+    let h = slice(alg, dash + 1, count(alg)) in
+    if not xmldsig_key_ok(k) then false
+    else if slice(alg, 0, dash) == "rsa" then k.kind == "rsa" and rsa_verify_pkcs1(k.n, k.e, h, msg, sig)
+    else let n = (if k.curve == "p384" then 48 else 32) in slice(alg, 0, dash) == "ecdsa" and k.kind == "ec" and count(sig) == 2 * n and ecdsa_verify(k.curve, k.pub, h, msg, xd_der(sig, n))
+priv fn xd_who(ks, alg, msg, sig, i) = match ks
+    Nil        => 0 - 1
+    Cons(h, t) => if xmldsig_check(h, alg, msg, sig) then i else xd_who(t, alg, msg, sig, i + 1)
+
+## --- the IDs of a document --------------------------------------------------------------------------------------------------
+## what may be an ID without a DTD to say so: ID, Id, id, of no namespace or of any (xml:id, wsu:Id)
+priv fn xd_isid(n) = n == "ID" or n == "Id" or n == "id"
+priv fn xd_idsa(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xd_idsa(t, if xd_isid(h.name) then Cons(h.value, acc) else acc)
+priv fn xd_ids(e, acc) = xd_idsk(xml_kids(e), xd_idsa(e.attrs, acc))
+priv fn xd_idsk(es, acc) = match es
+    Nil        => acc
+    Cons(h, t) => xd_idsk(t, xd_ids(h, acc))
+priv fn xd_times(xs, id, k) = match xs
+    Nil        => k
+    Cons(h, t) => xd_times(t, id, if h == id then k + 1 else k)
+## how many elements of doc have this ID
+fn xmldsig_id_count(doc, id) = xd_times(xd_ids(doc.root, Nil), id, 0)
+## a namespace that is a relative address has no canonical form (Canonical XML 1.0, 1.3)
+priv fn xd_scheme(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c == 58 then i > 0 else (c >= 97 and c <= 122 or c >= 65 and c <= 90 or i > 0 and (c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46)) and xd_scheme(s, i + 1)
+priv fn xd_nsok(xs) = match xs
+    Nil        => true
+    Cons(h, t) => (h.u == "" or xd_scheme(h.u, 0)) and xd_nsok(t)
+priv fn xd_abs(e) = xd_nsok(e.ns) and xd_absk(xml_kids(e))
+priv fn xd_absk(es) = match es
+    Nil        => true
+    Cons(h, t) => if xd_abs(h) then xd_absk(t) else false
+
+## --- verifying ----------------------------------------------------------------------------------------------------------------
+priv fn xd_bad(err) = {ok: false, err: err, signed: xml_none(), bytes: "", id: "", name: "", uri: "", alg: "", digest: "", key: 0 - 1}
+priv fn xd_len(xs, k) = match xs
+    Nil        => k
+    Cons(h, t) => xd_len(t, k + 1)
+## are the elements inside e these, each once and in this order, all of XML-DSig
+priv fn xd_kids(es, names) = match names
+    Nil        => es == Nil
+    Cons(n, t) => es != Nil and (let h = es[0] in xml_is(h, xmldsig_ns(), n)) and xd_kids(xd_tail(es), t)
+priv fn xd_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+priv fn xd_words(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == "" then xd_words(t) else Cons(h, xd_words(t))
+## the PrefixList inside a method: {ok, l}
+priv fn xd_prefixes(e, exclusive) =
+    let ks = xml_kids(e) in
+    if ks == Nil then {ok: true, l: Nil}
+    else if not exclusive or xd_len(ks, 0) != 1 or not xml_is(ks[0], xd_exc(), "InclusiveNamespaces") or not xml_leaf(ks[0]) then {ok: false, l: Nil}
+    else let l = xd_words(str_split(str_replace(str_replace(xml_get(ks[0], "PrefixList"), "\n", " "), "\t", " "), " ")) in {ok: xd_len(l, 0) <= 32, l: l}
+## a canonicalisation as an element asks for it: {ok, o}
+priv fn xd_form(e) =
+    let a = xml_get(e, "Algorithm") in
+    let m = xd_method(a) in
+    let p = xd_prefixes(e, m.e) in
+    {ok: m.ok and p.ok, o: {xml_c14n_options() with exclusive: m.e, comments: m.c, prefixes: p.l}}
+priv fn xd_one(si, name) = xml_child(si, xmldsig_ns(), name)
+priv fn xd_no(uri) = if xd_weak(uri) then "SHA-1 and MD5 are refused: " + slice(uri, 0, 120) else "an algorithm that is not taken: " + slice(uri, 0, 120)
+## what a Reference asks for, read from the signed bytes: {err, o, digest, value}
+priv fn xd_ref(r, uri) =
+    let ts = xml_kids(xd_one(r, "Transforms")) in
+    let n = xd_len(ts, 0) in
+    let dm = xd_one(r, "DigestMethod") in
+    let d = xd_digest(xml_get(dm, "Algorithm")) in
+    let v = base64_decode_mime(xml_text(xd_one(r, "DigestValue"))) in
+    let f = (if n == 2 then xd_form(ts[1]) else {ok: true, o: {xml_c14n_options() with exclusive: false}}) in
+    let why =
+        if not xd_kids(xml_kids(r), ["Transforms", "DigestMethod", "DigestValue"]) then "a Reference that has not Transforms, DigestMethod and DigestValue"
+        else if not xml_has(r, "URI") or xml_get(r, "URI") != uri then "the signature is not over the element it is in, but over '" + slice(xml_get(r, "URI"), 0, 80) + "'"
+        else if n < 1 or n > 2 or not xd_kids(ts, if n == 1 then ["Transform"] else ["Transform", "Transform"]) or xml_get(ts[0], "Algorithm") != xd_env() or not xml_leaf(ts[0]) or not f.ok then "a transform that is not taken: enveloped-signature, then at most one canonicalisation"
+        else if d == "" then xd_no(xml_get(dm, "Algorithm"))
+        else if not v.ok or count(v.bytes) != pki_hlen(d) or not xml_leaf(dm) or not xml_leaf(xd_one(r, "DigestValue")) then "a DigestValue that is not one"
+        else ""
+    in
+    {err: why, o: f.o, digest: d, value: v.bytes}
+priv fn xd_idof(xs) = match xs
+    Nil        => {n: 0, v: ""}
+    Cons(h, t) => let r = xd_idof(t) in if xd_isid(h.name) then {n: r.n + 1, v: h.value} else r
+fn xmldsig_verify(doc, e, keys) =
+    let sigs = xml_all(e, xmldsig_ns(), "Signature") in
+    if not doc.ok or not xml_found(e) then xd_bad("no such element")
+    else if sigs == Nil then xd_bad("the element is not signed")
+    else if xd_len(sigs, 0) > 1 then xd_bad("two signatures in one element")
+    else if keys == Nil then xd_bad("no key to verify with")
+    else if not xd_abs(doc.root) then xd_bad("a namespace that is a relative address")
+    else xd_verify2(doc, e, sigs[0], keys)
+## how many elements e has inside, at any depth
+priv fn xd_many(e) = xd_manyk(xml_kids(e), 0)
+priv fn xd_manyk(es, k) = match es
+    Nil        => k
+    Cons(h, t) => xd_manyk(t, k + 1 + xd_many(h))
+## the longest canonical form that is made of a document: a stranger's may ask for one thousands of times its own length
+priv fn xd_max(doc) = 1048576 + 8 * count(doc.text)
+priv fn xd_verify2(doc, e, sg, keys) =
+    let ks = xml_kids(sg) in
+    let si = xd_one(sg, "SignedInfo") in
+    let sv = xd_one(sg, "SignatureValue") in
+    let v = base64_decode_mime(xml_text(sv)) in
+    let f = xd_form(xd_one(si, "CanonicalizationMethod")) in
+    if not (xd_kids(ks, ["SignedInfo", "SignatureValue"]) or xd_kids(ks, ["SignedInfo", "SignatureValue", "KeyInfo"])) then xd_bad("a Signature that has not SignedInfo, SignatureValue and at most a KeyInfo, in this order")
+    else if not xd_kids(xml_kids(si), ["CanonicalizationMethod", "SignatureMethod", "Reference"]) then xd_bad("a SignedInfo that has not its method, its algorithm and one Reference")
+    ## with every part it may have there are 10. Its canonical form is made before a key says who wrote it, so it has to be short
+    else if xd_many(si) > 16 then xd_bad("a SignedInfo with more inside than a signature has")
+    else if not f.ok then xd_bad("a canonicalisation that is not taken: " + slice(xml_get(xd_one(si, "CanonicalizationMethod"), "Algorithm"), 0, 120))
+    else if not v.ok or v.bytes == "" or not xml_leaf(sv) then xd_bad("a SignatureValue that is not one")
+    else
+        ## from here on what was signed is read from its bytes, not from the document
+        let c = xml_c14n(si, {f.o with max: xd_max(doc)}) in
+        let d = xml_parse(c) in
+        let sm = xd_one(d.root, "SignatureMethod") in
+        let a = xml_get(sm, "Algorithm") in
+        let alg = xmldsig_alg(a) in
+        let k = (if not d.ok or alg == "" or not xml_leaf(sm) then 0 - 1 else xd_who(keys, alg, c, v.bytes, 0)) in
+        if not d.ok then xd_bad("the SignedInfo cannot be read: " + d.err)
+        else if alg == "" then xd_bad(xd_no(a))
+        else if k < 0 then xd_bad("the signature is not one of a key given")
+        else xd_verify3(doc, e, sg, d.root, alg, k)
+priv fn xd_verify3(doc, e, sg, si, alg, k) =
+    let r = xd_one(si, "Reference") in
+    let whole = xml_has(r, "URI") and xml_get(r, "URI") == "" in
+    let id = xd_idof(e.attrs) in
+    let q = xd_ref(r, if whole then "" else "#" + id.v) in
+    if whole and e.id != (doc.root).id then xd_bad("the signature is over the whole document, and the element is a part of it")
+    else if not whole and id.n > 1 then xd_bad("an element with two IDs")
+    else if not whole and (id.n == 0 or not xml_id_ok(id.v)) then xd_bad("the element has no ID that a signature could name")
+    else if not whole and xmldsig_id_count(doc, id.v) != 1 then xd_bad("the ID '" + slice(id.v, 0, 80) + "' is there twice")
+    else if q.err != "" then xd_bad(q.err)
+    else
+        let o = {q.o with comments: false, skip: sg.id, max: xd_max(doc)} in
+        let bytes = (if whole then xml_c14n_doc(doc, o) else xml_c14n(e, o)) in
+        if bytes == "" then xd_bad("the canonical form of the element is much longer than the document")
+        else if pki_hash(q.digest, bytes) != q.value then xd_bad("the element was changed after it was signed (digest)")
+        else
+            let s = xml_parse_with(bytes, {xml_limits() with bytes: count(bytes), scope: 1048576, nodes: 1048576, depth: 1048576, attrs: 1048576}) in
+            if not s.ok then xd_bad("what was signed cannot be read again: " + s.err)
+            else {ok: true, err: "", signed: s.root, bytes: bytes, id: id.v, name: (s.root).name, uri: (s.root).uri, alg: alg, digest: q.digest, key: k}
+
+## --- signing --------------------------------------------------------------------------------------------------------------------
+priv fn xd_nosigner(err) = {ok: false, err: err, kind: "", d: "", rsa: rk_bad(""), cert: "", pub: Nil}
+fn xmldsig_signer(key_pem, cert_pem) =
+    let k = pki_private_key(key_pem) in
+    let cs = pki_pem_certs(cert_pem) in
+    let pub = (if k.kind == "rsa" then {kind: "rsa", n: k.rsa.n, e: k.rsa.e, curve: "", pub: ""} else {kind: "ec", n: "", e: "", curve: "p256", pub: if k.kind == "ec" then lcs_p256_public(k.d) else ""}) in
+    if k.kind == "" then xd_nosigner(if k.err != "" then "the key: " + k.err else "the key cannot be read: an RSA key or an EC P-256 key in PEM is expected")
+    else if cert_pem != "" and cs == Nil then xd_nosigner("no certificate in the text: a PEM file is expected")
+    else if cs != Nil and not xd_same((x509_parse(cs[0])).key, pub) then xd_nosigner("the key is not that of the certificate")
+    else {ok: true, err: "", kind: k.kind, d: k.d, rsa: k.rsa, cert: if cs == Nil then "" else cs[0], pub: [pub]}
+priv fn xd_same(a, b) = a.kind == b.kind and (if a.kind == "rsa" then pki_strip0(a.n) == pki_strip0(b.n) and pki_strip0(a.e) == pki_strip0(b.e) else a.curve == b.curve and a.pub == b.pub)
+fn xmldsig_signer_alg(s) = if s.kind == "rsa" then "rsa-sha256" else "ecdsa-sha256"
+fn xmldsig_alg_uri(alg) = xd_more() + alg
+## the bytes of a signature over msg, r | s for ECDSA; "" when it cannot be made
+fn xmldsig_raw(s, msg) =
+    if not s.ok then "" else
+    let sig = (if s.kind == "rsa" then rsa_sign_pkcs1(s.rsa, "sha256", msg) else lcs_p256_sign_raw(s.d, msg)) in
+    if sig != "" and xmldsig_check(s.pub[0], xmldsig_signer_alg(s), msg, sig) then sig else ""
+fn xmldsig_first() = {uri: "", name: ""}
+fn xmldsig_last() = {uri: "", name: "*"}
+priv fn xd_by(e, id) = if (xd_idof(e.attrs)).v == id then e else xd_byk(xml_kids(e), id)
+priv fn xd_byk(es, id) = match es
+    Nil        => xml_none()
+    Cons(h, t) => let r = xd_by(h, id) in if xml_found(r) then r else xd_byk(t, id)
+priv fn xd_nosign(err) = {ok: false, err: err, text: ""}
+priv fn xd_alg_el(name, uri) = "<ds:" + name + " Algorithm=\"" + uri + "\"></ds:" + name + ">"
+fn xmldsig_sign(text, id, signer, after) =
+    let doc = xml_parse(text) in
+    if not signer.ok then xd_nosign(if signer.err == "" then "no key" else signer.err)
+    else if not doc.ok then xd_nosign(doc.err)
+    else if not xml_id_ok(id) or xmldsig_id_count(doc, id) != 1 then xd_nosign("the document must have exactly one element with the ID '" + slice(id, 0, 80) + "'")
+    else
+        let e = xd_by(doc.root, id) in
+        let p = (if after.name == "" or after.name == "*" then xml_none() else xml_child(e, after.uri, after.name)) in
+        if not xml_found(e) then xd_nosign("an element with two IDs")
+        else if xml_all(e, xmldsig_ns(), "Signature") != Nil then xd_nosign("the element has a signature")
+        else if after.name != "" and after.name != "*" and not xml_found(p) then xd_nosign("no element " + after.name + " to put the signature after")
+        else
+            let c = xml_c14n(e, xml_c14n_options()) in
+            ## written in its own canonical form, with the namespace it has alone, so these bytes are what is signed
+            let si = "<ds:SignedInfo xmlns:ds=\"" + xmldsig_ns() + "\">" + xd_alg_el("CanonicalizationMethod", xd_exc()) + xd_alg_el("SignatureMethod", xmldsig_alg_uri(xmldsig_signer_alg(signer))) + "<ds:Reference URI=\"#" + id + "\"><ds:Transforms>" + xd_alg_el("Transform", xd_env()) + xd_alg_el("Transform", xd_exc()) + "</ds:Transforms>" + xd_alg_el("DigestMethod", "http://www.w3.org/2001/04/xmlenc#sha256") + "<ds:DigestValue>" + base64_encode(pki_sha256(c)) + "</ds:DigestValue></ds:Reference></ds:SignedInfo>" in
+            let sig = xmldsig_raw(signer, si) in
+            let ki = (if signer.cert == "" then "" else "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + base64_encode(signer.cert) + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>") in
+            let w = "<ds:Signature xmlns:ds=\"" + xmldsig_ns() + "\">" + si + "<ds:SignatureValue>" + base64_encode(sig) + "</ds:SignatureValue>" + ki + "</ds:Signature>" in
+            let s = doc.text in
+            let empty = e.shut == e.stop in
+            let at = (if xml_found(p) then p.stop else if after.name == "*" then e.shut else e.open) in
+            let q = (if e.prefix == "" then e.name else e.prefix + ":" + e.name) in
+            let out = (if empty then slice(s, 0, e.stop - 2) + ">" + w + "</" + q + ">" + slice(s, e.stop, count(s)) else slice(s, 0, at) + w + slice(s, at, count(s))) in
+            let d2 = (if sig == "" then doc else xml_parse(out)) in
+            ## a document that does not verify is never given
+            let v = (if sig == "" then xd_bad("the signature could not be made") else xmldsig_verify(d2, xd_by(d2.root, id), signer.pub)) in
+            if v.ok and v.bytes == c then {ok: true, err: "", text: out} else xd_nosign("the signature could not be made: " + v.err)

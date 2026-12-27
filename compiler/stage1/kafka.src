@@ -1,0 +1,1044 @@
+## kafka.src -- a client of Apache Kafka 2.4 or later (`use std/kafka`). Written in Lume.
+##
+##   kafka_open(address, ms) -> {ok, k, err}        "kafka://host:9092", "kafkas://user:password@host:9093" with TLS. A password to another
+##                                  computer needs TLS, and so does everything else, or ?tls=off in the address. ?sasl=plain, scram-sha-256,
+##                                  scram-sha-512 (the one used when there is a user); ?also=host2:9092,host3:9092 other servers to begin with;
+##                                  ?roots=FILE a private authority; ?name=.. of this program; ?compress=gzip or zstd; ?session=45 the seconds
+##                                  after which a group gives to others the work of who is silent. ms: the longest silence accepted
+##   kafka_close(k)
+##   kafka_topic(k, topic, parts, copies) -> {ok, err}         makes it when it is not there. kafka_topic_with(k, topic, parts, copies, settings):
+##                                  settings a list of {name, value}, as "retention.ms"
+##   kafka_parts(k, topic) -> {ok, parts, err}
+##   kafka_send(k, topic, key, value) -> {ok, part, offset, err}        ok when all the copies in step have it. The same key goes always to the same
+##                                  part, as the client of Java sends it; no key ("") takes the next one in turn. Sent again by itself when a
+##                                  server goes away, and kept once
+##   kafka_send_many(k, topic, list) -> {ok, sent, err}        a list of {kafka_msg() with key: .., value: .., headers: [{name, value}]}; gone: 1 tells
+##                                  that the key was deleted. sent: how many are kept for sure, of each part those that came first
+##
+##   kafka_join(k, group, topics, from) -> {ok, g, err}        programs with the same group share the parts of the topics. from: "first" or "last",
+##                                  where a group that never read begins
+##   kafka_poll(g, ms) -> {ok, got, err}                       what came, waiting at most ms: {topic, part, offset, time, key, value, gone, headers}.
+##                                  Call it again within the seconds of ?session, or the parts go to others
+##   kafka_commit(g) -> {ok, err}                              all that kafka_poll gave is done. ok 0: others have the parts now and will do it again
+##   kafka_leave(g)                                            without it the others wait for the end of the session
+##
+##   kafka_read(k, topic, part, offset, ms) -> {ok, got, next, err}     without a group; next: where to read after this
+##   kafka_ends(k, topic, part) -> {ok, first, next, err}      the first offset that is there, and the one the next message will have
+##
+## A message can come twice (a program that ends after the work and before kafka_commit): the work must bear it, or keep topic, part and offset.
+## Messages of a transaction are given when it ends well, and never when it is undone.
+use wire
+use text
+use hash
+use deflate
+use zstd
+use encoding
+use lcrypto_tls
+
+fn kf_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => kf_rev(t, Cons(h, acc))
+fn kf_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => kf_len(t, n + 1)
+fn kf_has(xs, s) = match xs
+    Nil        => false
+    Cons(h, t) => h == s or kf_has(t, s)
+fn kf_now() = os_monotonic_ns() / 1000000
+fn kf_min(a, b) = if a < b then a else b
+
+## --- the encoding of the requests: numbers with the most significant byte first, texts and lists with their lengths ---
+fn kf_s(s) = wi_w16(count(s)) + s
+fn kf_null() = wi_w16(65535)
+fn kf_bytes(s) = wi_w32(count(s)) + s
+fn kf_m4() = wi_w32(4294967295)
+fn kf_arr(xs, f) = wi_w32(kf_len(xs, 0)) + str_join(kf_each(xs, f, Nil), "")
+fn kf_each(xs, f, acc) = match xs
+    Nil        => kf_rev(acc, Nil)
+    Cons(h, t) => kf_each(t, f, Cons(f(h), acc))
+fn kf_r16(p, i) = let v = wi_r16(p, i) in if v >= 32768 then v - 65536 else v
+fn kf_r32(p, i) = let v = wi_r32(p, i) in if v >= 2147483648 then v - 4294967296 else v
+## a text at i, "" for none, and where it ends
+fn kf_rs(p, i) = let n = kf_r16(p, i) in if n < 1 then "" else slice(p, i + 2, i + 2 + n)
+fn kf_es(p, i) = let n = kf_r16(p, i) in i + 2 + (if n < 0 then 0 else n)
+fn kf_eb(p, i) = let n = kf_r32(p, i) in i + 4 + (if n < 0 then 0 else n)
+## a list at i: step(acc, i) -> {i, a} reads one and answers where it ends. What is cut ends the list
+fn kf_list(p, i, acc, step) = kf_steps(p, i + 4, kf_r32(p, i), acc, step)
+fn kf_steps(p, i, n, acc, step) = if n <= 0 or i >= count(p) then {i: i, a: acc} else let r = step(acc, i) in kf_steps(p, r.i, n - 1, r.a, step)
+fn kf_at(i, a) = {i: i, a: a}
+
+fn kf_why(code) =
+    if code == 0 then ""
+    else if code == 1 then "the offset is not there"
+    else if code == 2 then "a message arrived damaged"
+    else if code == 3 then "there is no such topic or part"
+    else if code == 5 or code == 6 or code == 13 then "the part has no server in charge now"
+    else if code == 7 then "the servers did not answer each other in time: the message may have been kept"
+    else if code == 10 or code == 18 then "the message is larger than the topic accepts"
+    else if code == 17 then "the name of the topic is not accepted"
+    else if code == 19 or code == 20 then "too few copies are in step to keep the message"
+    else if code == 22 or code == 25 or code == 27 then "the group is being shared again"
+    else if code == 23 then "the programs of the group divide the parts in another way"
+    else if code == 24 then "the name of the group is not accepted"
+    else if code == 26 then "the group does not accept this length of session"
+    else if code == 29 then "no right to this topic"
+    else if code == 30 then "no right to this group"
+    else if code == 31 then "no right to do this in the servers"
+    else if code == 33 or code == 58 then "the user or the password is not accepted"
+    else if code == 36 then "the topic is there already"
+    else if code == 37 then "the number of parts is not accepted"
+    else if code == 38 then "there are not so many servers for the copies"
+    else "the server refused: code " + str(code)
+## those that pass by themselves when who is in charge is asked again
+fn kf_moves(code) = code == 3 or code == 5 or code == 6 or code == 7 or code == 8 or code == 9 or code == 13 or code == 14 or code == 15 or code == 16 or code == 19 or code == 20 or code == 56 or code == 74 or code == 75 or code == 76
+
+## --- the client: k = {conf, ms, st, bt, ls, ts}. st: 0 the number of the last request, 8 the id of this producer + 1, 16 its epoch, 24 a clock for
+## what was used last, 32 the next server to begin with. bt the servers: 256 places of 300 bytes: node + 2, port, length of the name, name
+## (a place with 0 is free; node -1 is who was named in the address). ls 8 connections, {w, st}: 0 node + 2, 8 when it was used. ts 16 topics
+## (kf_topic_at) ---
+fn kf_no(err) = {ok: 0, err: err, hosts: Nil, tls: 0, roots: "", user: "", password: "", sasl: "", name: "", pack: 0, session: 45000}
+fn kf_hosts(s, acc) =
+    let k = wi_index(s, ",") in
+    let one = (if k < 0 then s else slice(s, 0, k)) in
+    let u = wire_url("kafka://" + one) in
+    let a = (if one == "" or u.ok != 1 then acc else Cons({host: u.host, port: if u.port == 0 then 9092 else u.port}, acc)) in
+    if k < 0 then kf_rev(a, Nil) else kf_hosts(wi_from(s, k + 1), a)
+fn kf_conf(address) =
+    let u = wire_url(address) in
+    if u.ok != 1 then
+        kf_no(u.err)
+    else if u.scheme != "kafka" and u.scheme != "kafkas" then
+        kf_no("the address begins with kafka:// or kafkas://")
+    else
+        let c = wire_choice(u, u.scheme == "kafkas") in
+        let name = wire_option(u, "name") in
+        let pack = wire_option(u, "compress") in
+        let way = wire_option(u, "sasl") in
+        let sasl = (if u.user == "" then "" else if way == "" then "scram-sha-512" else way) in
+        let sec = toint(wire_option(u, "session")) in
+        if c.ok != 1 then kf_no(c.err)
+        else if pack != "" and pack != "gzip" and pack != "zstd" then kf_no("compress is gzip or zstd")
+        else if sasl != "" and sasl != "plain" and sasl != "scram-sha-256" and sasl != "scram-sha-512" then kf_no("sasl is plain, scram-sha-256 or scram-sha-512")
+        else {ok: 1, err: "", hosts: Cons({host: if u.host == "" then "localhost" else u.host, port: if u.port == 0 then 9092 else u.port}, kf_hosts(wire_option(u, "also"), Nil)), tls: c.tls, roots: wire_option(u, "roots"), user: u.user, password: u.password, sasl: sasl, name: if name == "" then "lume" else name, pack: if pack == "gzip" then 1 else if pack == "zstd" then 4 else 0, session: if sec < 1 then 45000 else sec * 1000}
+fn kf_g(b, o) = buf_get_u64le(b, o)
+fn kf_p(b, o, v) = let z = buf_set_u64le(b, o, v) in 0
+fn kf_links(n, ms) = if n == 0 then Nil else Cons({w: wi_new(ms), st: buf_new(16)}, kf_links(n - 1, ms))
+fn kf_slots(n) = if n == 0 then Nil else Cons(buf_new(65536), kf_slots(n - 1))
+fn kafka_open(address, ms) =
+    let c = kf_conf(address) in
+    let t = (if ms < 1 then 1 else ms) in
+    let k = {conf: c, ms: t, st: buf_new(64), bt: buf_new(256 * 300), ls: kf_links(8, t), ts: kf_slots(16)} in
+    if c.ok != 1 then {ok: 0, k: k, err: c.err}
+    else
+        let m = kf_meta(k, "") in
+        {ok: m.ok, k: k, err: m.err}
+fn kf_closes(ls) = match ls
+    Nil        => 0
+    Cons(h, t) => let z = wire_close(h.w) + kf_p(h.st, 0, 0) in kf_closes(t)
+fn kafka_close(k) = kf_closes(k.ls)
+
+## --- servers and connections ---
+fn kf_broker(k, node, i) = if i == 256 then 0 - 1 else if kf_g(k.bt, i * 300) == node + 2 then i * 300 else kf_broker(k, node, i + 1)
+fn kf_free(k, i) = if i == 256 then 0 - 1 else if kf_g(k.bt, i * 300) == 0 then i * 300 else kf_free(k, i + 1)
+fn kf_learn(k, node, host, port) =
+    let a = kf_broker(k, node, 0) in
+    let o = (if a >= 0 then a else kf_free(k, 0)) in
+    if o < 0 or count(host) > 255 or host == "" then 0
+    else
+        let z = kf_p(k.bt, o + 8, port) + kf_p(k.bt, o + 16, count(host)) + kf_p(k.bt, o, node + 2) in
+        let y = buf_copy(k.bt, o + 24, host, 0, count(host)) in
+        0
+fn kf_where(k, node) = let o = kf_broker(k, node, 0) in if o < 0 then {host: "", port: 0} else {host: buf_to_str(k.bt, o + 24, kf_g(k.bt, o + 16)), port: kf_g(k.bt, o + 8)}
+fn kf_tick(k) = let t = kf_g(k.st, 24) + 1 in let z = kf_p(k.st, 24, t) in t
+fn kf_link_of(ls, node) = match ls
+    Nil        => Nil
+    Cons(h, t) => if kf_g(h.st, 0) == node + 2 and wire_up(h.w) then [h] else kf_link_of(t, node)
+## the connection used longest ago makes room
+fn kf_oldest(ls, best) = match ls
+    Nil        => best
+    Cons(h, t) => kf_oldest(t, if (if wire_up(h.w) then kf_g(h.st, 8) else 0) < (if wire_up(best.w) then kf_g(best.st, 8) else 0) then h else best)
+fn kf_l(ok, l, err) = {ok: ok, l: l, err: err}
+## node -1: any of the servers of the address
+fn kf_link(k, node) =
+    let have = kf_link_of(k.ls, node) in
+    if have != Nil then
+        let l = have[0] in
+        let z = kf_p(l.st, 8, kf_tick(k)) in
+        kf_l(1, l, "")
+    else
+        let l = kf_oldest(k.ls, (k.ls)[0]) in
+        let z = wire_close(l.w) + kf_p(l.st, 0, 0) in
+        if node >= 0 then
+            let a = kf_where(k, node) in
+            if a.host == "" then kf_l(0, l, "the server " + str(node) + " is not known") else kf_connect(k, l, node, a)
+        else
+            let n = kf_len(k.conf.hosts, 0) in
+            kf_begin(k, l, n, n, "")
+fn kf_begin(k, l, n, left, err) =
+    if left == 0 then
+        kf_l(0, l, err)
+    else
+        let i = kf_g(k.st, 32) % n in
+        let r = kf_connect(k, l, 0 - 1, (k.conf.hosts)[i]) in
+        let z = (if r.ok == 1 then 0 else kf_p(k.st, 32, i + 1)) in
+        if r.ok == 1 then r else kf_begin(k, l, n, left - 1, r.err)
+fn kf_connect(k, l, node, a) =
+    let o = wire_again(l.w, {host: a.host, port: a.port, tls: k.conf.tls, roots: k.conf.roots, alpn: ""}, k.ms) in
+    if o.ok != 1 then
+        kf_l(0, l, o.err)
+    else
+        let v = kf_ask_on(k, l, 18, 0, "", 0) in
+        let s = (if v.ok != 1 then v else if kf_old(v.p) then kf_a(0, "", "this is not a server of Kafka 2.4 or later") else if k.conf.user == "" then v else kf_login(k, l)) in
+        if s.ok != 1 then
+            let z = wire_fail(l.w, s.err) in
+            kf_l(0, l, s.err)
+        else
+            let z = kf_p(l.st, 0, node + 2) + kf_p(l.st, 8, kf_tick(k)) in
+            kf_l(1, l, "")
+## it must know how to keep (0) version 8 and how to give (1) version 11
+fn kf_old(p) = let r = kf_list(p, 2, 0, fn(acc, i) => kf_at(i + 6, acc + (if kf_r16(p, i) == 0 and kf_r16(p, i + 4) >= 8 or kf_r16(p, i) == 1 and kf_r16(p, i + 4) >= 11 then 1 else 0))) in r.a < 2
+
+## a question on a connection: {ok, p, err}
+fn kf_a(ok, p, err) = {ok: ok, p: p, err: err}
+fn kf_ask_on(k, l, api, version, body, wait) = let n = kf_put(k, l, api, version, body) in if n < 0 then kf_a(0, "", wire_why(l.w)) else kf_get(k, l, n, wait)
+fn kf_put(k, l, api, version, body) =
+    let n = (kf_g(k.st, 0) + 1) % 1000000000 in
+    let z = kf_p(k.st, 0, n) in
+    let head = wi_w16(api) + wi_w16(version) + wi_w32(n) + kf_s(k.conf.name) in
+    if wire_send(l.w, wi_w32(count(head) + count(body)) + head + body) == 1 then n else 0 - 1
+## wait: how long the server may think before it answers, besides the silence accepted
+fn kf_get(k, l, n, wait) =
+    let was = wire_time(l.w, k.ms + wait) in
+    let h = wire_read(l.w, 8) in
+    let size = wi_r32(h.s, 0) in
+    if h.ok != 1 then
+        kf_a(0, "", wire_why(l.w))
+    else if size < 4 or size > 268435456 or wi_r32(h.s, 4) != n then
+        let z = wire_fail(l.w, "the server sent something that is not of its protocol") in
+        kf_a(0, "", wire_why(l.w))
+    else
+        let b = wire_read(l.w, size - 4) in
+        let y = wire_time(l.w, k.ms) in
+        if b.ok == 1 then kf_a(1, b.s, "") else kf_a(0, "", wire_why(l.w))
+fn kf_ask(k, node, api, version, body) =
+    let l = kf_link(k, node) in
+    if l.ok != 1 then kf_a(0, "", l.err) else kf_ask_on(k, l.l, api, version, body, 0)
+
+## --- who we are ---
+fn kf_login(k, l) =
+    let way = (if k.conf.sasl == "plain" then "PLAIN" else if k.conf.sasl == "scram-sha-256" then "SCRAM-SHA-256" else "SCRAM-SHA-512") in
+    let h = kf_ask_on(k, l, 17, 1, kf_s(way), 0) in
+    if h.ok != 1 then h
+    else if kf_r16(h.p, 0) != 0 then kf_a(0, "", "the server does not accept " + way)
+    else if way == "PLAIN" then kf_say(k, l, chr(0) + k.conf.user + chr(0) + k.conf.password)
+    else
+        let hash = (if way == "SCRAM-SHA-256" then "sha256" else "sha512") in
+        let nonce = base64_encode(lcs_l2s((lct_os_random(18)).bytes)) in
+        let bare = "n=" + str_replace(str_replace(k.conf.user, "=", "=3D"), ",", "=2C") + ",r=" + nonce in
+        let a = kf_say(k, l, "n,," + bare) in
+        let p = (if a.ok == 1 then kf_proof(hash, k.conf.password, bare, nonce, a.p) else {err: a.err, text: "", sign: ""}) in
+        let b = (if p.err == "" then kf_say(k, l, p.text) else kf_a(0, "", p.err)) in
+        if b.ok == 1 and kf_attr(b.p, "v") != p.sign then kf_a(0, "", "the server does not know the password: it is not the one it says") else b
+fn kf_say(k, l, s) =
+    let r = kf_ask_on(k, l, 36, 1, kf_bytes(s), 0) in
+    if r.ok != 1 then
+        r
+    else if kf_r16(r.p, 0) != 0 then
+        kf_a(0, "", kf_why(kf_r16(r.p, 0)))
+    else
+        let i = kf_es(r.p, 2) in
+        kf_a(1, slice(r.p, i + 4, kf_eb(r.p, i)), "")
+## the value of one letter in "r=..,s=..,i=.."
+fn kf_attr(s, name) =
+    let k = wi_index(s, ",") in
+    let one = (if k < 0 then s else slice(s, 0, k)) in
+    if slice(one, 0, 2) == name + "=" then wi_from(one, 2) else if k < 0 then "" else kf_attr(wi_from(s, k + 1), name)
+fn kf_xor(a, b, i, acc) = if i >= count(a) then strb_text(acc) else kf_xor(a, b, i + 1, strb_add(acc, chr(bit_xor(ord_at(a, i), ord_at(b, i)))))
+## RFC 5802
+fn kf_proof(hash, password, bare, nonce, server) =
+    let r = kf_attr(server, "r") in
+    let salt = base64_decode(kf_attr(server, "s")) in
+    let rounds = toint(kf_attr(server, "i")) in
+    if not wi_starts(r, nonce) or count(r) <= count(nonce) then {err: "the server changed the number of the login", text: "", sign: ""}
+    else if salt.ok != true or salt.bytes == "" then {err: "the server sent a salt that cannot be read", text: "", sign: ""}
+    ## fewer rounds than Kafka itself accepts would give the password away to who pretends to be the server
+    else if rounds < 4096 or rounds > 1000000 then {err: "the server asks for " + str(rounds) + " rounds of the password", text: "", sign: ""}
+    else
+        let long = (if hash == "sha256" then 32 else 64) in
+        let salted = (if hash == "sha256" then lcs_pbkdf2_sha256(password, salt.bytes, rounds) else hs_unhex(pbkdf2_hex(hash, password, salt.bytes, rounds, long))) in
+        let ck = hmac_raw(hash, salted, "Client Key") in
+        let stored = hs_unhex(if hash == "sha256" then sha256(ck) else sha512(ck)) in
+        let fin = "c=biws,r=" + r in
+        let auth = bare + "," + server + "," + fin in
+        {err: "", text: fin + ",p=" + base64_encode(kf_xor(ck, hmac_raw(hash, stored, auth), 0, strb_new())), sign: base64_encode(hmac_raw(hash, hmac_raw(hash, salted, "Server Key"), auth))}
+
+## --- topics. A place: 0 length of the name, 8 parts, 16 whose turn it is, 24 when it was used, 32 the name; from 512, for each part, 8 bytes: the
+## server in charge + 1 (0 for none) and the number of the next message of this producer ---
+fn kf_most() = 8128
+fn kf_slot(ts, topic) = match ts
+    Nil        => Nil
+    Cons(h, t) => if kf_g(h, 0) == count(topic) and buf_to_str(h, 32, count(topic)) == topic then [h] else kf_slot(t, topic)
+fn kf_unused(ts, best) = match ts
+    Nil        => best
+    Cons(h, t) => kf_unused(t, if kf_g(h, 24) < kf_g(best, 24) then h else best)
+fn kf_get32(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+fn kf_set32(b, o, v) = let a = buf_set(b, o, v % 256) in let c = buf_set(b, o + 1, v / 256 % 256) in let d = buf_set(b, o + 2, v / 65536 % 256) in let e = buf_set(b, o + 3, v / 16777216) in 0
+## the numbers of the messages begin again with another producer
+fn kf_zero_seq(b, i, n) = if i == n then 0 else let z = kf_set32(b, 516 + 8 * i, 0) in kf_zero_seq(b, i + 1, n)
+fn kf_zero_all(ts) = match ts
+    Nil        => 0
+    Cons(h, t) => let z = kf_zero_seq(h, 0, kf_g(h, 8)) in kf_zero_all(t)
+fn kf_new_producer(k) = kf_p(k.st, 8, 0) + kf_zero_all(k.ts)
+fn kf_forget(k, topic) = let s = kf_slot(k.ts, topic) in if s == Nil then 0 else kf_unlead(s[0], 0, kf_g(s[0], 8))
+fn kf_unlead(b, i, n) = if i == n then 0 else let z = kf_set32(b, 512 + 8 * i, 0) in kf_unlead(b, i + 1, n)
+## asks who is in charge of what: {ok, code, err}
+fn kf_meta(k, topic) =
+    let body = (if topic == "" then wi_w32(0) else wi_w32(1) + kf_s(topic)) + chr(0) + chr(0) + chr(0) in
+    let a = kf_ask(k, 0 - 1, 3, 8, body) in
+    if a.ok != 1 then
+        {ok: 0, code: 0, err: a.err}
+    else
+        let p = a.p in
+        let b = kf_list(p, 4, 0, fn(acc, i) => let h = kf_es(p, i + 4) in let z = kf_learn(k, kf_r32(p, i), kf_rs(p, i + 4), kf_r32(p, h)) in kf_at(kf_es(p, h + 4), acc + 1)) in
+        let t = kf_es(p, b.i) + 4 in
+        if topic == "" then
+            {ok: 1, code: 0, err: ""}
+        else
+            let code = kf_r16(p, t + 4) in
+            let parts = kf_es(p, t + 6) + 1 in
+            let n = kf_r32(p, parts) in
+            if code != 0 then {ok: 0, code: code, err: topic + ": " + kf_why(code)}
+            else if n > kf_most() then {ok: 0, code: 0, err: topic + " has " + str(n) + " parts: more than this client takes"}
+            else
+                let had = kf_slot(k.ts, topic) in
+                let s = (if had != Nil then had[0] else kf_fresh(k, topic)) in
+                let y = kf_p(s, 8, n) + kf_p(s, 24, kf_tick(k)) in
+                let r = kf_list(p, parts, 0, fn(acc, i) =>
+                    let id = kf_r32(p, i + 2) in
+                    let z = (if id < 0 or id >= n then 0 else kf_set32(s, 512 + 8 * id, kf_r32(p, i + 6) + 1)) in
+                    let a1 = i + 14 + 4 + 4 * kf_r32(p, i + 14) in
+                    let a2 = a1 + 4 + 4 * kf_r32(p, a1) in
+                    kf_at(a2 + 4 + 4 * kf_r32(p, a2), acc)) in
+                {ok: 1, code: 0, err: ""}
+fn kf_fresh(k, topic) =
+    let s = kf_unused(k.ts, (k.ts)[0]) in
+    ## the numbers of what was there are lost with it: another producer begins them again
+    let y = (if kf_g(s, 0) > 0 then kf_new_producer(k) else 0) in
+    let z = kf_p(s, 0, count(topic)) + kf_p(s, 16, 0) + kf_unlead(s, 0, kf_most()) + kf_zero_seq(s, 0, kf_most()) in
+    let x = buf_copy(s, 32, topic, 0, count(topic)) in
+    s
+fn kf_name(topic) = count(topic) > 0 and count(topic) < 250
+fn kf_topic_at(k, topic, till) =
+    let s = kf_slot(k.ts, topic) in
+    if s != Nil then
+        let z = kf_p(s[0], 24, kf_tick(k)) in
+        {ok: 1, s: s[0], err: ""}
+    else if not kf_name(topic) then
+        {ok: 0, s: (k.ts)[0], err: "a topic has a name of at most 249 bytes"}
+    else
+        let m = kf_meta(k, topic) in
+        if m.ok == 1 then kf_topic_at(k, topic, till) else if (m.code == 5 or m.code == 0) and kf_now() < till then let z = os_sleep_ms(100) in kf_topic_at(k, topic, till) else {ok: 0, s: (k.ts)[0], err: m.err}
+## who is in charge of a part, asked again until there is one: {ok, node, err}
+fn kf_leader(k, topic, part, till) =
+    let t = kf_topic_at(k, topic, till) in
+    if t.ok != 1 then
+        {ok: 0, node: 0, err: t.err}
+    else if part < 0 or part >= kf_g(t.s, 8) then
+        {ok: 0, node: 0, err: topic + " has no part " + str(part)}
+    else
+        let n = kf_get32(t.s, 512 + 8 * part) in
+        if n > 0 then {ok: 1, node: n - 1, err: ""}
+        else
+            let m = kf_meta(k, topic) in
+            if m.ok == 1 and kf_get32(t.s, 512 + 8 * part) > 0 then kf_leader(k, topic, part, till)
+            else if kf_now() < till then let z = os_sleep_ms(100) in kf_leader(k, topic, part, till)
+            else {ok: 0, node: 0, err: if m.ok == 1 then topic + ": " + kf_why(5) else m.err}
+fn kafka_parts(k, topic) = let t = kf_topic_at(k, topic, kf_now() + k.ms) in {ok: t.ok, parts: if t.ok == 1 then kf_g(t.s, 8) else 0, err: t.err}
+fn kafka_topic(k, topic, parts, copies) = kafka_topic_with(k, topic, parts, copies, Nil)
+fn kafka_topic_with(k, topic, parts, copies, settings) =
+    if not kf_name(topic) then {ok: 0, err: "a topic has a name of at most 249 bytes"}
+    else
+        let body = wi_w32(1) + kf_s(topic) + wi_w32(parts) + wi_w16(copies) + wi_w32(0) + kf_arr(settings, fn(s) => kf_s(s.name) + kf_s(s.value)) + wi_w32(k.ms) + chr(0) in
+        let a = kf_ask(k, 0 - 1, 19, 4, body) in
+        let i = kf_es(a.p, 8) in
+        let code = kf_r16(a.p, i) in
+        if a.ok != 1 then {ok: 0, err: a.err}
+        else if code == 0 or code == 36 then kf_made(k, topic, kf_now() + k.ms)
+        else {ok: 0, err: let why = kf_rs(a.p, i + 2) in if why == "" then kf_why(code) else why}
+## the other servers learn of it a little later
+fn kf_made(k, topic, till) =
+    let m = kf_meta(k, topic) in
+    let l = (if m.ok == 1 then kf_leader(k, topic, 0, till) else {ok: 0, node: 0, err: m.err}) in
+    if l.ok == 1 or kf_now() >= till then {ok: l.ok, err: l.err} else let z = os_sleep_ms(50) in kf_made(k, topic, till)
+
+## --- records. A number in 7 bits a byte, the small ones short, with the sign in its last bit ---
+fn kf_vw(n) = kf_vu(bit_xor(bit_shl(n, 1), bit_shr(n, 63)), 10, "")
+fn kf_vu(u, left, acc) = let rest = bit_and(bit_shr(u, 7), 144115188075855871) in if rest == 0 or left == 1 then acc + chr(bit_and(u, 127)) else kf_vu(rest, left - 1, acc + chr(128 + bit_and(u, 127)))
+fn kf_vr(p, i) = kf_vg(p, i, 0, 0)
+fn kf_vg(p, i, k, acc) =
+    let c = wi_o(p, i) in
+    let v = bit_or(acc, bit_shl(bit_and(c, 127), k)) in
+    if c >= 128 and k < 63 then kf_vg(p, i + 1, k + 7, v) else {v: bit_xor(bit_and(bit_shr(v, 1), 9223372036854775807), 0 - bit_and(v, 1)), i: i + 1}
+fn kafka_msg() = {key: "", value: "", gone: 0, headers: Nil}
+fn kf_vs(s) = kf_vw(count(s)) + s
+fn kf_hs(hs, n, acc) = match hs
+    Nil        => kf_vw(n) + acc
+    Cons(h, t) => kf_hs(t, n + 1, acc + kf_vs(h.name) + kf_vs(h.value))
+fn kf_record(m, i) =
+    let a = chr(0) + chr(0) + kf_vw(i) + (if m.key == "" then kf_vw(0 - 1) else kf_vs(m.key)) + (if m.gone == 1 then kf_vw(0 - 1) else kf_vw(count(m.value))) in
+    let h = kf_hs(m.headers, 0, "") in
+    let v = (if m.gone == 1 then "" else m.value) in
+    kf_vw(count(a) + count(v) + count(h)) + a + v + h
+fn kf_batch(pack, pid, epoch, seq, n, records) =
+    let now = os_unix_time() * 1000 in
+    let body = (if pack == 1 then gzip_str(records) else if pack == 4 then zstd_compress_str(records) else records) in
+    let tail = wi_w16(pack) + wi_w32(n - 1) + wi_w64(now) + wi_w64(now) + wi_w64(pid) + wi_w16(epoch) + wi_w32(seq) + wi_w32(n) + body in
+    wi_w64(0) + wi_w32(count(tail) + 9) + kf_m4() + chr(2) + wi_w32(crc32c(tail)) + tail
+
+## the part of a key: murmur2, as the client of Java
+fn kf_mul(a, b) = (a * (b % 65536) + a * (b / 65536) % 65536 * 65536) % 4294967296
+fn kf_mur(s, i, h) =
+    let left = count(s) - i in
+    if left >= 4 then
+        let a = ord_at(s, i) + 256 * ord_at(s, i + 1) + 65536 * ord_at(s, i + 2) + 16777216 * ord_at(s, i + 3) in
+        let b = kf_mul(a, 1540483477) in
+        let c = kf_mul(bit_xor(b, b / 16777216), 1540483477) in
+        kf_mur(s, i + 4, bit_xor(kf_mul(h, 1540483477), c))
+    else
+        let a = (if left > 2 then ord_at(s, i + 2) * 65536 else 0) + (if left > 1 then ord_at(s, i + 1) * 256 else 0) + (if left > 0 then ord_at(s, i) else 0) in
+        let b = (if left > 0 then kf_mul(bit_xor(h, a), 1540483477) else h) in
+        let c = kf_mul(bit_xor(b, b / 8192), 1540483477) in
+        bit_xor(c, c / 32768)
+fn kf_murmur(s) = kf_mur(s, 0, bit_xor(2538058380, count(s)))
+fn kf_part_of(key, n) = kf_murmur(key) % 2147483648 % n
+
+## --- sending ---
+fn kafka_send(k, topic, key, value) = let r = kf_sends(k, topic, [{kafka_msg() with key: key, value: value}]) in {ok: r.ok, part: r.part, offset: r.offset, err: r.err}
+fn kafka_send_many(k, topic, list) = let r = kf_sends(k, topic, list) in {ok: r.ok, sent: r.sent, err: r.err}
+fn kf_sent(ok, sent, part, offset, err) = {ok: ok, sent: sent, part: part, offset: offset, err: err}
+fn kf_sends(k, topic, list) =
+    if list == Nil then
+        kf_sent(1, 0, 0, 0, "")
+    else
+        let t = kf_topic_at(k, topic, kf_now() + k.ms) in
+        if t.ok != 1 then
+            kf_sent(0, 0, 0, 0, t.err)
+        else
+            let n = kf_g(t.s, 8) in
+            let turn = kf_g(t.s, 16) % n in
+            let z = kf_p(t.s, 16, turn + 1) in
+            if kf_tail(list) == Nil then
+                let h = list[0] in
+                kf_one(k, topic, if h.key == "" then turn else kf_part_of(h.key, n), list, 0, 0)
+            else
+                kf_parts(k, topic, kf_split(list, n, turn, kf_slots0(n)), 0, n, 0)
+fn kf_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+## the messages of each part in their order: marks in a buffer say of which part each is, and the parts are gone through one by one. With many
+## parts and few messages only those that are used are looked at
+fn kf_slots0(n) = buf_new(n)
+fn kf_split(list, n, turn, used) = let ps = kf_places(list, n, turn, used, Nil) in {list: list, ps: ps, used: used}
+fn kf_places(xs, n, turn, used, acc) = match xs
+    Nil        => kf_rev(acc, Nil)
+    Cons(h, t) => let p = (if h.key == "" then turn else kf_part_of(h.key, n)) in let z = buf_set(used, p, 1) in kf_places(t, n, turn, used, Cons(p, acc))
+fn kf_only(xs, ps, p, acc) = match xs
+    Nil        => kf_rev(acc, Nil)
+    Cons(h, t) => kf_only(t, kf_tail(ps), p, if ps[0] == p then Cons(h, acc) else acc)
+fn kf_parts(k, topic, d, p, n, sent) =
+    if p == n then
+        kf_sent(1, sent, 0, 0, "")
+    else if buf_get(d.used, p) == 0 then
+        kf_parts(k, topic, d, p + 1, n, sent)
+    else
+        let r = kf_one(k, topic, p, kf_only(d.list, d.ps, p, Nil), 0, 0) in
+        if r.ok == 1 then kf_parts(k, topic, d, p + 1, n, sent + r.sent) else kf_sent(0, sent + r.sent, p, 0, r.err)
+## batches of at most 900 thousand bytes (a server accepts one million) or ten thousand messages
+fn kf_fill(xs, n, size, acc) = match xs
+    Nil        => {n: n, s: str_join(kf_rev(acc, Nil), ""), rest: Nil}
+    Cons(h, t) => let r = kf_record(h, n) in if n > 0 and (size + count(r) > 900000 or n == 10000) then {n: n, s: str_join(kf_rev(acc, Nil), ""), rest: xs} else kf_fill(t, n + 1, size + count(r), Cons(r, acc))
+fn kf_one(k, topic, part, list, sent, offset) =
+    if list == Nil then
+        kf_sent(1, sent, part, offset, "")
+    else
+        let b = kf_fill(list, 0, 0, Nil) in
+        let r = kf_keep(k, topic, part, b, kf_now() + 3 * k.ms, 0) in
+        if r.ok == 1 then kf_one(k, topic, part, b.rest, sent + b.n, r.offset) else kf_sent(0, sent, part, 0, r.err)
+fn kf_producer(k, till) =
+    if kf_g(k.st, 8) > 0 then
+        kf_a(1, "", "")
+    else
+        let a = kf_ask(k, 0 - 1, 22, 1, kf_null() + wi_w32(60000)) in
+        let code = kf_r16(a.p, 4) in
+        if a.ok == 1 and code == 0 then
+            let z = kf_p(k.st, 8, wi_r64(a.p, 6) + 1) + kf_p(k.st, 16, wi_r16(a.p, 14)) in
+            kf_a(1, "", "")
+        else if kf_now() < till then
+            let z = os_sleep_ms(100) in
+            kf_producer(k, till)
+        else
+            kf_a(0, "", if a.ok == 1 then kf_why(code) else a.err)
+## the same batch with the same number until somebody keeps it: a server that has it already says so. unsure: it was sent once without an answer
+fn kf_keep(k, topic, part, b, till, unsure) =
+    let l = kf_leader(k, topic, part, till) in
+    let id = (if l.ok == 1 then kf_producer(k, till) else kf_a(0, "", l.err)) in
+    if id.ok != 1 then
+        kf_kept_no(k, unsure, id.err)
+    else
+        let s = (kf_slot(k.ts, topic))[0] in
+        let seq = kf_get32(s, 516 + 8 * part) in
+        let batch = kf_batch(k.conf.pack, kf_g(k.st, 8) - 1, kf_g(k.st, 16), seq, b.n, b.s) in
+        let body = kf_null() + wi_w16(65535) + wi_w32(k.ms) + wi_w32(1) + kf_s(topic) + wi_w32(1) + wi_w32(part) + kf_bytes(batch) in
+        let a = kf_ask(k, l.node, 0, 8, body) in
+        let i = kf_es(a.p, 4) + 8 in
+        let code = kf_r16(a.p, i) in
+        if a.ok == 1 and (code == 0 or code == 46) then
+            let z = kf_set32(s, 516 + 8 * part, (seq + b.n) % 2147483648) in
+            {ok: 1, offset: wi_r64(a.p, i + 2), err: ""}
+        else
+            let again = a.ok != 1 or kf_moves(code) in
+            let sure = (if a.ok != 1 or code == 7 or code == 20 then 1 else unsure) in
+            let y = (if again then kf_forget(k, topic) else 0) in
+            if again and kf_now() < till then
+                let z = os_sleep_ms(100) in
+                kf_keep(k, topic, part, b, till, sure)
+            ## the servers do not know this producer any more, and nothing of this batch was left in doubt: another begins
+            else if (code == 59 or code == 45 or code == 47) and unsure == 0 and kf_now() < till then
+                let z = kf_new_producer(k) in
+                kf_keep(k, topic, part, b, kf_now() + 1, 1)
+            else
+                kf_kept_no(k, sure, if a.ok == 1 then topic + ": " + kf_why(code) else a.err)
+## after a batch without an answer its numbers cannot be used for another
+fn kf_kept_no(k, unsure, err) = let z = kf_new_producer(k) in {ok: 0, offset: 0, err: if unsure == 1 and wi_index(err, "may have been kept") < 0 then err + ": the message may have been kept" else err}
+
+## --- reading ---
+fn kf_un(ok, s, err) = {ok: ok, s: s, err: err}
+fn kf_unpack(kind, s) =
+    if kind == 0 then
+        kf_un(1, s, "")
+    else if kind == 1 then
+        let b = buf_from_str(s) in
+        let r = gunzip_max(b, buf_len(b), 268435456) in
+        kf_un(r.ok, if r.ok == 1 then buf_to_str(r.buf, 0, r.n) else "", r.err)
+    else if kind == 2 then
+        kf_snappy(s)
+    else if kind == 3 then
+        kf_lz4(s)
+    else if kind == 4 then
+        let b = buf_from_str(s) in
+        let r = zstd_decompress(b, buf_len(b)) in
+        kf_un(r.ok, if r.ok == 1 and r.n > 0 then buf_to_str(r.buf, 0, r.n) else "", r.err)
+    else
+        kf_un(0, "", "a kind of compression that is not known: " + str(kind))
+
+## o = {b, n}: what is written so far; the buffer doubles. A copy from what was written may read what it writes
+fn kf_room(o, more) = if o.n + more <= buf_len(o.b) then o else {b: buf_copy(buf_new(2 * (o.n + more)), 0, o.b, 0, o.n), n: o.n}
+fn kf_lit(o, s, i, n) = if n == 0 then o else let r = kf_room(o, n) in let z = buf_copy(r.b, r.n, s, i, n) in {b: r.b, n: r.n + n}
+fn kf_again(b, from, to, n) = if n == 0 then 0 else let z = buf_set(b, to, buf_get(b, from)) in kf_again(b, from + 1, to + 1, n - 1)
+fn kf_back(o, dist, n) = let r = kf_room(o, n) in let z = kf_again(r.b, r.n - dist, r.n, n) in {b: r.b, n: r.n + n}
+fn kf_out(o) = if o.n == 0 then "" else buf_to_str(o.b, 0, o.n)
+fn kf_limit() = 268435456
+
+## Snappy: one block, or those of the framing of Java (its first bytes, two versions, then blocks with their lengths)
+fn kf_snappy(s) =
+    let o = {b: buf_new(count(s) * 4 + 64), n: 0} in
+    let r = (if slice(s, 0, 8) == chr(130) + "SNAPPY" + chr(0) then kf_snaps(s, 16, o) else kf_snap(s, 0, count(s), o)) in
+    if r.n < 0 then kf_un(0, "", "the Snappy data is damaged") else kf_un(1, kf_out(r), "")
+fn kf_snaps(s, i, o) = if o.n < 0 or i >= count(s) then o else let n = wi_r32(s, i) in if i + 4 + n > count(s) then {b: o.b, n: 0 - 1} else kf_snaps(s, i + 4 + n, kf_snap(s, i + 4, i + 4 + n, o))
+fn kf_snap(s, i, e, o) = if wi_o(s, i) >= 128 and i < e then kf_snap(s, i + 1, e, o) else kf_snip(s, i + 1, e, o, o.n)
+## base: where this block began; a copy never reaches before it
+fn kf_le(s, i, n) = if n == 0 then 0 else wi_o(s, i) + 256 * kf_le(s, i + 1, n - 1)
+fn kf_snip(s, i, e, o, base) =
+    if i >= e then
+        o
+    else
+        let t = ord_at(s, i) in
+        let kind = t % 4 in
+        if kind == 0 then
+            let more = (if t / 4 < 60 then 0 else t / 4 - 59) in
+            let n = 1 + (if more == 0 then t / 4 else kf_le(s, i + 1, more)) in
+            if i + 1 + more + n > e or o.n + n > kf_limit() then {b: o.b, n: 0 - 1} else kf_snip(s, i + 1 + more + n, e, kf_lit(o, s, i + 1 + more, n), base)
+        else
+            let n = (if kind == 1 then 4 + t / 4 % 8 else 1 + t / 4) in
+            let w = (if kind == 1 then 1 else if kind == 2 then 2 else 4) in
+            let d = kf_le(s, i + 1, w) + (if kind == 1 then t / 32 * 256 else 0) in
+            if i + 1 + w > e or d == 0 or d > o.n - base or o.n + n > kf_limit() then {b: o.b, n: 0 - 1} else kf_snip(s, i + 1 + w, e, kf_back(o, d, n), base)
+
+## LZ4: a frame of blocks. Its checksums are not looked at: the batch has its held
+fn kf_lz4(s) =
+    let f = wi_o(s, 4) in
+    let i = 7 + (if f / 8 % 2 == 1 then 8 else 0) + (if f % 2 == 1 then 4 else 0) in
+    if kf_le(s, 0, 4) != 407708164 or f / 64 != 1 then kf_un(0, "", "the LZ4 data is damaged")
+    else
+        let r = kf_lzs(s, i, f / 16 % 2, {b: buf_new(count(s) * 4 + 64), n: 0}) in
+        if r.n < 0 then kf_un(0, "", "the LZ4 data is damaged") else kf_un(1, kf_out(r), "")
+fn kf_lzs(s, i, sums, o) =
+    let h = kf_le(s, i, 4) in
+    let n = h % 2147483648 in
+    if o.n < 0 or i + 4 > count(s) then {b: o.b, n: 0 - 1}
+    else if h == 0 then o
+    else if i + 4 + n > count(s) then {b: o.b, n: 0 - 1}
+    else kf_lzs(s, i + 4 + n + 4 * sums, sums, if h >= 2147483648 then kf_lit(o, s, i + 4, n) else kf_lz(s, i + 4, i + 4 + n, o))
+fn kf_long(s, i, e, n) = if i >= e then {n: kf_limit() + 1, i: i} else let c = ord_at(s, i) in if c == 255 and n < kf_limit() then kf_long(s, i + 1, e, n + 255) else {n: n + c, i: i + 1}
+fn kf_lz(s, i, e, o) =
+    if i >= e then
+        o
+    else
+        let t = ord_at(s, i) in
+        let l = (if t / 16 == 15 then kf_long(s, i + 1, e, 15) else {n: t / 16, i: i + 1}) in
+        if l.i + l.n > e or o.n + l.n > kf_limit() then
+            {b: o.b, n: 0 - 1}
+        else
+            let a = kf_lit(o, s, l.i, l.n) in
+            let j = l.i + l.n in
+            if j == e then
+                a
+            else
+                let d = kf_le(s, j, 2) in
+                let m = (if t % 16 == 15 then kf_long(s, j + 2, e, 15) else {n: t % 16, i: j + 2}) in
+                if j + 2 > e or d == 0 or d > a.n or a.n + m.n + 4 > kf_limit() then {b: o.b, n: 0 - 1} else kf_lz(s, m.i, e, kf_back(a, d, m.n + 4))
+
+## the batches of a part: {err, got, next}. Those before `from` are left out, and so are the marks of transactions and what was undone.
+## undone: a list of {pid, from}; gone: the producers whose messages are of an undone transaction now
+fn kf_batches(t, p, i, e, from, undone, gone, acc, next) =
+    let n = wi_r32(p, i + 8) in
+    let end = i + 12 + n in
+    ## the last one may come cut
+    if i + 61 > e or end > e then
+        {err: "", got: acc, next: next}
+    else if wi_o(p, i + 16) != 2 then
+        {err: if wi_o(p, i + 16) < 2 then "messages of a Kafka before 0.11 are kept in this topic: they are not read" else "a kind of message that is not known", got: acc, next: next}
+    else if crc32c(slice(p, i + 21, end)) != wi_r32(p, i + 17) then
+        {err: "a message arrived damaged", got: acc, next: next}
+    else
+        let base = wi_r64(p, i) in
+        let flags = wi_r16(p, i + 21) in
+        let last = base + wi_r32(p, i + 23) in
+        let pid = wi_r64(p, i + 43) in
+        let now = kf_begun(undone, last, gone) in
+        let after = (if last + 1 > next then last + 1 else next) in
+        if flags / 32 % 2 == 1 then
+            kf_batches(t, p, end, e, from, undone, kf_less(now, pid, last), acc, after)
+        else if flags / 16 % 2 == 1 and kf_is_gone(now, pid) then
+            kf_batches(t, p, end, e, from, undone, now, acc, after)
+        else
+            let u = kf_unpack(flags % 8, slice(p, i + 61, end)) in
+            if u.ok != 1 then {err: u.err, got: acc, next: next}
+            else
+                let r = kf_records({topic: t.topic, part: t.part, from: from, base: base, time: wi_r64(p, i + 27), top: wi_r64(p, i + 35), stamp: flags / 8 % 2}, u.s, 0, wi_r32(p, i + 57), acc) in
+                if r.err != "" then {err: r.err, got: acc, next: next} else kf_batches(t, p, end, e, from, undone, now, r.got, after)
+fn kf_begun(undone, last, gone) = match undone
+    Nil        => gone
+    Cons(h, t) => kf_begun(t, last, if h.from <= last and not kf_seen(gone, h) then Cons({pid: h.pid, from: h.from, on: 1}, gone) else gone)
+fn kf_seen(xs, h) = match xs
+    Nil        => false
+    Cons(x, t) => x.pid == h.pid and x.from == h.from or kf_seen(t, h)
+## a mark ends the transaction of its producer
+fn kf_less(xs, pid, last) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(if h.pid == pid and h.from <= last then {h with on: 0} else h, kf_less(t, pid, last))
+fn kf_is_gone(xs, pid) = match xs
+    Nil        => false
+    Cons(h, t) => h.pid == pid and h.on == 1 or kf_is_gone(t, pid)
+fn kf_records(b, s, i, n, acc) =
+    if n == 0 then
+        {err: "", got: acc}
+    else
+        let l = kf_vr(s, i) in
+        let e = l.i + l.v in
+        if l.v < 1 or e > count(s) then
+            {err: "the server sent messages that cannot be read", got: acc}
+        else
+            let d = kf_vr(s, l.i + 1) in
+            let o = kf_vr(s, d.i) in
+            let offset = b.base + o.v in
+            if offset < b.from then
+                kf_records(b, s, e, n - 1, acc)
+            else
+                let k = kf_vr(s, o.i) in
+                let k2 = k.i + (if k.v > 0 then k.v else 0) in
+                let v = kf_vr(s, k2) in
+                let v2 = v.i + (if v.v > 0 then v.v else 0) in
+                let h = kf_vr(s, v2) in
+                if k2 > e or v2 > e then
+                    {err: "the server sent messages that cannot be read", got: acc}
+                else
+                    let m = {topic: b.topic, part: b.part, offset: offset, time: if b.stamp == 1 then b.top else b.time + d.v, key: slice(s, k.i, k2), value: slice(s, v.i, v2), gone: if v.v < 0 then 1 else 0, headers: kf_heads(s, h.i, e, h.v)} in
+                    kf_records(b, s, e, n - 1, Cons(m, acc))
+fn kf_heads(s, i, e, n) =
+    if n < 1 or i >= e then
+        Nil
+    else
+        let k = kf_vr(s, i) in
+        let k2 = k.i + (if k.v > 0 then k.v else 0) in
+        let v = kf_vr(s, k2) in
+        let v2 = v.i + (if v.v > 0 then v.v else 0) in
+        if k2 > e or v2 > e then Nil else Cons({name: slice(s, k.i, k2), value: slice(s, v.i, v2)}, kf_heads(s, v2, e, n - 1))
+
+## a question for messages of some parts, all of one server: asks is a list of {topic, part, offset}
+fn kf_fetch_body(asks, wait) =
+    kf_m4() + wi_w32(wait) + wi_w32(1) + wi_w32(16777216) + chr(1) + wi_w32(0) + kf_m4() + kf_arr(asks, fn(a) => kf_s(a.topic) + wi_w32(1) + wi_w32(a.part) + kf_m4() + wi_w64(a.offset) + wi_w64(0 - 1) + wi_w32(1048576)) + wi_w32(0) + kf_s("")
+## the answer: a list of {topic, part, code, got, next, err}, next 0 - 1 when nothing was read
+fn kf_fetched(p, asks) =
+    let r = kf_list(p, 10, Nil, fn(acc, i) =>
+        let topic = kf_rs(p, i) in
+        kf_list(p, kf_es(p, i), acc, fn(ac2, j) =>
+            let part = kf_r32(p, j) in
+            let un = kf_list(p, j + 30, Nil, fn(a3, x) => kf_at(x + 16, Cons({pid: wi_r64(p, x), from: wi_r64(p, x + 8)}, a3))) in
+            let data = un.i + 4 in
+            let end = kf_eb(p, data) in
+            let from = kf_from(asks, topic, part) in
+            let code = kf_r16(p, j + 4) in
+            let b = (if code != 0 or from < 0 then {err: "", got: Nil, next: 0 - 1} else kf_batches({topic: topic, part: part}, p, data + 4, end, from, un.a, Nil, Nil, 0 - 1)) in
+            kf_at(end, Cons({topic: topic, part: part, code: code, got: b.got, next: b.next, err: b.err}, ac2)))) in
+    r.a
+fn kf_from(asks, topic, part) = match asks
+    Nil        => 0 - 1
+    Cons(h, t) => if h.part == part and h.topic == topic then h.offset else kf_from(t, topic, part)
+
+## time -2 the first, -1 the next one to come
+fn kf_offset(k, topic, part, time, till) =
+    let l = kf_leader(k, topic, part, till) in
+    let a = (if l.ok == 1 then kf_ask(k, l.node, 2, 5, kf_m4() + chr(1) + wi_w32(1) + kf_s(topic) + wi_w32(1) + wi_w32(part) + kf_m4() + wi_w64(time)) else kf_a(0, "", l.err)) in
+    let i = kf_es(a.p, 8) + 8 in
+    let code = kf_r16(a.p, i) in
+    if a.ok == 1 and code == 0 then
+        {ok: 1, v: wi_r64(a.p, i + 10), err: ""}
+    else if l.ok == 1 and (a.ok != 1 or kf_moves(code) or code == 78) and kf_now() < till then
+        let y = kf_forget(k, topic) in
+        let z = os_sleep_ms(100) in
+        kf_offset(k, topic, part, time, till)
+    else
+        {ok: 0, v: 0, err: if a.ok == 1 then topic + ": " + kf_why(code) else a.err}
+fn kafka_ends(k, topic, part) =
+    let till = kf_now() + k.ms in
+    let a = kf_offset(k, topic, part, 0 - 2, till) in
+    let b = (if a.ok == 1 then kf_offset(k, topic, part, 0 - 1, till) else a) in
+    {ok: b.ok, first: a.v, next: b.v, err: b.err}
+fn kf_read_no(offset, err) = {ok: if err == "" then 1 else 0, got: Nil, next: offset, err: err}
+fn kafka_read(k, topic, part, offset, ms) = kf_reads(k, topic, part, offset, kf_now() + ms, kf_now() + ms + k.ms)
+fn kf_reads(k, topic, part, offset, till, last) =
+    let l = kf_leader(k, topic, part, last) in
+    let left = till - kf_now() in
+    let wait = (if left < 0 then 0 else kf_min(left, 5000)) in
+    let asks = [{topic: topic, part: part, offset: offset}] in
+    let c = (if l.ok == 1 then kf_link(k, l.node) else kf_l(0, (k.ls)[0], l.err)) in
+    let a = (if c.ok == 1 then kf_ask_on(k, c.l, 1, 11, kf_fetch_body(asks, wait), wait) else kf_a(0, "", c.err)) in
+    let rs = (if a.ok == 1 then kf_fetched(a.p, asks) else Nil) in
+    if l.ok != 1 then
+        kf_read_no(offset, l.err)
+    else if rs == Nil then
+        kf_read_later(k, topic, part, offset, till, last, if a.ok == 1 then "the server did not say what it has" else a.err)
+    else
+        let r = rs[0] in
+        if r.code != 0 and kf_moves(r.code) then kf_read_later(k, topic, part, offset, till, last, kf_why(r.code))
+        else if r.code != 0 then kf_read_no(offset, topic + ": " + kf_why(r.code))
+        else if r.got != Nil then {ok: 1, got: kf_rev(r.got, Nil), next: r.next, err: ""}
+        else if r.err != "" then kf_read_no(offset, r.err)
+        else
+            let next = (if r.next > offset then r.next else offset) in
+            if kf_now() >= till and next == offset then kf_read_no(next, "") else kf_reads(k, topic, part, next, till, last)
+fn kf_read_later(k, topic, part, offset, till, last, err) =
+    let y = kf_forget(k, topic) in
+    let z = os_sleep_ms(100) in
+    if kf_now() < last then kf_reads(k, topic, part, offset, till, last) else kf_read_no(offset, err)
+
+## --- groups: g = {k, group, topics, first, st}. st: 0 1 while it is of the group, 8 the number of this sharing, 16 when the group was told last that
+## this program is there, 24 how many parts it has, 32 the server of the group + 1, 40 the length of the name the group gave it, 48 whose turn
+## it is, 64 that name; from 1024 the parts, 32 bytes each: which of the topics, the part, where to read, what was committed ---
+fn kf_room_parts() = 8000
+fn kafka_join(k, group, topics, from) =
+    let g = {k: k, group: group, topics: topics, first: if from == "first" then 1 else 0, st: buf_new(1024 + 32 * kf_room_parts())} in
+    if from != "first" and from != "last" then {ok: 0, g: g, err: "a group begins at \"first\" or \"last\""}
+    else if topics == Nil or group == "" then {ok: 0, g: g, err: "a group has a name and topics"}
+    else
+        let r = kf_enter(g, kf_now() + k.ms + 60000) in
+        {ok: r.ok, g: g, err: r.err}
+fn kf_me(g) = let n = kf_g(g.st, 40) in if n == 0 then "" else buf_to_str(g.st, 64, n)
+fn kf_named(g, s) = if count(s) > 900 then 0 else let z = kf_p(g.st, 40, count(s)) in if s == "" then 0 else let y = buf_copy(g.st, 64, s, 0, count(s)) in 0
+## who keeps the group: {ok, p, err}, p "" and the server in st
+fn kf_keeper(g, till) =
+    if kf_g(g.st, 32) > 0 then
+        kf_a(1, "", "")
+    else
+        let k = g.k in
+        let a = kf_ask(k, 0 - 1, 10, 2, kf_s(g.group) + chr(0)) in
+        let code = kf_r16(a.p, 4) in
+        if a.ok == 1 and code == 0 then
+            let i = kf_es(a.p, 6) in
+            let node = kf_r32(a.p, i) in
+            let z = kf_learn(k, node, kf_rs(a.p, i + 4), kf_r32(a.p, kf_es(a.p, i + 4))) + kf_p(g.st, 32, node + 1) in
+            kf_a(1, "", "")
+        else if (a.ok != 1 or kf_moves(code)) and kf_now() < till then
+            let z = os_sleep_ms(100) in
+            kf_keeper(g, till)
+        else
+            kf_a(0, "", if a.ok == 1 then kf_why(code) else a.err)
+## a question to the server of the group. code at `at`; one that says that another keeps the group is asked again
+fn kf_group_ask(g, api, version, body, wait, at, till) =
+    let s = kf_keeper(g, till) in
+    let l = (if s.ok == 1 then kf_link(g.k, kf_g(g.st, 32) - 1) else kf_l(0, (g.k.ls)[0], s.err)) in
+    let a = (if l.ok == 1 then kf_ask_on(g.k, l.l, api, version, body, wait) else kf_a(0, "", l.err)) in
+    let code = (if a.ok == 1 and at >= 0 then kf_r16(a.p, at) else 0) in
+    if a.ok == 1 and code != 14 and code != 15 and code != 16 then
+        {ok: 1, p: a.p, code: code, err: ""}
+    else if kf_now() < till then
+        let y = kf_p(g.st, 32, 0) in
+        let z = os_sleep_ms(100) in
+        kf_group_ask(g, api, version, body, wait, at, till)
+    else
+        {ok: 0, p: "", code: code, err: if a.ok == 1 then kf_why(code) else a.err}
+fn kf_enter(g, till) =
+    let k = g.k in
+    let z = kf_p(g.st, 0, 0) + kf_p(g.st, 24, 0) in
+    let meta = wi_w16(0) + kf_arr(g.topics, fn(t) => kf_s(t)) + wi_w32(0) in
+    let body = kf_s(g.group) + wi_w32(k.conf.session) + wi_w32(60000) + kf_s(kf_me(g)) + kf_null() + kf_s("consumer") + wi_w32(1) + kf_s("range") + kf_bytes(meta) in
+    let a = kf_group_ask(g, 11, 5, body, 65000, 4, till) in
+    if a.ok != 1 then
+        kf_a(0, "", a.err)
+    else if a.code == 79 or a.code == 25 or a.code == 22 or a.code == 27 then
+        ## the group gives a name first; or does not know the one this program had
+        let i = kf_es(a.p, kf_es(a.p, 10)) in
+        let y = kf_named(g, if a.code == 79 then kf_rs(a.p, i) else if a.code == 25 then "" else kf_me(g)) in
+        if kf_now() < till then kf_enter(g, till) else kf_a(0, "", kf_why(27))
+    else if a.code != 0 then
+        kf_a(0, "", kf_why(a.code))
+    else
+        let i = kf_es(a.p, 10) in
+        let leader = kf_rs(a.p, i) in
+        let me = kf_rs(a.p, kf_es(a.p, i)) in
+        let y = kf_named(g, me) + kf_p(g.st, 8, kf_r32(a.p, 6)) in
+        let plan = (if leader == me then kf_plan(g, a.p, kf_es(a.p, kf_es(a.p, i)), till) else {ok: 1, s: wi_w32(0), err: ""}) in
+        if plan.ok != 1 then
+            kf_a(0, "", plan.err)
+        else
+            let s = kf_group_ask(g, 14, 3, kf_s(g.group) + wi_w32(kf_g(g.st, 8)) + kf_s(me) + kf_null() + plan.s, 65000, 4, till) in
+            if s.ok != 1 then kf_a(0, "", s.err)
+            else if s.code == 25 or s.code == 22 or s.code == 27 then (if kf_now() < till then kf_enter(g, till) else kf_a(0, "", kf_why(27)))
+            else if s.code != 0 then kf_a(0, "", kf_why(s.code))
+            else kf_mine(g, s.p, till)
+## what this program was given, and where each part goes on
+fn kf_index(xs, s, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h == s then i else kf_index(t, s, i + 1)
+fn kf_mine(g, p, till) =
+    let r = (if kf_r32(p, 6) < 6 then kf_at(0, 0) else kf_list(p, 12, 0, fn(acc, i) =>
+        let t = kf_index(g.topics, kf_rs(p, i), 0) in
+        kf_list(p, kf_es(p, i), acc, fn(n, j) => if t < 0 or n >= kf_room_parts() then kf_at(j + 4, n) else let o = 1024 + 32 * n in let z = kf_p(g.st, o, t) + kf_p(g.st, o + 8, kf_r32(p, j)) + kf_p(g.st, o + 16, 0) + kf_p(g.st, o + 24, 0) in kf_at(j + 4, n + 1)))) in
+    let z = kf_p(g.st, 24, r.a) in
+    let s = kf_places_of(g, till) in
+    if s.ok != 1 then s
+    else
+        let y = kf_p(g.st, 0, 1) + kf_p(g.st, 16, kf_now()) in
+        s
+fn kf_owned(g, i) = if i >= kf_g(g.st, 24) then Nil else let o = 1024 + 32 * i in Cons({topic: (g.topics)[kf_g(g.st, o)], part: kf_g(g.st, o + 8), offset: kf_g(g.st, o + 16), done: kf_g(g.st, o + 24), at: o}, kf_owned(g, i + 1))
+fn kf_find_at(xs, topic, part) = match xs
+    Nil        => 0
+    Cons(h, t) => if h.part == part and h.topic == topic then h.at else kf_find_at(t, topic, part)
+fn kf_places_of(g, till) =
+    let held = kf_owned(g, 0) in
+    if held == Nil then
+        kf_a(1, "", "")
+    else
+        let a = kf_group_ask(g, 9, 5, kf_s(g.group) + kf_arr(held, fn(x) => kf_s(x.topic) + wi_w32(1) + wi_w32(x.part)), 0, 0 - 1, till) in
+        let r = kf_list(a.p, 4, 0, fn(acc, i) =>
+            let topic = kf_rs(a.p, i) in
+            kf_list(a.p, kf_es(a.p, i), acc, fn(code, j) =>
+                let e = kf_es(a.p, j + 16) in
+                let o = kf_find_at(held, topic, kf_r32(a.p, j)) in
+                let v = wi_r64(a.p, j + 4) + 1 in
+                let z = (if o == 0 then 0 else kf_p(g.st, o + 16, if v < 0 then 0 else v) + kf_p(g.st, o + 24, if v < 0 then 0 else v)) in
+                kf_at(e + 2, if code != 0 then code else kf_r16(a.p, e)))) in
+        let code = (if a.ok == 1 then (if r.a != 0 then r.a else kf_r16(a.p, r.i)) else 0) in
+        if a.ok != 1 then
+            kf_a(0, "", a.err)
+        else if (code == 14 or code == 15 or code == 16) and kf_now() < till then
+            let y = kf_p(g.st, 32, 0) + os_sleep_ms(100) in
+            kf_places_of(g, till)
+        else if code != 0 then
+            kf_a(0, "", kf_why(code))
+        else
+            kf_starts(g, held, till)
+## offsets are kept + 1 until here: 0 is a part that this group never read
+fn kf_starts(g, held, till) = match held
+    Nil        => kf_a(1, "", "")
+    Cons(h, t) =>
+        let v = kf_g(g.st, h.at + 16) in
+        let o = (if v > 0 then {ok: 1, v: v - 1, err: ""} else kf_offset(g.k, h.topic, h.part, if g.first == 1 then 0 - 2 else 0 - 1, till)) in
+        if o.ok != 1 then
+            kf_a(0, "", o.err)
+        else
+            ## where a new group begins at the last is said to the group with the next commit: what comes between a fall and the return is not lost
+            let z = kf_p(g.st, h.at + 16, o.v) + kf_p(g.st, h.at + 24, if v > 0 then o.v + 1 else 0) in
+            kf_starts(g, t, till)
+
+## the one the group chose divides the parts: for each topic, those who asked for it in the order of their names, each a run of parts ("range")
+fn kf_plan(g, p, i, till) =
+    let ms = kf_list(p, i, Nil, fn(acc, j) =>
+        let b = kf_es(p, kf_es(p, j)) in
+        let ts = kf_list(p, b + 6, Nil, fn(a2, x) => kf_at(kf_es(p, x), Cons(kf_rs(p, x), a2))) in
+        kf_at(kf_eb(p, b), kf_sorted({id: kf_rs(p, j), topics: ts.a}, acc))) in
+    let topics = kf_all_topics(ms.a, Nil) in
+    let ns = kf_sizes(g.k, topics, till, Nil) in
+    if ns.err != "" then {ok: 0, s: "", err: ns.err}
+    else {ok: 1, s: kf_arr(ms.a, fn(m) => kf_s(m.id) + kf_bytes(wi_w16(0) + kf_shares(ns.a, m.id, ms.a, 0, "") + wi_w32(0))), err: ""}
+fn kf_sorted(m, xs) = match xs
+    Nil        => [m]
+    Cons(h, t) => if kf_before(m.id, h.id, 0) then Cons(m, xs) else Cons(h, kf_sorted(m, t))
+fn kf_before(a, b, i) = if i >= count(a) then true else if i >= count(b) then false else if ord_at(a, i) != ord_at(b, i) then ord_at(a, i) < ord_at(b, i) else kf_before(a, b, i + 1)
+fn kf_add_all(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => kf_add_all(t, if kf_has(acc, h) then acc else Cons(h, acc))
+fn kf_all_topics(ms, acc) = match ms
+    Nil        => acc
+    Cons(h, t) => kf_all_topics(t, kf_add_all(h.topics, acc))
+## a topic that is not there has no parts yet
+fn kf_sizes(k, ts, till, acc) = match ts
+    Nil        => {err: "", a: acc}
+    Cons(h, t) =>
+        let m = kf_meta(k, h) in
+        let s = kf_slot(k.ts, h) in
+        if m.ok == 1 and s != Nil then kf_sizes(k, t, till, Cons({topic: h, n: kf_g(s[0], 8)}, acc))
+        else if m.code == 3 then kf_sizes(k, t, till, acc)
+        else if kf_now() < till then let z = os_sleep_ms(100) in kf_sizes(k, ts, till, acc)
+        else {err: m.err, a: acc}
+fn kf_wants(ms, topic, id, n, at) = match ms
+    Nil        => {n: n, at: at}
+    Cons(h, t) => if kf_has(h.topics, topic) then kf_wants(t, topic, id, n + 1, if h.id == id then n else at) else kf_wants(t, topic, id, n, at)
+fn kf_run(a, b) = if a >= b then "" else wi_w32(a) + kf_run(a + 1, b)
+fn kf_shares(ns, id, ms, n, acc) = match ns
+    Nil        => wi_w32(n) + acc
+    Cons(h, t) =>
+        let w = kf_wants(ms, h.topic, id, 0, 0 - 1) in
+        if w.at < 0 then
+            kf_shares(t, id, ms, n, acc)
+        else
+            let each = h.n / w.n in
+            let more = h.n % w.n in
+            let a = w.at * each + kf_min(w.at, more) in
+            let size = each + (if w.at < more then 1 else 0) in
+            if size == 0 then kf_shares(t, id, ms, n, acc) else kf_shares(t, id, ms, n + 1, acc + kf_s(h.topic) + wi_w32(size) + kf_run(a, a + size))
+
+## tells the group every 3 seconds that this program is there: 1 it goes on, 0 the parts are to be shared again, -1 the server cannot be asked
+fn kf_beat(g) =
+    if kf_now() - kf_g(g.st, 16) < 3000 then
+        {go: 1, err: ""}
+    else
+        let a = kf_group_ask(g, 12, 3, kf_s(g.group) + wi_w32(kf_g(g.st, 8)) + kf_s(kf_me(g)) + kf_null(), 0, 4, kf_now() + g.k.ms) in
+        let z = kf_p(g.st, 16, kf_now()) in
+        if a.ok != 1 then {go: 0 - 1, err: a.err}
+        else if a.code == 0 then {go: 1, err: ""}
+        else if a.code == 27 or a.code == 22 or a.code == 25 then
+            let y = (if a.code == 25 then kf_named(g, "") else 0) in
+            {go: 0, err: ""}
+        else {go: 0 - 1, err: kf_why(a.code)}
+fn kf_got(ok, got, err) = {ok: ok, got: got, err: err}
+fn kafka_poll(g, ms) = kf_polls(g, kf_now() + ms)
+fn kf_polls(g, till) =
+    let b = (if kf_g(g.st, 0) == 1 then kf_beat(g) else {go: 0, err: ""}) in
+    let j = (if b.go == 0 then kf_enter(g, kf_now() + g.k.ms + 60000) else kf_a(1, "", "")) in
+    if b.go < 0 then kf_got(0, Nil, b.err)
+    else if j.ok != 1 then kf_got(0, Nil, j.err)
+    else
+        let left = till - kf_now() in
+        let held = kf_turned(kf_owned(g, 0), kf_g(g.st, 48)) in
+        let y = kf_p(g.st, 48, kf_g(g.st, 48) + 1) in
+        let wait = (if left < 0 then 0 else kf_min(left, 2000)) in
+        if held == Nil then
+            let z = os_sleep_ms(kf_min(wait, 500)) in
+            if left <= 0 then kf_got(1, Nil, "") else kf_polls(g, till)
+        else
+            let r = kf_round(g, held, wait) in
+            if r.got != Nil then kf_got(1, r.got, "")
+            else if r.err != "" then kf_got(0, Nil, r.err)
+            else if kf_now() >= till then kf_got(1, Nil, "")
+            else
+                let z = (if r.later == 1 then os_sleep_ms(100) else 0) in
+                kf_polls(g, till)
+## the same list beginning elsewhere, so that no part waits for ever behind a full one
+fn kf_turned(xs, n) = let l = kf_len(xs, 0) in if l < 2 then xs else kf_cut(xs, n % l, Nil)
+fn kf_cut(xs, n, acc) = if n == 0 then kf_join2(xs, kf_rev(acc, Nil)) else kf_cut(kf_tail(xs), n - 1, Cons(xs[0], acc))
+fn kf_join2(xs, ys) = kf_rev(kf_rev(xs, Nil), ys)
+## asks all the servers that have parts of this program, at most 8 at a time, and then reads what each says: {got, err, later}
+fn kf_leaders(g, held, acc) = match held
+    Nil        => {a: kf_rev(acc, Nil), err: ""}
+    Cons(h, t) => let l = kf_leader(g.k, h.topic, h.part, kf_now() + g.k.ms) in if l.ok != 1 then {a: Nil, err: l.err} else kf_leaders(g, t, Cons({h with done: l.node}, acc))
+fn kf_nodes(xs, acc, n) = match xs
+    Nil        => kf_rev(acc, Nil)
+    Cons(h, t) => if n == 8 or kf_has(acc, h.done) then kf_nodes(t, acc, n) else kf_nodes(t, Cons(h.done, acc), n + 1)
+fn kf_of_node(xs, node) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.done == node then Cons({topic: h.topic, part: h.part, offset: h.offset}, kf_of_node(t, node)) else kf_of_node(t, node)
+fn kf_asked(k, nodes, ls, wait, acc) = match nodes
+    Nil        => kf_rev(acc, Nil)
+    Cons(h, t) =>
+        let asks = kf_of_node(ls, h) in
+        let c = kf_link(k, h) in
+        let n = (if c.ok == 1 then kf_put(k, c.l, 1, 11, kf_fetch_body(asks, wait)) else 0 - 1) in
+        kf_asked(k, t, ls, wait, Cons({l: c.l, n: n, asks: asks, err: if c.ok == 1 then "" else c.err}, acc))
+fn kf_round(g, held, wait) =
+    let ls = kf_leaders(g, held, Nil) in
+    if ls.err != "" then {got: Nil, err: ls.err, later: 0} else kf_answers(g, held, kf_asked(g.k, kf_nodes(ls.a, Nil, 0), ls.a, wait, Nil), wait, {got: Nil, err: "", later: 0})
+fn kf_forgets(k, asks) = match asks
+    Nil        => 0
+    Cons(h, t) => let z = kf_forget(k, h.topic) in kf_forgets(k, t)
+fn kf_answers(g, held, qs, wait, s) = match qs
+    Nil        => {s with got: kf_rev(s.got, Nil)}
+    Cons(h, t) =>
+        let a = (if h.n < 0 then kf_a(0, "", h.err) else kf_get(g.k, h.l, h.n, wait)) in
+        ## a server that went away: who has its parts now is asked in the next round
+        if a.ok != 1 then
+            let z = kf_forgets(g.k, h.asks) in
+            kf_answers(g, held, t, wait, {s with later: 1})
+        else
+            kf_answers(g, held, t, wait, kf_takes(g, held, kf_fetched(a.p, h.asks), s))
+fn kf_takes(g, held, rs, s) = match rs
+    Nil        => s
+    Cons(r, t) =>
+        let o = kf_find_at(held, r.topic, r.part) in
+        if o == 0 then
+            kf_takes(g, held, t, s)
+        else if r.code == 1 then
+            ## what it had to read was deleted: it goes on from where a new group begins
+            let v = kf_offset(g.k, r.topic, r.part, if g.first == 1 then 0 - 2 else 0 - 1, kf_now() + g.k.ms) in
+            let z = (if v.ok == 1 then kf_p(g.st, o + 16, v.v) else 0) in
+            kf_takes(g, held, t, if v.ok == 1 then s else {s with err: v.err})
+        else if r.code != 0 then
+            let z = kf_forget(g.k, r.topic) in
+            kf_takes(g, held, t, if kf_moves(r.code) then {s with later: 1} else {s with err: r.topic + ": " + kf_why(r.code)})
+        else
+            let z = (if r.next > kf_g(g.st, o + 16) then kf_p(g.st, o + 16, r.next) else 0) in
+            kf_takes(g, held, t, {s with got: kf_join2(r.got, s.got), err: if r.err != "" then r.topic + " " + str(r.part) + ": " + r.err else s.err})
+
+fn kf_undone(held) = match held
+    Nil        => Nil
+    Cons(h, t) => if h.done == h.offset + 1 then kf_undone(t) else Cons(h, kf_undone(t))
+fn kf_marks(g, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = kf_p(g.st, h.at + 24, h.offset + 1) in kf_marks(g, t)
+fn kafka_commit(g) =
+    let xs = kf_undone(kf_owned(g, 0)) in
+    if kf_g(g.st, 0) != 1 then {ok: 0, err: "this program is not of the group now: others do the work again"}
+    else if xs == Nil then {ok: 1, err: ""}
+    else
+        let a = kf_group_ask(g, 8, 7, kf_s(g.group) + wi_w32(kf_g(g.st, 8)) + kf_s(kf_me(g)) + kf_null() + kf_arr(xs, fn(x) => kf_s(x.topic) + wi_w32(1) + wi_w32(x.part) + wi_w64(x.offset) + kf_m4() + kf_s("")), 0, 0 - 1, kf_now() + g.k.ms) in
+        let r = kf_list(a.p, 4, 0, fn(acc, i) => kf_list(a.p, kf_es(a.p, i), acc, fn(code, j) => kf_at(j + 6, if code != 0 then code else kf_r16(a.p, j + 4)))) in
+        if a.ok != 1 then
+            {ok: 0, err: a.err}
+        else if r.a == 0 then
+            let z = kf_marks(g, xs) in
+            {ok: 1, err: ""}
+        else if r.a == 14 or r.a == 15 or r.a == 16 then
+            let z = kf_p(g.st, 32, 0) + os_sleep_ms(100) in
+            kafka_commit(g)
+        else
+            let z = (if r.a == 22 or r.a == 25 or r.a == 27 then kf_p(g.st, 0, 0) + (if r.a == 25 then kf_named(g, "") else 0) else 0) in
+            {ok: 0, err: if r.a == 22 or r.a == 25 or r.a == 27 then "the group is being shared again: others do the work again" else kf_why(r.a)}
+fn kafka_leave(g) =
+    let me = kf_me(g) in
+    let z = kf_p(g.st, 0, 0) + kf_p(g.st, 24, 0) in
+    if me == "" then
+        0
+    else
+        let a = kf_group_ask(g, 13, 3, kf_s(g.group) + wi_w32(1) + kf_s(me) + kf_null(), 0, 4, kf_now()) in
+        kf_named(g, "")

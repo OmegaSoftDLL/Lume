@@ -1,0 +1,499 @@
+## observe.src -- what a program in production tells about itself (`use std/observe`): metrics for Prometheus, traces, logs in JSON without
+## secrets. One handle for all the processes of the program: they count in memory they share.
+##
+##   let o = obs_new("shop") in ..
+##   obs_new(service) -> o                     make it before the processes start; LUME_LOG_LEVEL (debug info warn error) is the least that
+##                                             is written, OTEL_SERVICE_NAME gives another name
+##   obs_s(name, text), obs_n(name, int)       a field: of a log line, of a span, a label of a metric
+##
+##   obs_count(o, name, labels, n)             a counter goes up by n
+##   obs_gauge(o, name, labels, v), obs_gauge_add(o, name, labels, n)     a value that goes up and down
+##   obs_time(o, name, labels, us)             a duration in microseconds, kept as a histogram in seconds
+##   obs_help(o, name, text) -> o              what the metric is, for who reads the page
+##   obs_metrics(o) -> str                     the page of Prometheus (text format 0.0.4). A name may have dots ("orders.made"), as in
+##                                             OpenTelemetry: the page has orders_made_total. Labels must have few values: never an id.
+##                                             Up to 4096 series; the ones past that are counted in obs_series_dropped_total
+##
+##   obs_log(o, level, message, fields)        one line of JSON on the standard output, with the trace it belongs to; `redact` takes the
+##                                             secrets out of it
+##   obs_hide(o, names) -> o                   other names whose values are never written ("cpf")
+##   obs_span(o, name, fields, fn(o2) => v)    v, and how long it took: a part of the trace; use o2 inside. An error ends the span with it
+##   obs_trace(o, traceparent) -> o            goes on with the trace of who called ("" begins another); W3C Trace Context
+##   obs_header(o) -> [{k, v}]                 the header that gives the trace to the next service: for http_request
+##
+## Traces and metrics are sent to a collector when the handle comes from `otlp` (`use std/otlp`): obs_flush(o) sends what there is and
+## answers "" or what went wrong; under `httpd` a process of its own does it.
+use text
+use json
+use redact
+use datetime
+use lcrypto_tls
+use sharedmem
+
+## --- the shared table ----------------------------------------------------------------------------------------------------------
+## 64 bytes: series made (0), series without a place (8), records read (16), made (24), lost (32), when it began in ns (40), what the
+## program is doing (48: 1 it was asked to stop, 2 its workers are gone). Then 4096 places of 512 bytes: whole (0), kind (8: 1 counter,
+## 2 gauge, 3 time), 16 values (16), the length of the name (144) and the name with its labels (152). A place is never given back, so a
+## number is found once and then counted with one atomic addition. Every word is read and changed at once (__lume_sh_*, sharedmem.src). The bytes of a
+## name, and those of a record, are written with the lock `mk` and before the count that tells of them, and are never written again (a record: until it was
+## read). So who reads needs no lock, and a process that is killed while it writes leaves nothing that is half there.
+fn ob_places() = 4096
+fn ob_at(i) = 64 + i * 512
+fn ob_get(b, off) = __lume_sh_load(b, off / 8)
+fn ob_add(b, off, n) = __lume_sh_add(b, off / 8, n)
+fn ob_put64(b, off, v) = __lume_sh_store(b, off / 8, v)
+fn ob_min(a, b) = if a < b then a else b
+fn ob_wall() = let b = buf_new(16) in let r = (unsafe sys_call(228, 0, buf_addr(b), 0, 0, 0)) in buf_get_u64le(b, 0) * 1000000000 + buf_get_u64le(b, 8)
+fn ob_level(s) = if s == "debug" then 0 else if s == "warn" then 2 else if s == "error" then 3 else 1
+fn obs_new(service) =
+    ## unsafe: bytes that are written once, by who has the lock, before the word that tells of them
+    let tab = (unsafe buf_shared(64 + ob_places() * 512)) in
+    let t = ob_put64(tab, 40, ob_wall()) in
+    let nm = os_getenv("OTEL_SERVICE_NAME") in
+    {svc: if nm == "" then service else nm, tab: tab, mk: shared_box(8, 0), ring: buf_new(8), ix: buf_new(65544), pool: buf_new(272), trace: "", span: "", parent: "", on: false, ratio: 1000000, out: Nil, res: Nil, hide: Nil, help: Nil, level: ob_level(os_getenv("LUME_LOG_LEVEL"))}
+fn obs_s(name, text) = jv_field(name, jv_str(text))
+fn obs_n(name, n) = jv_field(name, jv_int(n))
+fn obs_hide(o, names) = {o with hide: names}
+fn obs_help(o, name, text) = {o with help: Cons({k: ob_pname(name), v: text}, o.help)}
+
+## --- names -----------------------------------------------------------------------------------------------------------------------
+fn ob_first(c) = c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95
+fn ob_namec(s, i) = if i >= count(s) then i > 0 else let c = ord_at(s, i) in (ob_first(c) or i > 0 and (c >= 48 and c <= 57 or c == 46)) and ob_namec(s, i + 1)
+fn ob_esc(s) = if str_find(s, "\\", 0) < 0 and str_find(s, "\"", 0) < 0 and str_find(s, "\n", 0) < 0 then s else str_replace(str_replace(str_replace(s, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n")
+## a number has no quotes in the table, so that its kind is not lost
+fn ob_lab(f) = f.key + "=" + (if f.value.k == "str" then "\"" + ob_esc(f.value.s) + "\"" else f.value.s)
+fn ob_lins(f, xs) = match xs
+    Nil        => [f]
+    Cons(h, t) => if f.key < h.key then Cons(f, xs) else Cons(h, ob_lins(f, t))
+fn ob_lsort(fs, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => ob_lsort(t, ob_lins(h, acc))
+fn ob_labs(fs, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => ob_labs(t, acc + (if acc == "" then "" else ",") + ob_lab(h))
+fn ob_key(name, fs) = if fs == Nil then name else name + "\{" + ob_labs(ob_lsort(fs, Nil), "") + "}"
+fn ob_lnames(fs) = match fs
+    Nil        => true
+    Cons(h, t) => ob_namec(h.key, 0) and ob_lnames(t)
+
+## --- a place for a series ------------------------------------------------------------------------------------------------------
+## ix: how many places this process has looked at (0), then 8192 numbers, place + 1 by the sum of the name
+fn ob_sum(s, i, h) = if i >= count(s) then h % 8192 else ob_sum(s, i + 1, (h * 31 + ord_at(s, i)) % 16777213)
+fn ob_is(tab, off, key) = ob_get(tab, off + 144) == count(key) and buf_to_str(tab, off + 152, count(key)) == key
+fn ob_find(o, key, p) = let v = buf_get_u64le(o.ix, 8 + p * 8) in if v == 0 then 0 - 1 else if ob_is(o.tab, ob_at(v - 1), key) then ob_at(v - 1) else ob_find(o, key, (p + 1) % 8192)
+fn ob_know(ix, i, p) = if buf_get_u64le(ix, 8 + p * 8) == 0 then buf_set_u64le(ix, 8 + p * 8, i + 1) else ob_know(ix, i, (p + 1) % 8192)
+fn ob_skey(tab, off) = buf_to_str(tab, off + 152, ob_get(tab, off + 144))
+## the places other processes made since the last look; false when there were none
+fn ob_look(o) = let n = ob_min(ob_get(o.tab, 0), ob_places()) in let i = buf_get_u64le(o.ix, 0) in if i >= n then false else let z = ob_look1(o, i, n) in true
+fn ob_look1(o, i, n) =
+    if i >= n then
+        buf_set_u64le(o.ix, 0, n)
+    else
+        let off = ob_at(i) in
+        let key = (if ob_get(o.tab, off) == 0 then "" else ob_skey(o.tab, off)) in
+        let p = ob_sum(key, 0, 7) in
+        let k = (if key == "" or ob_find(o, key, p) >= 0 then o.ix else ob_know(o.ix, i, p)) in
+        ob_look1(o, i + 1, n)
+fn ob_lost(o) = let z = ob_add(o.tab, 8, 1) in 0 - 1
+fn ob_make(o, name, fs, key, kind) =
+    if not ob_namec(name, 0) or not ob_lnames(fs) then
+        ctfail("observe: a name has letters, digits, _ and dots: " + key + "\n")
+    else if count(key) > 360 or ob_get(o.tab, 0) >= ob_places() then
+        ob_lost(o)
+    else
+        (o.mk).with(fn(z) => ob_make1(o, key, kind))
+## with the lock: another process may have made it since the last look. It is whole before the count goes up
+fn ob_make1(o, key, kind) =
+    let p = ob_sum(key, 0, 7) in
+    let a = (if ob_look(o) then ob_find(o, key, p) else 0 - 1) in
+    let i = ob_get(o.tab, 0) in
+    if a >= 0 then
+        a
+    else if i >= ob_places() then
+        ob_lost(o)
+    else
+        let off = ob_at(i) in
+        let b = buf_copy(o.tab, off + 152, buf_from_str(key), 0, count(key)) in
+        let z = ob_put64(o.tab, off + 8, kind) + ob_put64(o.tab, off + 144, count(key)) + ob_put64(o.tab, off, 1) in
+        let n = ob_put64(o.tab, 0, i + 1) in
+        let k = ob_know(o.ix, i, p) in
+        off
+fn ob_series(o, name, fs, kind) =
+    let key = ob_key(name, fs) in
+    let p = ob_sum(key, 0, 7) in
+    let a = ob_find(o, key, p) in
+    let b = (if a >= 0 then a else if ob_look(o) then ob_find(o, key, p) else 0 - 1) in
+    let off = (if b >= 0 then b else ob_make(o, name, fs, key, kind)) in
+    if off >= 0 and ob_get(o.tab, off + 8) != kind then ctfail("observe: " + name + " is already a metric of another kind\n") else off
+fn ob_addto(o, off, n) = if off < 0 then 0 else let z = ob_add(o.tab, off + 16, n) in 1
+fn obs_count(o, name, labels, n) = if n < 0 then ctfail("observe: a counter does not go down: " + name + "\n") else ob_addto(o, ob_series(o, name, labels, 1), n)
+fn obs_gauge_add(o, name, labels, n) = ob_addto(o, ob_series(o, name, labels, 2), n)
+fn obs_gauge(o, name, labels, v) = let off = ob_series(o, name, labels, 2) in if off < 0 then 0 else let b = ob_put64(o.tab, off + 16, v) in 1
+## the last place of the histogram has no limit; the 16th value is the sum
+fn ob_bounds() = [1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000, 30000000]
+fn ob_bucket(us, bs, i) = match bs
+    Nil        => i
+    Cons(h, t) => if us <= h then i else ob_bucket(us, t, i + 1)
+fn obs_time(o, name, labels, us) =
+    let off = ob_series(o, name, labels, 3) in
+    if off < 0 then
+        0
+    else
+        let a = ob_add(o.tab, off + 16 + 8 * ob_bucket(us, ob_bounds(), 0), 1) in
+        let b = ob_add(o.tab, off + 136, if us < 0 then 0 else us) in
+        1
+
+## --- reading the table -----------------------------------------------------------------------------------------------------------
+fn ob_vals(tab, off, i, acc) = if i < 0 then acc else ob_vals(tab, off, i - 1, Cons(ob_get(tab, off + 16 + i * 8), acc))
+fn ob_all(o, i, acc) =
+    if i < 0 then
+        acc
+    else
+        let off = ob_at(i) in
+        ob_all(o, i - 1, if ob_get(o.tab, off) == 0 then acc else Cons(ob_row(ob_skey(o.tab, off), ob_get(o.tab, off + 8), ob_vals(o.tab, off, 15, Nil)), acc))
+fn ob_row(key, kind, vals) = let b = str_find(key, "\{", 0) in {key: key, name: if b < 0 then key else slice(key, 0, b), labels: if b < 0 then "" else slice(key, b + 1, count(key) - 1), kind: kind, vals: vals}
+fn ob_rest(b) = match b
+    Nil        => Nil
+    Cons(h, t) => t
+fn ob_plus(a, b) = match a
+    Nil        => Nil
+    Cons(h, t) => Cons(h + b[0], ob_plus(t, ob_rest(b)))
+fn ob_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ob_rev(t, Cons(h, acc))
+fn ob_merge(a, b, acc) = match a
+    Nil        => ob_rev(acc, b)
+    Cons(x, t) => ob_merge2(x, t, a, b, acc)
+fn ob_merge2(x, t, a, b, acc) = match b
+    Nil        => ob_rev(acc, a)
+    Cons(y, u) => if x.key == y.key then ob_merge(t, u, Cons({x with vals: ob_plus(x.vals, y.vals)}, acc)) else if x.name < y.name or x.name == y.name and x.key < y.key then ob_merge(t, b, Cons(x, acc)) else ob_merge(a, u, Cons(y, acc))
+fn ob_take(xs, n, acc) = match xs
+    Nil        => ob_rev(acc, Nil)
+    Cons(h, t) => if n == 0 then ob_rev(acc, Nil) else ob_take(t, n - 1, Cons(h, acc))
+fn ob_skip(xs, n) = match xs
+    Nil        => Nil
+    Cons(h, t) => if n == 0 then xs else ob_skip(t, n - 1)
+## in the order of their names
+fn ob_sort(xs, n) = if n < 2 then xs else ob_merge(ob_sort(ob_take(xs, n / 2, Nil), n / 2), ob_sort(ob_skip(xs, n / 2), n - n / 2), Nil)
+fn ob_rows(o) = let xs = ob_all(o, ob_min(ob_get(o.tab, 0), ob_places()) - 1, Nil) in ob_sort(xs, count(xs))
+## the labels of a key: [{k, v: as it is written between quotes, num}]
+fn ob_unlab(s, i, acc) =
+    if i >= count(s) then
+        ob_rev(acc, Nil)
+    else
+        let e = str_find(s, "=", i) in
+        let q = ord_at(s, e + 1) == 34 in
+        let z = (if q then ob_qend(s, e + 2) else let c = str_find(s, ",", e) in if c < 0 then count(s) else c) in
+        ob_unlab(s, if q then z + 2 else z + 1, Cons({k: slice(s, i, e), v: slice(s, if q then e + 2 else e + 1, z), num: not q}, acc))
+fn ob_qend(s, i) = if ord_at(s, i) == 92 then ob_qend(s, i + 2) else if ord_at(s, i) == 34 then i else ob_qend(s, i + 1)
+
+## --- the page of Prometheus ------------------------------------------------------------------------------------------------------
+fn ob_pname(s) = str_replace(s, ".", "_")
+fn ob_ends(s, w) = count(s) >= count(w) and slice(s, count(s) - count(w), count(s)) == w
+fn ob_mname(r) = let n = ob_pname(r.name) in if r.kind == 1 and not ob_ends(n, "_total") then n + "_total" else if r.kind == 3 and not ob_ends(n, "_seconds") then n + "_seconds" else n
+fn ob_plabs(ls, acc) = match ls
+    Nil        => acc
+    Cons(h, t) => ob_plabs(t, acc + (if acc == "" then "" else ",") + ob_pname(h.k) + "=\"" + h.v + "\"")
+fn ob_pad6(n) = let s = str(n) in slice("000000", 0, 6 - count(s)) + s
+fn ob_trim0(s) = if ob_ends(s, "0") then ob_trim0(slice(s, 0, count(s) - 1)) else if ob_ends(s, ".") then slice(s, 0, count(s) - 1) else s
+fn ob_sec(us) = ob_trim0(str(us / 1000000) + "." + ob_pad6(us % 1000000))
+fn ob_braces(a) = if a == "" then "" else "\{" + a + "}"
+fn ob_buckets(b, n, labs, vals, bs, sum) =
+    let le = (if bs == Nil then "+Inf" else ob_sec(bs[0])) in
+    let k = sum + vals[0] in
+    let b2 = strb_add(b, n + "_bucket\{" + (if labs == "" then "" else labs + ",") + "le=\"" + le + "\"} " + str(k) + "\n") in
+    if bs == Nil then {b: b2, n: k} else ob_buckets(b2, n, labs, ob_rest(vals), ob_rest(bs), k)
+fn ob_page(b, o, rows, last) = match rows
+    Nil        => b
+    Cons(r, t) =>
+        let n = ob_mname(r) in
+        let labs = ob_plabs(ob_unlab(r.labels, 0, Nil), "") in
+        let b1 = (if n == last then b else strb_add(b, ob_about(o, r, n))) in
+        if r.kind != 3 then
+            ob_page(strb_add(b1, n + ob_braces(labs) + " " + str(r.vals[0]) + "\n"), o, t, n)
+        else
+            let x = ob_buckets(b1, n, labs, r.vals, ob_bounds(), 0) in
+            ob_page(strb_add(x.b, n + "_sum" + ob_braces(labs) + " " + ob_sec(r.vals[15]) + "\n" + n + "_count" + ob_braces(labs) + " " + str(x.n) + "\n"), o, t, n)
+fn ob_helped(hs, n) = match hs
+    Nil        => ""
+    Cons(h, t) => if h.k == n then h.v else ob_helped(t, n)
+fn ob_about(o, r, n) =
+    let h = ob_helped(o.help, ob_pname(r.name)) in
+    (if h == "" then "" else "# HELP " + n + " " + str_replace(str_replace(h, "\\", "\\\\"), "\n", "\\n") + "\n") + "# TYPE " + n + " " + (if r.kind == 1 then "counter" else if r.kind == 2 then "gauge" else "histogram") + "\n"
+fn obs_metrics(o) =
+    let b = ob_page(strb_new(), o, ob_rows(o), "") in
+    strb_text(strb_add(b, "# TYPE obs_series_dropped_total counter\nobs_series_dropped_total " + str(ob_get(o.tab, 8)) + "\n# TYPE obs_records_dropped_total counter\nobs_records_dropped_total " + str(ob_get(o.tab, 32)) + "\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds " + str(ob_get(o.tab, 40) / 1000000000) + "\n# TYPE target_info gauge\ntarget_info\{service_name=\"" + ob_esc(o.svc) + "\"} 1\n"))
+
+## --- traces (W3C Trace Context) -------------------------------------------------------------------------------------------------
+## pool: where the next byte is (0), 256 random bytes, and the process they are for (264): one made by os_fork takes others
+fn ob_hexd(v) = chr(if v < 10 then 48 + v else 87 + v)
+fn ob_fill(pool, bs, i) = match bs
+    Nil        => buf_set_u64le(buf_set_u64le(pool, 264, os_getpid()), 0, 8)
+    Cons(h, t) => let z = buf_set(pool, i, h) in ob_fill(pool, t, i + 1)
+fn ob_id(o, n) =
+    let p = buf_get_u64le(o.pool, 0) in
+    if p == 0 or p + n > 264 or buf_get_u64le(o.pool, 264) != os_getpid() then
+        (let r = lct_os_random(256) in if r.ok == 0 then ctfail("observe: the system gives no random bytes\n") else let z = ob_fill(o.pool, r.bytes, 8) in ob_id(o, n))
+    else
+        let z = buf_set_u64le(o.pool, 0, p + n) in
+        ob_hexs(o.pool, p, p + n, "")
+fn ob_hexs(b, i, n, acc) = if i >= n then acc else let v = buf_get(b, i) in ob_hexs(b, i + 1, n, acc + ob_hexd(v / 16) + ob_hexd(v % 16))
+fn ob_ishex(s, i, n, zero) = if i >= n then not zero else let c = ord_at(s, i) in (c >= 48 and c <= 57 or c >= 97 and c <= 102) and ob_ishex(s, i + 1, n, zero and c == 48)
+fn ob_hexv(c) = if c < 58 then c - 48 else c - 87
+fn ob_hexn(s, i, n, acc) = if i >= n then acc else ob_hexn(s, i + 1, n, acc * 16 + ob_hexv(ord_at(s, i)))
+fn ob_parent(h) = count(h) >= 55 and (count(h) == 55 or at(h, 55) == "-" and slice(h, 0, 2) != "00") and ob_ishex(h, 0, 2, false) and slice(h, 0, 2) != "ff" and at(h, 2) == "-" and ob_ishex(h, 3, 35, true) and at(h, 35) == "-" and ob_ishex(h, 36, 52, true) and at(h, 52) == "-" and ob_ishex(h, 53, 55, false)
+fn obs_trace(o, traceparent) =
+    if ob_parent(traceparent) then
+        {o with trace: slice(traceparent, 3, 35), parent: slice(traceparent, 36, 52), span: ob_id(o, 8), on: ob_hexv(ord_at(traceparent, 54)) % 2 == 1}
+    else
+        let t = ob_id(o, 16) in
+        {o with trace: t, parent: "", span: ob_id(o, 8), on: ob_hexn(t, 20, 32, 0) % 1000000 < o.ratio}
+fn obs_header(o) = if o.trace == "" then Nil else [{k: "traceparent", v: "00-" + o.trace + "-" + o.span + (if o.on then "-01" else "-00")}]
+fn ob_try(f, x) = if (unsafe __lume_try_begin()) == 0 then (let v = f(x) in let z = __lume_try_end() in {v: [v], err: ""}) else {v: Nil, err: __lume_try_msg()}
+fn obs_span(o, name, fields, f) =
+    let c = (if o.trace == "" then obs_trace(o, "") else {o with parent: o.span, span: ob_id(o, 8)}) in
+    let t0 = os_monotonic_ns() in
+    let r = ob_try(f, c) in
+    let z = ob_ended(c, name, 1, os_monotonic_ns() - t0, fields, r.err) in
+    if r.v == Nil then ctfail(r.err) else r.v[0]
+
+## --- what goes to a collector: the JSON of OTLP --------------------------------------------------------------------------------
+fn ob_any(v) = if v.k == "num" then (if str_find(v.s, ".", 0) < 0 and str_find(v.s, "e", 0) < 0 and str_find(v.s, "E", 0) < 0 then jv_obj([obs_s("intValue", v.s)]) else jv_obj([jv_field("doubleValue", v)])) else if v.k == "bool" then jv_obj([jv_field("boolValue", v)]) else jv_obj([obs_s("stringValue", if v.k == "str" then v.s else json_write(v))])
+fn ob_attrs(fs) = match fs
+    Nil        => Nil
+    Cons(h, t) => Cons(jv_obj([obs_s("key", h.key), jv_field("value", ob_any(h.value))]), ob_attrs(t))
+fn ob_clean(o, fs) = let v = redact_json(jv_obj(fs), o.hide) in v.fields
+fn ob_cut(s, n) = if count(s) <= n then s else slice(s, 0, ob_char(s, n))
+fn ob_char(s, n) = if n > 0 and ord_at(s, n) >= 128 and ord_at(s, n) < 192 then ob_char(s, n - 1) else n
+fn ob_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, ob_app(t, b))
+## a span that ended now, ns long; kind 1 a part of the program, 2 a request it answered, 3 one it made
+fn ob_ended(o, name, kind, ns, fields, err) =
+    if o.out == Nil or not o.on then
+        0
+    else
+        let t1 = ob_wall() in
+        let head = [obs_s("traceId", o.trace), obs_s("spanId", o.span), obs_s("parentSpanId", o.parent), obs_s("name", ob_cut(redact(name), 200)), jv_field("kind", jv_int(kind)), obs_s("startTimeUnixNano", str(t1 - ns)), obs_s("endTimeUnixNano", str(t1)), jv_field("status", if err == "" then jv_obj(Nil) else jv_obj([obs_n("code", 2), obs_s("message", ob_cut(redact(str_trim(err)), 300))]))] in
+        let s = json_write(jv_obj(ob_app(head, [jv_field("attributes", jv_arr(ob_attrs(ob_clean(o, fields))))]))) in
+        ob_record(o, "S" + (if count(s) <= ob_room() then s else json_write(jv_obj(head))))
+## the ring: 2048 places of 2048 bytes: length (8), bytes (16). A record is written with the lock, and the number of those made goes up when it is whole;
+## its place is written again only after the number of those read has passed it
+fn ob_ring() = 2048 * 2048
+fn ob_room() = 2030
+fn ob_record(o, s) =
+    if o.out == Nil then
+        0
+    else if count(s) > ob_room() + 1 then
+        ob_drop(o)
+    else
+        let b = buf_from_str(s) in
+        (o.mk).with(fn(z) => ob_record1(o, b))
+fn ob_drop(o) = let z = ob_add(o.tab, 32, 1) in 0
+fn ob_record1(o, b) =
+    let i = ob_get(o.tab, 24) in
+    if i - ob_get(o.tab, 16) >= 1984 then
+        ob_drop(o)
+    else
+        let off = i % 2048 * 2048 in
+        let c = buf_copy(o.ring, off + 16, b, 0, buf_len(b)) in
+        let z = ob_put64(o.ring, off + 8, buf_len(b)) + ob_put64(o.tab, 24, i + 1) in
+        1
+## up to n records: {spans, logs, n}. A record is of the process that moves the number of those read past it: the copy another one made is dropped
+fn ob_read(o, n, acc) =
+    let i = ob_get(o.tab, 16) in
+    if n == 0 or i >= ob_get(o.tab, 24) then
+        acc
+    else
+        let off = i % 2048 * 2048 in
+        let s = buf_to_str(o.ring, off + 16, ob_get(o.ring, off + 8)) in
+        if __lume_sh_cas(o.tab, 2, i, i + 1) != i then
+            ob_read(o, n, acc)
+        else
+            let t = slice(s, 1, count(s)) in
+            ob_read(o, n - 1, if at(s, 0) == "S" then {acc with spans: Cons(t, acc.spans), n: acc.n + 1} else {acc with logs: Cons(t, acc.logs), n: acc.n + 1})
+fn ob_none() = {spans: Nil, logs: Nil, n: 0}
+fn ob_scope(o, outer, inner, what, items) = "\{\"" + outer + "\":[\{\"resource\":" + json_write(jv_obj([jv_field("attributes", jv_arr(ob_attrs(Cons(obs_s("service.name", o.svc), Cons(obs_s("telemetry.sdk.name", "lume"), Cons(obs_s("telemetry.sdk.language", "lume"), o.res))))))])) + ",\"" + inner + "\":[\{\"scope\":\{\"name\":\"std/observe\"},\"" + what + "\":[" + items + "]}]}]}"
+fn ob_lattrs(ls) = match ls
+    Nil        => Nil
+    Cons(h, t) => Cons(jv_obj([obs_s("key", h.k), jv_field("value", jv_obj([obs_s(if h.num then "intValue" else "stringValue", ob_unesc(h.v))]))]), ob_lattrs(t))
+fn ob_unesc(s) = if str_find(s, "\\", 0) < 0 then s else ob_un(s, 0, "")
+fn ob_un(s, i, acc) = if i >= count(s) then acc else if at(s, i) == "\\" then ob_un(s, i + 2, acc + (if at(s, i + 1) == "n" then "\n" else at(s, i + 1))) else ob_un(s, i + 1, acc + at(s, i))
+fn ob_total(vs, i) = if i == 0 then 0 else vs[0] + ob_total(ob_rest(vs), i - 1)
+fn ob_strs(vs, i) = if i == 0 then Nil else Cons(jv_str(str(vs[0])), ob_strs(ob_rest(vs), i - 1))
+fn ob_secs(bs) = match bs
+    Nil        => Nil
+    Cons(h, t) => Cons(jv_num(ob_sec(h)), ob_secs(t))
+fn ob_point(r, t0, t1) =
+    let a = [jv_field("attributes", jv_arr(ob_lattrs(ob_unlab(r.labels, 0, Nil)))), obs_s("startTimeUnixNano", str(t0)), obs_s("timeUnixNano", str(t1))] in
+    json_write(jv_obj(ob_app(a, if r.kind != 3 then [obs_s("asInt", str(r.vals[0]))] else [obs_s("count", str(ob_total(r.vals, 15))), jv_field("sum", jv_num(ob_sec(r.vals[15]))), jv_field("bucketCounts", jv_arr(ob_strs(r.vals, 15))), jv_field("explicitBounds", jv_arr(ob_secs(ob_bounds())))])))
+fn ob_points(b, o, rows, last, t0, t1) = match rows
+    Nil        => if last == "" then b else strb_add(b, ob_mtail())
+    Cons(r, t) =>
+        let h = (if r.name == last then "," else (if last == "" then "" else ob_mtail() + ",") + ob_mhead(o, r)) in
+        ob_points(strb_add(b, h + ob_point(r, t0, t1)), o, t, r.name, t0, t1)
+fn ob_mtail() = "]" + "}" + "}"
+fn ob_mhead(o, r) = "\{\"name\":" + json_quote(r.name) + ",\"description\":" + json_quote(ob_helped(o.help, ob_pname(r.name))) + (if r.kind == 3 then ",\"unit\":\"s\",\"histogram\":\{\"aggregationTemporality\":2," else if r.kind == 2 then ",\"gauge\":\{" else ",\"sum\":\{\"aggregationTemporality\":2,\"isMonotonic\":true,") + "\"dataPoints\":["
+fn ob_metrics_body(o) = ob_scope(o, "resourceMetrics", "scopeMetrics", "metrics", strb_text(ob_points(strb_new(), o, ob_rows(o), "", ob_get(o.tab, 40), ob_wall())))
+fn ob_spans_body(o, xs) = ob_scope(o, "resourceSpans", "scopeSpans", "spans", str_join(ob_rev(xs, Nil), ","))
+fn ob_logs_body(o, xs) = ob_scope(o, "resourceLogs", "scopeLogs", "logRecords", str_join(ob_rev(xs, Nil), ","))
+## unsafe in the ring: see the table
+## out: [{traces, metrics, logs: send or not, every: ms between metrics, post: fn(what, body) => {ok, again, err}}] (otlp.src)
+fn obs_sending(o, out, ratio) = {o with out: [out], ratio: ratio, ring: (unsafe buf_shared(ob_ring()))}
+fn ob_send(o, what, body) = let x = o.out[0] in let f = x.post in f(what, body)
+fn obs_flush(o) = if o.out == Nil then "" else let x = o.out[0] in ob_flush2(o, x, ob_read(o, 1000, ob_none()), "")
+fn ob_flush2(o, x, r, err) =
+    let a = (if r.spans == Nil then "" else (ob_send(o, "traces", ob_spans_body(o, r.spans))).err) in
+    let b = (if r.logs == Nil then "" else (ob_send(o, "logs", ob_logs_body(o, r.logs))).err) in
+    let e = (if err != "" then err else if a != "" then a else b) in
+    if r.n == 1000 and e == "" then
+        ob_flush2(o, x, ob_read(o, 1000, ob_none()), e)
+    else if not x.metrics or ob_get(o.tab, 0) == 0 then
+        e
+    else
+        let c = ob_send(o, "metrics", ob_metrics_body(o)) in
+        if e != "" then e else c.err
+fn ob_ms() = os_monotonic_ns() / 1000000
+## the process that sends. It ends when the workers are gone (48 is 2) and all is sent, at most 2.5 s later; or `left` ms after alive(0)
+## says that the process that started it is not there
+fn ob_sender(o, alive, left) = ob_sends(o, o.out[0], {alive: alive, left: left, pend: ob_none(), wait: 0, until: 0, next: ob_ms() + 1000, end: 0 - 1, last: false, said: ""})
+fn ob_ending(o, s, now) =
+    let f = s.alive in
+    if s.last then s
+    else if ob_get(o.tab, 48) == 2 then {s with last: true, end: now + 2500}
+    else if s.end < 0 and not f(0) then {s with end: now + s.left}
+    else s
+fn ob_sends(o, x, s0) =
+    let now = ob_ms() in
+    let s = ob_ending(o, s0, now) in
+    let got = (if s.pend.n > 0 then s.pend else ob_read(o, 500, ob_none())) in
+    let busy = got.n > 0 and (now >= s.until or s.last) in
+    let r = (if busy then ob_again(o, got) else {pend: got, err: ""}) in
+    let done = s.last and got.n == 0 in
+    let m = (if x.metrics and (now >= s.next or done) and ob_get(o.tab, 0) > 0 then (ob_send(o, "metrics", ob_metrics_body(o))).err else "") in
+    let err = (if r.err != "" then r.err else m) in
+    let say = (if err != "" and err != s.said then os_fd_write(2, "observe: the collector: " + err + "\n") else 0) in
+    let wait = (if not busy then s.wait else if r.err == "" then 0 else if s.wait == 0 then 500 else ob_min(s.wait * 2, 30000)) in
+    if done or s.end >= 0 and now >= s.end then
+        0
+    else
+        let z = (if got.n == 500 and err == "" then 0 else os_sleep_ms(if s.last then 50 else 500)) in
+        ob_sends(o, x, {s with pend: r.pend, wait: wait, until: if busy then now + wait else s.until, next: if now >= s.next then now + x.every else s.next, said: if err != "" then err else if busy then "" else s.said})
+## sends spans and logs; what may be sent again stays
+fn ob_again(o, p) =
+    let a = (if p.spans == Nil then ob_fine() else ob_send(o, "traces", ob_spans_body(o, p.spans))) in
+    let b = (if p.logs == Nil then ob_fine() else ob_send(o, "logs", ob_logs_body(o, p.logs))) in
+    let s = (if a.again then p.spans else Nil) in
+    let l = (if b.again then p.logs else Nil) in
+    {pend: {spans: s, logs: l, n: count(s) + count(l)}, err: if a.err != "" then a.err else b.err}
+fn ob_fine() = {ok: true, again: false, err: ""}
+
+## --- logs ------------------------------------------------------------------------------------------------------------------------
+fn ob_stamp(ns) = dt_format(ns / 1000000000, 0, "%Y-%m-%dT%H:%M:%S") + "." + slice(ob_pad6(ns % 1000000000 / 1000), 0, 3) + "Z"
+## the line without its end; trace "" when there is none
+fn ob_line(svc, ns, level, message, fields, trace, span) =
+    let a = [obs_s("time", ob_stamp(ns)), obs_s("level", level), obs_s("msg", redact(message))] in
+    let b = (if svc == "" then Nil else [obs_s("service", svc)]) in
+    let c = (if trace == "" then Nil else [obs_s("trace_id", trace), obs_s("span_id", span)]) in
+    json_write(jv_obj(ob_app(a, ob_app(b, ob_app(c, fields)))))
+fn obs_log(o, level, message, fields) =
+    if ob_level(level) < o.level then
+        0
+    else
+        let ns = ob_wall() in
+        let fs = ob_clean(o, fields) in
+        let z = os_fd_write(1, ob_line(o.svc, ns, level, message, fs, o.trace, o.span) + "\n") in
+        let y = (if o.out == Nil then 0 else let x = o.out[0] in if x.logs then ob_logrec(o, ns, level, message, fs) else 0) in
+        1
+fn ob_logrec(o, ns, level, message, fs) =
+    let head = [obs_s("timeUnixNano", str(ns)), obs_n("severityNumber", 5 + 4 * ob_level(level)), obs_s("severityText", level), jv_field("body", jv_obj([obs_s("stringValue", ob_cut(redact(message), 800))])), obs_s("traceId", o.trace), obs_s("spanId", o.span)] in
+    let s = json_write(jv_obj(ob_app(head, [jv_field("attributes", jv_arr(ob_attrs(fs)))]))) in
+    ob_record(o, "L" + (if count(s) <= ob_room() then s else json_write(jv_obj(head))))
+
+## --- tests -------------------------------------------------------------------------------------------------------------------------
+fn ob_has(s, w) = if str_find(s, w, 0) >= 0 then true else let z = os_fd_write(2, "not there: " + w + "\nin: " + s + "\n") in false
+fn test_obs_page() =
+    let o = obs_help(obs_new("a \"shop\""), "orders.made", "Orders, all\nof them") in
+    let z = obs_count(o, "orders.made", [obs_s("kind", "new"), obs_n("code", 7)], 2) + obs_count(o, "orders.made", [obs_n("code", 7), obs_s("kind", "new")], 3) + obs_count(o, "orders.made", Nil, 1) + obs_count(o, "a_total", [obs_s("p", "x\"y\\z\nw,=")], 1) + obs_gauge(o, "queue", Nil, 9) + obs_gauge(o, "queue", Nil, 4) + obs_gauge_add(o, "queue", Nil, 0 - 1) in
+    let t = obs_time(o, "db.query", [obs_s("t", "a")], 900) + obs_time(o, "db.query", [obs_s("t", "a")], 1500000) + obs_time(o, "db.query", [obs_s("t", "a")], 99000000) in
+    let p = obs_metrics(o) in
+    ob_has(p, "# HELP orders_made_total Orders, all\\nof them\n# TYPE orders_made_total counter\norders_made_total 1\norders_made_total\{code=\"7\",kind=\"new\"} 5\n") and ob_has(p, "a_total\{p=\"x\\\"y\\\\z\\nw,=\"} 1\n") and ob_has(p, "queue 3\n") and
+    ob_has(p, "# TYPE db_query_seconds histogram\ndb_query_seconds_bucket\{t=\"a\",le=\"0.001\"} 1\n") and ob_has(p, "db_query_seconds_bucket\{t=\"a\",le=\"2.5\"} 2\n") and ob_has(p, "db_query_seconds_bucket\{t=\"a\",le=\"+Inf\"} 3\ndb_query_seconds_sum\{t=\"a\"} 100.5009\ndb_query_seconds_count\{t=\"a\"} 3\n") and ob_has(p, "target_info\{service_name=\"a \\\"shop\\\"\"} 1\n")
+fn ob_many(o, k, n) = if n == 0 then 0 else let z = obs_count(o, "hits", [obs_n("w", n % 7)], 1) + obs_time(o, "t", Nil, 10) + obs_count(o, "own", [obs_n("k", k)], 1) in ob_many(o, k, n - 1)
+fn ob_kids(o, k) = if k == 0 then Nil else let pid = (unsafe os_fork()) in if pid == 0 then (let z = ob_many(o, k, 2000) in os_exit(0)) else Cons(pid, ob_kids(o, k - 1))
+fn ob_reap(ps) = match ps
+    Nil        => 0
+    Cons(h, t) => let z = os_waitpid(h) in ob_reap(t)
+fn ob_sumof(rows, name, i) = match rows
+    Nil        => 0
+    Cons(h, t) => (if h.name == name then ob_total(h.vals, i) else 0) + ob_sumof(t, name, i)
+## four processes count in the same table, and nothing is lost or written twice
+fn test_obs_processes() = let o = obs_new("p") in let z = ob_reap(ob_kids(o, 4)) in let r = ob_rows(o) in ob_sumof(r, "hits", 1) == 8000 and ob_sumof(r, "t", 15) == 8000 and ob_sumof(r, "own", 1) == 8000 and count(r) == 12
+fn ob_fillup(o, i) = if i == 0 then 0 else let z = obs_count(o, "s", [obs_n("i", i)], 1) in ob_fillup(o, i - 1)
+fn test_obs_full() = let o = obs_new("p") in let z = ob_fillup(o, 4100) in let p = obs_metrics(o) in ob_get(o.tab, 8) == 4 and ob_sumof(ob_rows(o), "s", 1) == 4096 and str_find(p, "obs_series_dropped_total 4\n", 0) > 0
+fn ob_fails(f, w) = let r = ob_try(f, 0) in r.v == Nil and ob_has(r.err, w)
+fn test_obs_wrong_use() = let o = obs_new("p") in let z = obs_count(o, "x", Nil, 1) in ob_fails(fn(u) => obs_gauge(o, "x", Nil, 1), "another kind") and ob_fails(fn(u) => obs_count(o, "a b", Nil, 1), "letters") and ob_fails(fn(u) => obs_count(o, "x", Nil, 0 - 1), "go down")
+## a gauge that several processes set for the first time together is one series, with the value of one of them
+fn ob_first_set(o, w, k) = let a = w.add(0, 1) in let b = ob_until(w) in obs_gauge(o, "level", Nil, k)
+fn ob_until(w) = if w.load(0) >= 4 then 0 else ob_until(w)
+fn ob_setters(o, w, k) = if k == 0 then Nil else let pid = (unsafe os_fork()) in if pid == 0 then (let z = ob_first_set(o, w, k) in os_exit(0)) else Cons(pid, ob_setters(o, w, k - 1))
+fn test_obs_a_gauge_made_by_four() = let o = obs_new("p") in let w = shared_words(1) in let z = ob_reap(ob_setters(o, w, 4)) in let r = ob_rows(o) in let v = ob_sumof(r, "level", 1) in ob_get(o.tab, 0) == 1 and count(r) == 1 and v >= 1 and v <= 4
+## records of several processes are whole, and none is lost or read twice
+fn ob_writers(o, k) = if k == 0 then Nil else let pid = (unsafe os_fork()) in if pid == 0 then (let z = ob_letters(o, ob_rep(chr(96 + k), 100 * k), 300) in os_exit(0)) else Cons(pid, ob_writers(o, k - 1))
+fn ob_letters(o, s, n) = if n == 0 then 0 else let z = ob_record(o, "S" + s) in ob_letters(o, s, n - 1)
+fn ob_whole(xs, k, n) = match xs
+    Nil        => n
+    Cons(h, t) => ob_whole(t, k, if h == ob_rep(chr(96 + k), 100 * k) then n + 1 else n)
+fn test_obs_records_of_several() =
+    let o = {obs_new("p") with out: ob_tout(buf_new(1)), ring: (unsafe buf_shared(ob_ring()))} in
+    let z = ob_reap(ob_writers(o, 4)) in
+    let r = ob_read(o, 5000, ob_none()) in
+    r.n == 1200 and ob_whole(r.spans, 1, 0) == 300 and ob_whole(r.spans, 2, 0) == 300 and ob_whole(r.spans, 3, 0) == 300 and ob_whole(r.spans, 4, 0) == 300
+## a process made by os_fork does not give the numbers of the one that made it
+fn test_obs_ids_after_fork() =
+    let o = obs_new("p") in
+    let a = ob_id(o, 8) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let z = obs_count(o, "x", [obs_s("id", ob_id(o, 8))], 1) in os_exit(0))
+    else
+        let w = os_waitpid(pid) in
+        let r = ob_rows(o) in
+        count(r) == 1 and str_find((r[0]).key, ob_id(o, 8), 0) < 0
+fn test_obs_trace_context() =
+    let o = obs_new("p") in
+    let h = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" in
+    let a = obs_trace(o, h) in
+    let b = obs_trace(o, "00-00000000000000000000000000000000-00f067aa0ba902b7-01") in
+    let c = obs_trace({o with ratio: 0}, "") in
+    let k = (obs_header(a))[0] in
+    a.trace == "4bf92f3577b34da6a3ce929d0e0e4736" and a.parent == "00f067aa0ba902b7" and a.on and ob_parent(k.v) and k.v != h and b.trace != a.trace and ob_parent(((obs_header(b))[0]).v) and not c.on and b.span != c.span and
+    not ob_parent("ff" + slice(h, 2, 55)) and not ob_parent(h + "-x") and ob_parent("01" + slice(h, 2, 55) + "-x") and not ob_parent(slice(h, 0, 54) + "X") and not ob_parent("") and obs_header(o) == Nil
+fn ob_tout(seen) = [{traces: true, metrics: true, logs: true, every: 1000, post: fn(what, body) => (let z = buf_set(seen, 0, buf_get(seen, 0) + (if json_valid(body) then 1 else 100)) in ob_fine())}]
+fn ob_rep(s, n) = if n == 0 then "" else s + ob_rep(s, n - 1)
+fn test_obs_records() =
+    let o = {obs_new("p") with out: ob_tout(buf_new(1)), ring: (unsafe buf_shared(ob_ring()))} in
+    let v = obs_span(o, "outer", [obs_s("token", "x"), obs_n("n", 3)], fn(o2) => obs_span(o2, "inner", Nil, fn(o3) => 41) + 1) in
+    let e = ob_try(fn(u) => obs_span(o, "bad", Nil, fn(o2) => ctfail("no password=abc")), 0) in
+    let big = obs_span(o, "big", [obs_s("x", ob_rep("0123456789", 300))], fn(o2) => 1) in
+    let r = ob_read(o, 100, ob_none()) in
+    let body = ob_spans_body(o, r.spans) in
+    let sp = json_pointer((json_parse(body)).value, "/resourceSpans/0/scopeSpans/0/spans") in
+    let inner = json_at(sp, 0) in
+    let outer = json_at(sp, 1) in
+    v == 42 and e.err != "" and r.n == 4 and json_str(json_get(inner, "parentSpanId")) == json_str(json_get(outer, "spanId")) and json_str(json_get(inner, "traceId")) == json_str(json_get(outer, "traceId")) and ob_has(body, "\{\"key\":\"token\",\"value\":\{\"stringValue\":\"[redacted]\"}}") and ob_has(body, "\{\"intValue\":\"3\"}") and ob_has(body, "\{\"code\":2,\"message\":\"no password=[redacted]\"}") and str_find(body, "0123456789", 0) < 0
+fn ob_lots(o, n) = if n == 0 then 0 else let z = ob_record(o, "Sx" + str(n)) in ob_lots(o, n - 1)
+fn test_obs_ring_wraps_and_drops() =
+    let o = {obs_new("p") with out: ob_tout(buf_new(1)), ring: (unsafe buf_shared(ob_ring()))} in
+    let a = ob_lots(o, 1500) in
+    let r1 = ob_read(o, 5000, ob_none()) in
+    let b = ob_lots(o, 2100) in
+    let r2 = ob_read(o, 5000, ob_none()) in
+    r1.n == 1500 and r2.n == 1984 and ob_get(o.tab, 32) == 116 and r2.spans[1983] == "x2100"
+fn test_obs_line() =
+    let o = obs_hide(obs_new("shop"), ["cpf"]) in
+    let l = ob_line("shop", 1765957762123456789, "info", "made order token=abc", ob_clean(o, [obs_s("cpf", "123"), obs_n("qty", 2), obs_s("who", "a\nb")]), "t1", "s1") in
+    ob_has(l, "\{\"time\":\"2025-12-17T07:49:22.123Z\",\"level\":\"info\",\"msg\":\"made order token=[redacted]\",\"service\":\"shop\",\"trace_id\":\"t1\",\"span_id\":\"s1\",\"cpf\":\"[redacted]\",\"qty\":2,\"who\":\"a\\nb\"}")
+fn test_obs_flush() = let seen = buf_new(1) in let o = {obs_new("p") with out: ob_tout(seen), ring: (unsafe buf_shared(ob_ring()))} in let z = obs_count(o, "a.b", [obs_s("x", "1")], 1) + obs_time(o, "t", Nil, 5) + obs_gauge(o, "g", Nil, 0 - 2) in let s = obs_span(o, "s", Nil, fn(p) => 1) in obs_flush(o) == "" and buf_get(seen, 0) == 2 and obs_flush(obs_new("q")) == ""
+## what httpd writes with `log: 2` and no service: no name, no trace, and the message cleaned all the same
+fn test_obs_line_alone() = ob_has(ob_line("", 1765957762123456789, "error", "GET /a?token=abc&page=2", Nil, "", ""), "\{\"time\":\"2025-12-17T07:49:22.123Z\",\"level\":\"error\",\"msg\":\"GET /a?token=[redacted]&page=2\"}")

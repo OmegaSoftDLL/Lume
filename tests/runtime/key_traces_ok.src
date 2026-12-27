@@ -1,0 +1,91 @@
+## key_traces_ok.src -- nothing of a key is left on the stack, in the registers or in the work areas of the runtime after the call that used it
+## (docs/61, section 4). A known key of 32 bytes goes through every crypto_ builtin and through functions that handle a secret; then stack_copies
+## looks for it in all the forms it takes on the way: its words, its words the other way round, the numbers of Lume made of them, and the AES
+## round keys. The first test shows that the search does find what an ordinary function leaves. Compiled with LUME_WIPE=off, the tests of functions
+## with a secret fail. LUME_CPU=plain runs the routines without the instructions of the processor.
+use std/arena
+use std/lcrypto_tls
+use std/sysinfo
+
+fn kt_key(b, i) = if i >= 32 then b else let z = buf_set(b, i, 33 + i * 37 % 90) in kt_key(b, i + 1)
+fn kt_w(b, o) = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) * 65536 + buf_get(b, o + 3) * 16777216
+fn kt_tags(k, t, i) = if i >= 8 then t else let z = buf_set_u64le(t, i * 8, kt_w(k, i * 4) * 2 + 1) in kt_tags(k, t, i + 1)
+fn kt_turn(k, t, n, i) = if i >= 32 then t else let z = buf_set(t, (i / n) * n + n - 1 - i % n, buf_get(k, i)) in kt_turn(k, t, n, i + 1)
+fn kt_all(k) =
+    let r = kt_turn(k, buf_new(32), 4, 0) in
+    [k, kt_tags(k, buf_new(64), 0), r, kt_tags(r, buf_new(64), 0), kt_turn(k, buf_new(32), 8, 0), buf_from_str((lcs_aes_key(buf_to_str(k, 0, 32))).rk)]
+fn kt_sum(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => kt_sum(t, acc + stack_copies(h))
+fn kt_deep(n, f) = if n == 0 then f(0) else let r = kt_deep(n - 1, f) in r
+## the needles themselves were made by ordinary functions: ct_nothing, which has a secret, is what clears after them
+fn kt_after(f) =
+    let k = kt_key(buf_new(32), 0) in
+    let xs = kt_all(k) in
+    let w = ct_nothing(1) in
+    let a = kt_sum(xs, 0) in
+    let r = kt_deep(6, fn(z) => f(k)) in
+    let b = kt_sum(xs, 0) in
+    {before: a, after: b, r: r}
+fn ct_nothing(x) = bit_xor(x, 1)
+fn kt_none(f) = let r = kt_after(f) in if r.before == 0 and r.after == 0 then true else let z = os_fd_write(2, "copies of the key before: " + str(r.before) + ", after: " + str(r.after) + chr(10)) in false
+
+fn kt_plain(k, i) = if i >= 32 then 0 else let w = kt_w(k, i) in let r = kt_plain(k, i + 4) in bit_xor(r, bit_shr(w, 3))
+fn kt_secret(secret_k, i) = if i >= 32 then 0 else let w = kt_w(secret_k, i) in let r = kt_secret(secret_k, i + 4) in bit_xor(r, bit_shr(w, 3))
+fn kt_words(k, i, secret_a, secret_b) = if i >= 32 then 0 else let r = kt_words(k, i + 8, kt_w(k, i), kt_w(k, i + 4)) in bit_xor(bit_xor(r, secret_a), secret_b)
+fn kt_throws(secret_k, i) = if i >= 32 then ctfail("stop here") else let w = kt_w(secret_k, i) in let r = kt_throws(secret_k, i + 4) in bit_xor(r, bit_shr(w, 3))
+fn test_an_ordinary_function_leaves_copies() = let r = kt_after(fn(k) => kt_plain(k, 0)) in r.before == 0 and r.after > 0
+fn test_a_function_with_a_secret_leaves_none() = kt_none(fn(k) => kt_secret(k, 0))
+fn test_secret_numbers_leave_none() = kt_none(fn(k) => kt_words(k, 0, 0, 0))
+fn kt_caught(k) = if (unsafe __lume_try_begin()) == 0 then let r = kt_throws(k, 0) in let z = __lume_try_end() in 1 else 0
+fn test_an_error_in_the_middle_leaves_none() = kt_none(fn(k) => kt_caught(k))
+
+## a stack that overflowed and was given back (not on macOS) is full to its last page: what clears it ends there, and does not fault
+fn kt_down(n) = if n < 0 then 0 else 1 + kt_down(n + 1)
+fn kt_over() = if (unsafe __lume_try_begin()) == 0 then let r = kt_down(0) in let z = __lume_try_end() in 0 else count(lcs_sha256(__lume_try_msg())) / 32
+fn kt_child() =
+    let l = stack_limit(16777216) in
+    let n = kt_over() + kt_over() + kt_over() in
+    let ok = n == 3 and kt_none(fn(k) => kt_secret(k, 0)) and kt_none(fn(k) => count(crypto_x25519(kt_text(k), kt_text(k)))) in
+    let z = os_exit(if ok then 0 else 9) in false
+fn test_after_a_stack_overflow() =
+    if os_platform() == "macos" then
+        true
+    else
+        let pid = (unsafe os_fork()) in if pid == 0 then kt_child() else os_waitpid_status(pid) == 0
+
+fn kt_text(k) = buf_to_str(k, 0, 32)
+fn test_x25519() = kt_none(fn(k) => count(crypto_x25519(kt_text(k), kt_text(k))))
+fn test_ed25519() = kt_none(fn(k) => count(crypto_ed25519_base(kt_text(k))))
+fn test_p256_mul() = kt_none(fn(k) => count(crypto_p256_mul(kt_text(k), "")))
+fn test_p256_sign() = kt_none(fn(k) => count(crypto_p256_sign(kt_text(k), kt_text(k), lcs_sha256("m"))))
+fn test_sha256_blocks() = kt_none(fn(k) => buf_get(crypto_sha256_blocks(buf_new(32), kt_text(k) + kt_text(k), 0, 64), 0))
+fn test_chacha20() = kt_none(fn(k) => count(lcs_chacha20(kt_text(k), lcs_zeros(12), 1, lcs_zeros(1000))))
+fn test_poly1305() = kt_none(fn(k) => count(crypto_poly1305(kt_text(k), "some message")))
+fn test_aes_ctr() = kt_none(fn(k) => count(crypto_aes_ctr(kt_text(k), lcs_zeros(16), lcs_zeros(1000))))
+fn test_aes_gcm() = kt_none(fn(k) => count(lcs_aes256_gcm_seal(kt_text(k), lcs_zeros(12), "head", lcs_zeros(500))))
+fn test_ghash() = kt_none(fn(k) => count(crypto_ghash(buf_to_str(k, 0, 16), lcs_zeros(64))))
+fn test_modexp() = kt_none(fn(k) => count(crypto_modexp(kt_text(k), kt_text(k), kt_text(k))))
+fn test_argon2id() = kt_none(fn(k) => count(crypto_argon2id(kt_text(k), "somesalt", 8, 1, 32)))
+fn test_hmac_and_pbkdf2() = kt_none(fn(k) => count(lcs_hmac_sha256(kt_text(k), "m")) + count(lcs_pbkdf2_sha256(kt_text(k), "salt", 3)))
+
+## a secret of one scope is zeroed at its end: nothing of it is in the heap either, though nothing was collected
+fn kt_lets(k, n) = if n == 0 then 0 else let secret_c = buf_slice(k, 0, 32) in let v = buf_get(secret_c, n) in kt_lets(k, n - 1)
+fn kt_text_of(k) = let secret_t = buf_to_str(k, 0, 32) in if ord_at(secret_t, 0) > 0 then ord_at(secret_t, 5) else 0
+fn kt_keeps(k) = let secret_t = buf_to_str(k, 0, 32) in {t: secret_t, n: count(secret_t)}
+fn kt_ends_with(k, d) = if d == 0 then buf_len(k) else let secret_t = buf_to_str(k, 0, 32) in kt_ends_with(k, d - ord_at(secret_t, 0) / ord_at(secret_t, 0))
+fn test_a_secret_ends_with_its_scope() =
+    let k = kt_key(buf_new(32), 0) in
+    let a = heap_copies(k) in
+    let z = kt_lets(k, 20) + kt_text_of(k) + kt_ends_with(k, 5) in
+    let b = heap_copies(k) in
+    a == b and kt_text_of(k) == buf_get(k, 5)
+fn test_a_secret_that_is_kept_is_not_touched() = let k = kt_key(buf_new(32), 0) in let r = kt_keeps(k) in r.n == 32 and r.t == buf_to_str(k, 0, 32)
+fn test_a_loop_with_a_secret_stays_a_loop() = let k = kt_key(buf_new(32), 0) in kt_ends_with(k, 300000) == 32
+fn test_hmac_leaves_no_pad() =
+    let k = kt_key(buf_new(32), 0) in
+    let p = kt_xor(k, buf_new(32), 0) in
+    let a = heap_copies(p) in
+    let d = lcs_hmac_sha256(kt_text(k), "message") in
+    a == heap_copies(p) and count(d) == 32
+fn kt_xor(k, p, i) = if i >= 32 then p else let z = buf_set(p, i, bit_xor(buf_get(k, i), 54)) in kt_xor(k, p, i + 1)

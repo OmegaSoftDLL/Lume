@@ -1,0 +1,481 @@
+## docgen.src -- Lume module documentation extractor and HTML/Markdown generator
+## for `lume doc` (extracts pub fns, extern fns, types, traits, effects, consts,
+## attached `##` doc comments, `/ { effects }`, and contracts; builds TOC and
+## cross-links between public types; strictly escapes all source-derived text).
+##
+## Import with `use docgen` / `use std/docgen`. All public symbols use the
+## `docgen_` or `dgn_` prefix.
+
+## --- Small list/string helpers -----------------------------------------------
+
+fn dgn_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + dgn_len(t)
+
+fn dgn_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dgn_rev_go(t, Cons(h, acc))
+
+fn dgn_rev(xs) = dgn_rev_go(xs, Nil)
+
+fn dgn_is_ws(c) = c == 32 or c == 9 or c == 13
+fn dgn_is_alpha(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+fn dgn_is_alnum(c) = dgn_is_alpha(c) or (c >= 48 and c <= 57)
+
+fn dgn_skip_ws(s, i, n) = if i < n and dgn_is_ws(ord_at(s, i)) then dgn_skip_ws(s, i + 1, n) else i
+fn dgn_rtrim_end(s, e) = if e > 0 and dgn_is_ws(ord_at(s, e - 1)) then dgn_rtrim_end(s, e - 1) else e
+fn dgn_trim(s) =
+    let n = count(s) in
+    let a = dgn_skip_ws(s, 0, n) in
+    let b = dgn_rtrim_end(s, n) in
+    if a >= b then "" else slice(s, a, b)
+
+fn dgn_starts_with(s, pfx) =
+    let np = count(pfx) in
+    count(s) >= np and slice(s, 0, np) == pfx
+
+fn dgn_id_end(s, i, n) = if i < n and dgn_is_alnum(ord_at(s, i)) then dgn_id_end(s, i + 1, n) else i
+
+fn dgn_split_lines_lp(s, i, n, st, acc) =
+    if i >= n then dgn_rev(if i > st then Cons(slice(s, st, i), acc) else acc)
+    else if ord_at(s, i) == 10 then dgn_split_lines_lp(s, i + 1, n, i + 1, Cons(slice(s, st, i), acc))
+    else dgn_split_lines_lp(s, i + 1, n, st, acc)
+
+fn dgn_join_sep(xs, sep, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dgn_join_sep(t, sep, if acc == "" then h else acc + sep + h)
+
+fn dgn_str_in(xs, s) = match xs
+    Nil        => false
+    Cons(h, t) => h == s or dgn_str_in(t, s)
+
+fn dgn_has_sub_at(s, pat, i, n, m) =
+    if i + m > n then false
+    else if slice(s, i, i + m) == pat then true
+    else dgn_has_sub_at(s, pat, i + 1, n, m)
+
+fn dgn_has_sub(s, pat) = dgn_has_sub_at(s, pat, 0, count(s), count(pat))
+
+## --- Escaping (XSS-safe HTML & safe Markdown) --------------------------------
+
+fn dgn_esc_html_lp(s, i, n, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        let rep =
+            if c == 38 then "&amp;"
+            else if c == 60 then "&lt;"
+            else if c == 62 then "&gt;"
+            else if c == 34 then "&quot;"
+            else if c == 39 then "&#39;"
+            else at(s, i) in
+        dgn_esc_html_lp(s, i + 1, n, acc + rep)
+
+## Escape `&`, `<`, `>`, `"`, `'` for safe HTML5 text and attribute interpolation.
+fn docgen_escape_html(s) = dgn_esc_html_lp(s, 0, count(s), "")
+
+fn dgn_esc_md_lp(s, i, n, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        let rep =
+            if c == 60 then "&lt;"
+            else if c == 62 then "&gt;"
+            else if c == 38 then "&amp;"
+            else at(s, i) in
+        dgn_esc_md_lp(s, i + 1, n, acc + rep)
+
+## Escape raw HTML characters in prose emitted into Markdown.
+fn docgen_escape_md(s) = dgn_esc_md_lp(s, 0, count(s), "")
+
+## --- Module Documentation Parser ---------------------------------------------
+
+fn dgn_is_doc_line(tr) = dgn_starts_with(tr, "##") and not dgn_starts_with(tr, "## ---")
+
+fn dgn_doc_text(tr) =
+    let r = slice(tr, 2, count(tr)) in
+    if dgn_starts_with(r, " ") then slice(r, 1, count(r)) else r
+
+fn dgn_find_eq_top(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then dgn_find_eq_top(s, i + 1, n, d + 1)
+        else if c == 41 or c == 93 or c == 125 then dgn_find_eq_top(s, i + 1, n, if d > 0 then d - 1 else 0)
+        else if c == 61 and d == 0 then
+            let prev = if i > 0 then ord_at(s, i - 1) else 0 in
+            let next = if i + 1 < n then ord_at(s, i + 1) else 0 in
+            if prev == 61 or prev == 33 or prev == 60 or prev == 62 or next == 61 or next == 62 then
+                dgn_find_eq_top(s, i + 1, n, 0)
+            else i
+        else dgn_find_eq_top(s, i + 1, n, d)
+
+fn dgn_find_slash_top(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then dgn_find_slash_top(s, i + 1, n, d + 1)
+        else if c == 41 or c == 93 or c == 125 then dgn_find_slash_top(s, i + 1, n, if d > 0 then d - 1 else 0)
+        else if c == 47 and d == 0 then i
+        else dgn_find_slash_top(s, i + 1, n, d)
+
+fn dgn_extract_effects(sig) =
+    let n = count(sig) in
+    let sl = dgn_find_slash_top(sig, 0, n, 0) in
+    if sl >= n then "" else dgn_trim(slice(sig, sl + 1, n))
+
+fn dgn_scan_contracts(lines, acc) = match lines
+    Nil        => dgn_rev(acc)
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if tr == "" or dgn_starts_with(tr, "#") then dgn_scan_contracts(r, acc)
+        else if count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) and
+                (dgn_starts_with(tr, "requires ") or dgn_starts_with(tr, "ensures ") or dgn_starts_with(tr, "invariant ")) then
+            dgn_scan_contracts(r, Cons(tr, acc))
+        else dgn_rev(acc)
+
+fn dgn_pub_kind(line) =
+    if dgn_starts_with(line, "pub fn ") then {kind: "fn", off: 7}
+    else if dgn_starts_with(line, "pub unsafe fn ") or dgn_starts_with(line, "unsafe pub fn ") then {kind: "fn", off: 14}
+    else if dgn_starts_with(line, "pub total fn ") or dgn_starts_with(line, "pub async fn ") then {kind: "fn", off: 13}
+    else if dgn_starts_with(line, "pub extern \"c\" fn ") then {kind: "fn", off: 18}
+    else if dgn_starts_with(line, "pub type ") then {kind: "type", off: 9}
+    else if dgn_starts_with(line, "pub trait ") then {kind: "trait", off: 10}
+    else if dgn_starts_with(line, "pub effect ") then {kind: "effect", off: 11}
+    else if dgn_starts_with(line, "pub const ") then {kind: "const", off: 10}
+    else {kind: "", off: 0}
+
+fn dgn_scan_lines(lines, cur_doc, mod_doc, seen, items) = match lines
+    Nil        => {mod_doc: mod_doc, items: dgn_rev(items)}
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) then
+            dgn_scan_lines(r, Nil, mod_doc, true, items)
+        else if dgn_is_doc_line(tr) then
+            dgn_scan_lines(r, Cons(dgn_doc_text(tr), cur_doc), mod_doc, seen, items)
+        else if tr == "" then
+            if not seen and mod_doc == "" and dgn_len(cur_doc) > 0 then
+                dgn_scan_lines(r, Nil, dgn_join_sep(dgn_rev(cur_doc), "\n", ""), true, items)
+            else
+                dgn_scan_lines(r, Nil, mod_doc, seen, items)
+        else
+            let pk = dgn_pub_kind(ln) in
+            if pk.kind == "" then
+                dgn_scan_lines(r, Nil, mod_doc, true, items)
+            else
+                let rest = slice(ln, pk.off, count(ln)) in
+                let nm = slice(rest, 0, dgn_id_end(rest, 0, count(rest))) in
+                let clean = dgn_trim(ln) in
+                let sig = if pk.kind == "fn" then dgn_trim(slice(clean, 0, dgn_find_eq_top(clean, 0, count(clean), 0))) else clean in
+                let eff = if pk.kind == "fn" then dgn_extract_effects(sig) else "" in
+                let cts = if pk.kind == "fn" or pk.kind == "type" then dgn_scan_contracts(r, Nil) else Nil in
+                let it = {kind: pk.kind, name: nm, sig: sig, effects: eff, contracts: cts, doc: dgn_join_sep(dgn_rev(cur_doc), "\n", "")} in
+                dgn_scan_lines(r, Nil, mod_doc, true, Cons(it, items))
+
+## --- Doctest Extraction & Execution (`## >>> expr`) -------------------------
+
+fn dgn_collect_ex_want(lines, line_no, acc) = match lines
+    Nil => {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: Nil, line_no: line_no, count: dgn_len(acc)}
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if dgn_starts_with(tr, "## >>> ") then
+            {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: lines, line_no: line_no, count: dgn_len(acc)}
+        else if dgn_starts_with(tr, "## ") then
+            dgn_collect_ex_want(r, line_no + 1, Cons(slice(tr, 3, count(tr)), acc))
+        else if tr == "##" then
+            dgn_collect_ex_want(r, line_no + 1, Cons("", acc))
+        else
+            {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: lines, line_no: line_no, count: dgn_len(acc)}
+
+fn dgn_scan_examples(lines, line_no, ex_acc, warn_acc) = match lines
+    Nil => {examples: dgn_rev(ex_acc), warnings: dgn_rev(warn_acc)}
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if dgn_starts_with(tr, "## >>> ") then
+            let expr = dgn_trim(slice(tr, 7, count(tr))) in
+            let ind = count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) in
+            let w = dgn_collect_ex_want(r, line_no + 1, Nil) in
+            let ex = {line: line_no, expr: expr, want: w.want, indented: ind} in
+            let w2 = if w.count == 0 then Cons("line " + str(line_no) + ": example '## >>> " + expr + "' has no expected output line", warn_acc) else warn_acc in
+            dgn_scan_examples(w.rest, w.line_no, Cons(ex, ex_acc), w2)
+        else
+            dgn_scan_examples(r, line_no + 1, ex_acc, warn_acc)
+
+## Extract all `## >>> <expr>` examples (both column-0 and indented), supporting multi-line expected output.
+fn docgen_extract_examples(src) =
+    dgn_scan_examples(dgn_split_lines_lp(src, 0, count(src), 0, Nil), 1, Nil, Nil)
+
+fn dgn_ex_runner_src(exs, idx, acc) = match exs
+    Nil        => acc
+    Cons(ex, r) =>
+        let s = "print \"@dgn_ex_" + str(idx) + "_begin\"\nprint " + ex.expr + "\nprint \"@dgn_ex_" + str(idx) + "_end\"\n" in
+        dgn_ex_runner_src(r, idx + 1, acc + s)
+
+fn dgn_strip_cr(s) =
+    let n = count(s) in
+    if n > 0 and ord_at(s, n - 1) == 13 then slice(s, 0, n - 1) else s
+
+fn dgn_between_markers(lines, start_m, end_m, in_blk, acc) = match lines
+    Nil => dgn_join_sep(dgn_rev(acc), "\n", "")
+    Cons(raw, r) =>
+        let ln = dgn_strip_cr(raw) in
+        if not in_blk then
+            if ln == start_m then dgn_between_markers(r, start_m, end_m, true, Nil)
+            else dgn_between_markers(r, start_m, end_m, false, Nil)
+        else
+            if ln == end_m then dgn_join_sep(dgn_rev(acc), "\n", "")
+            else dgn_between_markers(r, start_m, end_m, true, Cons(ln, acc))
+
+fn dgn_cmp_examples(file_path, exs, out_lines, idx, passed, failed, errs) = match exs
+    Nil => {ok: failed == 0, total: passed + failed, passed: passed, failed: failed, errors: dgn_rev(errs)}
+    Cons(ex, r) =>
+        let got = dgn_between_markers(out_lines, "@dgn_ex_" + str(idx) + "_begin", "@dgn_ex_" + str(idx) + "_end", false, Nil) in
+        if got == ex.want then
+            dgn_cmp_examples(file_path, r, out_lines, idx + 1, passed + 1, failed, errs)
+        else
+            let msg = file_path + ":" + str(ex.line) + ": example '" + ex.expr + "' printed '" + got + "', expected '" + ex.want + "'" in
+            dgn_cmp_examples(file_path, r, out_lines, idx + 1, passed, failed + 1, Cons(msg, errs))
+
+## Run all `## >>>` examples (column-0 and indented, single- or multi-line output) in `file_path`.
+fn docgen_run_examples(file_path, lume_bin) =
+    let src = fs_read_file(file_path) in
+    let exr = docgen_extract_examples(src) in
+    if dgn_len(exr.examples) == 0 then
+        {ok: true, total: 0, passed: 0, failed: 0, errors: Nil, warnings: exr.warnings}
+    else
+        let tmp = file_path + ".dgn_ex_" + str(os_getpid()) + ".src" in
+        let out_f = tmp + ".out" in
+        let err_f = tmp + ".err" in
+        let runner = src + "\n" + dgn_ex_runner_src(exr.examples, 0, "") in
+        let _w = fs_write_sync(tmp, runner) in
+        let rc = os_run_capture_timeout(lume_bin, Cons("run", Cons(tmp, Nil)), out_f, err_f, 120000) in
+        let out_txt = fs_read_file(out_f) in
+        let err_txt = fs_read_file(err_f) in
+        let _r1 = fs_remove(tmp) in
+        let _r2 = fs_remove(out_f) in
+        let _r3 = fs_remove(err_f) in
+        if rc != 0 then
+            let n = dgn_len(exr.examples) in
+            {ok: false, total: n, passed: 0, failed: n, errors: Cons(file_path + ": examples failed to run: " + dgn_trim(err_txt), Nil), warnings: exr.warnings}
+        else
+            let out_lines = dgn_split_lines_lp(out_txt, 0, count(out_txt), 0, Nil) in
+            let cr = dgn_cmp_examples(file_path, exr.examples, out_lines, 0, 0, 0, Nil) in
+            {ok: cr.ok, total: cr.total, passed: cr.passed, failed: cr.failed, errors: cr.errors, warnings: exr.warnings}
+
+## Parse a Lume module source and extract module docs, public items, and `## >>>` examples.
+fn docgen_parse(mod_name, src) =
+    let r = dgn_scan_lines(dgn_split_lines_lp(src, 0, count(src), 0, Nil), Nil, "", false, Nil) in
+    let ex = docgen_extract_examples(src) in
+    {name: mod_name, module_doc: r.mod_doc, items: r.items, examples: ex.examples, warnings: ex.warnings}
+
+## --- Type Cross-Linking Helpers ----------------------------------------------
+
+fn dgn_find_type_kind(items, name) = match items
+    Nil        => ""
+    Cons(it, r) =>
+        if (it.kind == "type" or it.kind == "trait" or it.kind == "effect") and it.name == name then it.kind
+        else dgn_find_type_kind(r, name)
+
+fn dgn_anchor(kind, name) = kind + "-" + name
+
+fn dgn_link_sig_md(sig, all_items, i, n, acc) =
+    if i >= n then acc
+    else if dgn_is_alpha(ord_at(sig, i)) then
+        let e = dgn_id_end(sig, i + 1, n) in
+        let w = slice(sig, i, e) in
+        let k = dgn_find_type_kind(all_items, w) in
+        let rep = if k != "" then "[" + docgen_escape_md(w) + "](#" + dgn_anchor(k, w) + ")" else docgen_escape_md(w) in
+        dgn_link_sig_md(sig, all_items, e, n, acc + rep)
+    else
+        dgn_link_sig_md(sig, all_items, i + 1, n, acc + docgen_escape_md(at(sig, i)))
+
+fn dgn_link_sig_html(sig, all_items, i, n, acc) =
+    if i >= n then acc
+    else if dgn_is_alpha(ord_at(sig, i)) then
+        let e = dgn_id_end(sig, i + 1, n) in
+        let w = slice(sig, i, e) in
+        let k = dgn_find_type_kind(all_items, w) in
+        let esc = docgen_escape_html(w) in
+        let rep = if k != "" then "<a class=\"ty-link\" href=\"#" + docgen_escape_html(dgn_anchor(k, w)) + "\">" + esc + "</a>" else esc in
+        dgn_link_sig_html(sig, all_items, e, n, acc + rep)
+    else
+        dgn_link_sig_html(sig, all_items, i + 1, n, acc + docgen_escape_html(at(sig, i)))
+
+## --- Markdown Generator ------------------------------------------------------
+
+fn dgn_filter_kind(items, kind, acc) = match items
+    Nil        => dgn_rev(acc)
+    Cons(it, r) => dgn_filter_kind(r, kind, if it.kind == kind then Cons(it, acc) else acc)
+
+fn dgn_md_toc_group(title, xs) =
+    if dgn_len(xs) == 0 then ""
+    else "### " + title + "\n" + dgn_md_toc_items(xs, "") + "\n"
+
+fn dgn_md_toc_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(it, r) => dgn_md_toc_items(r, acc + "- [" + docgen_escape_md(it.name) + "](#" + dgn_anchor(it.kind, it.name) + ")\n")
+
+fn dgn_md_contracts(cts, acc) = match cts
+    Nil        => acc
+    Cons(c, r) => dgn_md_contracts(r, acc + "- **contract:** `" + docgen_escape_md(c) + "`\n")
+
+fn dgn_md_item(it, all_items) =
+    let linked = dgn_link_sig_md(it.sig, all_items, 0, count(it.sig), "") in
+    "<a id=\"" + docgen_escape_html(dgn_anchor(it.kind, it.name)) + "\"></a>\n" +
+    "### " + docgen_escape_md(it.kind) + " `" + docgen_escape_md(it.name) + "`\n\n" +
+    "Signature: " + linked + "\n\n" +
+    (if it.effects == "" then "" else "- **effects:** `" + docgen_escape_md(it.effects) + "`\n") +
+    dgn_md_contracts(it.contracts, "") +
+    (if it.doc == "" then "" else "\n" + docgen_escape_md(it.doc) + "\n") + "\n"
+
+fn dgn_md_items(xs, all_items, acc) = match xs
+    Nil        => acc
+    Cons(it, r) => dgn_md_items(r, all_items, acc + dgn_md_item(it, all_items))
+
+## Render parsed module documentation as Markdown with TOC and type links.
+fn docgen_markdown(doc) =
+    let toc = "## Index\n\n" +
+              dgn_md_toc_group("Types", dgn_filter_kind(doc.items, "type", Nil)) +
+              dgn_md_toc_group("Traits", dgn_filter_kind(doc.items, "trait", Nil)) +
+              dgn_md_toc_group("Effects", dgn_filter_kind(doc.items, "effect", Nil)) +
+              dgn_md_toc_group("Functions", dgn_filter_kind(doc.items, "fn", Nil)) +
+              dgn_md_toc_group("Constants", dgn_filter_kind(doc.items, "const", Nil)) in
+    "# Module `" + docgen_escape_md(doc.name) + "`\n\n" +
+    (if doc.module_doc == "" then "" else docgen_escape_md(doc.module_doc) + "\n\n") +
+    toc + "## Reference\n\n" + dgn_md_items(doc.items, doc.items, "")
+
+## --- HTML5 Generator (100% Escaped) ------------------------------------------
+
+fn dgn_html_toc_group(title, xs) =
+    if dgn_len(xs) == 0 then ""
+    else "<h3>" + docgen_escape_html(title) + "</h3><ul>" + dgn_html_toc_items(xs, "") + "</ul>"
+
+fn dgn_html_toc_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(it, r) =>
+        let anc = docgen_escape_html(dgn_anchor(it.kind, it.name)) in
+        dgn_html_toc_items(r, acc + "<li><a href=\"#" + anc + "\">" + docgen_escape_html(it.name) + "</a></li>")
+
+fn dgn_html_contracts(cts, acc) = match cts
+    Nil        => acc
+    Cons(c, r) => dgn_html_contracts(r, acc + "<li class=\"contract\"><code>" + docgen_escape_html(c) + "</code></li>")
+
+fn dgn_html_item(it, all_items) =
+    let anc = docgen_escape_html(dgn_anchor(it.kind, it.name)) in
+    let linked = dgn_link_sig_html(it.sig, all_items, 0, count(it.sig), "") in
+    let eff_h = if it.effects == "" then "" else "<p class=\"effects\"><strong>Effects:</strong> <code>" + docgen_escape_html(it.effects) + "</code></p>" in
+    let ct_h = if dgn_len(it.contracts) == 0 then "" else "<ul class=\"contracts\">" + dgn_html_contracts(it.contracts, "") + "</ul>" in
+    let doc_h = if it.doc == "" then "" else "<p class=\"doc\">" + docgen_escape_html(it.doc) + "</p>" in
+    "<section id=\"" + anc + "\" class=\"item item-" + docgen_escape_html(it.kind) + "\">" +
+    "<h2>" + docgen_escape_html(it.kind) + " " + docgen_escape_html(it.name) + "</h2>" +
+    "<pre class=\"sig\"><code>" + linked + "</code></pre>" +
+    eff_h + ct_h + doc_h + "</section>\n"
+
+fn dgn_html_items(xs, all_items, acc) = match xs
+    Nil        => acc
+    Cons(it, r) => dgn_html_items(r, all_items, acc + dgn_html_item(it, all_items))
+
+## Render parsed module documentation as a self-contained XSS-safe HTML5 page.
+fn docgen_html(doc) =
+    let title = docgen_escape_html(doc.name) in
+    let toc = "<nav class=\"toc\"><h2>Index</h2>" +
+              dgn_html_toc_group("Types", dgn_filter_kind(doc.items, "type", Nil)) +
+              dgn_html_toc_group("Traits", dgn_filter_kind(doc.items, "trait", Nil)) +
+              dgn_html_toc_group("Effects", dgn_filter_kind(doc.items, "effect", Nil)) +
+              dgn_html_toc_group("Functions", dgn_filter_kind(doc.items, "fn", Nil)) +
+              dgn_html_toc_group("Constants", dgn_filter_kind(doc.items, "const", Nil)) + "</nav>" in
+    let style = "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.5}" +
+                "pre.sig{background:#f5f5f5;padding:.75rem;border-radius:6px;overflow-x:auto}" +
+                "a.ty-link{color:#0b57d0;text-decoration:none}section.item{margin:1.5rem 0;border-top:1px solid #e0e0e0;padding-top:1rem}" in
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + title +
+    " — Lume Docs</title><style>" + style + "</style></head><body>" +
+    "<header><h1>Module " + title + "</h1>" +
+    (if doc.module_doc == "" then "" else "<p>" + docgen_escape_html(doc.module_doc) + "</p>") +
+    "</header>" + toc + "<main>" + dgn_html_items(doc.items, doc.items, "") + "</main></body></html>\n"
+
+## --- Unit tests (`lume test --own compiler/stage1/docgen.src`) ---------------
+
+fn dgn_sample_src() =
+    "## Payments module <script>alert(1)</script> & helpers.\n\n" +
+    "## A customer account record.\n" +
+    "pub type Account = {{id: int, balance: int}}\n" +
+    "## Signing capability.\n" +
+    "pub trait Signer\n" +
+    "## Secret private helper (must be excluded).\n" +
+    "fn internal_secret() -> int = 42\n" +
+    "## Debit an account safely with x < y & \"quoted\" 'text'.\n" +
+    "pub fn debit(a: Account, s: Signer, amt: int) -> Account / {{io, log}}\n" +
+    "    requires amt > 0\n" +
+    "    ensures result.balance <= a.balance\n" +
+    "    = a\n" +
+    "pub const MAX_DEBIT: int = 1000\n"
+
+fn test_dgn_extract_pub_only_with_contracts_and_effects() =
+    let doc = docgen_parse("pay", dgn_sample_src()) in
+    dgn_len(doc.items) == 4 and
+    dgn_has_sub(doc.module_doc, "Payments module") and
+    not dgn_has_sub(docgen_markdown(doc), "internal_secret") and
+    not dgn_has_sub(docgen_html(doc), "internal_secret")
+
+fn test_dgn_a_word_before_fn_hides_nothing() =
+    let doc = docgen_parse("m", "## reads a place\npub unsafe fn peek(a: int) -> int = a\nunsafe fn inner(a) = a\npub total fn t(a: int) -> int = a\n") in
+    dgn_len(doc.items) == 2 and dgn_has_sub(docgen_markdown(doc), "pub unsafe fn peek(a: int)") and not dgn_has_sub(docgen_markdown(doc), "inner")
+
+fn test_dgn_markdown_toc_and_type_links() =
+    let doc = docgen_parse("pay", dgn_sample_src()) in
+    let md = docgen_markdown(doc) in
+    dgn_has_sub(md, "## Index") and
+    dgn_has_sub(md, "[Account](#type-Account)") and
+    dgn_has_sub(md, "[Signer](#trait-Signer)") and
+    dgn_has_sub(md, "requires amt &gt; 0") and
+    dgn_has_sub(md, "io, log") and
+    not dgn_has_sub(md, "<script>")
+
+fn test_dgn_html_escaping_and_xss_defense() =
+    let doc = docgen_parse("pay<x>", dgn_sample_src()) in
+    let html = docgen_html(doc) in
+    dgn_has_sub(html, "<!doctype html>") and
+    dgn_has_sub(html, "pay&lt;x&gt;") and
+    dgn_has_sub(html, "<a class=\"ty-link\" href=\"#type-Account\">Account</a>") and
+    dgn_has_sub(html, "<a class=\"ty-link\" href=\"#trait-Signer\">Signer</a>") and
+    dgn_has_sub(html, "&lt;script&gt;alert(1)&lt;/script&gt;") and
+    dgn_has_sub(html, "&quot;quoted&quot; &#39;text&#39;") and
+    not dgn_has_sub(html, "<script>alert(1)</script>")
+
+fn dgn_tmp_dir() =
+    let t = os_getenv("TEMP") in
+    if t != "" then t else let t2 = os_getenv("TMPDIR") in if t2 != "" then t2 else "/tmp"
+
+fn dgn_lume_bin() =
+    let b = os_getenv("LUME_DRIVER") in
+    if b != "" then b else let b2 = os_getenv("LUME_BIN") in if b2 != "" then b2 else "build/bin/lume_driver.exe"
+
+fn dgn_nth_item(xs, i) = match xs
+    Nil        => {kind: "", name: "", sig: "", effects: "", contracts: Nil, doc: ""}
+    Cons(h, t) => if i <= 0 then h else dgn_nth_item(t, i - 1)
+
+fn test_dgn_no_indented_comment_leak_and_indented_examples() =
+    let leak_src = "pub fn a() -> int\n    ## leak inside a\n    1\npub fn b() -> int = 2\n" in
+    let doc = docgen_parse("m", leak_src) in
+    let b_item = dgn_nth_item(doc.items, 1) in
+    let md = docgen_markdown(doc) in
+    let html = docgen_html(doc) in
+    let ok_src = "pub fn two() -> int\n    ## >>> two()\n    ## 2\n    2\npub fn multi() -> str\n    ## >>> multi()\n    ## a\n    ## b\n    \"a\\nb\"\n" in
+    let bad_src = "pub fn two() -> int\n    ## >>> two()\n    ## 99\n    2\n" in
+    let exr = docgen_extract_examples(ok_src) in
+    let td = dgn_tmp_dir() in
+    let f_ok = td + "/dgn_ok_" + str(os_getpid()) + ".src" in
+    let f_bad = td + "/dgn_bad_" + str(os_getpid()) + ".src" in
+    let _w1 = fs_write_sync(f_ok, ok_src) in
+    let _w2 = fs_write_sync(f_bad, bad_src) in
+    let bin = dgn_lume_bin() in
+    let r_ok = docgen_run_examples(f_ok, bin) in
+    let r_bad = docgen_run_examples(f_bad, bin) in
+    let _rm1 = fs_remove(f_ok) in
+    let _rm2 = fs_remove(f_bad) in
+    b_item.name == "b" and b_item.doc == "" and
+    not dgn_has_sub(md, "leak inside a") and
+    not dgn_has_sub(html, "leak inside a") and
+    dgn_len(exr.examples) == 2 and
+    r_ok.ok and r_ok.passed == 2 and r_ok.failed == 0 and
+    not r_bad.ok and r_bad.failed == 1

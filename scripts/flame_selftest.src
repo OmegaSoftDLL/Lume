@@ -1,0 +1,84 @@
+# flame_selftest.src -- `lume run --profile --flame` end to end: programs are run with it, and the tree they leave is compared with the
+# calls that were made, the table with the plain profile's, and the output with the program's own.
+#   Usage:  lume run scripts/flame_selftest.src        (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+use text
+use seq
+
+fn fs_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn fs_dir() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "/tmp/lume_flame_selftest" else e
+fn fs_run(name, text, args) =
+    let d = fs_dir() in
+    let mk = fs_mkdir(d) in
+    let w = fs_write_sync(d + "/" + name + ".src", text) in
+    let rc = os_run_capture(fs_bin(), seq_concat(Cons("run", args), [d + "/" + name + ".src"]), d + "/" + name + ".out", d + "/" + name + ".err") in
+    {rc: rc, out: fs_read_file(d + "/" + name + ".out"), err: fs_read_file(d + "/" + name + ".err")}
+fn fs_flame(name, text) = fs_run(name, text, ["--profile", "--flame=" + fs_dir() + "/" + name + ".txt", "--flame-memory=" + fs_dir() + "/" + name + ".mem"])
+fn fs_tree(name, ext) = str_lines(fs_read_file(fs_dir() + "/" + name + "." + ext))
+fn fs_path_of(l) = let p = str_find_last(l, " ") in if p < 0 then l else slice(l, 0, p)
+fn fs_val_of(l) = toint(slice(l, str_find_last(l, " ") + 1, count(l)))
+fn fs_has(ls, path) = seq_any(ls, fn(l) => fs_path_of(l) == path)
+# the calls of a function in the table: self ms, self %, total ms, calls, allocs, KiB, name
+fn fs_cells(l) = seq_filter(str_split(l, " "), fn(w) => w != "")
+fn fs_calls(err, name) =
+    let r = seq_filter(str_lines(err), fn(l) => let c = fs_cells(l) in count(c) == 7 and c[6] == name) in
+    if count(r) == 1 then
+        toint(fs_cells(r[0])[3])
+    else
+        0 - 1
+
+fn fs_prog() = "fn leaf(n, acc) = if n == 0 then acc else leaf(n - 1, (acc * 31 + n) % 1000003)\nfn mid(k) = leaf(200000, k) + leaf(100000, k)\nfn make(n) = if n == 0 then Nil else Cons(str(n) + \"-padding\", make(n - 1))\nfn other(k) = count(make(3000)) + leaf(100000, k)\nfn top(k, acc) = if k == 0 then acc else top(k - 1, acc + mid(k) % 7 + other(k) % 5)\nprint top(20, 0)\n"
+# who called whom, how often, and where the memory went
+fn fs_calls_ok() =
+    let r = fs_flame("calls", fs_prog()) in
+    let p = fs_run("calls", fs_prog(), Nil) in
+    let t = fs_tree("calls", "txt") in
+    let m = fs_tree("calls", "mem") in
+    let most = seq_fold(m, "", fn(a, l) => if a == "" or fs_val_of(l) > fs_val_of(a) then l else a) in
+    r.rc == 0 and r.out == p.out and count(p.out) > 1 and fs_has(t, "(top level);top;mid;leaf") and fs_has(t, "(top level);top;other;leaf") and fs_has(t, "(top level);top;other;make") and not fs_has(t, "(top level);top;leaf") and fs_calls(r.err, "leaf") == 60 and fs_calls(r.err, "mid") == 20 and fs_calls(r.err, "make") == 60020 and fs_path_of(most) == "(top level);top;other;make"
+# leaf runs 3 turns under mid for each one under other: the tree says so, with room for a busy machine
+fn fs_share_ok() =
+    let t = fs_tree("calls", "txt") in
+    let v = fn(p) => seq_fold(t, 0, fn(a, l) => if fs_path_of(l) == p then fs_val_of(l) else a) in
+    let a = v("(top level);top;mid;leaf") in
+    let b = v("(top level);top;other;leaf") in
+    a > b and a < b * 9
+# a call that a failed try cut short does not leave the rest of the program under it
+fn fs_try_ok() =
+    let r = fs_flame("cut", "fn bad(n) = if n == 0 then ctfail(\"x\") else bad(n - 1) + 1\nfn safe(n) = if (unsafe __lume_try_begin()) == 0 then (let v = bad(n) in let z = __lume_try_end() in v) else 0 - 1\nfn after(n, acc) = if n == 0 then acc else after(n - 1, (acc * 7 + n) % 10007)\nfn run(k, acc) = if k == 0 then acc else run(k - 1, acc + safe(5) + after(50000, k))\nprint run(30, 0)\n") in
+    let t = fs_tree("cut", "txt") in
+    r.rc == 0 and fs_calls(r.err, "bad") == 180 and fs_has(t, "(top level);run;after") and seq_all(t, fn(l) => str_contains(l, "bad;after") == 0 and str_contains(l, "safe;after") == 0)
+# many arguments go over the stack, real numbers through other registers, deep recursion and the collector through the same places
+fn fs_hard_ok() =
+    let text = "fn nine(a, b, c, d, e, f, g, h, i) = if i == 0 then a + b + c + d + e + f + g + h else nine(b, c, d, e, f, g, h, a, i - 1) + 1\nfn deep(n) = if n == 0 then 0 else 1 + even(n - 1)\nfn even(n) = if n == 0 then 0 else 1 + deep(n - 1)\nfn fl(x: f64, n: int) -> f64 = if n == 0 then x else fl(x * 1.5, n - 1) + 0.25\nfn junk(n, acc) = if n == 0 then count(acc) else junk(n - 1, str(n) + \"abcdefgh\")\nprint nine(1, 2, 3, 4, 5, 6, 7, 8, 40)\nprint deep(50000)\nprint str(fl(2.0, 5))\nprint junk(900000, \"\")\n" in
+    let r = fs_flame("hard", text) in
+    let p = fs_run("hard", text, Nil) in
+    r.rc == 0 and r.out == p.out and count(str_lines(p.out)) == 4 and fs_calls(r.err, "nine") == 41 and fs_calls(r.err, "deep") + fs_calls(r.err, "even") == 50001 and fs_calls(r.err, "(collector)") > 0
+# a loop made of two functions is one place for each, whatever the number of turns
+fn fs_pair_ok() = let t = fs_tree("hard", "txt") in seq_all(t, fn(l) => str_count_of(l, "deep") <= 1 and str_count_of(l, "even") <= 1)
+# functions of several lines, with what they compute on lines of its own
+fn fs_lines_ok() =
+    let r = fs_flame("lines", "fn low(a, b) =\n    1 + (if a == 0 then b else low(a - 1, b))\nfn top(n, s) =\n    if n == 0 then\n        s\n    else\n        let k = low(n, 1) in\n        top(n - 1, s + k)\nprint top(5, 0)\n") in
+    r.rc == 0 and fs_calls(r.err, "low") == 20 and fs_calls(r.err, "top") == 1
+# a program that stops on an error still says what it did until then
+fn fs_error_ok() =
+    let r = fs_flame("stops", "fn at3(xs, i) = xs[i]\nfn go(n) = at3([1, 2], n) * 2\nprint go(1)\nprint go(5)\n") in
+    r.rc != 0 and str_contains(r.err, "list index out of bounds") == 1 and str_contains(r.err, "lume profile: wrote ") == 1
+fn fs_svg_ok() =
+    let f = fs_dir() + "/pic.svg" in
+    let r = fs_run("pic", fs_prog(), ["--profile", "--flame=" + f]) in
+    let s = fs_read_file(f) in
+    r.rc == 0 and str_before(s, " ") == "<svg" and str_contains(s, "<title>mid: ") == 1 and str_contains(s, "</svg>\n") == 1 and str_count_of(s, "<g>") == str_count_of(s, "</g>")
+
+fn fs_mark(name, ok) =
+    let z = os_fd_write(1, (if ok then "  ok      " else "  FAILED  ") + name + "\n") in
+    if ok then
+        0
+    else
+        1
+fn fs_all() =
+    let n = fs_mark("functions of several lines", fs_lines_ok()) + fs_mark("the tree is the calls that were made", fs_calls_ok()) + fs_mark("time falls where the work is", fs_share_ok()) + fs_mark("a failed try", fs_try_ok()) + fs_mark("many arguments, reals, recursion, the collector", fs_hard_ok()) + fs_mark("two functions that call each other", fs_pair_ok()) + fs_mark("a program that stops on an error", fs_error_ok()) + fs_mark("the picture", fs_svg_ok()) in
+    if n == 0 then
+        "FLAME SELFTEST: OK"
+    else
+        ctfail("FLAME SELFTEST: " + str(n) + " FAILED\n")
+print fs_all()

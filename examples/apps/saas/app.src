@@ -1,0 +1,125 @@
+## app.src -- the routes of the service, for httpd. A signed-in person is a session {t, s, n, p, u, e, r}: the tenant, its address, name and
+## plan, the member, the e-mail and the role. The connection pool of each process of the server is q.env (pgsql_pool).
+use std/httpd
+use std/session
+use std/json
+use std/password
+use std/pgsql
+use rules
+use store
+use views
+
+## who is signed in: {signed, t, s, name, plan, u, email, role}
+fn sa_who(s, q) =
+    let v = session_get(s, q) in
+    if json_is_null(v) or not json_has(v, "t") then
+        {signed: false, t: "", s: "", name: "", plan: "", u: "", email: "", role: ""}
+    else
+        {signed: true, t: json_str(json_get(v, "t")), s: json_str(json_get(v, "s")), name: json_str(json_get(v, "n")), plan: json_str(json_get(v, "p")),
+         u: json_str(json_get(v, "u")), email: json_str(json_get(v, "e")), role: json_str(json_get(v, "r"))}
+fn sa_data(t, m, email, role) = jv_obj([jv_field("t", jv_str(t.id)), jv_field("s", jv_str(t.slug)), jv_field("n", jv_str(t.name)), jv_field("p", jv_str(t.plan)),
+                                        jv_field("u", jv_str(m)), jv_field("e", jv_str(email)), jv_field("r", jv_str(role))])
+fn sa_home(msg) = httpd_html(200, vw_home(msg))
+fn sa_back() = httpd_redirect(303, "/app")
+
+## a new team: the address, the name, the owner
+fn sa_signup(s, q) =
+    let slug = str_trim(httpd_form(q, "slug")) in
+    let name = str_trim(httpd_form(q, "name")) in
+    let email = email_norm(httpd_form(q, "email")) in
+    let pw = httpd_form(q, "password") in
+    if not slug_ok(slug) then
+        httpd_html(422, vw_home("The address takes 3 to 32 of a-z, 0-9 and -, with no - at the ends."))
+    else if count(name) < 1 or count(name) > 100 then
+        httpd_html(422, vw_home("The name of the team takes 1 to 100 characters."))
+    else if not email_ok(email) then
+        httpd_html(422, vw_home("That e-mail address cannot be right."))
+    else if not password_ok(pw) then
+        httpd_html(422, vw_home("The password takes 10 to 200 characters."))
+    else
+        let h = password_hash(pw) in
+        let r = pgsql_with(q.env, fn(db) => st_signup(db, slug, name, email, h)) in
+        if r.ok then
+            session_start(s, q, sa_back(), sa_data({id: r.id, slug: slug, name: name, plan: "free"}, r.member, email, "owner"))
+        else if r.err == "taken" then
+            httpd_html(409, vw_home("That address belongs to another team."))
+        else
+            sa_fail(r.err)
+fn sa_fail(err) = let z = os_fd_write(2, "saas: " + err + "\n") in httpd_html(503, vw_home("Something failed on our side; try again in a moment."))
+
+## the same answer, and about the same time, for a team, an e-mail or a password that is wrong
+fn sa_login(s, q) =
+    let slug = str_trim(httpd_form(q, "slug")) in
+    let email = email_norm(httpd_form(q, "email")) in
+    let pw = httpd_form(q, "password") in
+    let got = pgsql_with(q.env, fn(db) => sa_find(db, slug, email)) in
+    let good = password_verify(if got.ok then got.m.pass else password_dummy(), pw) in
+    if got.ok and good then
+        let z = (if password_needs_rehash(got.m.pass) then pgsql_with(q.env, fn(db) => st_new_pass(db, got.t.id, got.m.id, password_hash(pw))) else true) in
+        session_start(s, q, sa_back(), sa_data({id: got.t.id, slug: slug, name: got.t.name, plan: got.t.plan}, got.m.id, email, got.m.role))
+    else if got.err != "" then
+        sa_fail(got.err)
+    else
+        httpd_html(401, vw_home("The team, the e-mail or the password is not right."))
+## the same statements whatever is wrong: an address that cannot be a team is still asked for, and the member is looked for in the
+## tenant 0, which no team has, when there is no team
+fn sa_find(db, slug, email) =
+    let t = st_tenant(db, if slug_ok(slug) then slug else "-") in
+    let m = st_member(db, if t.ok then t.id else "0", email) in
+    {ok: t.ok and m.ok, err: (if t.err != "" then t.err else m.err), t: t, m: m}
+
+## the pages of a team; who is not signed in goes to the first page
+fn sa_in(s, q, f) = let w = sa_who(s, q) in if w.signed then session_keep(s, q, f(w)) else httpd_redirect(303, "/")
+fn sa_panel(s, q, msg, status) = sa_in(s, q, fn(w) => pgsql_with(q.env, fn(db) => sa_panel_of(db, w, msg, status)))
+fn sa_panel_of(db, w, msg, status) =
+    httpd_html(status, vw_panel(w, st_notes(db, w.t), (if may_manage(w.role) then st_members(db, w.t) else Nil), msg, may_manage(w.role), may_write(w.role)))
+fn sa_note(s, q) = sa_in(s, q, fn(w) => sa_note_by(s, q, w))
+fn sa_note_by(s, q, w) =
+    let title = str_trim(httpd_form(q, "title")) in
+    let body = httpd_form(q, "body") in
+    if not may_write(w.role) then
+        httpd_text(403, "no\n")
+    else if count(title) < 1 or count(title) > 200 or count(body) > 20000 then
+        sa_panel(s, q, "A note takes a title of 1 to 200 characters and at most 20000 of text.", 422)
+    else
+        let e = pgsql_with(q.env, fn(db) => st_add_note(db, w.t, w.plan, w.u, title, body)) in
+        if e == "" then sa_back() else if e == "full" then sa_panel(s, q, "The plan of the team holds no more notes.", 409) else sa_fail(e)
+fn sa_unnote(s, q) = sa_in(s, q, fn(w) => sa_unnote_by(q, w))
+fn sa_unnote_by(q, w) = if not may_write(w.role) then httpd_text(403, "no\n") else let z = pgsql_with(q.env, fn(db) => st_del_note(db, w.t, str(httpd_int(q, "id")))) in sa_back()
+fn sa_member(s, q) = sa_in(s, q, fn(w) => sa_member_by(s, q, w))
+fn sa_member_by(s, q, w) =
+    let email = email_norm(httpd_form(q, "email")) in
+    let pw = httpd_form(q, "password") in
+    if not may_manage(w.role) then
+        httpd_text(403, "no\n")
+    else if (not email_ok(email)) or (not password_ok(pw)) then
+        sa_panel(s, q, "An e-mail address and a first password of 10 characters or more, please.", 422)
+    else
+        let e = pgsql_with(q.env, fn(db) => st_add_member(db, w.t, w.plan, email, password_hash(pw), "member")) in
+        if e == "" then sa_back() else if e == "full" then sa_panel(s, q, "The plan of the team holds no more members.", 409)
+        else if e == "taken" then sa_panel(s, q, "That person is a member already.", 409) else sa_fail(e)
+
+## the notes as JSON, for scripts of the team (the session cookie)
+fn sa_note_json(n) = jv_obj([jv_field("id", jv_int(toint(n.id))), jv_field("title", jv_str(n.title)), jv_field("body", jv_str(n.body)),
+                             jv_field("author", jv_str(n.author)), jv_field("created", jv_str(n.created))])
+fn sa_api(s, q) = let w = sa_who(s, q) in
+    if not w.signed then httpd_json(401, json_write(jv_obj([jv_field("error", jv_str("sign in first"))]))) else httpd_json(200, json_write(jv_arr(sa_map(pgsql_with(q.env, fn(db) => st_notes(db, w.t)), sa_note_json))))
+fn sa_map(xs, f) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(f(h), sa_map(t, f))
+fn sa_ready(q) = pgsql_with(q.env, fn(db) => let r = pgsql_query(db, "select 1", Nil) in if r.ok == 1 then "" else "the database: " + r.err)
+
+fn saas_app(s) = httpd_app([
+    httpd_route("GET", "/", fn(q) => let w = sa_who(s, q) in if w.signed then sa_back() else sa_home("")),
+    httpd_route("GET", "/app.css", fn(q) => httpd_with(httpd_answer(200, "text/css", vw_css()), "Cache-Control", "max-age=3600")),
+    httpd_route("POST", "/signup", fn(q) => sa_signup(s, q)),
+    httpd_route("POST", "/login", fn(q) => sa_login(s, q)),
+    httpd_route("POST", "/logout", fn(q) => session_end(s, q, httpd_redirect(303, "/"))),
+    httpd_route("GET", "/app", fn(q) => sa_panel(s, q, "", 200)),
+    httpd_route("POST", "/app/notes", fn(q) => sa_note(s, q)),
+    httpd_route("POST", "/app/notes/<id:int>/delete", fn(q) => sa_unnote(s, q)),
+    httpd_route("POST", "/app/members", fn(q) => sa_member(s, q)),
+    httpd_route("GET", "/api/notes", fn(q) => sa_api(s, q)),
+    httpd_health("/health"),
+    httpd_ready("/ready", sa_ready)
+  ], [session_same_site(Nil)])

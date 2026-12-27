@@ -1,0 +1,541 @@
+## uidraw_a11y.src -- what a screen reader sees of the X11 windows of std/uidraw: AT-SPI 2 spoken over D-Bus (std/dbus), with no library of the system.
+## The program joins the accessibility bus (org.a11y.Bus of the session says where it is), puts itself under the desktop of the registry
+## (org.a11y.atspi.Socket.Embed) and answers for its objects: the application, each window, and under it the nodes given to a11y(win, nodes).
+##
+## Served: org.a11y.atspi.Accessible, Application, Component, Action, Value (slider, progress), Text and EditableText (edit, document, combo: the whole text
+## is one line, and the caret is said to be at its end, for the nodes do not say where it is), org.freedesktop.DBus.Properties, Introspectable and Peer.
+## Told: children added and removed, names, values and texts that change, the states (focused, checked, expanded, selected, enabled, showing), the place of
+## a node, the window that becomes active. The cache (org.a11y.atspi.Cache.GetItems) gives every object at once. NOT served: Selection, Table, Hypertext,
+## Image, Document, relations between objects, and the keys a reader wants to hear before the program (the device event controller).
+use dbus
+
+## n: numbers: 0 when the bus was last looked for (ms) + 1, 1 it is open, 2 the number the registry gave the application
+fn xa_state() = {c: cell(db_new()), n: buf_new(64), wins: cell([]), desk: cell({n: "", p: ""}), er: cell(""), out: cell([])}
+fn xa_g(s, i) = buf_get_u64le(s.n, 8 * i)
+fn xa_s(s, i, v) = let z = buf_set_u64le(s.n, 8 * i, v) in v
+fn xa_on(s) = xa_g(s, 1) == 1 and db_ok(s.c.get())
+fn xa_fd(s) = if xa_on(s) then db_fd(s.c.get()) else 0 - 1
+fn xa_waiting(s) = xa_on(s) and db_ready(s.c.get())
+fn xa_err(s) = s.er.get()
+fn xa_root() = "/org/a11y/atspi/accessible/root"
+fn xa_base() = "/org/a11y/atspi/accessible/"
+fn xa_null() = "/org/a11y/atspi/null"
+fn xa_ia() = "org.a11y.atspi.Accessible"
+fn xa_node0() = {id: 0, parent: 0, role: "", name: "", value: "", x: 0, y: 0, w: 0, h: 0, flags: 0}
+fn xa_win0() = {win: 0, title: "", ox: 0, oy: 0, pw: 0, ph: 0, dpi: 96, act: 0, nodes: [xa_node0()]}
+fn xa_len(xs, n) = match xs
+    Nil        => n
+    Cons(_, t) => xa_len(t, n + 1)
+fn xa_tail(s, i) = if i <= 0 then s else if ord_at(s, i - 1) == 47 then slice(s, i, count(s)) else xa_tail(s, i - 1)
+fn xa_app() = let n = xa_tail(os_arg_at(0), count(os_arg_at(0))) in if n == "" then "lume" else n
+
+## --- the bus ------------------------------------------------------------------------------------------------------------------------------------
+fn xa_address(alt) =
+    let e = os_getenv("AT_SPI_BUS_ADDRESS") in
+    if e != "" then e
+    else
+        let c = db_session() in
+        let m = (if db_ok(c) then db_ask(c, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", db_w(), 3000) else db_none()) in
+        let a = (if m.ty == 2 and m.sig == "s" then db_rs(db_body(m)) else "") in
+        let z = db_close(c) in
+        if a != "" then a else alt
+## joins the accessibility bus (alt: its address when the window system knows it, else "") and the desktop of the registry; looked for again 5 s after it
+## was not found. 1 when the program is there
+fn xa_open(s, alt) =
+    let now = os_monotonic_ns() / 1000000 in
+    if xa_on(s) then 1
+    else if xa_g(s, 0) != 0 and now - (xa_g(s, 0) - 1) < 5000 then 0
+    else
+        let t = xa_s(s, 0, now + 1) in
+        let o = xa_s(s, 1, 0) in
+        if os_platform() != "linux" then (let z = s.er.set("std/uidraw speaks AT-SPI on Linux only") in 0)
+        else
+            let a = xa_address(alt) in
+            if a == "" then (let z = s.er.set("there is no accessibility bus (org.a11y.Bus does not answer on the bus of the session)") in 0)
+            else
+                let c = db_connect(a) in
+                if not db_ok(c) then (let z = s.er.set("the accessibility bus does not answer: " + db_err(c)) in 0)
+                else
+                    let m = db_ask(c, "org.a11y.atspi.Registry", xa_root(), "org.a11y.atspi.Socket", "Embed", "(so)", db_wo(db_ws(db_wst(db_w()), db_name(c)), xa_root()), 3000) in
+                    if m.ty != 2 then (let x = db_close(c) in let z = s.er.set("the registry of AT-SPI did not take the program" + (if m.err == "" then "" else ": " + m.err)) in 0)
+                    else
+                        let r = db_rst(db_body(m)) in
+                        let dn = db_rs(r) in
+                        let dp = db_rs(r) in
+                        let z = [s.c.set(c)] in
+                        let d = s.desk.set({n: dn, p: dp}) in
+                        let w = s.wins.set([]) in
+                        xa_s(s, 1, 1)
+fn xa_close(s) = if xa_g(s, 1) == 0 then 0 else let z = db_close(s.c.get()) in let y = xa_s(s, 1, 0) in let w = s.wins.set([]) in 1
+
+## --- the tree -----------------------------------------------------------------------------------------------------------------------------------
+fn xa_pow2(n, p) = if p >= n then p else xa_pow2(n, 2 * p)
+## a set of ids in a buffer of cap places (a power of two): 1 when the id was not there and is put
+fn xa_put(h, cap, id, i) = let v = buf_get_u64le(h, 8 * i) in if v == id then 0 else if v == 0 then (let z = buf_set_u64le(h, 8 * i, id) in 1) else xa_put(h, cap, id, bit_and(i + 1, cap - 1))
+fn xa_in(h, cap, id, i) = let v = buf_get_u64le(h, 8 * i) in if v == id then true else if v == 0 then false else xa_in(h, cap, id, bit_and(i + 1, cap - 1))
+fn xa_slot(cap, id) = bit_and(id * 40503, cap - 1)
+## the nodes as this module keeps them: an id that is not over 0 or was seen before is left out; a parent that is not there is the window (0)
+fn xa_clean(xs) = let cap = xa_pow2(2 * xa_len(xs, 0) + 2, 8) in xa_clean_go(xs, buf_new(8 * cap), cap, Nil)
+fn xa_clean_go(xs, h, cap, acc) = match xs
+    Nil        => db_rev(acc, Nil)
+    Cons(n, t) =>
+        if n.id <= 0 or n.id > 1000000000 or xa_in(h, cap, n.id, xa_slot(cap, n.id)) then xa_clean_go(t, h, cap, acc)
+        else
+            let p = (if n.parent > 0 and n.parent != n.id and xa_in(h, cap, n.parent, xa_slot(cap, n.parent)) then n.parent else 0) in
+            let z = xa_put(h, cap, n.id, xa_slot(cap, n.id)) in
+            xa_clean_go(t, h, cap, Cons({id: n.id, parent: p, role: n.role, name: n.name, value: n.value, x: n.x, y: n.y, w: n.w, h: n.h, flags: n.flags}, acc))
+fn xa_node(xs, id) = match xs
+    Nil        => xa_node0()
+    Cons(h, t) => if h.id == id then h else xa_node(t, id)
+fn xa_kids(xs, p, acc) = match xs
+    Nil        => db_rev(acc, Nil)
+    Cons(h, t) => xa_kids(t, p, if h.parent == p then Cons(h, acc) else acc)
+fn xa_nkids(xs, p, n) = match xs
+    Nil        => n
+    Cons(h, t) => xa_nkids(t, p, if h.parent == p then n + 1 else n)
+## the child number i of p (id 0 when there is none), and the place of a node among the children of its parent
+fn xa_kid(xs, p, i) = match xs
+    Nil        => xa_node0()
+    Cons(h, t) => if h.parent != p then xa_kid(t, p, i) else if i == 0 then h else xa_kid(t, p, i - 1)
+fn xa_place(xs, p, id, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h.id == id then i else xa_place(t, p, id, if h.parent == p then i + 1 else i)
+fn xa_win(ws, win) = match ws
+    Nil        => xa_win0()
+    Cons(h, t) => if h.win == win then h else xa_win(t, win)
+fn xa_win_place(ws, win, i) = match ws
+    Nil        => 0 - 1
+    Cons(h, t) => if h.win == win then i else xa_win_place(t, win, i + 1)
+fn xa_win_at(ws, i) = match ws
+    Nil        => xa_win0()
+    Cons(h, t) => if i == 0 then h else xa_win_at(t, i - 1)
+fn xa_without(ws, win, acc) = match ws
+    Nil        => db_rev(acc, Nil)
+    Cons(h, t) => xa_without(t, win, if h.win == win then acc else Cons(h, acc))
+fn xa_swap(ws, n, acc) = match ws
+    Nil        => db_rev(acc, Nil)
+    Cons(h, t) => xa_swap(t, n, Cons(if h.win == n.win then n else h, acc))
+fn xa_path(win, id) = xa_base() + str(win) + (if id == 0 then "" else "/" + str(id))
+fn xa_num(s, i, e, v) = if i >= e then v else let c = ord_at(s, i) in if c < 48 or c > 57 or v > 1000000000 then 0 - 1 else xa_num(s, i + 1, e, 10 * v + c - 48)
+fn xa_slash(s, i) = if i >= count(s) then i else if ord_at(s, i) == 47 then i else xa_slash(s, i + 1)
+## the object of a path: k = 0 none, 1 the application, 2 a window (wn), 3 a node of it (nd)
+fn xa_obj(s, path) =
+    let b = count(xa_base()) in
+    if path == xa_root() then {k: 1, wn: xa_win0(), nd: xa_node0()}
+    else if count(path) <= b or slice(path, 0, b) != xa_base() then {k: 0, wn: xa_win0(), nd: xa_node0()}
+    else
+        let e = xa_slash(path, b) in
+        let wn = xa_win(s.wins.get(), if e == b then 0 - 1 else xa_num(path, b, e, 0)) in
+        if wn.win <= 0 then {k: 0, wn: wn, nd: xa_node0()}
+        else if e >= count(path) then {k: 2, wn: wn, nd: xa_node0()}
+        else let nd = xa_node(wn.nodes, if e + 1 >= count(path) then 0 - 1 else xa_num(path, e + 1, count(path), 0)) in {k: if nd.id > 0 then 3 else 0, wn: wn, nd: nd}
+fn xa_opath(o) = if o.k == 1 then xa_root() else if o.k == 2 then xa_path((o.wn).win, 0) else xa_path((o.wn).win, (o.nd).id)
+
+## --- what an object is ----------------------------------------------------------------------------------------------------------------------------
+fn xa_roles() = [{r: "button", n: 43, t: "button"}, {r: "check", n: 7, t: "check box"}, {r: "radio", n: 44, t: "radio button"}, {r: "edit", n: 79, t: "entry"}, {r: "text", n: 29, t: "label"}, {r: "list", n: 31, t: "list"}, {r: "listitem", n: 32, t: "list item"}, {r: "tree", n: 65, t: "tree"}, {r: "treeitem", n: 91, t: "tree item"}, {r: "tab", n: 38, t: "page tab list"}, {r: "tabitem", n: 37, t: "page tab"}, {r: "menu", n: 33, t: "menu"}, {r: "menuitem", n: 35, t: "menu item"}, {r: "slider", n: 51, t: "slider"}, {r: "progress", n: 42, t: "progress bar"}, {r: "group", n: 39, t: "panel"}, {r: "image", n: 27, t: "image"}, {r: "link", n: 88, t: "link"}, {r: "scroll", n: 49, t: "scroll pane"}, {r: "document", n: 82, t: "document frame"}, {r: "combo", n: 11, t: "combo box"}, {r: "table", n: 55, t: "table"}, {r: "header", n: 71, t: "header"}, {r: "dialog", n: 16, t: "dialog"}, {r: "separator", n: 50, t: "separator"}]
+fn xa_role_in(xs, r) = match xs
+    Nil        => {r: r, n: 39, t: "panel"}
+    Cons(h, t) => if h.r == r then h else xa_role_in(t, r)
+fn xa_role(o) = if o.k == 1 then {r: "", n: 75, t: "application"} else if o.k == 2 then {r: "", n: 23, t: "frame"} else if (o.nd).role == "edit" and bit_and((o.nd).flags, 256) != 0 then {r: "edit", n: 40, t: "password text"} else xa_role_in(xa_roles(), (o.nd).role)
+fn xa_is(o, r) = o.k == 3 and (o.nd).role == r
+fn xa_has_value(o) = xa_is(o, "slider") or xa_is(o, "progress")
+fn xa_has_text(o) = xa_is(o, "edit") or xa_is(o, "document") or xa_is(o, "combo")
+fn xa_can_edit(o) = xa_has_text(o) and bit_and((o.nd).flags, 132) == 0
+fn xa_text(o) = if o.k != 3 or bit_and((o.nd).flags, 256) != 0 then "" else (o.nd).value
+fn xa_name(o) = if o.k == 1 then xa_app() else if o.k == 2 then (o.wn).title else (o.nd).name
+## the states as two words of 32 bits: active 1, checked 4, collapsed 5, editable 7, enabled 8, expandable 9, expanded 10, focusable 11, focused 12, selectable 22,
+## selected 23, sensitive 24, showing 25, visible 30, checkable 41, read only 43
+fn xa_states(o) =
+    if o.k == 1 then {lo: 256 + 16777216 + 33554432 + 1073741824, hi: 0}
+    else if o.k == 2 then {lo: 256 + 16777216 + 33554432 + 1073741824 + (if (o.wn).act == 1 then 2 else 0) + 2097152, hi: 0}
+    else
+        let f = (o.nd).flags in
+        let on = (fn(bit, v) => if bit_and(f, bit) != 0 then v else 0) in
+        let pick = xa_is(o, "radio") or xa_is(o, "listitem") or xa_is(o, "treeitem") or xa_is(o, "tabitem") in
+        let tick = xa_is(o, "check") or xa_is(o, "radio") in
+        {lo: 1073741824 + (if bit_and(f, 4) == 0 then 256 + 16777216 else 0) + (if bit_and(f, 512) == 0 then 33554432 else 0) + on(1, 2048) + on(2, 4096) + on(8, 16) + on(16, 1024) + on(32, 32) + on(48, 512) + on(64, 8388608) + (if pick then 4194304 else 0) + (if xa_can_edit(o) then 128 else 0),
+         hi: (if tick then 512 else 0) + (if xa_has_text(o) and not xa_can_edit(o) then 2048 else 0)}
+## what can be done to a node: {n: the name of the action, b: what the `a11y` event says}
+fn xa_actions(o) =
+    if o.k != 3 then Nil
+    else
+        let r = (o.nd).role in
+        let f = (o.nd).flags in
+        let a = (if r == "button" or r == "menuitem" or r == "link" or r == "tabitem" then [{n: "click", b: 1}] else if r == "check" then [{n: "toggle", b: 4}] else Nil) in
+        let b = (if bit_and(f, 16) != 0 then Cons({n: "collapse", b: 6}, a) else if bit_and(f, 32) != 0 then Cons({n: "expand", b: 5}, a) else a) in
+        let c = (if r == "radio" or r == "listitem" or r == "treeitem" or r == "tabitem" then Cons({n: "select", b: 7}, b) else b) in
+        db_rev(c, Nil)
+fn xa_action(xs, i) = match xs
+    Nil        => {n: "", b: 0}
+    Cons(h, t) => if i == 0 then h else xa_action(t, i - 1)
+fn xa_ifaces(o) =
+    let a = (if o.k == 1 then ["org.a11y.atspi.Application"] else ["org.a11y.atspi.Component"]) in
+    let b = (if xa_len(xa_actions(o), 0) > 0 then Cons("org.a11y.atspi.Action", a) else a) in
+    let c = (if xa_has_value(o) then Cons("org.a11y.atspi.Value", b) else b) in
+    let d = (if xa_has_text(o) then Cons("org.a11y.atspi.Text", if xa_can_edit(o) then Cons("org.a11y.atspi.EditableText", c) else c) else c) in
+    Cons(xa_ia(), d)
+fn xa_px(v, dpi) = let a = v * dpi + 3072 in if a >= 0 then a / 6144 else 0 - (6143 - a) / 6144
+## the box of an object in pixels: of the screen (kind 0), or of its window
+fn xa_box(o, kind) =
+    let w = o.wn in
+    let ox = (if kind == 0 then w.ox else 0) in
+    let oy = (if kind == 0 then w.oy else 0) in
+    if o.k != 3 then {x: ox, y: oy, w: if o.k == 2 then w.pw else 0, h: if o.k == 2 then w.ph else 0}
+    else let n = o.nd in let l = xa_px(n.x, w.dpi) in let t = xa_px(n.y, w.dpi) in {x: ox + l, y: oy + t, w: xa_px(n.x + n.w, w.dpi) - l, h: xa_px(n.y + n.h, w.dpi) - t}
+## the last node of a window that has a place (of the window, in pixels) and is on the screen: what comes later is drawn over
+fn xa_hit(w, xs, px, py, best) = match xs
+    Nil        => best
+    Cons(h, t) => let b = xa_box({k: 3, wn: w, nd: h}, 1) in xa_hit(w, t, px, py, if px >= b.x and py >= b.y and px < b.x + b.w and py < b.y + b.h and bit_and(h.flags, 512) == 0 then h else best)
+## characters of UTF-8: how many, and the byte where the character number n begins
+fn xa_chars(s, i, n) = if i >= count(s) then n else let c = ord_at(s, i) in xa_chars(s, i + 1, if c >= 128 and c < 192 then n else n + 1)
+fn xa_byte(s, n, i) = if n <= 0 or i >= count(s) then i else let c = ord_at(s, i) in xa_byte(s, n - 1, db_min(count(s), i + (if c < 128 then 1 else if c < 224 then 2 else if c < 240 then 3 else 4)))
+fn xa_cut(s, a, b) = let n = xa_chars(s, 0, 0) in let e = (if b < 0 or b > n then n else b) in let f = (if a < 0 then 0 else if a > e then e else a) in slice(s, xa_byte(s, f, 0), xa_byte(s, e, 0))
+fn xa_cp(s, i) = if i >= count(s) then 0 else let c = ord_at(s, i) in let k = (fn(j) => if i + j < count(s) then ord_at(s, i + j) % 64 else 0) in if c < 128 then c else if c < 224 then (c - 192) * 64 + k(1) else if c < 240 then ((c - 224) * 64 + k(1)) * 64 + k(2) else (((c - 240) * 64 + k(1)) * 64 + k(2)) * 64 + k(3)
+## the number a text of digits stands for ("12", "-3.75") as the bits of a double; what is not a number is 0
+fn xa_digits(s, i, v, den, dot) =
+    if i >= count(s) or v > 100000000000000 then {v: v, den: den, e: i}
+    else let c = ord_at(s, i) in if c == 46 and dot == 0 then xa_digits(s, i + 1, v, den, 1) else if c < 48 or c > 57 then {v: v, den: den, e: i} else xa_digits(s, i + 1, 10 * v + c - 48, if dot == 1 then 10 * den else den, dot)
+fn xa_dnum(s) =
+    let neg = count(s) > 0 and ord_at(s, 0) == 45 in
+    let d = xa_digits(s, if neg then 1 else 0, 0, 1, 0) in
+    let bits = xa_ratio(d.v, d.den) in
+    if neg and bits != 0 then 0 - 9223372036854775807 - 1 + bits else bits
+fn xa_ratio(num, den) = if num <= 0 or den <= 0 then 0 else if num >= den then xa_up(num, den, 0) else xa_down(num, den, 0)
+fn xa_up(num, den, e) = if num >= 2 * den then xa_up(num, 2 * den, e + 1) else xa_bits(num, den, e, 0, 53)
+fn xa_down(num, den, e) = if num >= den then xa_bits(num, den, e, 0, 53) else xa_down(2 * num, den, e - 1)
+## den <= num < 2 den: the 53 bits of num / den, the first is 1
+fn xa_bits(num, den, e, m, k) = if k == 0 then (1023 + e) * 4503599627370496 + m - 4503599627370496 else if num >= den then xa_bits(2 * (num - den), den, e, 2 * m + 1, k - 1) else xa_bits(2 * num, den, e, 2 * m, k - 1)
+
+## --- what is told ---------------------------------------------------------------------------------------------------------------------------------
+## an event of AT-SPI: (detail, two numbers, a value, properties); any writes the variant
+fn xa_event(s, path, kind, member, detail, d1, d2, any) =
+    if not xa_on(s) then 0
+    else
+        let w = any(db_w32(db_w32(db_ws(db_w(), detail), d1), d2)) in
+        db_emit(s.c.get(), "", path, "org.a11y.atspi.Event." + kind, member, "siiva\{sv}", db_wae(w, db_wa(w, 8)))
+fn xa_any_i(v) = fn(w) => db_w32(db_wv(w, "i"), v)
+fn xa_any_s(t) = fn(w) => db_ws(db_wv(w, "s"), t)
+fn xa_any_d(bits) = fn(w) => db_w64(db_wv(w, "d"), bits)
+fn xa_any_o(name, path) = fn(w) => db_wo(db_ws(db_wst(db_wv(w, "(so)")), name), path)
+fn xa_any_box(b) = fn(w) => db_w32(db_w32(db_w32(db_w32(db_wst(db_wv(w, "(iiii)")), b.x), b.y), b.w), b.h)
+fn xa_state_ev(s, path, name, on) = xa_event(s, path, "Object", "StateChanged", name, if on then 1 else 0, 0, xa_any_i(0))
+fn xa_flag_ev(s, path, a, b, bit, name) = if bit_and(a, bit) == bit_and(b, bit) then 0 else xa_state_ev(s, path, name, bit_and(b, bit) != 0)
+## what changed in a node that is in the old tree and in the new one
+fn xa_node_diff(s, w, a, b) =
+    let p = xa_path(w.win, b.id) in
+    let o = {k: 3, wn: w, nd: b} in
+    let e1 = (if a.name == b.name then 0 else xa_event(s, p, "Object", "PropertyChange", "accessible-name", 0, 0, xa_any_s(b.name))) in
+    let e2 = (if a.role == b.role then 0 else xa_event(s, p, "Object", "PropertyChange", "accessible-role", 0, 0, xa_any_i((xa_role(o)).n))) in
+    let e3 = (if a.value == b.value or bit_and(b.flags, 256) != 0 then 0
+        else if xa_has_value(o) then xa_event(s, p, "Object", "PropertyChange", "accessible-value", 0, 0, xa_any_d(xa_dnum(b.value)))
+        else if xa_has_text(o) then (let d = (if a.value == "" then 0 else xa_event(s, p, "Object", "TextChanged", "delete", 0, xa_chars(a.value, 0, 0), xa_any_s(a.value))) in if b.value == "" then 0 else xa_event(s, p, "Object", "TextChanged", "insert", 0, xa_chars(b.value, 0, 0), xa_any_s(b.value)))
+        else 0) in
+    let f = (if a.flags == b.flags then 0 else xa_flag_ev(s, p, a.flags, b.flags, 2, "focused") + xa_flag_ev(s, p, a.flags, b.flags, 8, "checked") + xa_flag_ev(s, p, a.flags, b.flags, 16, "expanded") + xa_flag_ev(s, p, a.flags, b.flags, 64, "selected") + xa_flag_ev(s, p, b.flags, a.flags, 4, "enabled") + xa_flag_ev(s, p, b.flags, a.flags, 4, "sensitive") + xa_flag_ev(s, p, b.flags, a.flags, 512, "showing")) in
+    if a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h then 0 else xa_event(s, p, "Object", "BoundsChanged", "", 0, 0, xa_any_box(xa_box(o, 0)))
+fn xa_parent_path(w, n) = xa_path(w.win, n.parent)
+## the nodes of the new tree against the old one: rest is what of the old tree was not looked at yet (the trees are mostly in the same order)
+fn xa_diff_new(s, old, w, xs, rest) = match xs
+    Nil        => 0
+    Cons(b, t) =>
+        let head = (match rest
+            Nil        => xa_node0()
+            Cons(h, _) => h) in
+        let a = (if head.id == b.id then head else xa_node(old.nodes, b.id)) in
+        let z = (if a.id != 0 then (if a.parent == b.parent then xa_node_diff(s, w, a, b) else let g = xa_gone(s, old, a) in xa_came(s, w, b))
+            else if b.parent != 0 and (xa_node(old.nodes, b.parent)).id == 0 then 0
+            else xa_came(s, w, b)) in
+        xa_diff_new(s, old, w, t, if head.id == b.id then (match rest
+            Nil        => Nil
+            Cons(_, r) => r) else rest)
+fn xa_came(s, w, b) = xa_event(s, xa_parent_path(w, b), "Object", "ChildrenChanged", "add", xa_place(w.nodes, b.parent, b.id, 0), 0, xa_any_o(db_name(s.c.get()), xa_path(w.win, b.id)))
+fn xa_gone(s, old, a) = let d = xa_state_ev(s, xa_path(old.win, a.id), "defunct", true) in xa_event(s, xa_parent_path(old, a), "Object", "ChildrenChanged", "remove", xa_place(old.nodes, a.parent, a.id, 0), 0, xa_any_o(db_name(s.c.get()), xa_path(old.win, a.id)))
+## the nodes of the old tree that are not in the new one; only the top of a branch that went is told
+fn xa_diff_old(s, old, w, xs, rest) = match xs
+    Nil        => 0
+    Cons(a, t) =>
+        let head = (match rest
+            Nil        => xa_node0()
+            Cons(h, _) => h) in
+        let b = (if head.id == a.id then head else xa_node(w.nodes, a.id)) in
+        let z = (if b.id != 0 then 0 else if a.parent != 0 and (xa_node(w.nodes, a.parent)).id == 0 then 0 else xa_gone(s, old, a)) in
+        xa_diff_old(s, old, w, t, if head.id == a.id then (match rest
+            Nil        => Nil
+            Cons(_, r) => r) else rest)
+## the tree of a window: info is {win, title, ox, oy: where the window is on the screen in pixels, pw, ph: its size in pixels, dpi}, nodes are
+## {id, parent, role, name, value, x, y, w, h, flags} with parents first, in 1/64 of a logical pixel of the window. 1 when a reader can see it; 0 when there
+## is no accessibility bus (xa_err says why)
+fn xa_set(s, info, nodes, alt) =
+    if xa_open(s, alt) == 0 then 0
+    else
+        let old = xa_win(s.wins.get(), info.win) in
+        let w = {win: info.win, title: info.title, ox: info.ox, oy: info.oy, pw: info.pw, ph: info.ph, dpi: if info.dpi < 24 then 96 else info.dpi, act: old.act, nodes: xa_clean(nodes)} in
+        if info.win <= 0 then 0
+        else if old.win == 0 then
+            let z = s.wins.set(db_rev(Cons(w, db_rev(s.wins.get(), Nil)), Nil)) in
+            let e = xa_event(s, xa_root(), "Object", "ChildrenChanged", "add", xa_win_place(s.wins.get(), w.win, 0), 0, xa_any_o(db_name(s.c.get()), xa_path(w.win, 0))) in
+            let c = xa_event(s, xa_path(w.win, 0), "Window", "Create", "", 0, 0, xa_any_s(w.title)) in
+            if xa_on(s) then 1 else 0
+        else
+            let z = s.wins.set(xa_swap(s.wins.get(), w, Nil)) in
+            let t = (if old.title == w.title then 0 else xa_event(s, xa_path(w.win, 0), "Object", "PropertyChange", "accessible-name", 0, 0, xa_any_s(w.title))) in
+            let b = (if old.ox == w.ox and old.oy == w.oy and old.pw == w.pw and old.ph == w.ph then 0 else xa_event(s, xa_path(w.win, 0), "Object", "BoundsChanged", "", 0, 0, xa_any_box(xa_box({k: 2, wn: w, nd: xa_node0()}, 0)))) in
+            let g = xa_diff_old(s, old, w, old.nodes, w.nodes) in
+            let n = xa_diff_new(s, old, w, w.nodes, old.nodes) in
+            if xa_on(s) then 1 else 0
+## a window is closed
+fn xa_drop(s, win) =
+    let old = xa_win(s.wins.get(), win) in
+    if old.win == 0 or not xa_on(s) then 0
+    else
+        let i = xa_win_place(s.wins.get(), win, 0) in
+        let d = xa_event(s, xa_path(win, 0), "Window", "Destroy", "", 0, 0, xa_any_s(old.title)) in
+        let z = s.wins.set(xa_without(s.wins.get(), win, Nil)) in
+        let e = xa_event(s, xa_root(), "Object", "ChildrenChanged", "remove", i, 0, xa_any_o(db_name(s.c.get()), xa_path(win, 0))) in
+        1
+## a window has the keyboard, or lost it
+fn xa_active(s, win, on) =
+    let old = xa_win(s.wins.get(), win) in
+    if old.win == 0 or not xa_on(s) or old.act == (if on then 1 else 0) then 0
+    else
+        let w = {win: old.win, title: old.title, ox: old.ox, oy: old.oy, pw: old.pw, ph: old.ph, dpi: old.dpi, act: if on then 1 else 0, nodes: old.nodes} in
+        let z = s.wins.set(xa_swap(s.wins.get(), w, Nil)) in
+        let a = xa_event(s, xa_path(win, 0), "Window", if on then "Activate" else "Deactivate", "", 0, 0, xa_any_s(old.title)) in
+        xa_state_ev(s, xa_path(win, 0), "active", on)
+
+## --- the answers ----------------------------------------------------------------------------------------------------------------------------------
+fn xa_ref(s, w, o) = db_wo(db_ws(db_wst(w), db_name(s.c.get())), xa_opath(o))
+fn xa_noref(w) = db_wo(db_ws(db_wst(w), ""), xa_null())
+fn xa_node_ref(s, w, wn, nd) = if nd.id == 0 then xa_noref(w) else xa_ref(s, w, {k: 3, wn: wn, nd: nd})
+fn xa_parent_ref(s, w, o) =
+    if o.k == 1 then (let d = s.desk.get() in if d.p == "" then xa_noref(w) else db_wo(db_ws(db_wst(w), d.n), d.p))
+    else if o.k == 2 then xa_ref(s, w, {k: 1, wn: o.wn, nd: o.nd})
+    else if (o.nd).parent == 0 then xa_ref(s, w, {k: 2, wn: o.wn, nd: xa_node0()})
+    else xa_node_ref(s, w, o.wn, xa_node((o.wn).nodes, (o.nd).parent))
+fn xa_count(s, o) = if o.k == 1 then xa_len(s.wins.get(), 0) else if o.k == 2 then xa_nkids((o.wn).nodes, 0, 0) else xa_nkids((o.wn).nodes, (o.nd).id, 0)
+fn xa_child_ref(s, w, o, i) =
+    if i < 0 then xa_noref(w)
+    else if o.k == 1 then (let wn = xa_win_at(s.wins.get(), i) in if wn.win == 0 then xa_noref(w) else xa_ref(s, w, {k: 2, wn: wn, nd: xa_node0()}))
+    else xa_node_ref(s, w, o.wn, xa_kid((o.wn).nodes, if o.k == 2 then 0 else (o.nd).id, i))
+fn xa_win_refs(s, w, ws) = match ws
+    Nil        => w
+    Cons(h, t) => xa_win_refs(s, xa_ref(s, w, {k: 2, wn: h, nd: xa_node0()}), t)
+fn xa_node_refs(s, w, wn, xs) = match xs
+    Nil        => w
+    Cons(h, t) => xa_node_refs(s, xa_node_ref(s, w, wn, h), wn, t)
+fn xa_index(s, o) = if o.k == 1 then 0 - 1 else if o.k == 2 then xa_win_place(s.wins.get(), (o.wn).win, 0) else xa_place((o.wn).nodes, (o.nd).parent, (o.nd).id, 0)
+fn xa_locale() = let l = os_getenv("LANG") in if l == "" then "en_US" else slice(l, 0, db_upto(l, 46, 0))
+## a property as a variant at the end of w: 1 when the object has it
+fn xa_prop(s, o, iface, name, w) =
+    if iface == xa_ia() then
+        if name == "Name" then (let z = db_ws(db_wv(w, "s"), xa_name(o)) in 1)
+        else if name == "Description" or name == "HelpText" then (let z = db_ws(db_wv(w, "s"), "") in 1)
+        else if name == "Parent" then (let z = xa_parent_ref(s, db_wv(w, "(so)"), o) in 1)
+        else if name == "ChildCount" then (let z = db_w32(db_wv(w, "i"), xa_count(s, o)) in 1)
+        else if name == "Locale" then (let z = db_ws(db_wv(w, "s"), xa_locale()) in 1)
+        else if name == "AccessibleId" then (let z = db_ws(db_wv(w, "s"), if o.k == 3 then str((o.nd).id) else "") in 1)
+        else 0
+    else if iface == "org.a11y.atspi.Application" and o.k == 1 then
+        if name == "ToolkitName" then (let z = db_ws(db_wv(w, "s"), "lume") in 1)
+        else if name == "Version" or name == "ToolkitVersion" then (let z = db_ws(db_wv(w, "s"), "1.0") in 1)
+        else if name == "AtspiVersion" then (let z = db_ws(db_wv(w, "s"), "2.1") in 1)
+        else if name == "Id" then (let z = db_w32(db_wv(w, "i"), xa_g(s, 2)) in 1)
+        else 0
+    else if iface == "org.a11y.atspi.Action" and name == "NActions" then (let z = db_w32(db_wv(w, "i"), xa_len(xa_actions(o), 0)) in 1)
+    else if iface == "org.a11y.atspi.Value" and xa_has_value(o) then
+        if name == "CurrentValue" then (let z = db_w64(db_wv(w, "d"), xa_dnum((o.nd).value)) in 1)
+        else if name == "MinimumValue" or name == "MaximumValue" or name == "MinimumIncrement" then (let z = db_w64(db_wv(w, "d"), 0) in 1)
+        else if name == "Text" then (let z = db_ws(db_wv(w, "s"), (o.nd).value) in 1)
+        else 0
+    else if iface == "org.a11y.atspi.Text" and xa_has_text(o) and (name == "CharacterCount" or name == "CaretOffset") then (let z = db_w32(db_wv(w, "i"), xa_chars(xa_text(o), 0, 0)) in 1)
+    else if iface == "org.a11y.atspi.Component" and o.k != 1 and name == "ScreenExtents" then (let b = xa_box(o, 0) in let z = db_w32(db_w32(db_w32(db_w32(db_wst(db_wv(w, "(iiii)")), b.x), b.y), b.w), b.h) in 1)
+    else 0
+fn xa_prop_names(iface) =
+    if iface == xa_ia() then ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText"]
+    else if iface == "org.a11y.atspi.Application" then ["ToolkitName", "Version", "ToolkitVersion", "AtspiVersion", "Id"]
+    else if iface == "org.a11y.atspi.Action" then ["NActions"]
+    else if iface == "org.a11y.atspi.Value" then ["CurrentValue", "MinimumValue", "MaximumValue", "MinimumIncrement", "Text"]
+    else if iface == "org.a11y.atspi.Text" then ["CharacterCount", "CaretOffset"]
+    else if iface == "org.a11y.atspi.Component" then ["ScreenExtents"]
+    else Nil
+## each property an object has: the entry is written first and taken back (the writer is cut) when the object does not have it
+fn xa_props(s, o, iface, xs, w) = match xs
+    Nil        => w
+    Cons(h, t) =>
+        let at0 = db_wn(w) in
+        let e = db_ws(db_wst(w), h) in
+        let z = (if xa_prop(s, o, iface, h, w) == 1 then 0 else buf_len(buf_set_u64le(w.s, 0, at0))) in
+        xa_props(s, o, iface, t, w)
+## an action a reader asked for goes to the program as an event of the window
+fn xa_ask(s, o, b, t) = if o.k != 3 or bit_and((o.nd).flags, 4) != 0 then false else let z = s.out.set(Cons({win: (o.wn).win, a: (o.nd).id, b: b, t: t}, s.out.get())) in true
+fn xa_unknown(c, m) = db_fail(c, m, "org.freedesktop.DBus.Error.UnknownMethod", "std/uidraw does not serve " + m.iface + "." + m.member + " at " + m.path)
+fn xa_bool(c, m, on) = db_reply(c, m, "b", db_wb(db_w(), on))
+fn xa_box_reply(c, m, b) = db_reply(c, m, "(iiii)", db_w32(db_w32(db_w32(db_w32(db_wst(db_w()), b.x), b.y), b.w), b.h))
+fn xa_accessible(s, c, m, o) =
+    let r = db_body(m) in
+    let k = m.member in
+    if k == "GetChildAtIndex" then db_reply(c, m, "(so)", xa_child_ref(s, db_w(), o, db_ri32(r)))
+    else if k == "GetChildren" then
+        let w = db_w() in
+        let a = db_wa(w, 8) in
+        let z = (if o.k == 1 then xa_win_refs(s, w, s.wins.get()) else xa_node_refs(s, w, o.wn, xa_kids((o.wn).nodes, if o.k == 2 then 0 else (o.nd).id, Nil))) in
+        db_reply(c, m, "a(so)", db_wae(w, a))
+    else if k == "GetIndexInParent" then db_reply(c, m, "i", db_w32(db_w(), xa_index(s, o)))
+    else if k == "GetRelationSet" then (let w = db_w() in db_reply(c, m, "a(ua(so))", db_wae(w, db_wa(w, 8))))
+    else if k == "GetRole" then db_reply(c, m, "u", db_w32(db_w(), (xa_role(o)).n))
+    else if k == "GetRoleName" or k == "GetLocalizedRoleName" then db_reply(c, m, "s", db_ws(db_w(), (xa_role(o)).t))
+    else if k == "GetState" then (let st = xa_states(o) in let w = db_w() in let a = db_wa(w, 4) in db_reply(c, m, "au", db_wae(db_w32(db_w32(w, st.lo), st.hi), a)))
+    else if k == "GetAttributes" then (let w = db_w() in let a = db_wa(w, 8) in db_reply(c, m, "a\{ss}", db_wae(db_ws(db_ws(db_wst(w), "toolkit"), "lume"), a)))
+    else if k == "GetApplication" then db_reply(c, m, "(so)", xa_ref(s, db_w(), {k: 1, wn: o.wn, nd: o.nd}))
+    else if k == "GetInterfaces" then db_reply(c, m, "as", db_was(db_w(), xa_ifaces(o)))
+    else xa_unknown(c, m)
+fn xa_component(s, c, m, o) =
+    let r = db_body(m) in
+    let k = m.member in
+    if k == "Contains" then (let px = db_ri32(r) in let py = db_ri32(r) in let b = xa_box(o, if db_r32(r) == 0 then 0 else 1) in xa_bool(c, m, px >= b.x and py >= b.y and px < b.x + b.w and py < b.y + b.h))
+    else if k == "GetAccessibleAtPoint" then
+        let px = db_ri32(r) in
+        let py = db_ri32(r) in
+        let scr = db_r32(r) == 0 in
+        let w = o.wn in
+        let lx = (if scr then px - w.ox else px) in
+        let ly = (if scr then py - w.oy else py) in
+        let h = xa_hit(w, w.nodes, lx, ly, xa_node0()) in
+        if lx < 0 or ly < 0 or lx >= w.pw or ly >= w.ph then db_reply(c, m, "(so)", xa_noref(db_w()))
+        else if h.id == 0 then db_reply(c, m, "(so)", xa_ref(s, db_w(), {k: 2, wn: w, nd: xa_node0()}))
+        else db_reply(c, m, "(so)", xa_node_ref(s, db_w(), w, h))
+    else if k == "GetExtents" then xa_box_reply(c, m, xa_box(o, if db_r32(r) == 0 then 0 else 1))
+    else if k == "GetPosition" then (let b = xa_box(o, if db_r32(r) == 0 then 0 else 1) in db_reply(c, m, "ii", db_w32(db_w32(db_w(), b.x), b.y)))
+    else if k == "GetSize" then (let b = xa_box(o, 0) in db_reply(c, m, "ii", db_w32(db_w32(db_w(), b.w), b.h)))
+    else if k == "GetLayer" then db_reply(c, m, "u", db_w32(db_w(), if o.k == 2 then 7 else 3))
+    else if k == "GetMDIZOrder" then db_reply(c, m, "n", db_w16(db_w(), 0))
+    else if k == "GetAlpha" then db_reply(c, m, "d", db_w64(db_w(), db_dbits(1)))
+    else if k == "GrabFocus" then xa_bool(c, m, o.k == 3 and bit_and((o.nd).flags, 1) != 0 and xa_ask(s, o, 2, ""))
+    else if k == "ScrollTo" or k == "ScrollToPoint" then xa_bool(c, m, xa_ask(s, o, 8, ""))
+    else xa_unknown(c, m)
+fn xa_action_rows(w, xs) = match xs
+    Nil        => w
+    Cons(h, t) => xa_action_rows(db_ws(db_ws(db_ws(db_wst(w), h.n), ""), ""), t)
+fn xa_action_iface(s, c, m, o) =
+    let r = db_body(m) in
+    let k = m.member in
+    let xs = xa_actions(o) in
+    if k == "GetName" or k == "GetLocalizedName" then db_reply(c, m, "s", db_ws(db_w(), (xa_action(xs, db_ri32(r))).n))
+    else if k == "GetDescription" or k == "GetKeyBinding" then db_reply(c, m, "s", db_ws(db_w(), ""))
+    else if k == "GetActions" then (let w = db_w() in let a = db_wa(w, 8) in db_reply(c, m, "a(sss)", db_wae(xa_action_rows(w, xs), a)))
+    else if k == "DoAction" then (let i = db_ri32(r) in let a = xa_action(xs, if i < 0 then 1000000 else i) in xa_bool(c, m, a.b != 0 and xa_ask(s, o, a.b, "")))
+    else xa_unknown(c, m)
+fn xa_piece(c, m, t, a, b) = db_reply(c, m, "(sii)", db_w32(db_w32(db_ws(db_wst(db_w()), t), a), b))
+fn xa_text_iface(s, c, m, o) =
+    let r = db_body(m) in
+    let k = m.member in
+    let t = xa_text(o) in
+    let n = xa_chars(t, 0, 0) in
+    if k == "GetText" then (let a = db_ri32(r) in let b = db_ri32(r) in db_reply(c, m, "s", db_ws(db_w(), xa_cut(t, a, b))))
+    else if k == "GetCharacterAtOffset" then (let i = db_ri32(r) in db_reply(c, m, "i", db_w32(db_w(), if i < 0 or i >= n then 0 else xa_cp(t, xa_byte(t, i, 0)))))
+    else if k == "GetStringAtOffset" or k == "GetTextAtOffset" then xa_piece(c, m, t, 0, n)
+    else if k == "GetTextBeforeOffset" then xa_piece(c, m, "", 0, 0)
+    else if k == "GetTextAfterOffset" then xa_piece(c, m, "", n, n)
+    else if k == "GetNSelections" then db_reply(c, m, "i", db_w32(db_w(), 0))
+    else if k == "GetSelection" then db_reply(c, m, "ii", db_w32(db_w32(db_w(), n), n))
+    else if k == "SetCaretOffset" or k == "AddSelection" or k == "RemoveSelection" or k == "SetSelection" then xa_bool(c, m, false)
+    else if k == "GetDefaultAttributes" or k == "GetDefaultAttributeSet" then (let w = db_w() in db_reply(c, m, "a\{ss}", db_wae(w, db_wa(w, 8))))
+    else if k == "GetAttributes" or k == "GetAttributeRun" then (let w = db_w() in db_reply(c, m, "a\{ss}ii", db_w32(db_w32(db_wae(w, db_wa(w, 8)), 0), n)))
+    else if k == "GetCharacterExtents" or k == "GetRangeExtents" then (let b = xa_box(o, 0) in db_reply(c, m, "iiii", db_w32(db_w32(db_w32(db_w32(db_w(), b.x), b.y), b.w), b.h)))
+    else if k == "GetOffsetAtPoint" then db_reply(c, m, "i", db_w32(db_w(), 0))
+    else xa_unknown(c, m)
+fn xa_edit_iface(s, c, m, o) =
+    let r = db_body(m) in
+    let k = m.member in
+    let t = xa_text(o) in
+    if k == "SetTextContents" then (let v = db_rs(r) in xa_bool(c, m, xa_ask(s, o, 3, v)))
+    else if k == "InsertText" then (let p = db_ri32(r) in let v = db_rs(r) in xa_bool(c, m, xa_ask(s, o, 3, xa_cut(t, 0, if p < 0 then 0 else p) + v + xa_cut(t, if p < 0 then 0 else p, 0 - 1))))
+    else if k == "DeleteText" then (let a = db_ri32(r) in let b = db_ri32(r) in xa_bool(c, m, xa_ask(s, o, 3, xa_cut(t, 0, if a < 0 then 0 else a) + xa_cut(t, if b < a then a else b, 0 - 1))))
+    else if k == "CopyText" or k == "CutText" or k == "PasteText" then xa_bool(c, m, false)
+    else xa_unknown(c, m)
+fn xa_properties(s, c, m, o) =
+    let r = db_body(m) in
+    let iface = db_rs(r) in
+    if m.member == "Get" then
+        let w = db_w() in
+        if xa_prop(s, o, iface, db_rs(r), w) == 1 then db_reply(c, m, "v", w) else db_fail(c, m, "org.freedesktop.DBus.Error.UnknownProperty", "std/uidraw has no such property of " + iface)
+    else if m.member == "GetAll" then (let w = db_w() in let a = db_wa(w, 8) in db_reply(c, m, "a\{sv}", db_wae(xa_props(s, o, iface, xa_prop_names(iface), w), a)))
+    else if m.member == "Set" then
+        let name = db_rs(r) in
+        let g = db_rg(r) in
+        if iface == "org.a11y.atspi.Application" and name == "Id" and g == "i" and o.k == 1 then (let z = xa_s(s, 2, db_ri32(r)) in db_reply(c, m, "", db_w()))
+        else if iface == "org.a11y.atspi.Value" and name == "CurrentValue" and g == "d" and xa_has_value(o) and xa_ask(s, o, 3, str(db_dint(db_r64(r)))) then db_reply(c, m, "", db_w())
+        else db_fail(c, m, "org.freedesktop.DBus.Error.PropertyReadOnly", "std/uidraw does not set " + iface + "." + name)
+    else xa_unknown(c, m)
+fn xa_arg(xs, way) = match xs
+    Nil        => ""
+    Cons(h, t) => "<arg type='" + h + "' direction='" + way + "'/>" + xa_arg(t, way)
+fn xa_m(name, ins, outs) = "<method name='" + name + "'>" + xa_arg(ins, "in") + xa_arg(outs, "out") + "</method>"
+fn xa_p(name, sig, access) = "<property name='" + name + "' type='" + sig + "' access='" + access + "'/>"
+fn xa_xml_of(i) =
+    if i == xa_ia() then xa_p("Name", "s", "read") + xa_p("Description", "s", "read") + xa_p("Parent", "(so)", "read") + xa_p("ChildCount", "i", "read") + xa_p("Locale", "s", "read") + xa_p("AccessibleId", "s", "read") + xa_p("HelpText", "s", "read") + xa_m("GetChildAtIndex", ["i"], ["(so)"]) + xa_m("GetChildren", Nil, ["a(so)"]) + xa_m("GetIndexInParent", Nil, ["i"]) + xa_m("GetRelationSet", Nil, ["a(ua(so))"]) + xa_m("GetRole", Nil, ["u"]) + xa_m("GetRoleName", Nil, ["s"]) + xa_m("GetLocalizedRoleName", Nil, ["s"]) + xa_m("GetState", Nil, ["au"]) + xa_m("GetAttributes", Nil, ["a\{ss}"]) + xa_m("GetApplication", Nil, ["(so)"]) + xa_m("GetInterfaces", Nil, ["as"])
+    else if i == "org.a11y.atspi.Application" then xa_p("ToolkitName", "s", "read") + xa_p("Version", "s", "read") + xa_p("ToolkitVersion", "s", "read") + xa_p("AtspiVersion", "s", "read") + xa_p("Id", "i", "readwrite") + xa_m("GetLocale", ["u"], ["s"])
+    else if i == "org.a11y.atspi.Component" then xa_p("ScreenExtents", "(iiii)", "read") + xa_m("Contains", ["i", "i", "u"], ["b"]) + xa_m("GetAccessibleAtPoint", ["i", "i", "u"], ["(so)"]) + xa_m("GetExtents", ["u"], ["(iiii)"]) + xa_m("GetPosition", ["u"], ["i", "i"]) + xa_m("GetSize", Nil, ["i", "i"]) + xa_m("GetLayer", Nil, ["u"]) + xa_m("GetMDIZOrder", Nil, ["n"]) + xa_m("GrabFocus", Nil, ["b"]) + xa_m("GetAlpha", Nil, ["d"]) + xa_m("ScrollTo", ["u"], ["b"])
+    else if i == "org.a11y.atspi.Action" then xa_p("NActions", "i", "read") + xa_m("GetDescription", ["i"], ["s"]) + xa_m("GetName", ["i"], ["s"]) + xa_m("GetLocalizedName", ["i"], ["s"]) + xa_m("GetKeyBinding", ["i"], ["s"]) + xa_m("GetActions", Nil, ["a(sss)"]) + xa_m("DoAction", ["i"], ["b"])
+    else if i == "org.a11y.atspi.Value" then xa_p("MinimumValue", "d", "read") + xa_p("MaximumValue", "d", "read") + xa_p("MinimumIncrement", "d", "read") + xa_p("CurrentValue", "d", "readwrite") + xa_p("Text", "s", "read")
+    else if i == "org.a11y.atspi.Text" then xa_p("CharacterCount", "i", "read") + xa_p("CaretOffset", "i", "read") + xa_m("GetText", ["i", "i"], ["s"]) + xa_m("GetCharacterAtOffset", ["i"], ["i"]) + xa_m("GetStringAtOffset", ["i", "u"], ["s", "i", "i"]) + xa_m("GetTextAtOffset", ["i", "u"], ["s", "i", "i"]) + xa_m("GetNSelections", Nil, ["i"]) + xa_m("GetSelection", ["i"], ["i", "i"]) + xa_m("SetCaretOffset", ["i"], ["b"]) + xa_m("GetCharacterExtents", ["i", "u"], ["i", "i", "i", "i"]) + xa_m("GetOffsetAtPoint", ["i", "i", "u"], ["i"])
+    else if i == "org.a11y.atspi.EditableText" then xa_m("SetTextContents", ["s"], ["b"]) + xa_m("InsertText", ["i", "s", "i"], ["b"]) + xa_m("DeleteText", ["i", "i"], ["b"])
+    else ""
+fn xa_xml_ifaces(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => "<interface name='" + h + "'>" + xa_xml_of(h) + "</interface>" + xa_xml_ifaces(t)
+fn xa_xml_wins(ws) = match ws
+    Nil        => ""
+    Cons(h, t) => "<node name='" + str(h.win) + "'/>" + xa_xml_wins(t)
+fn xa_xml_nodes(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => "<node name='" + str(h.id) + "'/>" + xa_xml_nodes(t)
+fn xa_xml(s, o) =
+    "<!DOCTYPE node PUBLIC '-//freedesktop//DTD D-BUS Object Introspection 1.0//EN' 'http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd'><node>"
+    + xa_xml_ifaces(xa_ifaces(o))
+    + "<interface name='org.freedesktop.DBus.Properties'>" + xa_m("Get", ["s", "s"], ["v"]) + xa_m("GetAll", ["s"], ["a\{sv}"]) + xa_m("Set", ["s", "s", "v"], Nil) + "</interface>"
+    + "<interface name='org.freedesktop.DBus.Introspectable'>" + xa_m("Introspect", Nil, ["s"]) + "</interface>"
+    + (if o.k == 2 then xa_xml_nodes((o.wn).nodes) else "") + "</node>"
+## the paths over the objects, which tools walk through: each answers the names under it
+fn xa_xml_over(s, path) =
+    let kids = (if path == "/" then "<node name='org'/>" else if path == "/org" then "<node name='a11y'/>" else if path == "/org/a11y" then "<node name='atspi'/>" else if path == "/org/a11y/atspi" then "<node name='accessible'/>" else if path == "/org/a11y/atspi/accessible" then "<node name='root'/>" + xa_xml_wins(s.wins.get()) else "") in
+    if kids == "" then "" else "<node><interface name='org.freedesktop.DBus.Introspectable'>" + xa_m("Introspect", Nil, ["s"]) + "</interface>" + kids + "</node>"
+## the cache: every object at once, as (itself, the application, its parent, its place, its children, interfaces, name, role, description, states)
+fn xa_item_all(s, w, o) =
+    let st = xa_states(o) in
+    let r = xa_parent_ref(s, xa_ref(s, xa_ref(s, db_wst(w), o), {k: 1, wn: o.wn, nd: o.nd}), o) in
+    let n = db_w32(db_ws(db_was(db_w32(db_w32(w, xa_index(s, o)), xa_count(s, o)), xa_ifaces(o)), xa_name(o)), (xa_role(o)).n) in
+    let d = db_ws(w, "") in
+    let k = db_wa(w, 4) in
+    db_wae(db_w32(db_w32(w, st.lo), st.hi), k)
+fn xa_items_nodes(s, w, wn, xs) = match xs
+    Nil        => w
+    Cons(h, t) => xa_items_nodes(s, xa_item_all(s, w, {k: 3, wn: wn, nd: h}), wn, t)
+fn xa_items_wins(s, w, ws) = match ws
+    Nil        => w
+    Cons(h, t) => xa_items_wins(s, xa_items_nodes(s, xa_item_all(s, w, {k: 2, wn: h, nd: xa_node0()}), h, h.nodes), t)
+fn xa_cache(s, c, m) =
+    let w = db_w() in
+    let a = db_wa(w, 8) in
+    let z = xa_items_wins(s, xa_item_all(s, w, {k: 1, wn: xa_win0(), nd: xa_node0()}), s.wins.get()) in
+    db_reply(c, m, "a((so)(so)(so)iiassusau)", db_wae(w, a))
+fn xa_handle(s, m) =
+    let c = s.c.get() in
+    let o = xa_obj(s, m.path) in
+    if m.ty != 1 then 0
+    else if m.iface == "org.freedesktop.DBus.Peer" and m.member == "Ping" then db_reply(c, m, "", db_w())
+    else if m.path == "/org/a11y/atspi/cache" and m.iface == "org.a11y.atspi.Cache" and m.member == "GetItems" then xa_cache(s, c, m)
+    else if m.member == "Introspect" and o.k == 0 and xa_xml_over(s, m.path) != "" then db_reply(c, m, "s", db_ws(db_w(), xa_xml_over(s, m.path)))
+    else if o.k == 0 then db_fail(c, m, "org.freedesktop.DBus.Error.UnknownObject", "std/uidraw has no object " + m.path)
+    else if m.iface == "org.freedesktop.DBus.Properties" then xa_properties(s, c, m, o)
+    else if m.member == "Introspect" then db_reply(c, m, "s", db_ws(db_w(), xa_xml(s, o)))
+    else if m.iface == xa_ia() then xa_accessible(s, c, m, o)
+    else if m.iface == "org.a11y.atspi.Application" and o.k == 1 and m.member == "GetLocale" then db_reply(c, m, "s", db_ws(db_w(), xa_locale()))
+    else if m.iface == "org.a11y.atspi.Component" and o.k != 1 then xa_component(s, c, m, o)
+    else if m.iface == "org.a11y.atspi.Action" and o.k == 3 then xa_action_iface(s, c, m, o)
+    else if m.iface == "org.a11y.atspi.Text" and xa_has_text(o) then xa_text_iface(s, c, m, o)
+    else if m.iface == "org.a11y.atspi.EditableText" and xa_can_edit(o) then xa_edit_iface(s, c, m, o)
+    else xa_unknown(c, m)
+## answers what readers asked since the last call; what they want done comes back, first the oldest: {win, a: the node, b: 1 invoke, 2 focus, 3 value in t,
+## 4 toggle, 5 expand, 6 collapse, 7 select, 8 scroll to it; t}
+fn xa_serve(s) = if not xa_on(s) then Nil else let z = xa_serve_go(s, 512) in let r = db_rev(s.out.get(), Nil) in let e = s.out.set([]) in r
+fn xa_serve_go(s, n) = if n <= 0 then 0 else let m = db_take(s.c.get()) in if m.ty == 0 then 0 else let z = xa_handle(s, m) in xa_serve_go(s, n - 1)

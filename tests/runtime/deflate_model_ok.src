@@ -1,0 +1,169 @@
+## deflate_model_ok.src -- std/deflate against the value of a stream. The model of a DEFLATE stream (`@model`, type
+## Deflated) is what the reference decoder `rfd_inflate` says it stands for. Here the laws of deflate.src that the prover
+## leaves to the run are run: on thousands of inputs made from a seed, the fast decoder says what the model says (the
+## same bytes and the same end, or both refuse), also on streams that are cut, changed or noise, also with a limit on
+## the output; what deflate writes at every level stands for its input; the tables written as arithmetic are the RFC's.
+## Run: lume test tests/runtime/deflate_model_ok.src   (about a minute: the reference decoder is slow on purpose)
+use deflate
+
+fn rnd(x) = (x * 1103515245 + 12345) % 2147483648
+fn hexv(c) = if c >= "0" and c <= "9" then ord(c) - 48 else ord(c) - 87
+fn unhex(s) = let b = buf_new(count(s) / 2) in unhex_go(s, b, 0)
+fn unhex_go(s, b, i) = if i >= count(s) / 2 then b else let w = buf_set(b, i, hexv(at(s, 2 * i)) * 16 + hexv(at(s, 2 * i + 1))) in unhex_go(s, b, i + 1)
+
+## --- inputs from a seed: eight kinds, so that every kind of block and every edge of a length and of a distance comes
+fn periods() = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129, 192, 193, 256, 257, 384, 385, 512, 513, 768, 769, 1024, 1025]
+fn g_size(kind, q) = if kind == 0 then q * 13 % 300 else if kind == 1 then 50 + q * 29 % 500 else if kind == 2 then 1 + q * 17 % 700 else if kind == 3 then rfd_nth(periods(), q % 37) * 2 + q % 290 else if kind == 4 then q % 4 else if kind == 5 then 20 + q * 31 % 600 else if kind == 6 then 1 + q * 7 % 400 else 14 + q % 256 + q % 5
+fn g_byte(b, i, x, kind, q) =
+    if kind == 0 then
+        x / 65536 % 256
+    else if kind == 1 then
+        97 + x / 65536 % 6
+    else if kind == 2 then
+        65 + i / (1 + q * 37 % 700) % 3
+    else if kind == 3 then
+        (i % rfd_nth(periods(), q % 37)) * 40503 / 16 % 256
+    else if kind == 4 then
+        x / 65536 % 256
+    else if kind == 5 then
+        (if i > 0 and x / 65536 % 4 != 0 then buf_get(b, i - 1 - x / 1024 % i) else x / 65536 % 256)
+    else if kind == 6 then
+        48 + (if q % 9 == 0 then 0 else x / 65536 % 2)
+    else
+        (if i < 10 then x / 65536 % 256 else if i < 14 + q % 256 then 88 else x / 65536 % 256)
+fn g_fill(b, i, n, x, kind, q) = if i >= n then b else let w = buf_set(b, i, g_byte(b, i, x, kind, q)) in g_fill(b, i + 1, n, rnd(x), kind, q)
+fn gen(seed) = let kind = seed % 8 in let q = seed / 8 in let n = g_size(kind, q) in g_fill(buf_new(n), 0, n, rnd(seed + 7), kind, q)
+
+## the bytes of the list m are the bytes of b from off
+fn same_list(b, i, n, m) = match m
+    Nil        => i == n
+    Cons(h, t) => i < n and buf_get(b, i) == h and same_list(b, i + 1, n, t)
+
+## --- (2) and (1) on what deflate writes: the model of the output is the input, and the fast decoder says the model
+fn round_ok(seed) =
+    let b = gen(seed) in
+    let d = deflate_level(b, 0, buf_len(b), seed / 3 % 10) in
+    let m = rfd_inflate(d.buf, 0, d.n) in
+    m.ok == 1 and m.n == buf_len(b) and m.next == d.n and same_list(b, 0, buf_len(b), m.bytes) and df_same(inflate_buf(d.buf, 0, d.n), m) == 1 and df_round(b, 0, buf_len(b), d) == 1
+## the first seed from a that fails, -1 when none does
+fn first_bad_round(a, e) = if a >= e then 0 - 1 else if round_ok(a) then first_bad_round(a + 1, e) else a
+fn test_round_trip_seeds_0_to_700() = first_bad_round(0, 700) == 0 - 1
+fn test_round_trip_seeds_700_to_1400() = first_bad_round(700, 1400) == 0 - 1
+fn test_round_trip_seeds_1400_to_2100() = first_bad_round(1400, 2100) == 0 - 1
+fn test_round_trip_seeds_2100_to_2800() = first_bad_round(2100, 2800) == 0 - 1
+
+## the three kinds of block all came, at the head of what the seeds gave (bits 1 and 2 of the first byte)
+fn kind_seen(a, e, k) = if a >= e then 0 else let b = gen(a) in let d = deflate_level(b, 0, buf_len(b), a / 3 % 10) in if d.n > 0 and buf_get(d.buf, 0) / 2 % 4 == k then 1 else kind_seen(a + 1, e, k)
+fn test_every_kind_of_block_came() = kind_seen(0, 400, 0) == 1 and kind_seen(0, 400, 1) == 1 and kind_seen(0, 400, 2) == 1
+
+## --- (1) on streams nobody wrote: cut, one or two bits changed, noise. The two decoders refuse together or agree
+fn spoil(d, n, x, mode) =
+    if mode == 0 then
+        let c = buf_slice(d, 0, n) in
+        let p = x / 8 % (n * 8) in
+        let w = buf_set(c, p / 8, bit_xor(buf_get(c, p / 8), bit_shl(1, p % 8))) in
+        {b: c, n: n}
+    else if mode == 1 then
+        {b: buf_slice(d, 0, n), n: x / 8 % (n + 1)}
+    else if mode == 2 then
+        let k = 1 + x / 8 % 40 in
+        {b: g_fill(buf_new(k), 0, k, rnd(x), 0, 0), n: k}
+    else
+        let c = buf_slice(d, 0, n) in
+        let p = x / 8 % (n * 8) in
+        let p2 = x / 4096 % (n * 8) in
+        let w = buf_set(c, p / 8, bit_xor(buf_get(c, p / 8), bit_shl(1, p % 8))) in
+        let w2 = buf_set(c, p2 / 8, bit_xor(buf_get(c, p2 / 8), bit_shl(1, p2 % 8))) in
+        {b: c, n: n}
+fn spoiled_ok(seed) =
+    let b = gen(seed * 5 + 1) in
+    let d = deflate_level(b, 0, buf_len(b), seed % 10) in
+    let s = spoil(d.buf, d.n, rnd(seed + 99), seed % 4) in
+    df_same(inflate_buf(s.b, 0, s.n), rfd_inflate(s.b, 0, s.n)) == 1
+fn first_bad_spoiled(a, e) = if a >= e then 0 - 1 else if spoiled_ok(a) then first_bad_spoiled(a + 1, e) else a
+fn test_spoiled_streams_0_to_800() = first_bad_spoiled(0, 800) == 0 - 1
+fn test_spoiled_streams_800_to_1600() = first_bad_spoiled(800, 1600) == 0 - 1
+fn test_spoiled_streams_1600_to_2400() = first_bad_spoiled(1600, 2400) == 0 - 1
+## the spoiled streams are not all refused: some still stand for bytes, and then the bytes are compared
+fn spoiled_valid(a, e, k) = if a >= e then k else let b = gen(a * 5 + 1) in let d = deflate_level(b, 0, buf_len(b), a % 10) in let s = spoil(d.buf, d.n, rnd(a + 99), a % 4) in spoiled_valid(a + 1, e, if (rfd_inflate(s.b, 0, s.n)).ok == 1 then k + 1 else k)
+fn test_some_spoiled_streams_still_stand_for_bytes() = let k = spoiled_valid(0, 300, 0) in k > 5 and k < 295
+
+## --- a stream in the middle of a buffer, and what follows it
+fn placed_ok(seed) =
+    let b = gen(seed) in
+    let d = deflate_level(b, 0, buf_len(b), seed % 10) in
+    let off = 1 + seed % 9 in
+    let big = g_fill(buf_new(off + d.n + 11), 0, off + d.n + 11, rnd(seed), 0, 0) in
+    let c = buf_copy(big, off, d.buf, 0, d.n) in
+    let m = rfd_inflate(big, off, d.n + 11) in
+    m.ok == 1 and m.next == off + d.n and same_list(b, 0, buf_len(b), m.bytes) and df_same(inflate_buf(big, off, d.n + 11), m) == 1
+fn first_bad_placed(a, e) = if a >= e then 0 - 1 else if placed_ok(a) then first_bad_placed(a + 1, e) else a
+fn test_a_stream_inside_a_buffer() = first_bad_placed(0, 300) == 0 - 1
+
+## --- the limit of the output: never passed, and refused exactly when the value of the stream is longer
+fn capped_ok(seed) =
+    let b = gen(seed) in
+    let d = deflate_level(b, 0, buf_len(b), seed % 10) in
+    let m = rfd_inflate(d.buf, 0, d.n) in
+    let cap = (if seed % 3 == 0 then m.n else if seed % 3 == 1 then m.n - 1 - seed % 7 else m.n + seed % 5) in
+    let r = inflate_buf_max(d.buf, 0, d.n, cap) in
+    if cap < 0 then r.ok == 0 else if m.n <= cap then df_same(r, m) == 1 and r.n <= cap and buf_len(r.buf) <= cap + 259 else r.ok == 0 and r.err == "output larger than the limit"
+fn first_bad_capped(a, e) = if a >= e then 0 - 1 else if capped_ok(a) then first_bad_capped(a + 1, e) else a
+fn test_the_limit_of_the_output() = first_bad_capped(0, 600) == 0 - 1
+
+## --- the edge of the window: the same bytes again 32768, 32767 and 32769 places later (the last is too far for a match)
+fn far_input(dist) =
+    let n = dist + 600 in
+    let b = g_fill(buf_new(n), 0, n, rnd(dist), 0, 0) in
+    let c = buf_copy(b, dist, b, 0, 300) in
+    b
+fn far_ok(dist, level) =
+    let b = far_input(dist) in
+    let d = deflate_level(b, 0, buf_len(b), level) in
+    let m = rfd_inflate(d.buf, 0, d.n) in
+    m.ok == 1 and same_list(b, 0, buf_len(b), m.bytes) and df_same(inflate_buf(d.buf, 0, d.n), m) == 1
+fn test_the_window_edge() = far_ok(32768, 9) and far_ok(32767, 6) and far_ok(32769, 9) and far_ok(32768, 1)
+
+## a match at the largest distance and of the largest length, written by hand as a fixed block after 32768 stored bytes:
+## the stored block, then length 258 (symbol 285) at distance 32768 (code 29, 13 extra bits all one), then the end
+fn far_stream() =
+    let o = buf_new(32768 + 5 + 8) in
+    let a = buf_set(o, 0, 0) in
+    let l1 = buf_set(o, 1, 0) in
+    let l2 = buf_set(o, 2, 128) in
+    let l3 = buf_set(o, 3, 255) in
+    let l4 = buf_set(o, 4, 127) in
+    let f = g_fill_at(o, 5, 32768, 4242) in
+    far_bits(o, (32768 + 5) * 8, [1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+fn g_fill_at(o, i, n, x) = if n <= 0 then o else let w = buf_set(o, i, x / 65536 % 256) in g_fill_at(o, i + 1, n - 1, rnd(x))
+fn far_bits(o, p, bits) = match bits
+    Nil        => o
+    Cons(h, t) => let w = buf_set(o, p / 8, buf_get(o, p / 8) + h * rfd_pow2(p % 8)) in far_bits(o, p + 1, t)
+fn test_the_longest_match_at_the_largest_distance() =
+    let s = far_stream() in
+    let m = rfd_inflate(s, 0, buf_len(s)) in
+    let r = inflate_buf(s, 0, buf_len(s)) in
+    m.ok == 1 and m.n == 32768 + 258 and df_same(r, m) == 1 and buf_get(r.buf, 32768) == buf_get(r.buf, 0) and buf_get(r.buf, 32768 + 257) == buf_get(r.buf, 257)
+
+## --- streams zlib wrote (the vectors of deflate_ok.src), without their zlib head and tail
+fn vec_ok(hex, skip, tail) = let v = unhex(hex) in let n = buf_len(v) - skip - tail in let m = rfd_inflate(v, skip, n) in m.ok == 1 and df_same(inflate_buf(v, skip, n), m) == 1
+fn test_streams_written_by_zlib() = vec_ok("7801011100eeff73746f72656420626c6f636b20746573743c2a069d", 2, 4) and vec_ok("4b4c4a4e44420a699915a9290a19a56969b9897900", 0, 0) and vec_ok("1f8b08080000000002ff6e6f74652e747874004bafca2c5028cf2cc950485448cbcc4955c84bcc4de54a2741140009f6fa6c42000000", 19, 8)
+fn test_the_model_of_a_known_stream() = let v = unhex("4b4c4a4e44420a699915a9290a19a56969b9897900") in let m = rfd_inflate(v, 0, buf_len(v)) in m.ok == 1 and same_list(buf_from_str("abcabcabcabcabc fixed huffman"), 0, 29, m.bytes)
+
+## --- small streams by hand: what the model refuses and why
+fn of_bytes(xs) = let b = buf_new(rfd_count_all(xs, 0)) in of_bytes_go(b, 0, xs)
+fn rfd_count_all(xs, k) = match xs
+    Nil        => k
+    Cons(h, t) => rfd_count_all(t, k + 1)
+fn of_bytes_go(b, i, xs) = match xs
+    Nil        => b
+    Cons(h, t) => let w = buf_set(b, i, h) in of_bytes_go(b, i + 1, t)
+fn both_say(xs, err) = let b = of_bytes(xs) in let m = rfd_inflate(b, 0, buf_len(b)) in let r = inflate_buf(b, 0, buf_len(b)) in m.ok == 0 and r.ok == 0 and m.err == err and r.err == err
+fn test_refusals_have_the_same_reason() = both_say(Nil, "truncated data") and both_say([7], "reserved block type") and both_say([1, 1, 0, 0, 0], "stored block length check") and both_say([1, 2, 0, 253, 255, 65], "truncated stored block") and both_say([99, 0], "truncated data") and both_say([3, 2], "distance too far back")
+fn test_the_empty_stream_stands_for_nothing() = let b = of_bytes([3, 0]) in let m = rfd_inflate(b, 0, 2) in m.ok == 1 and m.n == 0 and m.next == 2 and df_same(inflate_buf(b, 0, 2), m) == 1
+
+## --- (3) the laws of the tables, on every index
+fn tables_ok(i) = if i > 29 then true else (i > 28 or (df_lbase(i) == rfd_lbase(i) and df_lext(i) == rfd_lext(i))) and df_dbase(i) == rfd_dbase(i) and df_dext(i) == rfd_dext(i) and tables_ok(i + 1)
+fn test_the_tables_are_the_tables_of_the_rfc() = tables_ok(0)
+fn order_ok(i) = if i > 18 then true else rfd_index([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15], df_clorder(i), 0) == i and order_ok(i + 1)
+fn test_the_order_of_the_code_lengths() = order_ok(0)

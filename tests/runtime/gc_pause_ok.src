@@ -1,0 +1,83 @@
+# tests/runtime/gc_pause_ok.src -- a collection in pieces (ledger 88, 398, 414): with a limit on the pauses of the collector (gc_pause_limit of
+# std/arena, LUME_GC_PAUSE_MS) the program runs between the pieces of a collection, and nothing it holds or changes meanwhile is lost.
+#
+# The heap is large (a million records, each with a text and a list: about 150 MiB alive). A whole collection of it is one pause of a tenth of a
+# second or more; in pieces of 2 ms no pause comes near that. While the pieces run the program changes places that hold values, an array and
+# its global values, taking out of them what only they held: the collector is told of each value that leaves (__gc_shade, rt/rt_gc.src).
+# `LUME_GC_PIECE=1 lume test` runs the same with the smallest pieces there are, whatever time they take.
+use std/arena
+use std/ownership (cell_new, cell_get, cell_set)
+
+fn pp_mix(a: int, b: int) -> int = (a * 31 + b) % 1000003
+fn pp_chain(n: int, acc) = if n == 0 then acc else pp_chain(n - 1, Cons({k: n, s: "item number " + str(n), l: [n, n + 1]}, acc))
+fn pp_sum(xs, a: int) -> int = match xs
+    Nil        => a
+    Cons(h, t) => pp_sum(t, pp_mix(a, h.k + count(h.s) + h.l[1]))
+
+## an array of the runtime with n places, each holding a list of its own made of texts
+fn pp_row(n: int) -> any
+    var r: any = 0
+    unsafe
+        r = __lume_arr_new(n)
+    pp_fill(r, n, 0)
+fn pp_fill(r: any, n: int, i: int) -> any = if i >= n then r else let z = pp_set(r, i, pp_val(i)) in pp_fill(r, n, i + 1)
+fn pp_val(i: int) = ["value " + str(i), "of the place " + str(i * 7)]
+fn pp_vsum(v, a: int) -> int = pp_mix(pp_mix(a, count(v[0]) + ord_at(v[0], count(v[0]) - 1)), count(v[1]) + ord_at(v[1], count(v[1]) - 1))
+fn pp_set(r: any, i: int, v: any) -> int
+    unsafe
+        __lume_arr_set(r, i, v)
+    0
+
+## garbage, and after each bit of it a value is taken out of the array (the place gets a new one) and kept in a list that only the stack names;
+## the place that holds a value gets the list so far now and then. Every 4096 turns the list is compared with what it has to hold and begun again.
+## It goes on until the collection number `upto` has begun, or for `n` turns at most, and answers whether every list was right and the turns done
+fn pp_work(row: any, c, n: int, i: int, taken, upto: int, ok: bool) =
+    if n == 0 or gc_count() >= upto then
+        {ok: ok and pp_right(taken, i), i: i}
+    else if i % 4096 == 0 and i > 0 and pp_right(taken, i) == false then
+        {ok: false, i: i}
+    else
+        let g = buf_new(4000) in
+        let old = row[i % 512] in
+        let z = pp_set(row, i % 512, pp_val(i + 1000000)) in
+        let t2 = Cons(old, if i % 4096 == 0 then Nil else taken) in
+        let y = (if i % 64 == 0 then (let w = cell_set(c, t2) in 0) else 0) in
+        pp_work(row, c, n - 1, i + 1, t2, upto, ok)
+fn pp_tsum(xs, a: int) -> int = match xs
+    Nil        => a
+    Cons(h, t) => pp_tsum(t, pp_vsum(h, a))
+fn pp_rsum(row: any, i: int, a: int) -> int = if i >= 512 then a else pp_rsum(row, i + 1, pp_vsum(row[i], a))
+## the list after the turn i - 1 holds the values taken since the last multiple of 4096 below i, newest first
+fn pp_right(taken, i: int) -> bool = if i == 0 then true else pp_tsum(taken, 0) == pp_exp(i - 1, i - 1 - (i - 1) % 4096, 0)
+fn pp_exp(i: int, from: int, a: int) -> int = if i < from then a else pp_exp(i - 1, from, pp_vsum(pp_was(i), a))
+## the value the place i % 512 held when turn i took it
+fn pp_was(i: int) = if i < 512 then pp_val(i) else pp_val(i - 512 + 1000000)
+fn pp_say(whole: int, longest: int, n: int, total: int, turns: int) -> int = let w = os_fd_write(2, "gc_pause_ok: whole " + str(whole) + " ns, longest piece " + str(longest) + " ns, pieces " + str(n) + ", total " + str(total) + " ns, turns " + str(turns) + "\n") in 0
+
+fn test_a_large_heap_is_collected_in_short_pieces() =
+    let big = pp_chain(700000, Nil) in
+    let s0 = pp_sum(big, 0) in
+    let row = pp_row(512) in
+    let c = cell_new(Nil) in
+    let l0 = gc_pause_limit(0) in
+    let u = gc_collect() in
+    let whole = gc_pause_longest() in
+    let l1 = gc_pause_limit(2) in
+    let r = pp_work(row, c, 1048576, 0, Nil, gc_count() + 2, true) in
+    let longest = gc_pause_longest() in
+    let n = gc_pause_count() in
+    let total = gc_pause_total() in
+    let l2 = gc_pause_limit(0) in
+    let good = l2 == 2 and r.ok and pp_sum(big, 0) == s0 and pp_rsum(row, 0, 0) >= 0 and n >= 20 and whole > 0 and longest * 2 < whole and total / n < 6000000 in
+    let said = (if good then 0 else pp_say(whole, longest, n, total, r.i)) in
+    good
+
+## the same work on a small heap, where one collection follows another: every value taken out of a place while a collection was in pieces is whole
+fn test_what_leaves_a_place_during_a_collection_is_kept() =
+    let row = pp_row(512) in
+    let c = cell_new(Nil) in
+    let l1 = gc_pause_limit(1) in
+    let r = pp_work(row, c, 200000, 0, Nil, gc_count() + 1000000, true) in
+    let n = gc_pause_count() in
+    let l2 = gc_pause_limit(0) in
+    r.ok and r.i == 200000 and l2 == 1 and n >= 1 and count(cell_get(c)) >= 1

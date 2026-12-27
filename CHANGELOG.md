@@ -7,7 +7,972 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+The public release of the delivery 2026.51.35, with everything the deliveries 2026.51 to 2026.51.35 brought. What may break a program written for 1.2.0 is in
+docs/what-may-break.md, version by version.
+
+### 2026.51.35
+
+- The one-line installers put `lume` in the PATH and give the guide of the language (`skills/lume`, in every package now) to the AI agents of the machine;
+  install.sh runs in any `sh`, with curl or wget (ledger 972).
+- KNOWN LIMIT, not new (nine of these kernels were compared, their machine code is the one of 1.2.0): on AMD Zen 3 and Zen 4 (family 19h) the time of some
+  constant-time kernels of `lcrypto_tls` depends a little on the value of the bytes, a few cycles in a call. The code has no branch and no address made of a
+  secret; the cause is open. It was not seen on the Intel and AMD Zen 5 machines measured. The gate of the cryptography warns there about a small
+  difference, and fails for a larger one and on every other processor (ledger 965).
+- A text could be CHANGED in silence, from 2026.51.29 to 2026.51.34: in a program that calls a field or a function parameter named, say, `end`, a text
+  with `res.end(` inside braces went out as `res.__rf_end(`. Build again the programs that write JavaScript, C or the like in their texts (ledger 945).
+- `lume tv` could accept a jump over the untagging of a number; it asks for a canonical number now (ledger 944).
+- A map with several keys that are expressions, and `m[k]` with a name of the top level (ledger 942). `fs_read_file` of a directory is empty on ext4, it
+  stopped with "out of memory" (ledger 946). `lume check --full` tells [I0004] at the function (ledger 947); `lume explain` finds generic functions
+  (ledger 948). The coverage of the tests leaves `@model` functions out (ledger 951).
+- macOS: a confined program may use the tools of an Xcode with another name or in another folder, the one `xcode-select` names (ledger 970).
+- A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
+- `lume tv` validates a function that calls itself, also when the call is a jump back and the function has a specialized body beside the general one, and a function that reads or writes the memory of a device or a port: the same operations, on the same places, in the same order (ledger 856). Two calls of a function that is not pure arithmetic are no longer taken for one value.
+- `lume tv-rt` proves 23 routines of the runtime on their machine code, it was 18: the sums of code without the heap and the comparison of `>` (ledger 901).
+- A large program starts faster: the table of functions and lines is not touched at the start (ledger 840).
+- Windows: a program is guarded (Control Flow Guard). A call by address goes only to what may be called; to any other place the system ends the program with 0xC0000409 (ledger 835).
+- `aarch64-linux-elf`: the system chooses the place of a program, and nothing in it may be written and run (ledger 836). macOS: the code of a program and of a library can no longer be written (ledger 837).
+- `lume adapt /usr/lib/libz.dylib`: a library of macOS itself, by its description of the developer tools (ledger 885).
+- std/cells: a program made of cells, parts with a memory of their own that answer messages, with a contract for each; one that ends is started again and takes nothing with it, and one may live in a box the system enforces, on another machine (std/cellnet, over std/noise) or be a WebAssembly plugin (std/cellplug, std/plug) (ledger 888, 890; docs/67).
+- `cells_replace` puts another version of a cell in its place while the others work, after `cells_compare` looked at both contracts (ledger 889).
+- `lume adapt THING` finds out what a thing is, a library, a `.jar`, a program of .NET, Python or Node, a database, an address, and writes the module of Lume that speaks with it (std/discover, ledger 885). std/membrane holds what comes back to a written contract, and runs a function of Lume beside the foreign one until they agree (ledger 886, 887).
+- What an argument is made of is checked: a `Box[str]` where `Box[int]` is written is [T0616], a field read from an option [T0615] (ledger 891, 892, 912).
+- std/wasmrun runs exceptions and calls in tail position, and programs that Lume built for the page (ledger 917). std/http takes a server of TLS 1.2 when `tls12` says so (ledger 918), and so do `http_policy` and `api_client` (ledger 925).
+- In a module, a parameter with the name of a method of lists is the parameter, also in a function with parameters of type (ledger 915), and a private name after `..` is found (ledger 914).
+- The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
+- The seed alone (Linux on aarch64 and riscv64) joins modules and writes the other targets again, and stops at a function it does not have instead of taking 0 for its answer (ledger 935).
+- `lume tv` accepts no kernel whose runtime routines are not verified (ledger 938). `lume compile` of a kernel gives a text the assembler takes (ledger 936).
+- Kernels (LumeOS): memory is given back with threads alive, and after each call of a user's program (ledger 908); a kernel of some sizes did not start, because its own code lost the right to run while the page tables were made (ledger 909); `lume package slots` makes a disk with two places for a kernel, a count of tries and the way back, by BIOS and by UEFI, and `lume build --boot-lba N` (ledger 894).
+- `mem.attempt` of a kernel with threads answers `None` when the heap gets full; it stopped the kernel (ledger 922).
+- In a program built with `--protect hardened` or `max`, a comparison of numbers with a fraction could be wrong: `f64(2) > f64(1)` was false. Build such a program again with this version (ledger 927).
+- The hidden texts of a protected kernel are opened once, when it starts; each use of one took heap, so a loop that makes nothing filled it (ledger 927).
+- `lume tv` reads the handlers of interrupts of a kernel whole: the sums, products and numbers of code without the heap are proven on their own code (ledger 901).
+- A contract that does not hold is told at its `ensures`, in the module that has it, as before 2026.51.34, which told a call (ledger 928).
+- A name of `for` wins over a function of the compiler where it is called, as a `let` does (ledger 931); `kernel_boot_entry` is looked at by [K0006] again (ledger 930).
+- `lume adapt THING` refused every thing it was given (ledger 924). When the assembler refuses a program, no empty output file is left behind (ledger 926).
+- A kernel with threads whose heap was nearly full of living values stopped with a triple fault (ledger 923).
+- `asm` and lasm know the instructions a kernel asks for that they refused, in all the usual forms (822 forms compared byte for byte with GNU as); numbers in hexadecimal, `.byte`, and more than one name after `clobber` (ledger 902).
+- The cartridge of `lume build --target safetensors` carries the certificate of `lume certify`, the same hash (ledger 952). `lume self-prove` passes again: its
+  probe of [K0006] asked for something that is right since 2026.51.34 (ledger 954).
+
+### 2026.51.34
+
+- An executable of Linux (x86-64) has its code in memory that cannot be written and its data in memory that cannot be run, and the system chooses where it stands, in each run, on Linux and on Windows. It runs in a service of systemd with `MemoryDenyWriteExecute=yes` (LumeSCADA, ledger 833).
+- A comparison with a NaN answers false and the program goes on (LumeSCADA, ledger 829).
+- `t[0]` reads the place of a tuple (ledger 828), a line that begins with `{` after a `let` is another line (ledger 831), and a function without a name keeps the type f64 (ledger 832).
+- std/web: `h_on_keys` prevents the usual action of the keys it names, so Tab goes on working (ledger 830).
+- Security: std/pgsql and the clients on std/wire took a host that only begins with `127.` for this computer and went without TLS (ledger 834).
+- On Windows a drawing of std/uidraw reads the tables of the system without a search by name for each (ledger 827).
+- The line in a stack trace is the one of the statement also inside a loop, an `if` and a block without `in` (ledger 838).
+- Kernels (LumeOS, ledger 842 to 865, 877): std/kernel gives the map of the memory, the screen, threads, processors, programs of a user and page tables; `@exception` and `@syscall`; buffers, std/hash, std/map, `try`, random numbers and the `crypto_*` routines work in a kernel; `mem.within` and `mem.attempt` give heap back; the code cannot be written and the data cannot be run; a disc starts by BIOS and by UEFI with no limit of 61440 bytes. The image carries only what the kernel reaches: a kernel that says hello went from 87040 to 37376 bytes.
+- `lume tv --image FILE SRC` validates the code inside the image of a kernel, and `lume tv` reads a shift by a count that is not written in the program (ledger 856, 857).
+- An installation has the judges in Lean (`formal/`); Lean itself is installed apart (ledger 855).
+- Messages (LumeSCADA 42 to 46, ledger 841, 858, 859, 866 to 875): a function kept in a record is checked against its arguments; `edit` in `lume check --json` is a change a program can apply; [W0014], [W0015], [W0016], [K0028]; `lume explain CODE`; `lume prove --strict` and the count of what is proven.
+- `lume` finds its installation when `cmd` or another program starts it as `lume` (ledger 853).
+
+- `f64`, numbers with a fraction, `math_f32bits` and `list.push` work in a kernel; the function of an interrupt or an exception keeps the SSE registers of what it stopped.
+- `lume fmt` keeps the line after a comment inside its function, and changes nothing when the program it would write is not the one it read.
+- `Cons(x, none)`: `none` is a name there, since the rest of a list is never a `None`.
+
+### 2026.51.33
+
+- [W0013]: a list, a map or a set changed by a call whose answer nothing takes (`xs.push(4)` as a statement on a parameter or a `let`, `m.total.push(3)`): the change is lost (ledger 806, 814).
+- The memory that is alive while the compiler works on the largest program of LumeDesk is 633 MB, it was 720. The peak of a build moves with the moment of a collection: from 4 % less to 12 % more in its eight programs (ledger 823).
+- `lume build` on Linux tells the warnings of the compiler ([W0100] of a `todo`, [W0013]); only `lume check` did (ledger 826).
+- Modules are joined faster in a program with many calls written `module.name` (ledger 825).
+- Many loops that fill lists in one function compile faster: 40 loops took 198 s, now 30 s. A name of a function that is also a local name somewhere (`f`) made the check of buffers work every function out again and again (ledger 803, 820).
+- A comment `## --- module X ---` or the text of the mark of lmod in a program changes nothing any more: the place of an error is right (ledger 817, 818).
+- The compiler needs no more stack for a large program than for a small one while it reads it: a source of 9.4 MB compiles with the 64 MB that macOS gives (ledger 819).
+
+### 2026.51.32
+
+- std/tls: `tls_open_with` and `tls_upgrade_with` take `tls_options()`; `tls_peer` and `tls_peer_chain` give the certificates of the server (LumeSCADA, ledger 808).
+- std/crl: lists of revoked certificates (RFC 5280), for the client (`crls`), for std/tlsd (`tlsd_crls`) and for std/httpd (`clients_crl`, read again while it serves) (ledger 809).
+- std/ocsp: the answer of the authority that a server brings with its certificate (OCSP stapling), asked for with `staple` and given with `tlsd_staple` and `httpd_cert_stapled` (ledger 810).
+- std/tls speaks TLS 1.2 with a server that has nothing newer, only when `tls12: true` asks for it: ECDHE with AES-GCM or ChaCha20-Poly1305 and extended_master_secret (ledger 811).
+- `lume verify-binary --except=NAME,NAME` and `lume run-verified --except=NAME,NAME`: who checks accepts obligations by name; the badge is `verified-except` (LumeClaw, ledger 812).
+- Eight of the ten open obligations of std/deflate are proven. The kernel tries a law value by value also in a program that has a contract of its own (ledger 812).
+- `lume verify-binary --except=..` takes a program that uses std/http: the kernel reads `unsafe` before the two lane intrinsics it has an equation for, recomputes the cycles of a function that answers written texts, and reads a parameter that has the name of a value of the top of the program (ledger 756).
+- The dot of a password field is round in std/uisoft (ledger 813).
+- `httpd` tells a client why its certificate was refused before it closes, also when the client had sent more (ledger 816).
+
+### 2026.51.31
+
+- [C0009] looks at every read and write of memory at a place that a secret tells, not only at `at` and `slice` (ledger 754).
+- `base64_encode`, `base64url_encode`, `base32_encode` and `lcs_hex` read no table, so a secret may be written with them; base64 takes a third of the time.
+- [O0013] sees a buffer that a function value changes under one name and that is used by another, through any number of functions (ledger 766).
+- `lume test` of a file without tests checks the file (ledger 777).
+- std/qr: QR codes (ISO/IEC 18004, versions 1 to 40, levels L, M, Q, H) as squares, as an SVG or as the path of one, also with `--target wasm32-web-dom` (ledger 797).
+- std/winsys installs a Windows service with an account of its own (LumeSCADA, ledger 795): `svc_install_with(svc_options(name, exe))` takes the virtual account
+  `NT SERVICE\<name>`, LocalService, NetworkService or a named account, and the actions of recovery; `svc_set_account`, `svc_set_recovery`, `svc_config` and
+  `svc_recovery` change and read them. `fs_write_service_for`, `fs_mkdir_service_for` and `fs_service_access` open a path to that account and to nobody else.
+- `svc_set_status_preshutdown`: `svc_set_status` never told Windows that the service takes the event "preshutdown", so it never came (ledger 795).
+- std/saml has the single logout, by redirect and by POST, asked for by this program (`saml_logout`) and by the provider (`saml_slo`, `saml_end`, `saml_ended`, `saml_slo_answer`), with `SingleLogoutService` read from the metadata of the provider and written in ours; the answer to a login has the qualifiers of the NameID (ledger 798, [docs/52](docs/52-login-and-sessions.md)).
+- Reported by the LumeSCADA (ledger 748 to 802): `f64("NaN")` and the infinities are read; `parse_f64`, `parse_int`, `less`, `greater` and their `_eq` forms in std/math; `jv_f64` takes
+  an `f64`; a list that begins empty and grows is a list for the check; a lambda that may fail works with loops in it; `cell.set` is not taken over by a function named `set`;
+  `return` in an arm of a `let`; `main` runs once and may sleep as often as it wants; `module.name` is not the local variable `name`; [W0011] and [W0012].
+- Many loops that fill one list compile in seconds, and a build that is stopped names the function it was in (ledger 796).
+
+### 2026.51.30
+
+- The prover does not try other orders for a system that has a solution in the integers, and compares rows without making texts of them (ledger 770).
+- The types of a program where no function is held as a value are checked once, not twice (ledger 769).
+- A test of std/httpd that checks a time tells the time it measured (ledger 768).
+
+### 2026.51.29
+
+Found by the last sweep before the delivery:
+
+- `buf_len` of a buffer that was given away with `own`, under any of its names, is [O0001], and so is that name given to a function (ledger 373).
+- std/sqlite, std/pgsql, std/postgres, std/mysql and std/duckdb take the dates of std/date and do not bring its operators into the program (ledger 736).
+- `lume check` knows `law_check(v, c)` as what makes an unverified value a verified one, as the compiler does (ledger 764).
+- Two names that may be one buffer, made more than once in a function (in two branches, or by the compiler for the operators of tensors): the program is taken
+  and looks when it runs; it was refused with [O0013] (ledger 765).
+- `epoll_del` of a number that is no descriptor answers 0 on macOS too (ledger 738).
+- `lume check` of a program with a law that does not hold by induction does not take minutes any more (ledger 767).
+
+From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. EXPERIMENTAL: run under `qemu-aarch64` (Cortex-A72), never on a board.
+
+- `match`, texts, lists, records, enums, closures, the collector, arenas, files, processes, sockets, epoll, HTTP, HTTP/2, TLS 1.3, gRPC, SQLite files, tasks and lanes. `lumec` writes the assembly it writes for x86-64 Linux and the new tool `la64` (la64.src, in Lume) translates it, with a layer in Lume between the program and the system calls and signals of the machine.
+- `lume test FILE [--own] --target aarch64-linux-elf -o tests` writes the test program without starting it, to be run on the machine of the target. `lume test FILE -o PROGRAM` works for this machine and for the other hosted systems too.
+- `lume package docker app.src -o app.tar --platform linux/arm64` makes the image of an ARM machine. `when target.os` in an image is Linux on every system now (on Windows and macOS it was the system of the machine that made the image).
+- `@stack_bound` is measured on the assembly of the program for this target too.
+- Refused with the reason, [T0901]: shared libraries and C headers, `--link` and `extern "c"`, `--protect`, `-g`, `--tv`. `--profile release|ship` builds without the protection and says so.
+- Arenas ask the system for the size of its page (Raspberry Pi 5: 16 KiB).
+- std/httpd, every system: a process at work for longer than `wait` no longer cuts a client whose bytes had arrived in time (it answered 408), and an answer of HTTP/2 is not ended while a large upload on the same connection is still being read (it was cut with RST_STREAM 8: a short answer) [708].
+- std/sharedmem: the lock of a box held by another process is no longer taken for that of a dead one under the emulator of AArch64 (containers of arm64 on a PC).
+- std/httpd with `http3: 1` and port 0 takes a number that is free for TCP and for UDP; it could end with "cannot listen".
+- std/acme with `tls-alpn-01` (the default): the server gets its certificate again. Since the hardening of 2026-12-19 it refused the certificate of its own proof, so no name was proven that way.
+- std/httpd, HTTP/3: a connection the server ended is known for its closing time (RFC 9000, 10.2), so the client reads the reason of the end and not a reset. A body that stops half way is answered 408 and an answer nobody takes is ended after `wait`, as over HTTP/1.1 and HTTP/2: over HTTP/3 neither happened [709].
+- `scripts/a64_selftest.src` builds each program for both machines and compares output, exit status and messages; `tests/a64` holds the programs that stop.
+
+From LumeSCADA (ledger 670 to 675), run on Windows:
+
+- `lume morph` translates protocol code in Go, C, Rust, Java and C# (ledger 589): whole numbers of every width with the rules of each language, bytes, arrays and slices, structures, enums, several results, functions without a result, `for`, `switch`, early returns, C macros. What stays out is named with its reason. A Modbus RTU / TCP file in Go: 24 of 25 functions (the other uses a network connection). Go and Rust go further (ledger 741): Go floating point, maps, `defer`, functions kept under a name, pointers as results and `nil`, structures that hold arrays changed through a pointer; Rust `Option`, `Result`, `?`, enums with values, `match` with conditions, `if let`, tuples, `&mut` of a number or a `Vec`, `From`, floating point. The translations were run beside the originals built by the real compilers of the five languages, with no value different (tests/chameleon/morph).
+- `lume morph`: five defects of the translation before, each a wrong answer without a word: a variable of an inner block that has the name of an outer one changed the outer one; `b[i] = v` in Go became a new variable `b`; a C `int` was counted with 64 bits; `0xFFFFFFFF` in Java was 4294967295 and not -1; both branches of a C `#if` / `#else` were read (ledger 740).
+- Argon2id (`password_hash`, `password_verify`, `crypto_argon2id`) works in vectors where the processor has SSSE3: a verification of the default settings took 600 ms and takes 47 ms. `password_hash_with(pw, m, t)` and `password_needs_rehash_with(stored, m, t)` take other settings.
+- XML and SAML 2.0 (ledger 710, [docs/65](docs/65-xml-and-signatures.md), [docs/52](docs/52-login-and-sessions.md)): std/xml (a reader with namespaces that refuses every DTD, a writer, Canonical XML 1.0 and exclusive), std/xmldsig (enveloped signatures, RSA and ECDSA: the answer is the element read again from the signed bytes) and std/saml (log in with the provider of a company). An encrypted assertion is refused.
+- `rsa_sign_pkcs1(key, hash, text)` in std/tlspki.
+- `base32_encode`, `base32_encode_nopad`, `base32_decode` in std/encoding, and std/totp: the codes of a second factor (RFC 4226, RFC 6238), their verification with a window, and the text of the QR code.
+- [C0009] names the secret, says why it is one, and points at the branch. A name of the file is its own when an imported module has it too. `use ../users` from `api/users.src` works. A build over a program that is running says that the file is in use.
+- Post-quantum cryptography (ledger 677): std/pq has ML-KEM 512 / 768 / 1024 (FIPS 203), ML-DSA 44 / 65 / 87 (FIPS 204) and SLH-DSA (FIPS 205), with the vectors of NIST. TLS 1.3 (std/tls, std/tlsd, std/httpd) has the groups X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024, and certificates signed with ML-DSA (RFC 9881) for a server and for a client. std/jwt signs and verifies `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` (keys of the kind `AKP`).
+- TLS: a client sends a chain of certificates longer than 16 KB in as many records as it needs; it was one record that the other side refused.
+- The time to compile doubled with each `?` of a function in a program that uses `cell`: 18 lines took 6.3 s and take 0.07 s (ledger 718). A program that takes more than 20 s to compile says so on stderr, with the function the compiler is in, and again each 30 s (`LUME_NOTES=off`: nothing); the message of a compiler ended by its time names the function too.
+- `ctx.record(1, 2)` calls the function in the field `record` of `ctx` (ledger 719); it was read as `record(ctx, 1, 2)`.
+- `lume explain reserved` lists the reserved words, `lume explain own` says what that one is, and [P0002] names the command (ledger 720).
+- A name error, and an error in the `{..}` of a text, is told with its file and line in every program (ledger 712, 713). The manual has the rule of the holes of a text (ledger 714).
+
+- `use std/wasmrun` (ledger 588): WebAssembly modules of others run inside a program, by a machine written in Lume, with limits of instructions, time, memory, table and depth of calls. WebAssembly 2.0 without vectors; functions of the program as imports, several instances linked, programs of WASI preview 1 (`wasi_run`) with their arguments, clocks, random bytes and three streams. The official tests (89 files): 27275 passed, 0 failed; 12200 random modules give what Node 24 gives. A program by Go runs. docs/66, examples/topics/12_plugins.src.
+From LumeClaw (ledger 564, 571, 574 to 581):
+- A parameter of a database goes as what it is (ledger 576): std/sqlite bound every one as TEXT, and `n + 0 > ?1` was false for every number. `[18, "Ana", 2.5, true, None, buffer]` is an INTEGER, a TEXT, a REAL, 1, NULL and a BLOB; the same in std/pgsql, std/postgres, std/mysql and std/duckdb (std/dbvalue). `pgsql_query_args`, `_prepared`, `_each`, `_many`, `pgsql_copy_rows` and their `mysql_` forms take plain values beside `pgsql_int(n)` and the like. A text is bound as before.
+- std/sqlite opens the SQLite of macOS. A pinned set with a library that needs a framework of macOS (libpq needs LDAP) opens again.
+- std/uikit on the test back end (ledger 579): the font of std/uisoft has the dot of a password (U+2022), check marks, crosses, triangles, arrows, dashes and quotes; `ui_soft_missing(text)` names what a font lacks. examples/ui/toolbar: a bar that gives way at 1360, 600 and 360 pixels with `ui_wrap`, `ui_grow`, `ui_shrink`, `ui_basis`, `ui_nowrap` and `ui_scrolls`.
+- A program is started by its name (ledger 564, 575): `os_run*`, `os_spawn_capture`, `os_exec`, std/process, std/pty and std/evloop find `git` or `npm` in the folders of PATH on every system (with `.exe`, `.com`, `.bat`, `.cmd` on Windows), the current folder coming last, and take `/c/x/tool` as well as `C:\x\tool`. A `.bat` or `.cmd` in a folder with a blank gets its arguments right, and an argument that cmd.exe would run is refused. `hio_native`, `hio_cmdline` and `hio_found` in std/hostio.
+- A key named `secret_key` goes into the digests, HMAC and PBKDF2 of std/hash and into std/totp under [C0009] (ledger 571): they are constant time now, `sha256` and `sha224` by the routine of the runtime. The message of [C0009] names the function the secret was given to and, for a checksum, what to call in its place.
+- `"{count()}"` in the header of a `report` was refused with [P0002].
+- macOS: `pty_resize` right after `pty_spawn` was lost now and then (ledger 757).
+- Windows: the child of `os_fork` ended with status 139 when it used a function of advapi32 or iphlpapi that its parent had used (ledger 755): it loads them again.
+- `lume build --cert` always writes the certificate (ledger 578): what is not proven is in it and named, and `verify-binary` refuses it. A program over std/http had none since 2026.51.27, because of laws of std/deflate that the prover leaves open. The kernel reads `bit_and`, `bit_or`, `bit_xor`, `bit_shl`, `bit_shr`, `ct_eq` and `ct_select`, numbers up to 2^63 - 1, and a parameter with the name of a function: these were [K0014].
+- An error of a `from_value` written by hand over a derived type tells one place, `$.mother.name`, not `$.mother: $.name`.
+- Other services (ledger 581, [docs/50](docs/50-integrations.md), `lume manual services`): std/oauth (PKCE, device code, the token in the keychain, renewed), `lume new client api.yaml client.src` (a typed client from OpenAPI, over std/apiclient), and std/ocr (the text of a picture, Windows).
+- `lume test` keeps the test program (ledger 574): a run after which no file of it changed starts it at once (a module on std/http, std/json, std/sqlite and std/uikit: from 13 s to 0.04 s). A changed module, a file that takes the place of a module, `lume.toml`, a new compiler and an embedded file are seen; `--timings` tells the search. The tests of the library are not run for a file outside its tree, since 2026.51.27.
+
+From LumeDesk (ledger 715, 716):
+
+- [O0011] no longer refuses the state of a fold that holds buffers (`seq_fold(xs, state, fn(acc, i) => feed(acc, ..))`), nor a parameter with no type that the function counts with: when such a parameter is a buffer after all, the program stops with a message at the start of the function.
+- The rule of one owner took 224 s in one function of LumeDesk; the whole program with that function compiles in 15 s on an Intel Mac, with the same answers.
+- `scripts/regression_gate.src OLD NEW LIST` builds and checks real programs with two toolchains and compares refusals, time and memory (ledger 717): no version is installed without it.
+
+What ledger 557 left open, closed. Each line names what was run, on Windows only.
+
+- The child of `os_fork()` begins with no cleanup and no `try` of the parent (`__rt_cu`, `__rt_try_n` made zero in the child; `os_fork` is Lume source in rt_fs.src). A failure in a child ended by running the parent's `defer` / `Drop` again, or by being taken by a `try` of the parent. The workers of `httpd` and the children of std/supervise are such children: `supervise.src` and `httpd_ok.src` have the tests (a child that fails writes nothing the first process wrote), `tests/runtime/may_cross_ok.src` two rows [557b].
+- [S0001] follows what a value is through calls of any depth: a summary per function of what it answers, and one per parameter of where it goes (`sx_rkfix`, `sx_pqfix` in 06b_phase3). An rc, or a resource, through six functions with no types is refused; a number or an arc the same way is accepted. Where a value cannot be followed the message names the parameter whose type to write [557a].
+- [R0207] sees an address through a function of plain arithmetic and through a helper that stores it (`nf_adr_sums` has a row for every function: what it answers of each parameter, what it stores) [557c].
+- A shared library that returns a text exports `lume_text_free` and `lume_texts_free`, behind the lock of the exported functions; the texts held for C are a table by address (`rxt_*` in rt_x.src), so that a free costs the same with ten texts or a million. The C header declares them. `tests/chameleon/langs`: C calls a function of a Lume library 100 000 times and frees each text, the library holds none and its memory is the same at the end; a wrong address and a second free do nothing [557h].
+- `lume fix --unsafe` says the rule of the child when it puts a fork under `unsafe`; the [E0201] of `os_fork` carries the fix-it [557g].
+- The examples of the manual write `(unsafe os_fork())`; the four `extern_text_*` builtins are in the reference [557d].
+- A certificate lists what it rests on after every expansion, and the list is under its hash (ledger 555). `lume certify` takes the names twice: from the text, and from the program the compiler makes of it once `comptime`, `splice`, the sugar and its own library are in; what only the second finds is in `assumed.builtins` with `"by":"expansion"`, and the words of the compiler's library are named in `assumed.expansion`. `"hash_version":2`: `certificate_hash` covers `assumed`; an older certificate is refused by name [K0025]. The kernel checks each row of a builtin against its own table [K0026] and, given the names the compiler derives again (`lume verify-cert --check-source`, `lume verify-binary`), refuses a certificate that leaves one out [K0027]. `assumed.trusted.lume` has the version and the delivery of the Lume that made it. The badge of a certificate with a cycle budget says the budget is counted by a cost model and not proven. `lume certify --tv` and `lume build --cert --tv` run `lume tv` and `lume tv-rt` for the program and write what they rest on in `assumed.translation.facts` (A1 to A4, X1 to X10, W1, P1, M1); a check that refuses makes the certificate refused. What only the command knows of an entry (file, line, text, imported) is in `assumed_where`, outside the hash.
+- `--outside` for `lume certify`, `lume verify-cert`, `lume verify-binary` and `lume verify` (ledger 556): the judges of `formal/lean` (Lean 4.14.0: LumeCert over the certificate, LumeSource over the source, LumeAsm and LumeData over the assembly) run as `formal/README.md` step 3 says, in a scratch copy under `build/outside/`, and the reply has `outside`: per judge its status, exit status, counts and the lines it refused. A judge that refuses what Lume accepted makes `ok` false unless a `@finding` line of `tests/EXCEPTIONS.txt` knows it. Lean is `LUME_LEAN` or `lean` on PATH, never downloaded; without it the reply says `not run (no Lean)`, which is never a pass. The part `outside-programs` of the battery calls this command: one implementation. docs/62 says what each judge covers and what it does not.
+- Four tests of `tests/harness/audit_2026_12_19_gate.src` and five lines of `tests/docs/claims_gate.src` failed on 2026.51.28 (ledger 644, 610). The documents say what is there: the row 'Functions of C' of the README and of `docs/61-memory-safety.md` names `test_texts_given_to_c_stay_until_given_up` and says that a text given to C stays until the program gives it up; the README counts 31 gates in `tests/harness`; the claims gate reads the variables of the battery (`LUME_BATTERY`, `LUME_TEST_LEAN`) where they are read. `MANIFEST.sha256` is a made file now: `scripts/manifest_refresh.src` writes the hash of every file it names that is there (`@mode check` only tells), and `docs/60-compiler-architecture.md` says when. The audit test of the realtime gate looks for each place the gate changes in what the compiler writes today, and the one of PRV-H11 holds the rule of 2026.51.27: a function with `requires` and no `ensures` has no row, is never counted as proven, and a call that breaks its precondition is a refuted row.
+- `assumed.expansion` and the builtins marked `"by":"expansion"` list what can run (ledger 645). The reading of the program after every expansion followed every arm of the compiler's library, so a `for` over a list was said to rest on the scheduler of tasks (`sys_call`, `os_sleep_ms`). An arm for a generator, a channel or another kind of the library is followed only when the code that is read makes such a value; on doubt every arm and every closure is followed (a parameter of a function with an obligation that has no plain written type, a global that holds a cell, a task, bytes of another process read back as a value). A program with a `for`, a `.map` and a sum of decimals: 41 entries before, 10 now. `lume verify-cert --check-source` refuses a certificate with one reached word taken out [K0027], as before.
+- `docs/64-unproven-obligations.md` has every row that `lume certify` did not prove in the 87 sources of the repository with a contract or a law, each with its verdict: 171 proven by a step the prover and the kernel lacked, 13 proven after the source said what it needs, 56 outside what the prover decides (the reason of each is written), 25 cases of the external certifier that are false on purpose. Compared row by row with 2026.51.27: nothing that was proven is anything else; 183 rows more are proven; 70 files are `Lume Verified` (55 before).
+- The showcases are proven whole and verified: `verified_accounting` 7 of 7, `brasil_public_id` 9 of 9, `dfe_pix_bacen` 11 of 11, `omniroute_guard` 8 of 8, `sovereign_llm_router` 25 of 25, `lume_llm_core` 31 of 31, `examples/topics/06_contracts.src`, `tests/prove/builtin_contracts_ok.src`. The manuals said 20 of 20 and 21 of 21 for the last two modules of the list with a count; they say 25 and 31 now. `agent_desk` went from 158 to 223 of 329: what is left is 97 budgets and 9 rows of `std/deflate` outside the fragment.
+- The prover and the kernel, both, each step with a test and a false neighbour in `compiler/stage1/prover_kernel_ok.src`: a clause over a sum whose elimination passed 64 bits; the sign of a product under `/` and `%`; a callee that is a `let` around an `if`; a chain of three calls; parity (each variable of a row with a coefficient above one is tried first); the facts of a written divisor in the test of an `if` of a law; a test that cannot be read (two texts compared) leaves both sides to prove.
+- A law kept no written parameter type in a program with an `impl` of an operator: its comparisons were calls of the operator dispatcher and no law of a module was proven in a large program (about 70 laws in each bundle that imports `std/deflate`, `lcrypto_tls`, `lchameleon`).
+- The kernel knows the result of `buf_len`, `count`, `buf_get` and `buf_bits_write`: a contract proven from them was proven by the prover and not checked by the kernel (`06_contracts.src` and `builtin_contracts_ok.src` were "3 of 3" and "4 of 4" and not verified).
+- `lcert.src` states 28 laws and one contract over its own arithmetic (the guards of the linear forms, the Fourier-Motzkin pair, the rounding of a row, the limbs of its exact integers, the lengths of its lists, and `lk_counts_ok`: a certificate with a row left out or with no row is never verified); `lume certify compiler/stage1/lcert.src` is verified (29 of 29 with these; 45 of 45 with the scanners of 622). `lume check` of the file takes 2.0 s (1.5 to 1.9 s before).
+- A clause over the result of a recursion over an index is proven [622]: a measure is looked for without a `terminates` clause (also one read from a test of the body), the function gets a `termination` row, and with that row proven its contract is used at the call of itself and at its callers, in the prover and in the kernel. The scanners of the compiler (`numendn`, `decimalendn`, `numend`, `decimalend`, `findcloseb`) and of the kernel (`lk_skip_ws`, `lk_atom_end`, `lk_text_end`, `lk_find_sub_at`, `sb_idend`, `sb_digend`, `sb_lineend`) state and prove that they never go back; `lume certify compiler/stage1/lcert.src` is `Lume Verified`, 45 of 45. `tri` of `formal/lean/tests/source.src`, which the certifier in Lean proved and Lume did not, is proven.
+- A name between two written numbers at most 64 apart is tried value by value [623]: the ranges of `df_lbase` and `df_dbase` of `std/deflate` (`bit_shl` with the count from the argument) are proven in the five bundles that carry them.
+- A certificate with no row is `Lume Verified`, and its badge says what that means [621]: `no row: this program has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0 obligations`. Five files of the repository were "not verified" for stating nothing.
+- `track_l_domains_ok.src` is verified [620]: a sum written through the operator of a trait was not differentiated under `lume check` ([N0400] inside lcaas, shown as [K0014]).
+- Kernel, soundness [624]: a contract was used for a call written anywhere in a comparison, also on a path where the call does not run (under the `then` / `else` of an `if`, after the first part of an `and` / `or`). It is used only where the call always runs. No certificate of the repository rested on it (87 compared, 0 rows lost).
+- Kernel: a written text with a blank or a parenthesis in it is one atom of a term; a `let` of a text binds a name nothing is known of; a test of several parts none of which is read is not taken apart (the atom scanner of the kernel: 71 s, then 4 s, now 1 ms).
+- A recursion on a part of a parameter that a pattern bound is a proven `termination` [517, 629 e]: over a list (`Cons(h, t) => .. f(t)`) or any `enum` of the program, and a function that does not call itself too. The term is the one the certificate had, the descent of the sizes `(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))` or `nonrecursive(f)`; the status was `structural_checked`, counted with the budgets, and is `proven`, counted with the proofs. The kernel decides it by the same check, with the source from the patterns again, and still reads a certificate made before. `list_sum`, `bag_len`, `bag_size` are proven.
+- `count(s)` of a name is a number the prover reads inside a comparison [629 d]: the same on both sides of a path, zero or more, equal to a `let n = count(s)`. A test `i < count(s)` was a call the model did not read and cost one of its three rounds of lifting: a path with three other unread tests before it lost every fact. The law of a call of a function inside itself is asked with the written types of the function and over the names its path bound. `decscan` of the compiler (typed, `requires past >= 0`, no 7th parameter): its two `call_requires` rows are proven and gone, and it has a proven `termination` with the measure `count(s) - i`. A scanner that tests `i >= count(s)` needs no length parameter for its measure.
+- `lume prove`: a test of several parts that is not read whole is tried without it first, then taken apart, as the kernel does [629 c]: the scanner `lk_atom_end` alone took 13 s, 1 s now.
+- `docs/64-unproven-obligations.md` is made again from the 87 certificates: 0 rows lost, 183 more proven than with 2026.51.27, 70 files verified (55 before); 56 rows of class d, each with its exact reason; no row waits for another item. Corrected there: the "160 rows that were not there" of the text before were not all `termination` rows of S10; 129 rows are new, 128 of them the rows of the two files that had no certificate before (`levolve.src`, `lneural_cartridge.src`), one of S10. A clause over a `T ! E` result is proven like any other (test).
+- Run on the tree rebased on c71c5994, Windows (this PC): `prover_kernel_ok.src` 217 passed, the tests of `lcert.src` 92 passed, `term_bound_ok.src` 113 passed, `tests/cli/empty_contract_ok.src` 13 passed, `track_l_domains_ok.src` 83 passed, the 87 certificates compared row by row with those of 2026.51.27, `lume certify compiler/stage1/lcert.src` (45 of 45, verified), `cert_source_gate`, `pcb_selftest` (8 passed), `wasm_selftest`; WSL: `seed_safe_gate` with a Linux lumec of this tree, and the seed over the whole `lumec.src` (rc 0). Not run [629 a, b]: the same tests on Linux and macOS, and the certifier in Lean over a certificate with a `termination` row of S10, with a `proven` structural row, or with no row (the Acer and the Mac were not to be used).
+- `lume test FILE... -- words` gives the words to every test program of the run (`os_arg_at(1)` on), also with `--jobs`, `--together`, `--changed`, `--watch`, `--json`, `--coverage` and `--target wasm32-web-dom`; a result kept by `--changed` is of the words it ran with; `lume debug FILE -- words` gives them to the program, as `lume run FILE -- words` does since 2026.51.27. `--` itself is no argument and the driver reads no word after it (tests/cli/run_args_ok.src; ledger 660).
+- `lume debug --replay FILE -- words` gives the words to the program that is replayed (`os_arg_count`, `os_arg_at` answered nothing there: "blocked unless provided by host"); an editor gives them in the `args` of its launch request (`lume debug --dap`, which already did: it has a test now). `lume pkg publish|install [dir] -- words` and `lume evolve apply|grow BUNDLE -- words` give the words to the `lume test` they start for each file (ledger 661, 662).
+- `lume fmt` of a file it cannot read as Lume (a bad escape such as `\u001b`, a parse error) says one line `FILE:LINE:COL: CODE: message` on stderr, as `lume check` does, and leaves the file as it is; it printed the reply of the check as JSON, on stdout and on stderr, with the name `module.src`. Status 3 as before (ledger 666).
+- The tests of std/confine and the confined tests of std/lchameleon say every reason of the machine as a counted skip with its reason (no confined box and why, a test written for Linux and macOS, no python3, a language whose runtime the box cannot open, the launcher of the Linux subsystem, a language that does not run here without the box either); before, they answered true and were counted as passed (ledger 665).
+- tests/cli/test_library_out_ok.src finds the tree of the driver it is given, so it runs against an installation (`LUME_BIN=<prefix>/bin/lume`) as well as in the source tree (ledger 664).
+- The battery runs the `_ok` programs that only print on every system (ledger 548, 680): `tests/harness/discover.src` builds such a program with `lume build`, starts it and compares its standard output with `NAME.expected` beside it (exit status 0 asked too). `tests/EXCEPTIONS.txt` has `@expected GLOB | PATH` for a file elsewhere (the 36 programs of `compiler/stage1` keep theirs in `tests/conformance/stage1/NAME_asm.expected`), `@env GLOB | A=B` and `@args GLOB | words` for a program that needs them, and the request `@form output` runs only these. `run.sh` lost the lines of its memory section that built and compared the same programs: no test runs twice. A program with no test function and no expected output fails the battery by name.
+- `run.sh check` looks only whether a test is left out (no test runs); `run.sh found` runs what the battery finds by folder without the older sections, and adds its counts the way the whole run does.
+- A file that another test runs is `@ran GLOB | RUNNER` in `tests/EXCEPTIONS.txt` (it was `@covered`, which only looked for the name in the runner's text): the runner has to write `  ran PATH` for each one, or `  not run PATH (why)`, which is told and counted; a file it is silent about makes the runner fail (681). `tests/harness/kernel_memory_gate.src`, `scripts/future_selftest.src` and `scripts/web_selftest.src` say them; the kernel of `tests/memory/freestanding_values_ok.src` is started by the memory gate of the kernels, in QEMU, on every system that has it.
+- The time limit of a test fires in the self-test of the discovery: a test that sleeps is ended at 5 s, has failed, and the file it was writing to every 200 ms stops changing (682).
+- Error codes with a test now (683): `[C0002]` (the name of a type where a value is needed: `examples/diagnostics/C0002_type_name_as_value`), `[C0430]` (`capsule_ok.src`: a changed payload, a capsule sealed again, another coding, another magic), `[W0064]`, `[W0065]` and `[K0015]` (`tests/cli/refusal_codes_ok.src`), `[R0300]` (`examples/diagnostics/R0300_agent_module_not_found`, through `lume agent check`), `[E0001]` and `[E0002]` (the analyser's own tests in `lcaas.src`). `[K0014]` and `[K0016]` had theirs in `lcert.src`. The table of codes in the manual names the examples of C0002, R0300, T0402, T0403, T0609 to T0611, and has the rows T0613 and T0614, which it lacked.
+- `tests/docs/examples_gate.src` has 3600 s (it did not end in the 1200 s of a test on a Windows PC), and a second request line `@only PREFIX` runs the diagnostic examples that begin so and says that it is a part (688).
+- `tests/harness/discover.src` refuses a line of its request that is no word of it (exit status 2, the line is named): `@list yes`, which is not the word (`@mode list` is), ran the whole battery.
+- `tests/harness/discover.src` with `@mode list;@detail yes` names every program the part `outside-programs` takes (`contract<TAB>outside-programs<TAB>PATH`), and the list says how many they are.
+- A false [O0020] is gone (ledger 691, 692). In a program with an effect handler or a task, a function value of one argument given a borrow (`let f = fn(x) => buf_get(x, 0) in f(&b)`) was refused: the functions the scheduler gives to itself counted as closures of the program that keep their argument. And one closure that keeps its argument (`fn(x) => set(c, x)`) made every other one of as many arguments look as if it did: a function value called by the name of its `let`, or where it is written, is judged by its own body now. One that does keep the borrow is still refused.
+- At the top level, `let c = b` is a second name of the buffer b as it is in a function: reading c after a change through b is [O0013] (ledger 693; it was accepted, and showed the changed byte).
+- `lcert` without `--check-source` says of a certificate with no row what it can know, `this certificate states nothing`, and not that the program has no contract (ledger 694).
+- One owner of a buffer, ten forms the auditor showed accepted (ledger 542): an element of a list written on the spot (`let xs = [b]`, `([b])[0]`) is a name of b; a function value called where it is written (`(fn(x) => buf_set(x, 0, 9))(b)`) gets its argument as any function does; the arms of `with handler` are function values that run during the body, and what the body answers is what the expression answers; `r[i] = v` through `borrow(g)` of a buffer made at the top level, or through a `&` / a `borrow` of a parameter that is a buffer, is [O0014]; a `mut` parameter borrows its argument mutably whether or not the call writes `mut` ([O0011] for `both(s, t)` with `t` an alias of `s`); two `mut x` in one call are seen inside records, constructors and lists ([O0011]); a function that answers its `mut` parameter answers a mutable borrow of the argument, so `let r = id_mut(mut x)` then `x` while `r` is used is [O0013]; `x = v` while a borrow of x is still used later is [O0013]. The [O0013] of a live borrow names its function, so it gets a file, a line and a column. Fixtures: 19 files in `tests/conformance/stage1/ownership/`.
+- Contracts that say nothing, what was left (ledger 563): a contract of a function whose every path calls the function again or stops is refused ([V0006]; it was `runtime_checked`, or `vacuous`); a law that is true by cases of its own tests (`x >= 0 or x < 0`, `not (a < b and b <= a)`) is `vacuous` with [W0008] (a law that needs arithmetic, `x * x >= 0` or `a + b == b + a`, stays a law); the termination and cycle-budget rows of a refused function say `refused_empty`; [V0006] and [W0008] name a method of an `impl` as `op (impl P for T)`, and `lume certify` no longer lists its obligation as one of an imported module.
+- `lume verify-cert` without `--check-source` (ledger 563): a contract whose term has `(== 1 1)` on every path (the function never returns, so its `ensures` is stated nowhere) is refused with [K0023]; a certificate with a law whose term begins with a test that can never hold is checked and gets the badge `checked, not verified: what law 'v' assumes may never hold`, not `Lume Verified` (a term cannot tell what the law assumes from a test of the function it speaks of: `--check-source` decides). A `refused_empty` row of any kind is told as [K0023].
+- One rule for the answer of a comparison: a function with a name and no result type written (`fn small(q: int) = q < 3`) answers a bool, as the one with `-> bool` written and the one with no name did; arithmetic on it is [T0001], through a call of another function, a `match`, a `let` and two functions that call each other too. A function that answers a whole number on one way out, or only calls itself, is no bool [549].
+- `v: fn(..) -> T / row`: the effect row after the type of a parameter that receives a function is read and checked. Inside the function a call of `v` performs that row (a `/ pure` function may call what it receives); at every call what is given has to stay within the row and to be known ([E0200] otherwise), also the default of the parameter. The row is refused with [P0002] where nobody would check it (a method, an operation, a function with no name or inside another, a law, inside another function type) [549].
+- A function type in what a `pub extern "c"` function takes or gives is [P0002]: C has no value for it [549].
+- A name of the top level keeps the type of its value as a name inside a function does: `let b = small(1)` and then `b + 1`, at the top level or in a function, is [T0001] [650].
+- What a function gives is known by the result type written for it, whatever the type (a list, a record, an enum, a tuple, a name of a type, a function), wherever the function is held: received as a parameter (of a function of the program, of a method, of a function with no name or inside another), in a field of a record, under a name bound by a `let` (to a function of the program, to a function written in place, to a call that answers a function, or with the type written), under a name of the top level, or answered by another function (`(mk())(1)`, `(v(1))(2)`). Before, only `int`, `bool` and `str` of a parameter of a function of the program were followed. Where no result type is written the value stays `any` [651].
+- A tuple has its type in the checks: it is no number, no text, no bool and no list ([T0001], shown as `(int, str)`), and a name bound to a call keeps the list or the tuple the result type says, so the names of `let (a, b) = f()` have the written types. Before, a tuple fitted everywhere [651].
+- A call of what a function answers performs what that answer performs: `(mk(f))(x)`, `let g = mk(f)` then `g(x)`, and `mk(f)` given to a parameter with a row. With a row written for the answer, `fn mk() -> (fn(int) -> int / pure)`, it is that row, and `mk` is checked against it; with none, it is what the body of `mk` shows on every way out. A `/ pure` function may call a pure answer (it was refused: every such call counted as `io`); with an answer that does more, [E0200] says so (`the function that 'mk' answers is called there, and it performs ..`). The row of an answer anywhere but on a function of the program is [P0002] [652].
+- `lume check FILE` of a library module named by another spelling of its path (a short Windows name, another case of the drive letter) no longer reads the module twice [653].
+
+
+What older work left open, closed (ledger 551 to 554, 559, 560, 565 to 567, 569, 570, 730, 760, 761), run on macOS and partly on Windows:
+
+- std/saml reads encrypted assertions, names and attributes with `{o with decrypt: [xmldsig_signer(key, cert)]}`, and gives the encryption certificate in its metadata. New: std/xmlenc, `rsa_encrypt_oaep` and `rsa_decrypt_oaep` in std/tlspki (one answer for every failure), `lcs_aes_cbc_encrypt` / `_decrypt` in std/lcrypto_tls. AES-CBC is read only when the answer that holds it is signed; a key by RSA PKCS #1 v1.5 is refused.
+- [W0010], a warning of `lume test` and `lume verify`: a function drops the answer of a call that changes something outside, and no test that reaches it looks at what it did. None of the 1933 sources of the repository has it.
+- `lume new app <directory>`: a new small program with a function that writes a file and a test that reads the file.
+- `lume manual` and `lume manual ai` begin with the rule of the delivery: its version, that the text wins over the memory of the model, and where the maturity of each thing is told. `lume manual ai short` has only the stable builtins of the common tasks. A builtin or a library function that waits says so there and in `lume explain`: "blocks its caller until ..", from one list (std/waits) that `tests/harness/waits_gate.src` holds to the sources.
+- [W0009]: a contract that speaks of files and is not followed says why (`fs_append_sync` in the body, a call inside the clause, a file named by an expression).
+- The routines of the runtime that are no builtins have names that begin with two underscores: a function of a program may be called `rx`, `es`, `rt_int` or `slice1`; it was [R0201].
+- `--check-passes` covers the releases of `LUME_VS=on`, the line marks and the alignment of code, and says "not checked" for the fast path of numbers.
+- A parameter of a law named `on` gave a false [E0201] in a program that imports std/http. A function with no types that answers a number of its parameter through a `match` no longer makes its answer an alias (false [O0001]).
+- `lume verify-cert --check-source` finds a structural descent again in a `match` laid out in lines, and with parameters typed `list[T]`, `[T]` or by the name of an enum; it was [K0014].
+- A program whose only sugar is `shard` links; a method or a value of the top level inside `splice(quote(..))` is found.
+- Each of the 13 files of the library that the sweep of `lume check` refused is a fixture with its reason, a part of the compiler, or corrected; `tests/harness/library_check_gate.src` checks every file. Open: ai_authoring_ok.src (ledger 764).
+
+From the audit of the commands (ledger 550), run on Windows:
+
+- The audit of every command (ledger 550, docs/63-command-maturity-audit.md) and what it found, corrected. 26 research commands printed an answer that did not depend on their input, and 21 had fixed text around one computed field (ledger 631, 632): each now computes every field from its input, measures it on the machine, or shows it as a parameter; what cannot be computed where the command runs is `null` and listed in `unavailable` with what it needs; a check that fails is `"ok":false` and status 3. Groups: morph-ast, awaken, quantum, bio-dna, cosmic-tmr, hologram, chronos, omega-net, llm-forge; recall, laws, memory, consult, hive, saturate-contracts, fuse-mir-neural, triad-orchestrate; self-build, hot-evolve, evolve-all, replicate, daemon-triad, live-cockpit, ui-layout; bios-core, os-control, multimodal, sensory-cortex, file-indexer, web-research; crypto-engine, interface, wireshark, gfx, reverse-engineer; pingora, egm, ncm, opentpu, continuum, quantum-nexus, chameleon, unified-field, qwenputer, genesis, synapse. `scripts/cmdaudit_selftest.src` runs each on two inputs and a wrong one and compares a value of the answer with the same value worked out by another route.
+- `lume egm | ncm | opentpu | continuum FILE` run their engine on the file and on a reference input and say which values of the answer differ between the two runs (`fields_that_differ_from_the_reference_run`): the others are parameters and worked examples of the engine.
+- `lume neural-kernel` computes the derivative itself (ledger 634): the first `print NAME(integers)` of the program names the function and the point, the compiler's `grad` differentiates it, and a second value the program prints must equal it.
+- `lume certify` and `lume synapse` of a program that states nothing pass with `0 obligations` (ledger 633); `synapse` reports what the prover and the certifier answered in the run, and also builds the file, asks lprotect for the symbols of that build and runs its tests, which is what its manual says it coordinates.
+- `lume genesis` compiles the generated source for its eight targets and counts them (the web target through lwasm); `lume triad-orchestrate` compiles its targets the same way.
+- `lume repl FILE`, `lume patch-fn FILE FN PATCH.src`, `lume safety-envelope` on Windows (the monitor's program is built for the system it runs on) and `lume economy` (the host program) work as the help says (ledger 630).
+- The tools of the gate commands are in an installation (ledger 636; run from one on macOS): the installer and `lume package user` carry their tools, the texts of the tools two of them read, and the texts of the repository `lume cli-parity` compares, with the list of its files. The tv, concurrency and smt-cert gates carry the modules they check.
+- `lume cli-parity` was at 0 on Windows before this work was put on the join (ledger 607; to be run again) and `scripts/binder_selftest.src` passes on Windows (614).
+- Run on macOS (ledger 780 to 788): the self-tests binder, testonce, testkept, client, channel, devloop, wasm, userpkg and cmdaudit pass, and a self-test that fails ends with status 1. `lume tv`, `tv-gate` and `crypto-gate` follow the code the compiler writes now for a comparison with a literal and for a large frame (782). The package of a user carries the current launcher (781). `lume triad-orchestrate` compiles aarch64-linux-elf with lumec and la64 (785). `lume synapse` refuses a source file that is not there (786).
+- Small ones (ledger 638): a failed command writes its JSON answer once; the memory vault is never a file shared in `/tmp`; `safety-envelope` says what channel A wrote when it is not one integer. `lume reverse-engineer` reports the SHA-256 of the whole target. A capture text given to `lume wireshark` says how many of its lines are no frame.
+- `lume mir` was a fixed line whatever the program (found while writing its test, ledger 637): it lowers the program to an SSA form now (`mir_*` in ltarget.src: blocks, values assigned once, `mir.br` / `mir.phi` for `if`, `mir.trap` for a contract check that stays), prints it, runs it and compares its output with the reference evaluator; the same text for every target.
+- `lume heal` never healed (same ledger row): the function it wrote used a name the compiler refuses. It writes `healed`, and says `counterexample_resolved` only when the rewritten source is proven.
+- `lume capsule replay` runs the sealed program again and compares its output byte by byte, and makes its certificate again (it compared the sealed output with itself); `seal` takes only a program whose certificate verifies; `open` reads a capsule made by `seal FILE -o OUT`.
+- `lume equiv` did not prove (same ledger row): it ran the two functions at nine numbers. It states the law `SPEC(x) == CANDIDATE(x)` under the `requires` of the spec and asks the prover (`cs_eq_*` in lcaas.src); proven, refuted with the prover's counterexample, or undecided and said so with status 3.
+- `lume diff-semver` counted contract lines: it asks the prover whether the old `requires` implies the new one and whether the new `ensures` gives the old one (`cs_sv_*`), and reports the counterexample of a breaking change.
+- `lume trace` described the functions and ran nothing: it also builds the program with the call counters of the profiler, runs it, and reports the exit status, the output and the calls of each function (`ld_trace_run`).
+- Tests (ledger 637): `scripts/cmdaudit_selftest.src` gained 14 cases for the 15 commands that ran right and had no test (mir, symbolize, trace, diff-semver, equiv, morph, capsule, dev, registry, verify-tree, run-verified, expand, heal, evolve, mesh). New test files `compiler/stage1/wire_ok.src` (the address, the numbers, a connection against a server of the test), `tlsrec_ok.src` (RFC 5869 case 1, the first secrets of RFC 8448, records of both suites) and `h2wire_ok.src` (RFC 7541 Appendix C, the table, frames). The audit's list of modules without a test counted only `fn test_` in the module and in `NAME_ok.src`: the other 17 have tests in files of another name, listed in docs/63.
+
+- macOS: `par for` gave zeros (ledger 722): its processes believed that the program that asked for them was gone. A part of a `par` loop that nobody worked now stops the program with a message.
+- macOS: the peak memory of a child process (`os_last_child_maxrss_kb`) was in bytes; it is in KB, as on the other systems (ledger 734).
+- std/pln on macOS (ledger 723): a file written with `>` or `>>` is created. The flags of `open` were those of macOS, and the system layer translates those of Linux on every system.
+- `lume mesh` writes a text with braces or control characters as Lume writes it (ledger 770); before, a program with one was refused by the compiler of the projection.
+- The certificate kernel reads a `match` whose arms are each on a line of its own, and the names of types and lists beside a parameter (ledger 772): a law over a list or an enum written that way is bound to its source by `lume verify-cert --check-source` and by `lume build --cert`; before, only the form in braces was, and the certificate was refused with [K0014].
+- The certificate kernel refuses a term marked `"checked":false` beside a status that says proven (ledger 773).
+- `lume safety-envelope` on Windows (776): `--ltv build/bin/ltv` finds `ltv.exe`, `--split` writes channel A as `channel_a_x86_64.exe` too, and `lume smt-cert-gate` runs there.
+- `pub extern "c" fn NAME(..) -> T` without a body is a function of C that other modules see (775); it was built as an export and ended in [L0001].
+- std/iapws_if97 has the five regions of IAPWS-IF97 (ledger 54, 522): `if97_props(t_k, p_mpa)` finds the region and answers the volume, the enthalpy, the energy, the entropy, the heat capacity and the speed of sound of water and steam up to 2273.15 K and 100 MPa; `if97_psat` and `if97_tsat` are the saturation line. It had region 1 only.
+- `lume build`: a program whose assembly has no `_start` says how much the compiler wrote and where the text is (ledger 686).
+
+
+### 2026.51.28
+
+- `password_verify` reads a bcrypt hash (`$2a$`, `$2b$`, `$2y$`, cost 04 to 31, the 72-byte rule) and `password_needs_rehash` answers true for it, so that users of another system log in and get an Argon2id hash at the first login; Blowfish and its expensive key schedule are Lume source in `password.src`, checked with the published values of crypt_blowfish and OpenBSD (Windows and Linux). Cost 12 takes 0.35 s since the schedule became the runtime routine `crypto_bcrypt_eks` (rt/rt_bcrypt.src, Lume compiled by `lumec --raw`; 1.6 to 2.2 s as library code, which stays in password.src as the reference the tests compare with); a cost above 16 is refused without being computed (`password_bcrypt_cost()`, `password_verify_max(stored, pw, cost)`, `password_bcrypt_cost_of(stored)`) [584].
+- `net_wait(-1, ..)` ended the program with "buf_set needs a byte, 0 to 255": a negative socket number was written byte by byte into the structure of the call. `net_wait` of a socket that is not one (negative, or a closed number) answers `epoll_err()` at once; every 32-bit field std/netctl, std/wire and std/pgsql write takes any integer (`nc_le32`); `net_tcp_accept_now(-1)` answers -9, it answered "no connection now" (-11) on Linux and -22 on Windows [591].
+- `net_close(fd)` answers 0 when fd is no open descriptor (a negative number, one closed before); it answered 1 whatever the system said. It is Lume source now (rt_fs.src; its assembly is gone from the code generator). `net_tcp_abort` the same. The poll records of std/ctap, std/lchameleon and std/uidraw_mac take the low 32 bits of a descriptor, and a descriptor that is none is not waited for (ctap, lchameleon); std/dbus and std/uidraw_x11 already wrote it so: a test in each shows it [591].
+- The builtins table said `doc -` for `extern_text_keep`, `extern_text_free`, `extern_texts_free` and `extern_texts_held`, which the reference documents since 2026.51.27: the gate reported it at every run. The four rows say `ref`.
+- `lume --version` names the delivery: in an installation a second line `delivery 2026.51.27 (41b4e212), channel daily` follows `lume 1.2.0 (edition 2026)`, which stays as it is; `lume version --json` gives the same as fields (`delivery`, `release`, `release_from`, `channels`, `prefix`). A source tree (no DELIVERY.txt) prints the one line [592].
+- `std/httpd` serves WebSocket on the port of the API, plain and under TLS: `httpd_websocket(pattern, handler)` (RFC 6455: the handshake after the middlewares, the `Origin` checked, messages in pieces put together up to a limit, ping and pong, an idle limit, the codes of an end, 1002 / 1007 / 1009 for what the protocol forbids, 1001 for every connection when the server stops). `httpd_ws_hub(bytes)` and `httpd_ws_cast(hub, channel, message)` send to the connections of every worker process through a ring of shared memory. Over HTTP/2 and HTTP/3 a WebSocket address answers that HTTP/1.1 is needed (RFC 8441 is not offered; a browser opens an HTTP/1.1 connection by itself). `httpd_ws_ok.src`: 13 tests, each plain and under TLS, with the client of `std/websocket` and the WebSocket of Node; run on Windows and on Linux (WSL). docs/51-http-server.md [590].
+- Tasks that wait in `net_tcp_accept` (also `net_recv_str`, `net_udp_recv_from`) for the same socket no longer stop the whole process: all of them were woken by one connection, and the ones that found nothing went into the blocking call of the system. With more connections at once than the listener held, a program on Linux did not end (LumeSCADA: 270 worked, 280 did not). `accept_tasks_ok.src` [593].
+- A listener holds 4096 connections the program has not taken yet (128 before): what did not fit was refused by Windows after two seconds and delayed a second by Linux (LumeSCADA: 125 of 5000 exchanges lost on Windows). `net_tcp_listen_backlog(ip, port, n)` in `std/netctl` says how many; the option `backlog` of `std/httpd` [593].
+- A private function of one letter (`priv fn c`) made every caller ask `unsafe` ([E0201] naming `priv_r_lib`): its name after the join of modules began with the prefix of a function of C [594, LumeDesk].
+- [O0011] took a number for a buffer: a parameter with a written plain type (`now: int`) is no buffer for the rule of one owner, and an `if` with a plain written type is a copy [595, LumeDesk].
+- `lume test`: a child process that a test makes fail on purpose is written as `note: a process made by <test> .. ends here`, no longer as a `FAIL` line of that test [596, LumeDesk].
+- `net_wait(fd, events, ms)` in a program with tasks answered 0 at once, without waiting, after a socket was closed and another got its number: the row of a wait that ended by its time stayed in the table of the tasks [597, LumeSCADA].
+- `std/time`: the hour of the day with parts of a second, `time_unix_ms()`, `time_unix_us()`, `time_unix_ns()`, `time_iso_ms()`, `time_iso_of_ms(ms)`; the card of the module (`lume manual ai time`) has the text of each function and says that `time_ms()` is the clock that never goes back [606, LumeSCADA].
+- `fn f() -> dyn D ! E` is `(dyn D) ! E` (it was refused with [T0605]); a `fail` or `?` in a function that cannot fail is told with the name of the function, at its line [608, LumeSCADA].
+- `std/serial` (new module, `use std/serial`): serial ports with one interface on Linux, Windows and macOS, written in Lume over the system (termios2 and poll; CreateFileW with overlapped I/O, DCB and WaitCommEvent; termios, IOSSIOSPEED and select). Open by name with any rate, 5 to 8 data bits, parity none / even / odd / mark / space, 1 or 2 stop bits, flow none / RTS-CTS / XON-XOFF; the port is asked again after it was set (`port.line`, `port.took`). `serial_read` with a limit for the whole call and one between bytes; `serial_read_frame` ends a frame by a silence in microseconds measured with the monotonic clock (Modbus RTU: `serial_rtu_silence_us`); write with a time limit, drain, flush, bytes that wait, modem lines, break, error counts, the list of the ports. RS-485: `serial_rs485` lets the driver turn the line around (TIOCSRS485, RTS toggle in the DCB) or moves RTS around each write. In a loop of std/evloop: `loop_fd` with `serial_fd` (Linux, macOS), `loop_window` with the handle of `serial_event` (Windows); in the tasks of the language a wait lets the others go on. Run: 47 tests in `serial_ok.src`, on Windows (the structures, the refusals, the list; a quiet real port for the event, the time limits, RS-485 in the DCB, tasks and a loop) and on Linux, as a program built for it (pseudo-terminals: data both ways, the silence of a frame, tasks, a loop). NOT run: data over a real port on any system, a real UART on Linux, RS-485 on a real line, macOS (written from the headers of the system) [585].
+Numbers in brackets are rows of `docs/47-request-ledger.md`.
+- `std/rawnet` (new): raw Ethernet frames (layer 2) on a chosen interface, for IEC 61850 GOOSE and Sampled Values and for PTP: `rawnet_open(iface, ethertype, dst)` with a filter by EtherType and destination in the kernel (the EtherType is found behind no tag, one 802.1Q tag or two, QinQ), `rawnet_read(h, ms)` with a time limit and the arrival time of each frame, `rawnet_send`, `rawnet_join` / `rawnet_leave` of a multicast group, `rawnet_promisc`, `rawnet_outgoing`, the interface's MAC, index, MTU and link (`rawnet_interfaces`, `rawnet_ifinfo`), frames built and read as bytes (`rawnet_frame`, `rawnet_vlan`, `rawnet_qinq`, `rawnet_parse`). Linux: a packet socket (CAP_NET_RAW; without it the reason is answered); the tag the kernel takes out of a received frame is put back; the time is the adapter's own clock when it has one and stamps (`rawnet_tsinfo`, SO_TIMESTAMPING), the kernel's otherwise, and `rawnet_clock` and `ts_src` of each frame say which; the descriptor works with `net_wait` and `loop_fd` of std/evloop. Run in WSL as root on `lo` and on a veth pair (55 tests, and the refusal as a user without the right); no adapter with a clock was there, so only the kernel's time ran. Windows: the system has no socket for such frames; the interface list and every refusal run with nothing installed; frames go through the Npcap driver when the machine already has it (Lume never installs it), else `rawnet_open` answers "needs a packet driver: ..."; that Npcap path is written and has NOT run (it needs an elevated session). macOS: written over /dev/bpf, NOT run [586].
+
+### 2026.51.27
+
+Numbers in brackets are rows of `docs/47-request-ledger.md`. No battery has run this version on any system yet; each line names what its
+own tests covered. `docs/what-may-break.md` lists what can refuse or change a program that worked.
+
+Found by the tests of the join, fixed in it [572, 573]
+
+- A call of a local name whose type says nothing took the result type of the program's function with that name: with an `impl Drop` in the program (and `use std/arena` brings one), a `fn f` that answers a text or a list was refused with [T0001]. The defect is in 2026.51.26 too.
+- The report of the optimizer stopped `lumec --facts-ask` on a function with two checks: the removal of proven checks was off in silence. The driver now says on the error output when a step of that pass stops.
+- The regions of an arena ([O0020]) follow the references made by `arena_take` and `arena_sub`; `arena_destroy(own a)` ends the arena on every path.
+- A resource given with `own` to a task (`s.spawn f(own h)`) or to a channel (`ch.send(own h)`) is given: both were refused. A record type written in an `own` parameter is followed field by field.
+- The ownership check looked at each argument of a call twice, and again at each level of a call inside a call: a large program with a resource type (std/arena brings one) and calls 40 deep did not end its check. Each argument is looked at once [582].
+- A value read through a guard with a written plain type (`let v: int = g.get()`) is a copy and may be used after the guard is dropped [582].
+- `tests/runtime/with_alloc_ok.src` counts the locked pages of the whole process on Windows, as `VmLck` on Linux.
+
+Memory
+
+- Arenas are regions the compiler follows: a reference answered or used after its arena ended, an arena ended while a cell, a global or a running task keeps a reference into it, and a value of a `with alloc` body stored in an older cell or global are [O0020]; `lume check` says the same. docs/61 section 1.1, tests/runtime/arena_region_ok.src, two examples under examples/diagnostics (413).
+- The compiler releases a value held by one name at its last use when a build asks for it with `LUME_VS=on` (off by default; `heap_released()`): loops over lists, trees and records run with no collection. The collector still runs for shared values, closures, cells, globals, large objects and the functions left as written; no reuse in place; run on Windows only (386 and 412, part).
+- Arena references are sealed: a record written by hand is not a reference (448). The rule of one owner looks at run time at two buffers a program picks when it runs, refuses the forms it cannot follow, takes `buf_addr(b)` for a change, and refuses a circle of functions not settled after 200 rounds (447). A record given up whole or field by field is accepted (449).
+- Arenas, the guards of std/sync and the places of a lane are linear resources with a `Drop`; [O0004] for a resource without `Drop` held over code that may fail in a program that catches failures; `using`, `drop` and `pub resource type` work for resources, `defer drop` drops once, cleanups under a `let` run at a caught failure. Files, sockets, connections, databases and secrets are not resources yet (415, part).
+- The type `secret[T]` with nine builtins (`secret_seal`, `secret_take`, `secret_len`, `secret_eq`, `secret_live`, `secret_reveal`, `secret_declassify`, `secret_wipe`, `secrets_live`) and the diagnostic [C0013]; std/vault keeps its token in it; `keychain_get_secret` (388).
+- The collector reads cells as values: a number inside a list, record or array never keeps memory alive; a false word of the stack keeps one leaf object at most. Stack maps made by the compiler are not done (387, part).
+- Collections in pieces with a time limit: `LUME_GC_PAUSE_MS`, `gc_pause_limit`, `gc_pause_longest`, `gc_pause_total`, `gc_pause_count`; with 95 MB alive the longest pause was 2.2 ms on Windows and 10.8 ms on Linux, against 160 to 195 ms for a whole collection. The step that reads the roots is not cut. Windows gives freed chunks back to the system (398, 414). Not run on macOS.
+- `[permissions]` in lume.toml: a package under `lume_modules` uses unsafe code only when the project grants it ([E0220]; [W0020] for a permission nothing uses); `lume audit unsafe` lists the dependencies and their permissions; std/depperm, scripts/depperm_selftest.src (389).
+- Checks the certificate kernel proved unnecessary are not made (`LUME_PF`, `--profile release|ship`): overflow tests in integer fast paths and range tests of buffer indexes; the certificate `<out>.facts` is checked again by `lume verify-cert`; `lumec --facts-ask`, lcert `@facts`, scripts/proven_facts_selftest.src. No gain in time was measured (399, part).
+- Docs: the memory-safety table Lume and Rust with the test of each row (README, docs/61), held by the claims gate; a text for the GitHub description. Not published (391, 417).
+
+Rules, proofs and certificates (the second half of the audit)
+
+- Names of the compiler are closed to every file: a name that begins with `__` is [P0002] outside the open list; `__lume_try_begin()`, the three `__lume_p_*` words of a module, `os_fork()`, the `cpu_*` instructions of a kernel and `vga_set_cursor` ask `unsafe`; a function named like a label of the runtime is [R0201] at `lume check` (M2, M4, M17f, class A).
+- Resources and borrows: `drop` of a type without `Drop`, a resource in an rc, cell, list or map, a copy of a resource, a borrow of a local that leaves through a field, a pattern, an index, a closure or a handler are refused (M9, M10, M13, classes B and C1). Class C2, a borrow or a resource through a function the rule cannot see, is OPEN (542).
+- What may cross to a task, a channel, a shard, a lane or a pool is one test; a resource crosses a channel with `own` ([S0001]); texts given to C are held until `extern_text_free` / `extern_texts_free`; [R0207] for an address that leaves without its buffer (M11, M15).
+- A contract nobody can call and a law that assumes what never holds are refused ([V0006], [K0023]); an `ensures` that says nothing is [W0008]; a function with `requires` only owes no row.
+- `total fn` and `@bound(cycles: N)` refuse what is not shown to end or to have a cost: closures, function values, effect operations, extern functions, loops without a proven number of turns ([A0002], [V0002]); structural certificates name the descent (517).
+- A proven law or contract is used in the proofs of the laws after it; the certificate names it in `uses` and lcert derives it again ([K0024]; `LUME_LAW_USE=off`) (485).
+- `@model` and `model(x)` ([V0020] to [V0024]); contracts over files with `old(fs_read_file(p))` and the axioms FS1 to FS8; std/deflate states its value with a reference decoder and 21 laws (493, 494).
+- `lume certify` lists what its result rests on (`assumed`, `assumed_count`, the badge with the count, `--assumed`), and `verify-cert --check-source` refuses a certificate that hides a function of C, an `unsafe`, a builtin, an obligation or a budget ([K0018] to [K0022]); docs/62 is the page of what is trusted (483, 484).
+- A release build says where the optimizer kept a slower form (`--report`, `--report-json`); `--check-passes` checks each pass with a checker that does not use it ([C0014], `--on-refused keep`); `lume tv` validates division and remainder by a literal (501, 491).
+- The type of a function is read with any type in what it is given, and a comparison inside a function with no name is a bool (530, 531). A bad escape in a text is [L0002] with its place; `lume run FILE -- args`; `lume test` of a user's file leaves the tests of the library out (527 to 529, 546).
+- Fixed at the join: the report of the optimizer stopped the question of proven checks in a release build of a function with two checks, silently (572).
+
+Kernels and code without a heap
+
+- `@stack_bound` on AArch64 and RISC-V (lstackw); lstack accepts the exits that run cleanups; records, tuples and fixed lists live in the frame of `@no_alloc` functions (390, 416).
+- `--target` decides the file format on every host (443). Functions called from no-heap code have no-heap twins; [E0210] knows the range of a mask and of a short read (444). The UEFI image of a kernel is written with a loader in Lume, and OVMF under QEMU starts nine kernels from it with the serial output of the boot sector (`scripts/uefi_boot_selftest.src`; 442). Real hardware and Secure Boot were not tried; under UEFI there is no text screen at 0xB8000.
+- `lume verify` of a bare-metal kernel no longer fails at the test step with status 127; `lume test` of a kernel runs nothing on the host.
+
+Tools
+
+- `lume package user`, `lume self update --from <package>`, `native_installer --user`, std/userpkg: a package carries MANIFEST.sha256 and VERSION.sha256 and is checked before and after it is put in place; the version before goes to `previous` (394, 410). The package is not signed.
+- `lume check` keeps what it read of the imports per set of imports: parsing a second file with the same imports takes half the time (1.7 s to 0.9 s inside lcaas) and its first check looks at its own functions only; certify uses it too (422). A whole check under 2 s was not shown.
+- `lume verify <folder>` (456). `unsafe fn` may be written under `when` (452). run.sh runs 46 test files more (451).
+
+Library
+
+- Streams: HTTP/2 by ALPN with flow control, gzip and deflate opened as they arrive with a bound, `inflate_stream`, `inflate_stream_step`, `inflate_stream_done`, `tls_alpn`, `http_protocol`, `sse_protocol`; on Windows a child sees the variables set with `os_setenv`. Tested against the httpd of Lume, Node and, with LUME_TEST_NET=1, public servers; not on macOS (454).
+- std/uikit: Markdown reference links and footnotes; shortest differences in linear space with keys n and p; a terminal with OSC 52, reflow and a size that follows its box; marked text across virtual rows; the accent of the system in the default theme; sources with a period; test functions that drive real windows; the gallery tested tab by tab on Windows and Linux (455).
+- std/uidraw: the software painter on Linux is 5 times faster and paints only what changed; colour emoji (std/uiemoji); IBus and AT-SPI on X11 (std/dbus); the macOS back end was reviewed and has not run on a Mac; three paint builtins `buf_bgra_fill`, `buf_bgra_cover`, `buf_bgra_over` (446).
+- std/winsys: `win_com_start`, one form of COM for every module; drops and drags work after WinRT and audio calls.
+- macOS: a confined program starts again (the box may read the folder `/`, the tools of Xcode and the Ruby, Perl and Python libraries of the system); `qt_save_dir` writes its files on macOS; seven tests that 2026.51.26 left wrong are right again.
+
+Fixed
+
+- `lume build --incremental` failed at the link in 2026.51.26; it builds whole, and says so, for a module with cleanups or for function values in two modules.
+- `@stack_bound` on a function with `requires` was always [E0211] in 2026.51.26; `@stack_bound` accepts functions that can fail.
+- "constructor 'X' is not declared" after `use` of a library module with types (392).
+- `lume check` after an edit failed with [R0200] `_tyann_` in a program with a typed `let`; `lume check` of a program with `shard` stopped with E0002; `lume check` and `lume build` disagreed on the effects of a function of std/tensor in a program with an `impl IntoIter` that reads a file.
+- An `async fn` with a declared type that makes, resolves and awaits its own promise was refused with [E0200]; a function `/ {net}` may call `http_get`, `http_post` and `http_open` again.
+- certify with `LUME_CHECK_STATE=off` wrote files named `off` and `off.1`; a false [T2001] in tests/language/dbtable_cases.src (445).
+- A compile-time `buf_copy` inside one buffer gives what the run-time one gives. tests/memory/library_memory_ok.src did not compile ([E0200]); README counted 26 gates of 30.
+- std `vex_simd_hardware_add4_sum` is certified again; the lock of examples/apps/lume_os agrees with its sources.
+- The manual: 10 sentences that were not true were corrected (453, part).
+
 ### Added
+
+- std/uikit: native desktop screens written in Lume, the same on every system: declared views with keyed updates, layout in integers, widgets, text editing, virtual lists and tables, code in colours, Markdown, differences, a terminal, a canvas, charts, a board, themes, an accessibility tree and tests without a window; `uikit_run`; examples/ui/gallery. std/uidraw opens the windows: Direct2D, WARP or GDI on Windows, the X11 protocol written in Lume on Linux, AppKit on macOS (not yet run on a Mac); std/uiraster paints without help of the system (ledger 420).
+- Cleanups cost a few writes in the frame of the function (1M calls with a Drop and a defer under a try: 247 ms -> about 18 ms) and run at a failure nobody takes, after the message, with status 3 kept. Ownership follows resources through declared types, `?`, `??`, `catch`, globals and closure calls; an `rc` in an enum or a global is checked for tasks; [E0305] through functions passed as arguments (M9 to M11, M17).
+- Kernels: `--target x86_64-none-ihex` writes the disk image as Intel HEX; code that may not use the heap (`@interrupt`, `@no_alloc`, the handlers of a kernel) never makes a heap cell, so `lume stack` bounds a handler that reads `mmio_volatile_read64`; a handler may say `/ {interrupt, unsafe}` (ledger 438 to 440).
+- The prover: a contract or law over a chain of tests is proved in work that grows with the number of tests, not of paths (a module of the LUMECLAW: 77 s -> 0.5 s); a clause with a `match` ends. `lume check` of large programs: the parser passes and the constant-time walks grow with the size of the program (three sources of the repository that never ended now end; a module with std/sqlite and std/lchameleon 15 s -> 3 s) (ledger 418, 422 in part, 440).
+- `unsafe` is required for every access at an address, for a call of the system and for a function of C, with the error at the call ([E0201]); `lume fix --unsafe` writes the word and
+  `lume audit unsafe` lists what the compiler asks it for. In a kernel, `@mmio` and `@port` variables need none. Known memory attacks are fixed tests (memory_attacks_ok.src).
+- Buffers: one writer or any number of readers, checked in all code, with and without annotations; `&b`, `&mut b`, `&buf`, `&mut buf`; [O0011], [O0013], and the new [O0014].
+- Borrows, resources and what crosses to a task are followed through helpers, closures and containers ([O0004], [O0020], [O0021], [S0001], [E0305], [E0306]); `defer`, `errdefer`,
+  `using` and `Drop` run when a `try` takes a failure; `spawn(e)` in a scope is a task and `shard i in a..b => e` the sum over the range, as the specification says.
+- Keys do not stay in the stack or in registers: the stack is zeroed after every `crypto_` builtin and after a function with a secret; `secret_` scopes, `buf_wipe`, `text_wipe`,
+  `stack_copies`; tls, tlsd, session, kms, password and keychain zero the keys they are done with.
+- New effect `global`: a signature tells that a function uses state of the top level. [R0209] for a top-level `var`, and `print` in an expression, say what to write.
+- Memory safety: values from another process, counted values, arrays, picture strides and computations set aside are checked before use; the counted values (rc, arc, weak, promise,
+  signal) are Lume source, not assembly.
+- A program or library with exported functions runs one thread at a time in Lume code; the last 64 texts given to C stay valid.
+- Kernels: `mem.turns`, the loop that gives memory back; `@stack_bound(N)` ([E0211], [E0212]); `kernel_memory_gate`, `stack_bound_gate`.
+- std/http reads an answer by pieces (`http_open`, `http_read`, `http_close`); new std/sse (streams of events) and std/evloop (one loop for streams, child programs, terminals,
+  sockets, lanes, timers and a window); `net_wait`; example `examples/idiomatic/streaming_chat.src`. Not run on macOS.
+- A law assumes its `requires` and the `where` of its parameters. `unsafe fn` is known to every tool that reads declarations (docgen, apidiff, lmod, the editor server).
+- Constructors belong to their module: `use std/sh` with `use std/http` compiles; `module.Name`, `module.Type.Name` or `use m (Name)` choose one, and a use that sees two and chooses
+  none is [W0003]. Messages, printing and JSON show the written name.
+- A use of 1 or 8 bytes through an arena reference is checked in place; a loop over an arena that only computes costs the same as one over a buffer.
+- `lume build --incremental`: two modules with a function of one name no longer make a program that prints nothing; a new tree builds with modules of std. Secret arenas are locked in memory on Windows and macOS too.
+- The collector's decisions are proven and certified (gc_proof.src, 110 obligations) from the same source the runtime is compiled from; LUME_GC_VERIFY checks every collection by a second algorithm; a gate changes the collector in 38 ways and each is refused. Fixed: bytes in use after a collection started by an allocation; mark stack mapped at every collection; repeated reading after a full mark stack; wasm32-web-dom programs refused with [E0201]. The prover and the kernel do induction over constructors with numbers in them and over steps with nested conditions.
+- Arenas: references checked at every use, handles that die with their arena, zeroed bytes after a reset. Fixed: a heap value named only from an unaligned arena block could be freed; the capacity check of `arena_new` overflowed on huge sizes; an arena marked secret while frozen stayed compressed.
+- std/sync: `shared_words` and `shared_box`, memory that processes change together without a data race and that survives a killed holder; `atomic` without a lock, its memory given back; a closed guard refuses use; `with` and `update` give the lock back on an error. observe: a series made by two processes at once is one.
+- `with alloc = arena in body` is real: the body's memory is budgeted, freed and zeroed when it ends; secret arenas use locked chunks on Linux.
+- `lume debug --replay`: a program that goes back in time (`step`, `back`, `goto`, `change NAME`), and `std/replay`.
+- `std/hotswap`: functions of a running program changed for new ones, and back. `std/embed` and `embed_c`: Lume as the language of scripts of another program, from Lume or from C.
+- `lume build FILE --fn=NAME -o NAME.v` (`std/hdl`): a function as a circuit. `lume doc FOLDER` makes the pages of a package and runs the examples in its comments. `lume pkg publish`
+  refuses a version number that does not tell the change.
+- Bare metal: `@target(freestanding)`, `@port`, `@interrupt(irq: n)`, `std.os.cap`, `std.mem`; images up to 416 KiB. `@soa`, `undefined`, chains of `map` and `filter` in one pass, `nda_rank`.
+- `std/task`, `std/actor`, `std/time`, `std/logical`, `std/io`, `std/onnx`, `std/mnist`, `lume audit unsafe`.
+- Pointers and the machine: `ptr[T]`, `p[i]`, `p.read()`, `p.write(v)`, fields of a record through a pointer, `@repr(c)`, `@packed`, `@bits`, `@mmio(address) var`, `asm` with operands, all
+  inside `unsafe`. Functions of C with any number of parameters, numbers with a point, structs by value and `...`.
+- `import c "zlib.h" as z link "z"`: what the program uses of a header of C is declared by reading the header (`std/cimport`, `std/chdr`).
+- The effect `env`; `llm` covers what asking a model does. `lume check`: a function is tested by any `test_` function that calls it ([P35]).
+- `shard(f)(x, ..)`: the first dimension of tensors and lists divided among the processors. `qty: int in 1..5` where a type is named: a field, a parameter, a result, a `let`.
+- `std/ppl`, `std/llmx`, `std/qsql` and `std/tform`: more of probabilistic programs, of language models, of queries made as values and of forms in the terminal.
+- `std/prob`: `sample`, `observe .. ~ ..`, `infer .. with mcmc | importance | exact`, fourteen distributions, and what one asks of the answer.
+- `std/llm`: `extern llm fn` with its instruction: the answer is read as the declared type, held to `ensures`, asked again with the reason; `llm.local`, `openai`, `claude`, `replay`,
+  `recorded`, `custom`, with a budget; `test llm f with "cases/*.txt" expect E` in `lume test`.
+- `std/nn`: `SGD`, `Adam` (with `decay`, AdamW), the usual losses and layers, `clip_grad`, `dropout`, for `type M = model`.
+- `T.json_schema()` with `@derive(Serde)`. `.field` where a function is asked: `people.map(.name)`, `items.sum(.amount)`; `product(f)`.
+- `let i = index t by city, balance desc`: an index as a value, with `seek`, `seek_soft`, `range` and a cursor; `relation placed_by: Order.customer_id -> Customer.id`, also in
+  `join .. on placed_by`, over rows in memory and in a database (`std/data`).
+- `report name(params)` (`std/report`): titles, pages, groups with their totals and columns, as text, HTML or CSV. `form name for T` (`std/ui`): one declaration that is a page, a dialog in the
+  terminal and the check of what was filled in.
+- A list as the type of the error: `T ! [E]`, and `fail [a, b]`.
+- `char` is a type of its own: written as the character, also in a list or a record; `'a'..='e'`, `97 as char`, `c as int`, patterns, `impl T for char`.
+- A range is a value (`let r = 1..5`, `1..10 step 3`, `5..`), parts of a record or a variant by name in a pattern (`Rect(h: 2, ..)`), `for own x in xs`, `list[T]`, labels at the top level,
+  and a number with a point is an `f64` where one is asked.
+- `?` is a hole anywhere a value goes ([A0001] tells the type that is wanted), and `todo` a part still to be written ([W0100], the program compiles).
+- Tasks in one process: `scope s`, `s.spawn ..`, `.await`, `chan[T]()`, `select`; `par for` over the processors, and `par_map`, `par_filter`, `par_reduce`.
+- Units of measure: `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h`, `fn sq[u: unit](x: f64[u]) -> f64[u^2]`; two different units in a sum, a comparison or a call are [T0610].
+- `using h = e` and `using h = e with f` close h at the end of the block; `impl Drop for T` drops each value once where it ends. A `using` that nothing closes is [T0611].
+- `fail "text"` and the error types `str` and `int`.
+- `@derive(Serde)`: a type goes to JSON and back, and comes from a row of texts; what does not fit is an error that names its place (`std/serde`).
+- `type Order = schema "shop.sql"`: a type from a table of SQL, a message of Protocol Buffers, a JSON Schema, an example in JSON or a CSV ([R0211] when the file does not fit).
+- `decimal` and `decimal(p, s)` are types of fields, parameters and results; `T ! E` is a type wherever a type goes.
+- `text.find(part)` gives the place of a text in a text, `Some(i)` or `None`.
+- `re"(?<year>\d{4})"`: a regular expression checked when the program is compiled, with its groups as fields, also as a pattern of `match` ([P0005]).
+- `macro name(a, body)` with `quote` and `$a`, `when` and `comptime` blocks, `lume expand` ([P0006]); values and types in brackets (`vec[int, 3]()`), `comptime` parameters, names of types,
+  `embed "file"`, `t.0`, defaults that use the parameters before, `where T: Ord`.
+- `rule path(x, z) when EDGE(x, y), path(y, z)` (`std/rules`, [P0007]); `pvec[..]`, `pmap{..}`, `pset{..}` and `atom` (`std/persistent`); `for` over `impl Iter` and `impl IntoIter`.
+- `run "git ls-files" | lines | filter it.ends_with(".src")` (`std/sh`, [P0008]): pipelines of programs as expressions, with `<`, `<<<`, `>`, `>>`, `catch` and `?`; the programs run at the same
+  time and the lines come while they work.
+- `rc(v)` and `arc(v)` count by themselves: up where a name is given to another, a list or a record, down where it ends; the last one drops the value. `cell(v)`, and `mutex`, `rwlock`, `atomic` (`std/sync`).
+- `query rows where .. join .. group by .. having .. order by .. select .. limit` over a list, a `table[T]`, and a table of PostgreSQL, SQLite or DuckDB with the same words; `index`, `unique index`,
+  `read_csv`, and `persist table[T] name at "path"`, a table in a file that a stop in the middle does not break (`std/data`, [P0009], [T0612]).
+- `2026-12-20d`, `14:30t` and the other literals of time, with `std/date`.
+- A pair inside a pair in a pattern: `let (a, (b, c)) = ..`, `for (k, (v, w)) in ..`, `fn((x, y), z) => ..`.
+- `tensor[f32, 2, 3]` is a value as well as a type (`std/tensor`): a list becomes a tensor where one is asked, `tensor[f32]([[1, 2], [3, 4]])`, `tensor[f32, 2, 3].zeros()`; `+ - * /` that spread
+  one shape over another, `@`, `.+ .- .* ./ .% .** .== .!= .< .<= .> .>=`, `t[1, 0..2]`, `t[.., -1]`, `t[..., 0]`, `t[a..b step k]`, a tensor of bools as an index, assignment to a place or a
+  piece, sums and the others along an axis, `einsum`, `concat`, `stack`, and gradients (`tensor_grad`, `tensor_value_and_grad`). Sizes are numbers or names, of any number of dimensions, checked
+  when the program is compiled and again where a value enters ([T0300]).
+- The dotted operators work on lists too: `[1, 2, 3] .* 2`. `xs[-1] = v` and `xs[a..b] = ys` change a list from its end and by pieces.
+- Libraries `pcoll` (persistent vectors and maps), `rules` (Datalog), `xbase` (indexes, relations and reports over .dbf), `ndarray`, `qtable`, `pln` and `chdr`.
+
+### Fixed
+
+- `lume build --target x86_64-none-raw`, `lume package iso` and `lume package uefi` on Windows answered [W0064] for a kernel: a program with `@target(freestanding)` is a kernel for every target and command (ledger 438).
+- `lume check` placed the [R0200] of a hole of a text at a comment of a library module (ledger 441).
+- The stage 0 that the seed assembles took the shared words, whose `lock` instructions its assembler does not know: they are a runtime group of their own.
+- A weak reference kept its value in memory for ever when the rc or arc went out of scope with no drop, and after the last drop while the weak reference existed. In a kernel,
+  `mem.settle` lost the value of an rc, an arc and a signal.
+- The prover and the certificate kernel accepted false laws about functions of state (`next() == next()`) and about f64 (`x - x == 0`).
+- Callbacks on several threads corrupted the heap; a failure caught across C kept the lock for ever; an unloaded library kept frozen arenas and, on Windows, shared memory; `par for`
+  left processes behind; system calls refused memory of a frozen arena.
+- The TLS client read for ever, at 100 % of a processor, after a reset connection. On Windows `net_send_str` inside a task sent nothing (every send answered -1). `localhost` asked
+  the name server.
+- Kernels: the heap was used again while its values were alive; `mem.settle` on cycles and arrays; kernels with `@interrupt` did not compile; `lume check` said [K0006] of functions
+  the kernel does not use. `lume stack` on Windows and macOS text. A struct by value without an address in std/cabi.
+- Programs build for WebAssembly again (lwasm asked `unsafe` of the runtime itself). A failure after a function returned with its `try` open jumped into a dead frame.
+- std/embed, std/replay, std/hdl and std/db work in a program that declares an enum. `grad` / `value_and_grad` work in a program where a type has `impl Add`.
+- `lume run X.lumb` runs the bytecode again. `lume build --link X.a`, and `.a` / `.so` libraries that call functions of C, link again on Linux. `lume fmt` keeps the names of the parts
+  of a variant. `lume agent eval` evaluates handlers that go on with a value, and shows lists and bools as a program prints them. A whole number for a `decimal(p, s)` parameter takes
+  its places without std/decimal. Bindings of `lume agent bind` / `lume adapt c` call the function of C in `unsafe`.
+- Release builds (LumeDesk): `lume build --profile release` of a program with `pub extern "C" fn` or `use std/webauthn_plugin` failed with [L0001] undefined symbol; the protection pass renamed the function and left its `.globl`.
+- `lume certify` (LumeDesk): the kernel counts the bytes of a written text and knows that `count` of a parameter is never below 0, so laws on fixed prefixes and labels are proven.
+- A Linux or macOS program with exported functions read the thread register at its start (2026.51.22) and ended there.
+- `dyn Trait` (audit LNG-C3): `distinct` and `mod N` values find their `impl`, `true` is not taken for `1`, and two types that are the same value at run time are refused with [T0404] instead of calling the wrong `impl`.
+- Exported functions (audit SEC-H7): the collector's stack top of the caller is kept, a callback in a program's main thread scans up to the top of that thread, and a call from another thread holds the collector; a callback that collected corrupted the caller's data in 2026.51.21.
+- A kernel no longer needs `buf_slice`; the C header and Swift files of a macOS `.dylib` are named after the library.
+- `@soa` columns are copied when an element is written through `ps[i] = p`: a copy made before keeps its values (audit of 2026-12-20).
+- `b"..."`: a slice is a buffer, `b[i] = n` writes the byte, `.bytes()` answers the bytes; they stopped the program.
+- `undefined`: a record field of that name, and `p.x` read beside a variable `x` given `undefined`, no longer refused a correct program ([R0200], [T0614]).
+- Windows: a `.dll` built by Lume binds its `extern "c"` functions at its first call (`fabs` crashed it) and gives back its heap and argument area at unload (each LoadLibrary / FreeLibrary kept 1 TiB of address space).
+- `lume debug --replay`: `-x` after the file, a program with `use`, and the steps of the top level that are not a `let`.
+- `lume doc -o=DIR`.
+- A library for C ran none of its top level: a constant worked out was not there. `pub extern "c" fn` with its body on lines of its own, without `=`, was refused.
+- macOS: `-o x.dylib` made a file with no function in it; a library may be named `.dylib` as well as `.so`.
+- `lume debug --replay` and `rpl_back_to_change` told the line of a step inside the statement that gave the value, not of the statement.
+- Windows: a library written in Lume left its handlers behind when it was unloaded, and the next error of the program ended it. A process that ended with an open socket cut the connection.
+- On macOS, making private a folder that exists (`fs_mkdir_private`) always failed, and the C door refused libraries for two processors.
+- A function named `loop` called at the start of a line was read as the statement `loop` (2026.51.18 and 2026.51.19).
+- `let p: int = e` inside an arm of a `match` was refused in a program with no other annotation.
+- A function of C with an `f64` beside an `int`, or two of them, ended the program (`pow`, `ldexp`).
+- `lume tv` refused every program since numbers of two shapes can be equal (3.0 and 3).
+- A parameter that holds a function and has the name of a function of the program (`fn apply(f, n: int) = f(n)` beside `fn f(a: W) -> W`) was checked as the other one: [T0001] or [T0500] in a
+  correct program, also in a library that the program uses.
+- A method whose parameters have values of their own, and an operator of the right side (`impl RAdd`), were not found when the type is seen only while the program runs.
+- `m[-1]` of a map is its key -1; it was taken as a place from the end. `let .. in` in a function that answers `T ! E`.
+- A `query` only in a `let` at the top level, or with an aggregate inside a text (`"{count()} rows"`), did not compile. An `index` on the line after `table[T]()` made no index.
+- A local name that is also the name of a method (`let ask = ..; ask(x)`) called the method. `table[T]` of a type with a list in it did not compile.
+- A program with `impl Add` for a type (the dates, for example) did not compile when it also used the constant-time code of TLS: [C0009] or [C0011] in `__tr_add`.
+- A function of the program with the name of a method of a library, and a method and a function of one name, are told apart. `|c| c.x += 1` changes what it is given.
+- A value inside a list, a record or a variant is written by its `impl Show`. `lume fmt` keeps a `type` that is written over several lines.
+- Windows: an argument with a new line, `'`, `*`, `?`, `[`, `{` or a `~` at its beginning reached a program built on MSYS or Cygwin cut, expanded or without its quotes.
+- `len`, `count` and `is_empty` of a generator and of a lazy sequence answered 0.
+- `1.0 / 3.0` was `0.3`: a quotient of decimals was cut at the places of its operands. It is exact when it ends within 18 digits, and rounded with 6 places more when it does not.
+- A method that several types have: the type of its result was taken from the first of them, and another type's method could be called on it. Its arguments no longer take the type that the first one wants.
+- The result `Box[T]` of a generic function is accepted where `Box[int]` is declared. A method, an index or a loop of an `rc` works on the value inside.
+- A value declared `any` is written by its `impl Show` in a text. `x.concat(y)` of lists works when a type of the program has a method of that name. `.get()` of such a type keeps its own result.
+- `lume check` found `io, sys, time` in a `pub fn` with a `for` over a parameter, in a program with generators. `x["name"]` of a type with `impl Index` is its index.
+- `lume fmt` of a file that uses a macro, a rule or a literal of another module; `lume build --incremental` builds the whole program when a module does not compile alone.
+- A bool is written `true` or `false` wherever it is, also inside a list or a record and through a function without types; it was `1` or `0` there.
+- `g[i].push(v)` and `g[i].append(v)` on a variable changed nothing; `pop()` in the subject of a `match`, in a condition or on the right of `x = ..` left the item in the list; a `let` in a loop that changed its argument (`let r = bump(x)`) lost the change after the loop.
+- `TAB[i]` with TAB a constant in capitals was [R0200].
+- A loop that reads or changes a list by place no longer walks or copies the list at every turn: a sieve of 200000 numbers takes 0.3 s.
+- A program that uses `push` on a list builds for WebAssembly again.
+- An `f64` and a decimal, or an `f64` and an int, of the same value were never equal: `f64("3.0") == 3.0` answered false, though `<` and `+` worked between them.
+- `count` of a map or a set answered 0.
+- Two types with the same fields were the same type for `match`, traits and printing: `G(n: 2)` could be shown as `F(n: 2)`.
+- Windows: `os_kill` of a child that had already ended by itself and was not waited for yet changed its exit status to that of a signal.
+- `lume test --coverage` left an empty file in `build/` when there was nothing to measure.
+
+### Security
+
+- `os_kill_tree(pid)` ends only a child of this process. On Windows it called `os_kill` at the end, which since 2026.51.12 reaches any process: a child already waited for,
+  whose number the system had given again, meant the end of somebody else's process. On Linux and macOS a group leader with such a number was reached too.
+  It answers 0 and touches nothing then. What a child left running is still ended after the child itself ended, on Windows also after its status was taken.
+- Windows: the Job Object of an older child with the same number was found before the one of the new child, and a child of `fork` kept the numbers of the handles of its parent's jobs.
+
+### Added
+
+- The language of docs/03 in the native compiler, with its table in `lume manual ref`, section 2a: blocks of statements (`var`, `while`, `loop`, `for`, labels, `break` with a value, `guard`),
+  comprehensions, slices, negative indexes, `in`, `**`, chained comparisons, `|x| ..`, inner functions, defaults, arguments by name and in any number, full patterns, errors as types (`T ! E`, `?`,
+  `fail`, `catch`), optionals (`T?`, `?.`, `??`), numbers of a declared size, `as`, `[T; n]`, `distinct`, `mod`, properties, `@derive`, traits with constants and types, operators by trait,
+  generic functions with bounds. `tests/language/language_ok.src`.
+- `lume help` shows the commands of every day, with the maturity of those that are not stable; `lume help --all` shows every command, as before.
+- `lume check --full` generates code only for the functions where the generator could refuse something: that phase of a program of 8401 functions went from 5.2 s to 0.35 s, the whole command from 13.3 s to 7.5 s. [I0004] names the function, and `--full` tells it (it only showed in a build).
+- UDP multicast on the three systems, IPv4 and IPv6 (`std/netctl`): `net_udp_group`, `net_udp_join`, `net_udp_leave`, `net_udp_group_out`.
+- `os_child_exited(pid)` (`std/process`): says that a child has ended without taking its status, so that `os_kill_tree` still reaches what it left running, on the three systems.
+- `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took
+  1612, and 3.4 s where it took 6.5; a server of 9 MB 123 MB where it took 630. The files are the same, and 0.4 MB of stack is enough (it took 267).
+- `scripts/bench_vs.src` has four loops of a video encoder: `sad`, `dct`, `quant`, `deblock`.
+- Loops over words of 64 bits (`buf_get_u64le`) that add or multiply them keep plain numbers in registers too, when the words fit 31 bits and a sign (a larger one
+  leaves that body, with the same answer); a small function that calls another small one is worked out inside such a loop. `lasm` knows `movslq`.
+- The crypto and colour builtins use the instructions of the processor: AES-NI for `crypto_aes_ctr`, the product without carries for `crypto_ghash`, SHA-NI for
+  `crypto_sha256_blocks`, four blocks at a time for `crypto_chacha20_xor`, eight pixels at a time for `buf_bgra_to_i420`, `buf_bgra_to_i420_rows` and
+  `buf_i420_to_bgra`; `buf_copy` and `buf_slice` take 32 bytes a turn. The processor is asked once; without the instructions the portable code runs, and `LUME_CPU=plain` chooses it. On an i7-6820HQ: AES-128-CTR
+  36 to 1200 MiB/s, GHASH 106 to 5300, ChaCha20 25 to 700, SHA-256 without SHA-NI 24 to 116, a 1080p picture to I420 13 to 2.8 ms and back 19 to 2.1 ms. On a Core Ultra 5 135U, which has SHA-NI: SHA-256 1777 MiB/s.
+  All of it is Lume source (`rt/rt_xcrypto.src`, `rt/rt_xvideo.src`).
+- `lumec --raw`: the words `x_load`, `x_store`, `x_op`, `x_imm`, `x_sh`, `x_set`, `x_get`, `x_cpu`, `rotr32`, `bswap32`, and patterns (`__rt_xm_*`), which are put in place
+  of their calls. Loads and stores at a register plus a number are one instruction.
+- `lume lsp --stdio` is a whole language server (`llsp.src`): errors and warnings while the text is written, also when it is not saved, hover with the
+  signature, the comment and the state of each proof, definition, references and rename through every file of the folder, completion, the signature of a
+  call, symbols, folding, formatting, the missing `use` as a quick fix. Before, hover and completion answered fixed texts. The VS Code extension uses it.
+- `lume check --diagnostics FILE`: errors, warnings and proofs as JSON, without code generation.
+- `lume debug` goes from line to line: breakpoints on any line, `step` and `next` to the next statement or branch, the line of every frame, the source shown at
+  each stop (`list` for more), lists, records, constructors, texts and buffers written as in the source, what is inside of a value (`print p.tags[1]`,
+  `inside p`). `lume debug --dap` opens values like a tree; the VS Code extension runs it (F5), and it can
+  be paused, and takes breakpoints, while the program runs.
+- `lume build -g` for every native program and library: the file and the line of each statement, the path of each module. On Windows it writes a `.pdb`
+  (WinDbg, Visual Studio) and the table the system walks the stack with; on Linux and macOS DWARF, now in programs with C libraries and in shared libraries too.
+- A stack trace names the line of the statement that was running in each function, not the line of the function; a contract that does not hold tells the calls too.
+- `lume run --watch FILE [args]`: built again when a source is written and started again; a server of `std/httpd` changes to the new build without a pause.
+- A server of `std/httpd` changes its program while it serves (option `next`): the new program takes the socket (that of HTTP/3 too), the old one ends after its answers.
+- `lume fmt` no longer reads a piece of text twice with the compiler when the piece is already as it should be.
+- `lume run --profile --flame=FILE` and `--flame-memory=FILE`: the exact tree of calls as a flame graph (SVG) or folded stacks, by time or by bytes allocated.
+- The battery checks that the documents name only commands, functions, modules, variables, codes and files that exist (`tests/docs/claims_gate.src`).
+- Examples: an HTTPS server, settings with a vault, a source faster than the work, a fuzzed parser (`examples/idiomatic`).
+- `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, experimental, research); the modules that are parts of the
+  toolchain itself are no longer in the list.
+- `win_window_live_move(hwnd, on)`: a viewer window that goes on drawing while it is dragged or sized.
+- `lume check --undecided FILE`: the places where the check could not tell the type of a value that goes to a declared type ([W0007]).
+- An installation is never changed under a command that uses it (`inuse.src`): the installer says who does and waits, a command started meanwhile waits too.
+  `process_info(pid)` and `fs_real_path(path)` in `sysinfo`.
+- The calls (`  at NAME (FILE:LINE)`) also after a stack overflow, an invalid memory access and the heap cap; `LUME_CRASH_FILE=<path>` keeps every stop of a program in a file, with the time and the calls.
+- `lume channel add` refuses a version in which a builtin or a function of the manual is gone, or takes other arguments, when docs/what-may-break.md does not name it.
+- `lume test --together <file.src>...`: the tests of all the files in one program, so that a module they share is compiled once.
+- `for i in 0..n with acc = 0 do acc + i`, `for x in xs with ..`, `with (a, b) = (0, 1)`, and `for i in 0..n do ..` for what it does: a loop that becomes a
+  function calling itself at its end, with no list and no closure. `for` stays a legal name.
+- `@capability` of an imported module is the module's own: it may `comptime embed`, the program that imports it is not held to it any more, and
+  no other module may embed with it ([E0200] names the module). The line in the program itself counts for the whole program, as before.
+- `lume fuzz <file.src>`: calls each `fn fuzz_name(data)` with inputs it makes, led by the places of the program they reach; an input that fails
+  is shortened, kept and run again with `--replay`. `tests/fuzz/readers_fuzz.src` does it to the readers of the library.
+- `std/testing`: `skip_test(why)`, `skip_without(variable)`: a test that cannot run here is told as `skip` with its reason and counted apart; `lume test
+  --no-skip` takes it for a failure. The tests of the library that need a server, a runtime or another system use it: they answered `ok` before.
+- `lume test --coverage[=<module>,..]`: the functions, branches and arms of `match` that no test runs, with their lines; several test files are added up,
+  and what a process made by a test ran counts.
+- Loops over bytes keep plain numbers in processor registers, with one limit check for a group of reads (functions that end by calling
+  themselves, with buffers and whole numbers as parameters). At 1080p on an i7-7700HQ: a 3x3 filter 4.7 ms (it took 38.5; C with -O2 3.7), a
+  gain 3.6 ms (12.5; C 1.95), a sum with a remainder 11.5 ms (13.1; C 7.3). `LUME_TL=off` at build time turns it off. lasm: `cmovCC`.
+- Small records and tuples in such loops take no memory of their own: made from bytes, passed through functions, chosen by an `if`, the state
+  of the loop, changed with `with`, or a picture `{buffer, width, height}` that reaches the loop through a closure or a list. Over a
+  1080p picture of 3 bytes a pixel: a pixel to grey 87 -> 5 ms, a mean of two pixels 345 -> 8 ms, a picture read as a record 68 -> 6.5 ms.
+  `tests/runtime/small_records_ok.src` counts the collections: none.
+- Large buffers (over 32 KB) begin at 32 different places of a page, one after another. All of them began at the same place before, and a loop
+  that reads one and writes another could be up to five times slower, by chance: on Windows a filter over 2 MB took 1.4 to 7.7 ms, now 1.4.
+  `tests/runtime/large_place_ok.src`.
+- `net_tcp_abort(fd)` (`use std/netctl`): ends a connection at once with a reset, and leaves no port in use.
+- Fixed: a correct program was refused with [C0012] when a small function that guards its shift (`if n > 63 then 0 else bit_shr(x, n)`) was called
+  with a literal outside 0..63. The literal written in the shift itself is still refused; any other count is looked at when the program runs.
+- `acme`: asks the authority when to renew (RFC 9773), and the order says which certificate it replaces.
+- `scripts/bench_http.src`: `LUME_BENCH_WORKERS`, the processes of the Lume server.
+- `grpcd` (`use std/grpcd`): a gRPC server on `httpd`: the four kinds of calls, metadata, deadlines, compression, the health service; `httpd_talk`: an
+  answer over HTTP/2 that goes out while the request comes in.
+- `grpc`: calls where both sides speak when they want (`grpc_stream`, `grpc_stream_send`, `grpc_stream_recv`, `grpc_stream_end`).
+- `docs/59-chameleon-catalogue.md`: what the chameleon reaches, the program each entry needs and where it was run.
+- `httpd`: the connections are shared out among the processes. Who has one more than the mean leaves the next one to the others, for 2 ms at most. Before,
+  one process of 14 could have 20 of 64 connections, which waited for each other, while another had one.
+- `lume channel` and `lume +NAME <command>` (docs/58): versions of Lume side by side that are never written to again, and channels that name one.
+  `stable` moves at most once a week and only with the reports of two whole batteries of that version, Linux and Windows, without a failure,
+  and with a text of what may break (docs/what-may-break.md).
+- Fixed, Windows: a process of `httpd` could stay for ever inside the call that accepts a connection, when another process took that
+  connection first; what it was serving stopped with it. `net_tcp_accept_now(l)` (`use std/netctl`) never waits; use it in a program
+  whose processes share a listener that does not block.
+- `stack_limit(bytes)` (`use std/sysinfo`): the memory that calls inside calls of a process may take, on Linux, Windows and macOS. `httpd` sets
+  it in each of its processes (option `stack`, 256 MiB): a request that calls itself without end took the 4 GiB every program may take
+  before its process was started again.
+- `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
+  a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
+- `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
+  middlewares. In Lume without a library: `quicwire` (packets and keys, RFC 9001), `quic` (the connection: streams, loss, congestion, change
+  of address, Retry), `h3wire` (frames and QPACK); `tlsd` gives the handshake of TLS without its records (`tlsd_quic`, `tlsd_qin`).
+- `acme`: the certificates of Let's Encrypt, or of another authority of ACME (RFC 8555), asked for, proven and renewed by the program itself;
+  `httpd` has it as the option `acme` (tls-alpn-01, nothing on port 80), `http-01` and `dns-01` with a function, external account binding.
+- `crypto_modexp(b, e, m)`: powers modulo an odd number in the runtime, words of 64 bits, constant time. An RSA-2048 signature takes 6.3 ms
+  where it took 24 (i7-7700HQ); `bn_modexp` and the RSA of `tlspki` are written on it. `lumec --raw`: `mac64`; lasm: `adc`, `sbb`.
+- `examples/apps/saas`: the official multi-tenant SaaS example (PostgreSQL row level security checked at start, Argon2id sign-in,
+  plans counted under a lock, deployment in the README). `pgschema_from`, `pgschema_up_from`, `pgschema_check_from`: migrations
+  held by the program as `{name, text}` records.
+- `lume new saas <directory>`: a new project from that example; the installer carries examples/apps/saas.
+- `password` (`use std/password`): Argon2id hashes in the PHC form, `password_hash`, `password_verify` (constant time, bounded
+  settings), `password_needs_rehash`, `password_dummy`; a hash made by Node is checked in the tests.
+- TLS with a certificate on both sides: `tlsd_clients(t, roots, required)` and the `httpd` options `clients` / `clients_required`
+  (`httpd_client_cert(q)`); a client in Lume gives its certificate with `tls_identity(cert, key)` and `tls_open_id` /
+  `tls_upgrade_id`. `tlspki`: `x509_verify_for(chain, anchors, host, now, purpose)` checks the extended key usage, and
+  `pki_private_key` reads EC and RSA keys in PEM.
+- `tlsd` / `httpd`: RSA keys of a server ("RSA PRIVATE KEY" or PKCS #8, 2048 bits or more), signing with RSA-PSS in constant time
+  (fixed windows, the table read whole, the Chinese remainder theorem with products of Montgomery) and checking each signature before it
+  is sent. A server may hold an EC and an RSA key for the same names: each client gets the one whose signature it takes. In `tlspki`:
+  `rsa_private(der)`, `rsa_sign_pss(key, hash, msg)`; in `bignum`: `bn_modexp_ct`.
+- **A client of MySQL and MariaDB** (`use std/mysql`): the protocol in Lume, values apart from the text, transactions that know when
+  MySQL ended them, TLS 1.3, pool, `mysql_ok.src`.
+- **TLS 25 times faster with AES-GCM, connections opened in a tenth of the time**: AES and GHASH in the runtime, in constant time and
+  without tables (`crypto_aes_ctr`, `crypto_ghash`); the arithmetic of RSA and P-384 on a runtime product (`crypto_mont_mul`).
+- **`lume check --full` in up to three processes**: the checks, the types with the code generator, and the proofs run side by
+  side (a 5.5 MB bundle: 58.7 s to 28.0 s). It does everything again each time, without the answer kept by the last check.
+- `std/tls` says what the refusal of a server means (alerts 40, 70, 80, 112, 120). `compiler/stage1/tlscert_ok.src`.
+- **Decoding H.264 at the speed of the coder**: `buf_h264_ue`, `buf_h264_cavlc_read`, `buf_h264_cavlc_luma_read`,
+  `buf_h264_cavlc_chroma_read`, `buf_h264_add4x4`, `buf_h264_add_luma`, `buf_h264_add_chroma` and `buf_h264_rec_i4` read the
+  syntax and the residual of a macroblock and rebuild it in the picture; a hostile stream is refused, never read past.
+  Chroma motion compensation works on eight samples at once. `compiler/stage1/h264_dec_ok.src`.
+- `lumec --raw`: `bswap64`, `clz64`, `bit_shru`, `load16`, `store16`; lasm: `bsrq` and `movw %cx`.
+- **.NET inside the process** (`use std/clr`): the CoreCLR of an installed .NET 8 or newer, any public type of the base
+  library or of a .dll, exceptions as text. No SDK, no helper file.
+- **Lume inside Node.js** (`use std/napi`): a native addon written in Lume. Node-API, no C++ and no node-gyp.
+- `gc_library()` (`use std/arena`): the memory of a library called by C is collected, when the program that calls it keeps
+  no pointer into it between calls. It was never collected before.
+- **A shared library written in Lume may import functions of other libraries on Linux and macOS** (`extern "c" fn`,
+  `## @link`, `use std/cabi`), as on Windows.
+- **Foreign programs with the least permissions** (`use std/confine`, `chameleon_run_confined`,
+  `chameleon_call_confined`, `chameleon_session_open_confined` and their `_pinned` forms): no file, environment variable, network or process of yours unless it is granted by
+  name, and at the time limit everything the program started is killed. Enforced by the system (Linux: Landlock and
+  seccomp; macOS: its sandbox; Windows: an application container in a job); the program does not run when a step fails.
+- **Signed packages**: `lume pkg keygen`, `publish` signs with Ed25519, `install` refuses a wrong signature or a change of
+  key (`lume.lock` keeps it; `[trust]` in `lume.toml` names the key from the first install on).
+- [T1003] lists the fields the record has.
+- **Each module is tested once in a run over many files**: `lume verify` and `lume test --changed` ran (and compiled)
+  the tests of a module again for every file that imports it. They run with the module's own file now; a module that
+  is not in the list keeps its tests in the file that uses it, and those of the library come with the toolchain.
+  `lume test --own <file>` does the same for the files named. `scripts/testonce_selftest.src`.
+- `lume test --timings` shows the time of the tests themselves apart from the build.
+- `lume check`: the operators of a function without annotations are checked where the types are known from a literal,
+  a builtin or the result of another function (`print 8 / "2"`, `bit_and(b, 255) + "x"`): [T0604].
+- A large check uses up to three processes, by the memory that is free (`LUME_CHECK_PROCS=1|2|3` decides instead), and
+  keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
+
+### Fixed
+
+- A text of several lines (`"""`) in a program that uses modules lost its lines that begin with `use`, the word `priv`, and in a module the lines that begin
+  with `print`; a word in it equal to a private or shared name was renamed; a `use` line in it was looked for as a module. `lume test` and `--incremental` did the same. The text is
+  now as it was written (`multiline.src`), and so is a comment `#[ .. ]#`.
+- `lume fmt` changed texts of several lines: `a+b/c` in a certificate became `a + b / c`, spaces at the ends and blank lines went, `{{1}}` became `1`. Such a text
+  and a comment `#[ .. ]#` stay byte for byte.
+- A `priv fn` called in the hole of a text (`"{f(x)}"`) of a module was [R0200].
+- `lume build --target wasm32-web-dom` refused every program, `print 42` too, from 2026.51.9 to 2026.51.15 ([T0902] `frame_ptr`). On Windows `lume run` and `lume test` of
+  that target gave Node a path it does not read. `scripts/wasm_selftest.src` compares such programs with the native ones.
+- A loop that keeps numbers in registers (from 2026.51 on) lost an error when the value that causes it is used on one path only and the loop took the other one:
+  a read outside a buffer or an overflow there stops the program again. Found by random programs; `tight_loops_ok.src`.
+- `lume debug --dap`: a read of the commands that the disk refused for a moment (a disk of Windows under WSL) let the program run to its end; it is tried again.
+  The folder of a session in `build/` is removed when it ends.
+- `lume --help` and the manuals name every command and option again (`lume cli-parity`: 51 differences, now 0).
+- `lume mcp`: after `lume_certify`, `lume_check_rot` and `lume_proof_diff` of the same session said that a contract that is the same had changed.
+- `lume test --together` ran the files apart when their path went through a link (`/tmp` on macOS).
+- The lines that go on with a top-level `print` of an imported module are left out with it.
+- Windows: closing a descriptor after `dup2(fd, 1)` in a child of `fork` closed the standard output with it.
+- `lume lsp`, `lume debug --dap` and `lume repl` read letters outside of ASCII in a message as they are (each byte was taken for a letter of its own).
+- A terminal opened by `pty_run` from a program that ignores Ctrl-C (started with `nohup`, by a service or in the background) has Ctrl-C again.
+- Windows: `os_kill` reaches any process of the same user, not only the children of the program, as on Linux and macOS.
+- A number, text or truth value read from a declared field of a `resource type` and stored in a record or a list is a copy: using it after the resource was
+  consumed is no longer refused ([O0001]).
+- `fs_rename_noreplace` of a directory answered 0 on file systems without the no-replace flag (a disk of Windows under WSL): `lume channel add` could not
+  make a version in an installation there.
+- `http`: a port, a status, a `Content-Length` or the size of a piece with twenty digits, all written by the other side, stopped the program with an
+  integer overflow; `http_parse_url` refuses a port past 65535. The same overflow in the numbers of a `regex` pattern, a `TZ` rule, a version.
+- `redact`: a token that stands where a name does (`xoxb-..: value`) stayed in the text, and so did a JWT at the end of a sentence.
+- `yaml`: a `\u` without four hexadecimal digits stopped the program; the other escapes of a text between double quotes (`\x41`, `\U0001F600`,
+  `\0`, `\e` .., and the two `\u` of one character) are read.
+- [T2101] (a field a record does not have) was told at the first field of that name in the program, often in a module of the library; it is
+  told where the field is read, with the name of the function.
+- `lume test --coverage=json` measured nothing when the program imports `std/json`.
+- A function that ends by calling itself with more than 6 parameters took a whole number that does not fit 63 bits (from `buf_get_u64le`,
+  `bit_shl`) for an address after the first turn: a wrong answer without an error. The turn goes through the check of the numbers again.
+- The compiler stopped with an integer overflow on arithmetic between very large constants.
+- On Linux and macOS, `lume build app.src -o app.exe` writes the program compiled for Windows. It wrote a fixed window that had nothing of the program.
+  The build cache keeps the two forms of one source apart. `scripts/devloop_selftest.src`.
+- Ownership: the parameters of a resource type of one function made every function treat those names as resources, so a program that declared a
+  `resource type` was refused for code of the library that has nothing to do with it ([O0013]); and a function that makes a resource from a
+  parameter declared `int`, `bool`, `str` or `f64` was refused as one that returns what it borrowed ([O0002]).
+- `http`: after a 301 or 302 answer to a POST, the next request is a GET without the body, as in a browser; the body went again,
+  to wherever the server pointed (a login form sent its password on). `http_ok.src` `test_a_form_is_not_sent_again`.
+- macOS: a folder granted to a confined program by the name of a link to it was not granted (Linux followed the link).
+- The `qasm3-quantum` target wrote one fixed circuit whatever the program was. It compiles the program's integer functions to
+  reversible circuits now (`LUME_QASM_BITS`, [T0901] for what has no circuit).
+- `lume build --target`: contract checks were left out of the code when a few sample inputs agreed with them. Now an
+  `ensures` is left out only with a proof for every input, a `requires` only when every call is proven to respect it.
+- Windows: a Lume library loaded by a program took that program's own memory faults for errors and ended it, and a Lume
+  program that hosts Java or .NET ended at a division by zero inside them. The fault handler answers for its own code only.
+- Linux: libraries and dynamically linked programs no longer ask for an executable stack (Node and others refused them).
+- `lume build -o X.dll` on Linux wrote a file Windows could not load.
+- A pinned library opened twice is one library.
+- An error about a function that the program never calls was placed at a comment of another module that mentions it.
+- `--emit-c-header` on a library, and the header and Swift file of a macOS library build: one prototype per
+  `pub extern "c"` function with its declared types (double and float included). A library that returned a text, or
+  used anything outside 64-bit integers, got no files and no message; test functions were listed.
+- [A0003] names a C function's result as one of its causes.
+- `lume build --target`: a `print` of a text is refused ([T0900]) on the targets that print integers only (web, wasi,
+  riscv64, PTX, SPIR-V, HDL, microcontrollers); it compiled and printed 0.
+- `lume check`: a function whose body goes on in the first column no longer makes every later check a full one, and
+  `--timings` says why when everything is checked again.
+- Manual: the list of reserved words is the compiler's own.
+- `lume verify`: the prove step uses what the check step just proved for the same text (`lume prove --lean`); it proved
+  and compiled the whole program a second time.
+- Fixed: on Linux a program that had loaded a library with threads of its own (the JVM through `use std/jvm`) did its
+  work and never ended, on a normal end, `os_exit` and a runtime error alike: the runtime ended the thread (`exit`), not
+  the process (`exit_group`).
+- Chameleon: F# (.NET 10) and Octave 10.3 (`octave` = `matlab`) ran for real through the isolated door; DuckDB 2.0.1 and
+  PostgreSQL 18.7 through the C ABI door on Linux and Windows too (`tests/chameleon/db/db_windows_ok.src`).
+- `lume certify` does not generate the program's code any more; the certificates are the same bytes.
+- `--timings`: every phase of the driver is timed and the last line gives the whole command and what no phase accounts
+  for, on a refused command too.
+- A postcondition that fails ([V0001]) is reported in the file of its function, not at the first `ensures` of the program.
+- A real error no longer brings a false [C1001] about `comptime embed` in a module that is right.
+- `lume certify` proves linear facts with large weights (`hi * 2147483648 + lo >= 0`): coefficients up to 10^15.
+
+### Also added
+- **`lume check` checks what changed**: it keeps the last program that passed (`build/cache/check`) and runs the
+  per-function passes and the prover on the functions that changed and on those that reach them, directly or
+  through others. A change in a type, a constant, an attribute or any other declaration checks everything. On a
+  5.5 MB program of 15134 declarations the checker takes 12.5 to 18 s in full and 4 to 5.8 s after a leaf edit, by
+  the load of the machine (33 s before, at its quietest); the answer is the same, byte for byte, as the full one on about 150 seeded edits. `LUME_CHECK_STATE=off` checks everything every time.
+  `lume check --full` and `--json` never use it. `scripts/check_delta_selftest.src`.
+- **Joining the modules takes half the time** (250 modules, 34501 declarations: 1.0 s to 0.5 s on Linux), with the
+  same output.
+- **An error is placed inside the function that has it**: an error about an operator was reported at the first such
+  operator of the whole program, in a module nobody touched; a missing variant or a moved value could land on another
+  function. `scripts/locate_selftest.src`.
+- **`lume check` of a large program uses two processors**: the compiler's own checks run in a second process beside the
+  tables and the proofs (requests over 400 KB). Same answer; on the program above a check in full goes from 14.4 s to
+  9.1 s and one after a leaf edit from 3.8 s to 3.2 s (the checker alone), for about twice the memory.
+- **`--watch`** on `lume check`, `test`, `build`, `prove`, `certify` and `verify`: the command runs, then again
+  whenever the file or a module it imports is written. The files are the bundle's own module search, made again
+  before every run (a new `use` is followed); when the imports do not resolve, every source under the current
+  directory and the file's. `scripts/watch_selftest.src`.
+- **Text builder** (`use text`): `str_join(xs, sep)`, `strb_new()`, `strb_add(b, s)`, `strb_len(b)`,
+  `strb_text(b)`. `acc + piece` in a loop copies the whole text at every step; the builder costs its length.
+- **`scripts/bench_vs.src`**: the same seven kernels (calls, buffer loop, integer arithmetic, allocation, text
+  building, multiply and remainder, matrices) in Lume, C, Rust and Go, timed inside each program, results
+  compared. `chameleon_run_flags(lang, flags, ...)` builds the other languages with optimisation.
+- **`fs_mtime_ns(path)`** (`use std/sysinfo`): when a file was last written, nanoseconds since 1970 UTC, on Linux,
+  Windows and macOS.
+
+### Fixed
+- The proof cache reused a proof after a `requires` was added to a function the proof calls: the key did not say
+  which reached functions have a contract.
+- The driver wrote its messages by opening `/dev/stderr` / `/dev/stdout`, which cut a redirected file back to
+  nothing at every message (`lume check f.src 2> log` kept only the last one). It writes to the descriptors now.
+  The verification tools (safety-envelope, qualify, mcdc, smt, stack, tv, tv-rt, x509, registry) did the same with
+  their reply on standard output: `lume x509 ... >> log` emptied the log. Fixed the same way.
+
+### Changed
+- **A cold `lume check` takes half the time on a large program** (33 s -> 12.5 s on the one above): the program is
+  parsed once, the types of a long `else if` chain are asked once, names, signatures, laws and records are looked up
+  in maps.
+- **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
+  mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
+  4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **A record handed down a chain of loops is split into its fields in every loop**, not only the first (`rows(m)` ->
+  `row(m)` -> `dot(m)`): the inner loops, the hot ones, no longer read fields of a record rebuilt at every call and
+  run on the integer fast path. The matmul kernel: 12.5 ms -> 8.4 ms. tests/runtime/record_chain_ok.src.
+- **`buf_get_u64le` in a loop that carries its buffer along** keeps only the range check: the loop checks once, on
+  entry, that the parameter is a buffer (as `buf_get` already did). The matmul kernel: 8.4 ms -> 5.9 ms. A self tail
+  call of a function with more than 6 parameters no longer stores the arguments it passes on unchanged.
+  `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
+- **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
+  into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **Unix domain sockets.** `use std/netctl`: `net_unix_listen(path)`, `net_unix_connect(path)`,
+  `net_unix_connect_timeout(path, ms)`; accept with `net_tcp_accept`, talk with `net_send_str` / `net_recv_str`.
+  Written in Lume; on Windows the socket is made by ws2_32 and handed to the layer as a descriptor.
+- **`LUME_BP=on`: jumps kept inside one 32-byte window.** The assembler pads with NOPs before a jump, a call or a
+  return that would cross a 32-byte boundary or end at one, and before a compare fused with the conditional jump
+  after it. Off by default: the program is 4 % larger and the benchmark on the Skylake Mac showed no gain.
+- **`lume fix --imports [--check] [<file|dir>...]`.** A `use NAME` that can only mean the standard library is written
+  `use std/NAME` (the library has NAME, the search from the file's folder finds no project module NAME, no source
+  under the given folders is called NAME). The alias and the selection list of the line stay; a name the project has
+  too is kept and listed; `--check` writes nothing and ends with status 1 when a source would change.
+- **Every command says its maturity.** `lume <command> --help`, `lume help --json` (field `maturity`) and each
+  synopsis of `lume manual commands` carry one of three labels: `stable` (the everyday toolchain, run by the test
+  suite on the three systems: 15 commands), `experimental` (54) and `research` (55: the sentience commands,
+  self-evolution, the agent). The manual index explains them in both languages.
+- **The parameters of a loop live in registers.** In the specialized body of a function that loops on itself, up to
+  five parameters are also kept in `%rbx`, `%r12` .. `%r15`: a use reads the register, a change writes the slot and
+  the register. The registers are saved in the frame and put back wherever the function leaves; a `try` gives them
+  back after a caught failure. `LUME_RP=off` turns it off. tests/runtime/loop_regs_ok.src (7 tests).
+- **The stack of a run-time error ends at the top level.** An error met by a top-level statement (or by a function
+  inlined into it) printed the message alone. The trace now ends with `  at <top level> (file.src:LINE)`, the line
+  of the `print` that was running, and names the functions inlined there. scripts/trace_selftest.src (8 cases).
+- **The build cache knows the file names.** A program with the same text at another path took the cached executable
+  of the first one, whose stack trace named the first file.
+- **The closure dispatcher is a search, not a chain.** `__closure_call_N` was one `if` per lambda of N parameters, with
+  the body of every small lambda copied into it. It now reads the closure once, finds the id by halving, and jumps
+  to the lambda. A program of 2000 lambdas: the dispatcher 714 KB -> 114 KB, 9 million closure calls 22.5 s -> 0.11 s,
+  and its frame (32 KB, paid at every closure call) is gone. tests/runtime/closure_dispatch_ok.src.
+- **Reading the modules of a large program** was slow because of how each `use` was located, not because of the
+  reads: about thirty places were probed per base folder (five bases), all of them before the first was looked at,
+  and every import was located twice. The places are tried one at a time, each `use` is located once per folder
+  that writes it, and a folder that does not exist is asked about once in the run. A project of 80 modules in three
+  folders: 82 186 file probes -> 873; `modules read` 70 s -> 1.1 s through WSL on a Windows drive, 13.1 s -> 0.1 s
+  native on Windows.
+- **A name used inside the hole of a text** (`"{f(x)}"`) is seen by the import checks: an
+  unlisted name of `use m (a, b)` is [R0208] there, a name two visible modules define is [W0003] there. Both
+  passed silently before.
+- **`+`, `-` and the comparisons take a literal up to 2^30 - 1 as an immediate operand** (it was 1000000: `x + 5000000`
+  or `i < 100000000` went through the general path). tests/runtime/imm_range_ok.src.
+- **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
+  divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
+  small integers and past them (tests/runtime/divmod_const_ok.src).
+  A literal divisor above 1000000 was not taken inline at all: `x % 1000000007` in a loop called the runtime routine
+  at every turn. Every divisor from 2 to 2^31 - 1 is inline now (the checksum kernel: 99 ms -> 77 ms).
+- **Every command on a large program lost seconds in the driver.** Its cache keys are SHA-256 of the bundle, worked
+  out with integer arithmetic at 250 KB a second; they go through the runtime's block routine now (`lc_sha256`,
+  `fs_sha256_file`, same digests). Joining a module's lines copied the rest of the text once per line: "modules
+  read" for a source that imports a 2.4 MB module went from 6.1 s to 0.3 s.
+- **`lume check` on a large program: the record-field pass was quadratic.** It looked every callee up by walking
+  every statement of the program. On 250 modules / 20 thousand functions: 28.5 s -> 0.5 s of that pass, the whole
+  check 38 s -> 12 s.
+- **A build on macOS is faster**: the macOS form of the assembly is made in one pass over its lines instead of
+  seven whole-text replacements (the same program: lumec 32 s -> 21 s).
+- **`lume build --incremental` on a large program ended** (it did not: 250 modules never left the link step). The
+  fragments are joined once, cut by position, hashed with a fast sum, the peephole pass runs when a module is
+  compiled and not again at every link, a bundle that passed its check is not checked again, modules that share
+  constructors link ([C0001] on `__c_Nil_0`). `--timings` shows its phases. Measured on that program, nothing
+  changed since the last build: 68 s against 56 s for a plain build; the assembler, which assembles the whole
+  program either way, is half of both.
+  Later the same night: 42 s against 43 s (the plain build gained too: 56 s -> 43 s). On Windows a new compiler
+  reused the fragments an older one had cached (the cache key hashed a path without `.exe`): fixed.
+- **`lume build --incremental` was broken in three ways.** On Windows the program it built died at start (the link
+  step never got the Win64 target: the executable had no system layer). A module that imports another module
+  failed with [P0003] at its `use` line. Two modules with a `priv fn` of one name were one symbol defined twice
+  ([L0010]). All fixed; `tests/cli/incremental_gate.src` passes again and has the private-name case.
+- **`lume run --profile` prints the longest GC pause** besides the runs and the total time.
+- **A loop with seven to twelve parameters takes the integer fast path** (it stopped at six, and a record parameter
+  is split into its fields, so `f(m, i, j, left, acc)` easily passed that). **`buf_get_u64le` is read in place**
+  instead of called. `tests/runtime/loop_many_params_ok.src`.
+- **`lume check` stops before code generation.** To answer "OK" the check compiled the whole program to assembly,
+  printed its AST and its expansion as text and evaluated it. It now runs the compiler's checks and the analyses
+  and stops (`@mode check-lean` of lcaas). `--full` and `--json` keep the complete reply. The diagnostics are the
+  same except the few only code generation raises, which `lume build` reports.
+
+### Added
+- **Dead-function elimination.** A program built by `lume build`, `run` or `test` no longer carries the functions
+  nothing reaches: after every check has passed, the compiler leaves them out of code generation, so there is less
+  to compile, to assemble and to ship (the formatter, which imports the whole compiler for its parser, went from
+  4.74 MB to 478 KB, same output). Reached = the top-level statements, every function with an attribute or an
+  `extern` signature, the closures created in reached code. `LUME_DCE=off` keeps every function; `lumec` on its own
+  is unchanged. A build still refuses everything it refused before: the checks run on the whole program first.
+- **Selective import: `use m (a, b)`.** Only the listed names of the module are visible without a qualifier in
+  the file that wrote the list (also `use m as x (a, b)`). A name left out cannot make a use ambiguous; writing it
+  unqualified is the new `[R0208]`, at its file and line; `m.name` still reaches it; a listed name the module does
+  not define is refused. `scripts/selimport_selftest.src` (8 cases).
+
+### Changed
+- **Joining the modules of a large program is 2 to 6 times faster.** The private-name rename copied each line one
+  character at a time and searched every line once per shared name, alias and segment; lines are now copied in
+  whole pieces and read once against a set of the names. The bundles are the same bytes (31 sources compared, old
+  against new).
+- **`[W0003]` says where.** The error for a name defined in two visible modules lists the file and line of each
+  definition and of the first unqualified use that sees both.
+- **`--timings` goes inside the joining.** `modules read (driver)` and `modules joined (lmod)` are separate lines,
+  followed by one line per step of lmod and one per module that took 20 ms or more in a step.
+- `lume fmt` keeps a text with holes as written, so `f4_core.src` (the canonical form of the front-end unification
+  test) carries the interpolated text; the M1 prover test expects the 28 of 28 obligations the kernel now verifies.
+
+### Added
+- **`[W0006]`: two closing braces that close nothing.** In a text `}}` writes one `}`, so `"]}}"`, written to end
+  two JSON objects, wrote one brace and nothing said so. `lume check` and `lume build` now warn with
+  file:line:col (the build goes on). Braces that close an open `{`, four in a row and one alone say nothing; the
+  standard library is not scanned; `LUME_W0006=off` silences it.
+- **`lume exports <file>`, `lume explain <name>`, `lume manual ai [<module>]`.** The functions another module can
+  call in a file (signature and comment); one name (the reference's row for a builtin, the module to `use` and the
+  signature for a library function); one sheet with every builtin and one line per library module. All three read
+  the sources, so they cannot go stale.
+- **`lume test --changed [<file|dir>...]`.** Runs the test files whose bundle is not the one that last passed.
+- **`lume build ... --report`.** The bytes of the built file by source file (bytes, share, functions) and its 15
+  largest functions, read from the function table of the file itself (ELF and PE).
+- **`--timings`** on build / check / run / test (or `LUME_TIMINGS=1`): the wall time of each phase that ran.
+
+### Fixed
+- **The fix-it of an undefined function names the module that defines it.** It was guessed from the name's prefix
+  (`net_local_port` said `use net`; the function is in `netctl`). The driver now looks the name up in the library.
+- **`lume fmt` leaves a text as written.** A text with holes was rewritten as `".." + str(x) + ".."`, which lost a
+  format spec's meaning for the reader and could leave a `}}` that closes nothing.
+- **A field read on what is not a record.** `r.ok == false.ok` compiled and stopped at run time: it is `[T2101]`
+  now. `(f(x)).ok` with `f` declared to answer bool said `record 'bool' has no field 'ok'` with no place: the
+  message names `f` and the driver prints file:line:col. `lume check` no longer blames `f` with a false `[T2002]`
+  (a comparison is a bool).
+- **Git Bash without the native driver** stops with a message instead of running the Stage-0 seed, whose `fmt`
+  rewrites what it does not know. `LUME_ALLOW_STAGE0=1` asks for the seed.
+- **The call stack names inlined functions.** A small function the compiler inlines leaves no frame, so a run-time
+  error inside it named only its caller. The caller's line now says so:
+  `at middle (file.src:2) [inlined here: inner]`.
+- **`lume check --changed`.** Checks every source (the files named, the `.src` / `.lume` files under the directories,
+  the current one by default) whose bundle is not the one that last passed: an edit in a module rechecks the files
+  that use it and nothing else. `lume check --if-changed FILE` is the same test for one file.
+- **gRPC compressed messages** (`use std/grpc`). `grpc_call_gzip` / `grpc_call_many_gzip` send every request message
+  in gzip; every call now accepts answers compressed with `gzip` or `deflate` and opens them, one message never past
+  `grpc_max_message()` (64 MiB). A message that cannot be opened is status 13 of that call; the connection goes on.
+- **A capitalized binder is a compile error.** A capitalized name is a constructor, so `fn f(Total)`, `fn(Acc, v) => ...`,
+  `let Sum = ...` and `let (Left, right) = ...` were patterns or constructors, not variables: the program compiled and
+  stopped at run time with "no match arm accepts this value". They are now refused where they are written (`[P0002]`,
+  with the lower-case fix-it). A pattern that reads such a name as a variable (`Cons(H, t) => H`, which silently took
+  the next arm) is the new `[R0206]`; a declared variant and a name some other code builds stay accepted.
+- **`use std/bits`**: `bits_shr_u(x, n)` (the right shift that opens zeros; `bit_shr` is arithmetic), `bits_rotl` /
+  `bits_rotr` (64-bit rotations) and `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` for 32-bit words.
+- **A function may carry the name of a runtime builtin** (`read`, `flush`, `emit`, `count` ...). In the file that
+  defines it and in the files that `use` that file directly the name means the function, also inside the holes of a
+  string; every other module keeps the builtin. lmod writes it `name__module` in the bundle (a file without `use`
+  goes through lmod when it has such a function). `[R0201]` stays for the runtime's prefixes and for an internal
+  routine the program links. Also fixed on the way: a name shared by two modules was not rewritten inside the hole
+  of a string (`"{helper(x)}"`). `scripts/shadow_selftest.src`.
+- **`buf_addr(f(...))` on a buffer `f` makes is the new `[R0207]`.** Nothing holds that buffer once its address is
+  taken, so the collector may free it while the address is in use (measured: 7 of 300000 calls). Refused when `f`
+  is `buf_new` / `buf_from_str` / `buf_slice` or a function whose result is a buffer it made; a function answering
+  the buffer it was given stays accepted. Fix-it: bind the buffer to a name first.
+- `LUME_GC_HEADROOM=<bytes>` (K/M/G suffixes) in a program's environment bounds how far its heap grows past the
+  live bytes before the next collection; the first collection limit follows it too. Measured on a program that
+  allocates 100 MB and keeps almost nothing: peak 8.7 MB without it, 392 KB with `64K`.
+  `scripts/gc_headroom_selftest.src`.
+- **A function named like a linked runtime routine is a located compile error.** `fn rt_int(...)` or `fn buf_get(...)`
+  used to reach the assembler ("lasm: link error [L0010]: symbol ... is defined twice", no file, no line); the driver
+  now reports `[R0201]` at the definition. A name that only collides with a runtime group the program does not link
+  keeps building.
+- **The column of an error after a qualified call.** `let b = alias.f(a) + g(3)`: the bundle drops the alias, and the
+  column reported for `g` was the bundle's (12 too small for a 11-letter alias). The driver finds the word again in
+  the line of the file.
 - **`priv const` and `priv law`, module-private like `priv fn`.** A `priv const NAME: T = expr` or
   `priv law name(a) = expr` is hidden from other modules and renamed per module, so two modules can each define a
   constant or a law of the same name without a hand rename (previously only `priv fn` existed, so a `const`/`law`
@@ -64,6 +1029,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, the line showed only the last ~600 characters — often the expanded-code dump — hiding the diagnostic.
 
 ### Fixed
+- **`lume tv`, `lume tv-rt`, `lume mcdc --exec`, `lume safety-envelope` and `tv-rt-gate` failed closed on every
+  program** since the integer helpers of the runtime became Lume code (2026-11-21): `ltv_rt` still modelled the old
+  hand-written assembly and rejected 15 of the 18 helpers. Its symbolic model now follows calls between runtime
+  routines, frames, the sign-bit and divide-back overflow tests and the new trap stubs (nothing relaxed: all 18
+  helpers verified, three named arithmetic facts W1 / P1 / M1 in the report). `lume tv` executes the `.p2align`
+  padding lumec writes under the source map.
+- **`lume tv` rejected every function that calls a small function** (the compiler inlines the call, the validator
+  expected it): a rejected function is compared again with those callees unfolded from their own source on both
+  sides; the report names them (`callees_unfolded`). `lume smt-cert-gate` passes again.
+- **`fs_path_exists` answered 0 for a path that exists and cannot be opened** (a file of another account, a
+  SYSTEM-only file on Windows, mode 000 on Linux), and `fs_mkdir_private` could not take such a directory back.
+  Both ask the file system for the entry now instead of opening it.
+- **`lume adapt <ecosystem>` / `lume chameleon` invented a bound symbol** (`rust_crate_compute`, `py_tensor_bridge`
+  ...) when no source was given. `bound_symbol` is now what the given text or file declares or `""`, `bound_from`
+  says which (`file`, `text`, `none`), `ecosystems_verified` is the number of checks that passed, every flag of
+  an ecosystem is the result of its check, and each row names the toolchain found on this machine.
+- **`pty_spawn_as` on Windows no longer starts a shell of the calling user.** Asked to run as another user it used to
+  fall back to a normal spawn (SYSTEM inside a service). It refuses now (`ok` 0); `pty_run_as_session` on Linux
+  refuses without leaving a pty open.
 - **`[W0003]` (duplicate name) warns only on a real ambiguity.** It now fires only where a shared name is used
   *unqualified* with two of its definitions visible — the one case that is otherwise an ambiguity error. Fully
   qualified uses (`a.parse(…)`, `b.parse(…)`) and two unrelated modules that merely happen to share a name no longer

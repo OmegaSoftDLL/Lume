@@ -1,0 +1,186 @@
+## What the machine gave a kernel, and the pieces of processes: threads, programs of a user, page tables, other processors.
+##   use std.kernel                          in a program of @target(freestanding)
+##   for r in kernel.free_memory()           the memory nobody has, {at, size}; kernel.memory_map() is all of it, with what each part is
+##   match kernel.screen()                   Some({at, width, height, pitch, bits, red, green, blue}): the screen a program draws on
+##   unsafe kernel.heap_at(at, size)         the heap of the language from here on: a half for values, a half for mem.settle
+##   let t = (unsafe kernel.ctx_new(at, size, fn(me) => work(me)))      a thread in memory of its own, and
+##   unsafe kernel.ctx_switch(kernel.ctx_main(), t)                     the processor goes to it
+## What the loader found is at 0x99000: the BIOS says it (E820, VBE), or a UEFI firmware (GetMemoryMap, GOP). The memory of the machine is at its own
+## address (all of it below 4 GiB, and above as far as there is some), so a number of these is read and written as it is.
+## Threads share the heap, and mem.settle and mem.turns do not give it back once a thread exists: a value one thread has could move.
+## A thread, a stack and a page table are memory the program takes from kernel.free_memory(); nothing here gives it back by itself.
+type MemoryPart = record
+    at: int
+    size: int
+    kind: str
+type FreeMemory = record
+    at: int
+    size: int
+type Screen = record
+    at: int
+    width: int
+    height: int
+    pitch: int
+    bits: int
+    red: int
+    green: int
+    blue: int
+priv const BOOT = 626688
+priv fn kn_word(k: int) -> int / {sys} = (unsafe mmio_volatile_read64(BOOT + k))
+## the kind of a part: `free` may be used; `reserved`, `acpi` (its tables), `acpi_nvs` and `bad` may not
+fn kind_name(k: int) -> str = if k == 1 then "free" else if k == 3 then "acpi" else if k == 4 then "acpi_nvs" else if k == 5 then "bad" else "reserved"
+fn memory_map() -> list[MemoryPart] / {sys} = kn_parts(kn_word(16) - 1, [])
+priv fn kn_parts(i: int, acc: list[MemoryPart]) -> list[MemoryPart] / {sys} =
+    if i < 0 then acc else kn_parts(i - 1, Cons(MemoryPart(at: kn_word(128 + i * 24), size: kn_word(136 + i * 24), kind: kind_name(kn_word(144 + i * 24))), acc))
+## "bios" or "uefi"
+fn started_by() -> str / {sys} = if kn_word(8) == 2 then "uefi" else "bios"
+## 1 when the map had more parts than there was room for (165)
+fn memory_map_cut() -> bool / {sys} = kn_word(96) == 1
+## [lo, hi) without [a, b), in whole pages; what is left of nothing is nothing
+fn cut_range(lo: int, hi: int, a: int, b: int) -> list[FreeMemory] =
+    if b <= lo or a >= hi or b <= a then kn_piece(lo, hi, [])
+    else kn_piece(lo, if a < hi then a else hi, kn_piece(if b > lo then b else lo, hi, []))
+priv fn kn_piece(lo: int, hi: int, rest: list[FreeMemory]) -> list[FreeMemory] =
+    let l = (lo + 4095) / 4096 * 4096
+    let h = hi / 4096 * 4096
+    if l < h then Cons(FreeMemory(at: l, size: h - l), rest) else rest
+priv fn kn_without(xs: list[FreeMemory], a: int, b: int) -> list[FreeMemory] = match xs
+    Nil        => []
+    Cons(h, t) => kn_join(cut_range(h.at, h.at + h.size, a, b), kn_without(t, a, b))
+priv fn kn_join(xs: list[FreeMemory], ys: list[FreeMemory]) -> list[FreeMemory] = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, kn_join(t, ys))
+priv fn kn_usable(xs: list[MemoryPart]) -> list[FreeMemory] = match xs
+    Nil        => []
+    Cons(h, t) => if h.kind == "free" then Cons(FreeMemory(at: h.at, size: h.size), kn_usable(t)) else kn_usable(t)
+priv fn kn_place(k: int) -> int / {sys} = (unsafe __lume_kcpu(7, k, 0, 0))
+## what the map calls free, without the first MiB (the BIOS, the tables of the kernel), the kernel with its heap and its stack, the place mem.settle copies to and
+## the 2 MiB from 4 MiB on that cpu_idt_init has a table for. Ask before heap_at: what is given to the heap is still in this list
+fn free_memory() -> list[FreeMemory] / {sys}
+    let a = kn_without(kn_usable(memory_map()), 0, 1048576)
+    let b = kn_without(a, kn_place(0), kn_place(1))
+    let c = kn_without(b, kn_place(2), kn_place(3))
+    kn_without(c, 4194304, 6291456)
+## --- a disk with two places for a kernel (`lume package slots`) ----------------------------------------------------------------------------
+type BootSlots = record
+    running: int
+    good: bool
+    gave_up: bool
+    misplaced: bool
+    state_at: int
+    this_at: int
+    other_at: int
+    size: int
+## what the start was, when it was from such a disk: `running` is the place this kernel came from (0 or 1), `good` that somebody said it is good, `gave_up` that
+## the other place did not start well and this one came back, `misplaced` that the disk names another place (or its state could not be read). `state_at`,
+## `this_at` and `other_at` are sectors of the disk, and `size` is how many a place has.
+## A kernel that started well writes slot_good(s) at state_at. To change the kernel: write its image (as `--target x86_64-none-raw` gives it) from other_at on, and
+## after it slot_try(s, 1) at state_at: the next start tries it once, and without a slot_good from it the one after comes back here
+fn boot_slots() -> Option[BootSlots] / {sys} = slots_of(kn_word(104), kn_word(112))
+fn slots_of(a: int, b: int) -> Option[BootSlots] =
+    let k = bit_and(a, 255)
+    let f = bit_and(bit_shr(a, 8), 255)
+    let x = bit_and(bit_shr(a, 32), 4294967295)
+    let y = bit_and(b, 4294967295)
+    if k == 0 then None
+    else Some(BootSlots(running: k - 1, good: bit_and(f, 8) != 0, gave_up: bit_and(f, 1) != 0, misplaced: bit_and(f, 6) != 0, state_at: bit_and(bit_shr(a, 16), 65535), this_at: if k == 1 then x else y, other_at: if k == 1 then y else x, size: if y > x then y - x else x - y))
+## the 512 bytes of the state: this kernel is good, and is started from now on
+fn slot_good(s: BootSlots) -> any = slot_state(s.running, 1, 0)
+## the 512 bytes of the state: the other place is tried, `tries` times (1 to 255)
+fn slot_try(s: BootSlots, tries: int) -> any = slot_state(1 - s.running, 0, if tries < 1 then 1 else if tries > 255 then 255 else tries)
+priv fn slot_state(slot: int, good: int, tries: int) -> any
+    let b = buf_new(512)
+    var i = 0
+    for v in [76, 85, 77, 69, 83, 84, 65, 84, slot, good, tries, bit_xor(bit_xor(slot, good), bit_xor(tries, 165))]
+        buf_set(b, i, v)
+        i += 1
+    b
+## the table of ACPI that names the others (RSDP); 0 when the machine has none
+fn acpi_rsdp() -> int / {sys} = kn_word(24)
+## the screen, when the machine has one of 32 bits a point: at BIOS only with `screen: "1024x768"` in @target. Its memory begins at `at`, a line
+## is `pitch` bytes, and red, green and blue begin at these bits of a point
+fn screen() -> Option[Screen] / {sys} =
+    if kn_word(32) == 0 then None
+    else Some(Screen(at: kn_word(32), width: kn_word(40), height: kn_word(48), pitch: kn_word(56), bits: kn_word(64), red: kn_word(72), green: kn_word(80), blue: kn_word(88)))
+unsafe fn pixel(s: Screen, x: int, y: int, r: int, g: int, b: int) -> int / {sys} =
+    if x < 0 or y < 0 or x >= s.width or y >= s.height then 0
+    else mmio_volatile_write32(s.at + y * s.pitch + x * 4, bit_or(bit_or(bit_shl(r, s.red), bit_shl(g, s.green)), bit_shl(b, s.blue)))
+unsafe fn heap_at(at: int, size: int) -> int / {sys} = __lume_kcpu(6, at, size, 0)
+
+## 64 random bits of the processor. None when it has no such instruction, or the instruction failed: never go on with a number made up instead.
+## cpu_rdrand is for keys and the first number of a connection; cpu_rdseed is slower, and is what the seed of a generator is made of
+fn cpu_rdrand() -> Option[int] / {sys} = kn_drawn(3)
+fn cpu_rdseed() -> Option[int] / {sys} = kn_drawn(4)
+priv fn kn_drawn(op: int) -> Option[int] / {sys}
+    if (unsafe __lume_kcpu(op + 6, 0, 0, 0)) == 0
+        return None
+    let hi = (unsafe __lume_kcpu(op + 6, 1, 0, 0))
+    let lo = (unsafe __lume_kcpu(op + 6, 2, 0, 0))
+    Some(bit_or(bit_shl(hi, 32), lo))
+## CRC-32C (Castagnoli) of the memory at .. at + size with the instruction `crc32` of SSE4.2, 8 bytes at a time. crc is 0, or the answer for the bytes before
+unsafe fn crc32c_at(at: int, size: int, crc: int) -> int / {sys} = bit_xor(__lume_kcpu(8, at, size, bit_xor(crc, 4294967295)), 4294967295)
+## a buffer whose bytes ARE the memory at .. at + size, for the ring or the block of a driver: buf_get, buf_set and the modules that take a buffer work on it
+## with no copy. `at` is a multiple of 8, and the 8 bytes before it belong to the buffer too (its head is there)
+unsafe fn buf_at(at: int, size: int) -> any / {sys} = __lume_kcpu(11, at, size, 0)
+
+## a thread in the memory at .. at + size (a multiple of 16, 8192 bytes or more): entry(the thread) begins when ctx_switch goes to it, and must not end
+unsafe fn ctx_new(at: int, size: int, entry: any) -> int / {sys} = __lume_kcpu(0, at, size, entry)
+## the thread the kernel began with
+fn ctx_main() -> int / {sys} = (unsafe __lume_kcpu(2, 0, 0, 0))
+## the thread in use is kept in `from`, and `to` goes on where it was: with its registers, its page tables, and its stack for the interrupts of
+## a user's program. A handler of `@interrupt` may call it. A thread that runs on another processor may not be gone to
+unsafe fn ctx_switch(from_: int, to: int) -> int / {sys} = __lume_kcpu(1, from_, to, 0)
+## the thread will never be gone to again, and its memory may be used for something else: what its stack held is given back. Not the thread in use
+unsafe fn ctx_drop(ctx: int) -> int / {sys} = __lume_kcpu(12, ctx, 0, 0)
+## the page tables a thread runs with (space_new); 0 for the ones in use when it is gone to
+unsafe fn ctx_space(ctx: int, space: int) -> int / {sys} = __lume_kcpu(3, ctx, space, 0)
+## the program of a user begins at `entry` with `stack` and with `arg` in rdi, with no right to the memory of the kernel. The thread that calls comes
+## back only by `@exception`, `@interrupt` and `@syscall`. `syscall` goes to `@syscall fn NAME(frame)`: the number is frame.rax, what is asked is in
+## rdi, rsi, rdx, r10, r8, r9, and the answer of the function is rax of the user
+unsafe fn user_enter(entry: int, stack: int, arg: int) -> int / {sys} = __lume_kcpu(4, entry, stack, arg)
+## the processor with this number of its interrupt controller (the table MADT of ACPI has them) begins with the thread ctx. true when it began
+unsafe fn cpu_start(apic: int, ctx: int) -> bool / {sys} = __lume_kcpu(5, apic, ctx, 0) == 1
+## which processor this is: 0 the first, 1 the first that cpu_start began
+fn cpu_number() -> int / {sys} = kn_place(4)
+
+## page tables of a process: the memory of the kernel as it is, with no right for a user, and from 512 GiB on what space_map puts there.
+## `frame` is a function that answers the address of a page of 4096 bytes of zeros
+unsafe fn space_new(frame: any) -> int / {sys, io}
+    let t: int = frame()
+    mmio_volatile_write64(t, mmio_volatile_read64(cpu_read_cr3() / 4096 * 4096))
+    t
+const USER_FROM = 549755813888
+const USER_TO = 140737488355328
+## the page `virt` (512 GiB .. 128 TiB) of a process is the memory `phys`. A page that may be written is never run
+unsafe fn space_map(space: int, virt: int, phys: int, write: bool, run: bool, frame: any) -> int / {sys, io}
+    if virt < USER_FROM or virt >= USER_TO or virt % 4096 != 0 or phys % 4096 != 0 or phys < 0
+        ctfail("kernel: space_map needs pages of 4096 bytes and an address of a user, from 512 GiB to 128 TiB: {virt}\n")
+    if write and run
+        ctfail("kernel: a page that is written and run was asked of space_map\n")
+    let t1 = kn_table(space + virt / 549755813888 * 8, frame)
+    let t2 = kn_table(t1 + virt / 1073741824 % 512 * 8, frame)
+    let t3 = kn_table(t2 + virt / 2097152 % 512 * 8, frame)
+    let bits = 5 + (if write then 2 else 0)
+    mmio_volatile_write64(t3 + virt / 4096 % 512 * 8, if run then phys + bits else bit_or(phys + bits, bit_shl(1, 63)))
+    cpu_invlpg(virt)
+priv unsafe fn kn_table(at: int, frame: any) -> int / {sys, io}
+    let e = mmio_volatile_read64(at)
+    if bit_and(e, 1) == 1
+        return e / 4096 % 1099511627776 * 4096
+    let t: int = frame()
+    mmio_volatile_write64(at, t + 7)
+    t
+
+fn test_kernel_a_range_is_cut() =
+    let a = cut_range(0, 40960, 8192, 12288)
+    count(a) == 2 and a[0].size == 8192 and a[1].at == 12288 and a[1].size == 28672
+fn test_kernel_a_cut_beside_changes_nothing() = count(cut_range(4096, 8192, 8192, 12288)) == 1 and count(cut_range(4096, 8192, 0, 4096)) == 1
+fn test_kernel_the_places_of_a_disk() =
+    match slots_of(bit_or(bit_shl(2048, 32), 65536 + 256 + 2), 34816)
+        None    => false
+        Some(s) => s.running == 1 and s.gave_up and s.good == false and s.state_at == 1 and s.this_at == 34816 and s.other_at == 2048 and s.size == 32768 and buf_get(slot_try(s, 1), 8) == 0 and buf_get(slot_try(s, 1), 11) == 164 and buf_get(slot_good(s), 11) == 165
+fn test_kernel_no_places() = match slots_of(0, 0)
+    None    => true
+    Some(s) => false
+fn test_kernel_a_cut_over_all_leaves_nothing() = count(cut_range(4096, 8192, 0, 12288)) == 0
+fn test_kernel_only_whole_pages() = count(cut_range(100, 4096, 0, 0)) == 0 and cut_range(100, 9000, 0, 0)[0].size == 4096

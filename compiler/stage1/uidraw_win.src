@@ -1,0 +1,1538 @@
+## uidraw_win.src -- windows that draw themselves on Windows: Direct2D and DirectWrite over Direct3D 11 and DXGI, the window procedure, the keyboard, the
+## input method, the clipboard, drag and drop. A program uses `std/uidraw`; its `uidraw_backend()` answers the record made at the end of this file.
+##
+## How it draws: each window keeps a picture of its own size (the canvas). draw() paints the part that changed on the canvas and gives the whole of it to
+## the swap chain, so a part of the window that was not drawn again is still right, and pixels() reads what is on the screen. Three ways, the first that
+## works: 1 the graphics processor, 2 WARP (Direct3D by the processor of the machine), 3 GDI (Direct2D in memory, copied to the window). LUME_UI_RENDER =
+## gpu | warp | gdi asks for one. When the graphics processor is lost (a new driver, a remote session) everything of it is made again and draw() answers -1.
+##
+## Lengths come in 1/64 of a logical pixel. Edges of boxes, borders and straight lines are put on whole pixels of the screen, so they are sharp at 125 %;
+## inside a push with a scale nothing is moved.
+##
+## State: u is a record of buffers made once (uw_state). s: words of the back end, see uw_state; w: 64 windows of 32 words; im: 4096 images of 8 words; tc: two
+## tables of measured texts. All that the system owns is released in the function that made it, in uw_dev_down, uw_win_close or uidraw_win_free.
+use winsys
+use uidraw_wcom
+
+## --- numbers for Direct2D ----------------------------------------------------------------------------------------------------
+fn uw_top(v, p) = if v < bit_shl(1, p) then p - 1 else uw_top(v, p + 1)
+fn uw_log2(v) = if v < 256 then uw_top(v, 1) else if v < 65536 then uw_top(v, 9) else if v < 16777216 then uw_top(v, 17) else uw_top(v, 25)
+## the 32 bits of the float v / 2^k
+fn uw_fpos(v, k) = let p = uw_log2(v) in let m = (if p <= 23 then bit_shl(v, 23 - p) else bit_shr(v, p - 23)) in (126 + p - k) * 8388608 + m
+fn uw_fb(v, k) = if v == 0 then 0 else if v < 0 then 2147483648 + uw_fpos(0 - v, k) else uw_fpos(v, k)
+## a float as 1/64, to the nearest
+fn uw_fi(b) =
+    let e = bit_and(bit_shr(b, 23), 255) in
+    let m = bit_and(b, 8388607) + 8388608 in
+    let sh = 144 - e in
+    let v = (if e == 0 or sh > 24 then 0 else if sh > 0 then bit_shr(m + bit_shl(1, sh - 1), sh) else if sh > 0 - 30 then bit_shl(m, 0 - sh) else 4611686018427387903) in
+    if bit_and(b, 2147483648) != 0 then 0 - v else v
+
+## --- the state ----------------------------------------------------------------------------------------------------------------
+## words of s: 1 module block, 2 D3D device, 3 D2D factory, 4 D2D device, 5 render target, 6 DirectWrite, 7 brush, 8 way of drawing (0 none yet), 9 DXGI factory,
+## 10 generation of the device, 11 OLE is on, 15 colour of the brush, 16 its SetColor, 17 round line ends, 18 class registered, 19 RtlCompareMemory, 20 young half of tc,
+## 21 its entries, 22 its bytes, 23 number of the next font, 24 the scale that q is for, 25 pictures that nobody saw
+fn uw_state() =
+    let s = buf_new(512) in
+    let a = buf_new(128) in
+    let f = buf_new(128) in
+    let ct = buf_new(2048) in
+    {s: s, a: a, aa: buf_addr(a), f: f, fa: buf_addr(f), v: buf_new(8 * 100), q: buf_new(32768), ct: uw_colours(ct, 0), w: buf_new(8 * 32 * 64), im: buf_new(64 * 4096), tc: buf_new(1048576), fonts: cell([]), last: cell({fam: "", size: 0 - 1, weight: 0, italic: 0, mono: 0, id: 0, one: 0, many: 0}), shades: cell([]), er: cell("")}
+fn uw_colours(b, i) = if i > 255 then b else uw_colours(buf_set_u64le(b, 8 * i, ws_f32_of(f64_bits(f64(i) / 255.0))), i + 1)
+fn uw_g(u, i) = buf_get_u64le(u.s, 8 * i)
+fn uw_p(u, i, v) = buf_get_u64le(buf_set_u64le(u.s, 8 * i, v), 8 * i)
+fn uw_fail(u, text) = let z = u.er.set(text) in 0
+fn uw_hex8(v, i, acc) = if i < 0 then acc else uw_hex8(v, i - 1, acc + at("0123456789ABCDEF", bit_and(bit_shr(v, 4 * i), 15)))
+fn uw_hr(u, what, hr) = uw_fail(u, what + " answered 0x" + uw_hex8(hr, 7, ""))
+unsafe fn uw_rel(o) = if o == 0 then 0 else ws_vcall(o, 2, Nil)
+## the call that makes an object: its place in the table and the arguments; the object, or 0. The address where it is written comes last
+unsafe fn uw_make(o, idx, xs) = let p = buf_new(8) in let pa = buf_addr(p) in if ws_vcall(o, idx, ws_app(xs, ws_l1(pa))) != 0 then 0 else buf_get_u64le(p, 0)
+unsafe fn uw_query(o, g) = let b = uw_guid(g) in let ga = buf_addr(b) in uw_make(o, 0, ws_l1(ga))
+## the fast calls of the display list: the arguments go in one buffer that is kept
+unsafe fn uw_c2(u, fp, x, y) = let a = buf_set_u64le(buf_set_u64le(u.a, 0, x), 8, y) in sys_call(1011, fp, u.aa, 2, 0, 0)
+unsafe fn uw_c3(u, fp, x, y, z) = let a = buf_set_u64le(buf_set_u64le(buf_set_u64le(u.a, 0, x), 8, y), 16, z) in sys_call(1011, fp, u.aa, 3, 0, 0)
+fn uw_arg(u, i, v) = buf_set_u64le(u.a, 8 * i, v)
+unsafe fn uw_go(u, slot, n) = let r = buf_set_u64le(u.a, 0, uw_g(u, 5)) in sys_call(1011, buf_get_u64le(u.v, 8 * slot), u.aa, n, 0, 0)
+unsafe fn uw_pf(u, o, bits) = mmio_volatile_write32(u.fa + o, bits)
+
+## --- the device ------------------------------------------------------------------------------------------------------------------
+## the way of drawing asked by the environment: 1, 2, 3, or 0
+fn uw_asked() = let v = os_getenv("LUME_UI_RENDER") in if v == "gpu" then 1 else if v == "warp" then 2 else if v == "gdi" then 3 else 0
+fn uw_factories(u) =
+    if uw_g(u, 3) != 0 and uw_g(u, 6) != 0 then 1
+    else
+        let p = buf_new(8) in
+        let pa = buf_addr(p) in
+        let g1 = uw_guid("bb12d362-daee-4b9a-aa1d-14ba401cfa1f") in
+        let g2 = uw_guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48") in
+        let a1 = buf_addr(g1) in
+        let a2 = buf_addr(g2) in
+        let h1 = (if uw_g(u, 3) != 0 then 0 else (unsafe ws_call("d2d1.dll", "D2D1CreateFactory", ws_l4(0, a1, 0, pa)))) in
+        let k1 = (if uw_g(u, 3) != 0 or h1 != 0 then 0 else uw_p(u, 3, buf_get_u64le(p, 0))) in
+        let h2 = (if uw_g(u, 6) != 0 then 0 else (unsafe ws_call("dwrite.dll", "DWriteCreateFactory", ws_l3(0, a2, pa)))) in
+        let k2 = (if uw_g(u, 6) != 0 or h2 != 0 then 0 else uw_p(u, 6, buf_get_u64le(p, 0))) in
+        let k3 = uw_p(u, 19, ws_fn("ntdll.dll", "RtlCompareMemory")) in
+        if uw_g(u, 3) == 0 then uw_hr(u, "D2D1CreateFactory", h1) else if uw_g(u, 6) == 0 then uw_hr(u, "DWriteCreateFactory", h2) else 1
+fn uw_dev_3d(u, way) =
+    let p = buf_new(8) in
+    let l = buf_new(8) in
+    let pa = buf_addr(p) in
+    let la = buf_addr(l) in
+    let hr = (unsafe ws_call("d3d11.dll", "D3D11CreateDevice", ws_app(ws_l7(0, if way == 1 then 1 else 5, 0, 32, 0, 0, 7), ws_l3(pa, la, 0)))) in
+    if hr != 0 or buf_get_u64le(p, 0) == 0 then uw_hr(u, "D3D11CreateDevice", hr)
+    else
+        let d = uw_p(u, 2, buf_get_u64le(p, 0)) in
+        let x = (unsafe uw_query(d, "77db970f-6276-48ba-ba28-070143b4392c")) in
+        if x == 0 then uw_fail(u, "the Direct3D device has no IDXGIDevice1")
+        else
+            let l1 = (unsafe ws_vcall(x, 12, ws_l1(1))) in
+            let dd = uw_p(u, 4, (unsafe uw_make(uw_g(u, 3), 17, ws_l1(x)))) in
+            let dc = uw_p(u, 5, if dd == 0 then 0 else (unsafe uw_make(dd, 4, ws_l1(0)))) in
+            let ad = (unsafe uw_make(x, 7, Nil)) in
+            let g = uw_guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0") in
+            let ga = buf_addr(g) in
+            let fa = uw_p(u, 9, if ad == 0 then 0 else (unsafe uw_make(ad, 6, ws_l1(ga)))) in
+            let r1 = (unsafe uw_rel(ad)) in
+            let r2 = (unsafe uw_rel(x)) in
+            if dc == 0 or fa == 0 then uw_fail(u, "Direct2D did not take the Direct3D device") else 1
+## D2D1_RENDER_TARGET_PROPERTIES (28 bytes): type 0 (1 software), format 4 (87), alpha 8 (3 ignored), dpi 12 / 16, usage 20, level 24
+fn uw_dev_gdi(u) =
+    let b = ws_put32(ws_put32(ws_put32(buf_new(32), 0, 1), 4, 87), 8, 3) in
+    let ba = buf_addr(b) in
+    let rt = uw_p(u, 5, (unsafe uw_make(uw_g(u, 3), 16, ws_l1(ba)))) in
+    if rt == 0 then uw_fail(u, "CreateDCRenderTarget failed") else 1
+unsafe fn uw_table_copy(u, vt, i, n) = if i >= n then 0 else let z = buf_set_u64le(u.v, 8 * i, uw_r64(vt + 8 * i)) in uw_table_copy(u, vt, i + 1, n)
+fn uw_dev_way(u, way) =
+    let ok = (if way == 3 then uw_dev_gdi(u) else uw_dev_3d(u, way)) in
+    if ok == 0 then (let z = uw_dev_down(u) in 0)
+    else
+        let rt = uw_g(u, 5) in
+        let t = (unsafe uw_table_copy(u, uw_r64(rt), 0, if way == 3 then 58 else 92)) in
+        let c = buf_new(16) in
+        let ca = buf_addr(c) in
+        let br = uw_p(u, 7, (unsafe uw_make(rt, 8, ws_l2(ca, 0)))) in
+        let st = ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(buf_new(32), 0, 2), 4, 2), 8, 2), 12, 2), 16, uw_fb(10, 0)) in
+        let sa = buf_addr(st) in
+        let ss = uw_p(u, 17, (unsafe uw_make(uw_g(u, 3), 11, ws_l3(sa, 0, 0)))) in
+        if br == 0 or ss == 0 then (let z = uw_dev_down(u) in uw_fail(u, "Direct2D made no brush"))
+        else
+            let z1 = uw_p(u, 16, (unsafe uw_r64(uw_r64(br) + 64))) in
+            let z2 = uw_p(u, 15, 0 - 1) in
+            let z3 = uw_p(u, 10, uw_g(u, 10) + 1) in
+            uw_p(u, 8, way)
+## the way of drawing that is on (made when there is none), or 0 with the reason in err()
+fn uw_dev(u) =
+    if uw_g(u, 8) != 0 then uw_g(u, 8)
+    else if uw_factories(u) == 0 then 0
+    else
+        let q = uw_asked() in
+        if q != 0 then uw_dev_way(u, q)
+        else
+            let a = uw_dev_way(u, 1) in
+            if a != 0 then a else let b = uw_dev_way(u, 2) in if b != 0 then b else uw_dev_way(u, 3)
+fn uw_shades_free(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = (unsafe uw_rel(h.bmp)) in uw_shades_free(t)
+fn uw_im_unload(u, i) = if i >= 4096 then 0 else let b = buf_get_u64le(u.im, 64 * i + 40) in let z = (if b == 0 then 0 else let r = (unsafe uw_rel(b)) in buf_len(buf_set_u64le(u.im, 64 * i + 40, 0))) in uw_im_unload(u, i + 1)
+## gives back all that belongs to the device, of every window too; what was measured, the fonts and the images in memory stay
+fn uw_dev_down(u) =
+    let rt = uw_g(u, 5) in
+    let t = (if rt == 0 or uw_g(u, 8) == 3 or uw_g(u, 2) == 0 then 0 else (unsafe ws_vcall(rt, 74, ws_l1(0)))) in
+    let w = uw_wins_unload(u, 0) in
+    let i = uw_im_unload(u, 0) in
+    let h = uw_shades_free(u.shades.get()) in
+    let z = u.shades.set([]) in
+    let r1 = (unsafe uw_rel(uw_g(u, 7))) in
+    let r2 = (unsafe uw_rel(uw_g(u, 17))) in
+    let r3 = (unsafe uw_rel(rt)) in
+    let r4 = (unsafe uw_rel(uw_g(u, 4))) in
+    let r5 = (unsafe uw_rel(uw_g(u, 9))) in
+    let r6 = (unsafe uw_rel(uw_g(u, 2))) in
+    let z1 = uw_p(u, 7, 0) in
+    let z2 = uw_p(u, 17, 0) in
+    let z3 = uw_p(u, 5, 0) in
+    let z4 = uw_p(u, 4, 0) in
+    let z5 = uw_p(u, 9, 0) in
+    let z6 = uw_p(u, 2, 0) in
+    uw_p(u, 8, 0)
+
+## --- the windows ------------------------------------------------------------------------------------------------------------------
+## words of a window: 0 used, 1 generation, 2 the window (0: nobody sees it), 3 its block, 4 / 5 size in pixels of the canvas, 6 dpi, 7 swap chain, 8 its picture, 9 canvas,
+## 10 the wait of the swap chain, 11 DC in memory, 12 its bitmap, 13 the bits, 14 the bitmap it had, 15 the canvas has a whole picture, 16 colour behind, 17 was shown,
+## 18 how to show it (1, 3 maximized, 4 without the focus), 19 last tree, 20 / 21 size asked of a window nobody sees
+fn uw_wg(u, i, k) = buf_get_u64le(u.w, 256 * i + 8 * k)
+fn uw_wp(u, i, k, v) = buf_get_u64le(buf_set_u64le(u.w, 256 * i + 8 * k, v), 256 * i + 8 * k)
+## the place of a handle, or -1: a window that was closed is never another one
+fn uw_wi(u, win) = if win <= 0 then 0 - 1 else let i = (win - 1) % 64 in if uw_wg(u, i, 0) == 1 and uw_wg(u, i, 1) == (win - 1) / 64 then i else 0 - 1
+fn uw_wslot(u, i) = if i >= 64 then 0 - 1 else if uw_wg(u, i, 0) == 0 then i else uw_wslot(u, i + 1)
+unsafe fn uw_canvas_free(u, i) =
+    let c = uw_rel(uw_wg(u, i, 9)) in
+    let z0 = uw_wp(u, i, 9, 0) in
+    let dc = uw_wg(u, i, 11) in
+    let m = (if dc == 0 then 0 else
+        let b = uw_wg(u, i, 3) in
+        let q = (if b == 0 then 0 else uw_w64(b + 216, 0)) in
+        let o = ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, uw_wg(u, i, 14))) in
+        let d = ws_call("gdi32.dll", "DeleteObject", ws_l1(uw_wg(u, i, 12))) in
+        ws_call("gdi32.dll", "DeleteDC", ws_l1(dc))) in
+    let z1 = uw_wp(u, i, 11, 0) in
+    let z2 = uw_wp(u, i, 12, 0) in
+    let z3 = uw_wp(u, i, 13, 0) in
+    uw_wp(u, i, 15, 0)
+unsafe fn uw_win_unload(u, i) =
+    let c = uw_canvas_free(u, i) in
+    let b = uw_rel(uw_wg(u, i, 8)) in
+    let h = (if uw_wg(u, i, 10) == 0 then 0 else ws_call("kernel32.dll", "CloseHandle", ws_l1(uw_wg(u, i, 10)))) in
+    let s = uw_rel(uw_wg(u, i, 7)) in
+    let z1 = uw_wp(u, i, 8, 0) in
+    let z2 = uw_wp(u, i, 10, 0) in
+    uw_wp(u, i, 7, 0)
+fn uw_wins_unload(u, i) = if i >= 64 then 0 else let z = (if uw_wg(u, i, 0) == 1 then (unsafe uw_win_unload(u, i)) else 0) in uw_wins_unload(u, i + 1)
+## BITMAP_PROPERTIES1 (32 bytes): format 0, alpha 4, dpi 8 / 12, options 16 (1 target, 2 not drawn from, 4 read by the processor), colour context 24
+fn uw_bp1(format, alpha, options) = ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(buf_new(32), 0, format), 4, alpha), 8, uw_fb(96, 0)), 12, uw_fb(96, 0)), 16, options)
+unsafe fn uw_bitmap1(u, w, h, options) = let p = uw_bp1(87, 3, options) in let pa = buf_addr(p) in uw_make(uw_g(u, 5), 57, ws_l4(ws_pt(w, h), 0, 0, pa))
+fn uw_canvas(u, i, w, h) =
+    if uw_wg(u, i, 4) == w and uw_wg(u, i, 5) == h and (uw_wg(u, i, 9) != 0 or uw_wg(u, i, 11) != 0) then 1
+    else
+        let f = (unsafe uw_canvas_free(u, i)) in
+        let z1 = uw_wp(u, i, 4, w) in
+        let z2 = uw_wp(u, i, 5, h) in
+        if uw_g(u, 8) != 3 then (if uw_wp(u, i, 9, (unsafe uw_bitmap1(u, w, h, 1))) == 0 then uw_fail(u, "no picture of " + str(w) + " x " + str(h)) else 1)
+        else (unsafe uw_canvas_gdi(u, i, w, h))
+unsafe fn uw_canvas_gdi(u, i, w, h) =
+    let dc = ws_callq("gdi32.dll", "CreateCompatibleDC", ws_l1(0)) in
+    let bmi = ws_bmi(w, h) in
+    let p = buf_new(8) in
+    let ba = buf_addr(bmi) in
+    let pa = buf_addr(p) in
+    let bm = (if dc == 0 then 0 else ws_callq("gdi32.dll", "CreateDIBSection", ws_l6(dc, ba, 0, pa, 0, 0))) in
+    if bm == 0 then (let d = (if dc == 0 then 0 else ws_call("gdi32.dll", "DeleteDC", ws_l1(dc))) in uw_fail(u, "no picture of " + str(w) + " x " + str(h) + " in memory"))
+    else
+        let z1 = uw_wp(u, i, 11, dc) in
+        let z2 = uw_wp(u, i, 12, bm) in
+        let z3 = uw_wp(u, i, 13, buf_get_u64le(p, 0)) in
+        let z4 = uw_wp(u, i, 14, ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, bm))) in
+        let b = uw_wg(u, i, 3) in
+        let q = (if b == 0 then 0 else let q1 = uw_w64(b + 224, w) in let q2 = uw_w64(b + 232, h) in uw_w64(b + 216, dc)) in
+        1
+## the swap chain of a window, of its size: two pictures, FLIP_SEQUENTIAL, not stretched while the window grows, with a wait of its own
+unsafe fn uw_chain(u, i, w, h) =
+    if uw_g(u, 8) == 3 or uw_wg(u, i, 2) == 0 then 1
+    else if uw_wg(u, i, 7) != 0 and uw_wg(u, i, 8) != 0 and uw_chain_is(u, i, w, h) then 1
+    else
+        let r = uw_rel(uw_wg(u, i, 8)) in
+        let z = uw_wp(u, i, 8, 0) in
+        let ok = (if uw_wg(u, i, 7) == 0 then uw_chain_new(u, i, w, h) else let hr = ws_vcall(uw_wg(u, i, 7), 13, ws_l5(0, w, h, 0, 64)) in if hr == 0 then 1 else uw_hr(u, "ResizeBuffers", hr)) in
+        if ok == 0 then 0 else uw_chain_back(u, i)
+unsafe fn uw_chain_is(u, i, w, h) = let d = buf_new(48) in let da = buf_addr(d) in let r = ws_vcall(uw_wg(u, i, 7), 18, ws_l1(da)) in ws_u32(d, 0) == w and ws_u32(d, 4) == h
+unsafe fn uw_chain_new(u, i, w, h) =
+    let d = ws_put32(ws_put32(ws_put32(ws_put32(buf_new(48), 0, w), 4, h), 8, 87), 16, 1) in
+    let e = ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(d, 24, 32), 28, 2), 32, 1), 36, 3), 40, 3), 44, 64) in
+    let ea = buf_addr(e) in
+    let sc = uw_make(uw_g(u, 9), 15, ws_l5(uw_g(u, 2), uw_wg(u, i, 2), ea, 0, 0)) in
+    if sc == 0 then uw_fail(u, "no swap chain for the window")
+    else
+        let z = uw_wp(u, i, 7, sc) in
+        ## no Alt+Enter of DXGI (NO_ALT_ENTER 2 | NO_WINDOW_CHANGES 1)
+        let m = ws_vcall(uw_g(u, 9), 8, ws_l2(uw_wg(u, i, 2), 3)) in
+        let s2 = uw_query(sc, "a8be2ac4-199f-4946-b331-79599fb98de7") in
+        let l = (if s2 == 0 then 0 else ws_vcall(s2, 31, ws_l1(1))) in
+        let h2 = uw_wp(u, i, 10, if s2 == 0 then 0 else uw_vcallq(s2, 33)) in
+        let r = uw_rel(s2) in
+        1
+unsafe fn uw_vcallq(o, idx) = uw_callp(uw_r64(uw_r64(o) + 8 * idx), ws_l1(o))
+unsafe fn uw_chain_back(u, i) =
+    let g = uw_guid("cafcb56c-6ac3-4889-bf47-9e23bbd260ec") in
+    let ga = buf_addr(g) in
+    let sf = uw_make(uw_wg(u, i, 7), 9, ws_l2(0, ga)) in
+    if sf == 0 then uw_fail(u, "the swap chain has no picture")
+    else
+        let p = uw_bp1(87, 3, 3) in
+        let pa = buf_addr(p) in
+        let b = uw_wp(u, i, 8, uw_make(uw_g(u, 5), 62, ws_l2(sf, pa))) in
+        let r = uw_rel(sf) in
+        if b == 0 then uw_fail(u, "Direct2D did not take the picture of the window") else 1
+
+## --- fonts and measured texts --------------------------------------------------------------------------------------------------------
+fn uw_same_font(a, f) = a.size == f.size and a.weight == f.weight and a.italic == f.italic and a.mono == f.mono and a.fam == f.fam
+fn uw_font_find(xs, f) = match xs
+    Nil        => {fam: "", size: 0, weight: 0, italic: 0, mono: 0, id: 0, one: 0, many: 0}
+    Cons(h, t) => if uw_same_font(h, f) then h else uw_font_find(t, f)
+## the name of the font of the interface (LOGFONTW of the messages: size 28 bytes in front of the name)
+fn uw_ui_family() =
+    let b = ws_put32(buf_new(504), 0, 504) in
+    let ba = buf_addr(b) in
+    let r = (unsafe ws_call("user32.dll", "SystemParametersInfoW", ws_l4(41, 504, ba, 0))) in
+    let n = (if r == 0 then "" else ws_wtext(b, 436, 500)) in
+    if n == "" then "Segoe UI" else n
+fn uw_has_family(u, name) =
+    let c = (unsafe uw_make(uw_g(u, 6), 3, Nil)) in
+    if c == 0 then false
+    else
+        let w = uw_wide(name) in
+        let o = buf_new(16) in
+        let wa = buf_addr(w.b) in
+        let oa = buf_addr(o) in
+        let r = (unsafe ws_vcall(c, 5, ws_l3(wa, oa, oa + 8))) in
+        let z = (unsafe uw_rel(c)) in
+        r == 0 and ws_u32(o, 8) != 0
+## IDWriteFactory::GetSystemFontCollection takes the place of the answer first, then "look for new fonts"
+fn uw_family(u, f) = if f.fam != "" then f.fam else if f.mono != 0 then (if uw_has_family(u, "Cascadia Mono") then "Cascadia Mono" else "Consolas") else uw_ui_family()
+fn uw_format(u, f, name, wrap) =
+    let w = uw_wide(name) in
+    let l = buf_new(180) in
+    let wa = buf_addr(w.b) in
+    let la = buf_addr(l) in
+    let n = (unsafe ws_call("kernel32.dll", "GetUserDefaultLocaleName", ws_l2(la, 85))) in
+    let weight = (if f.weight < 1 then 400 else if f.weight > 999 then 999 else f.weight) in
+    let t = (unsafe uw_make(uw_g(u, 6), 15, ws_l7(wa, 0, weight, if f.italic != 0 then 2 else 0, 5, uw_fb(if f.size < 64 then 64 else if f.size > 262144 then 262144 else f.size, 6), la))) in
+    let z = (if t == 0 then 0 else (unsafe ws_vcall(t, 5, ws_l1(if wrap then 0 else 1)))) in
+    t
+fn uw_fonts_free(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = (unsafe uw_rel(h.one)) in let b = (unsafe uw_rel(h.many)) in uw_fonts_free(t)
+fn uw_font(u, f) =
+    let l = u.last.get() in
+    if l.id != 0 and uw_same_font(l, f) then l
+    else
+        let h = uw_font_find(u.fonts.get(), f) in
+        if h.id != 0 then (let z = u.last.set(h) in h)
+        else if uw_factories(u) == 0 then h
+        else
+            let full = ws_len(u.fonts.get(), 0) >= 256 in
+            let z0 = (if full then (let a = uw_tc_clear(u, 0) in let b = uw_tc_clear(u, 1) in let c = uw_fonts_free(u.fonts.get()) in u.fonts.set([])) else u.fonts.set(u.fonts.get())) in
+            let name = uw_family(u, f) in
+            let id = uw_p(u, 23, uw_g(u, 23) + 1) in
+            let n = {fam: f.fam, size: f.size, weight: f.weight, italic: f.italic, mono: f.mono, id: id, one: uw_format(u, f, name, false), many: uw_format(u, f, name, true)} in
+            let z1 = u.fonts.set(Cons(n, u.fonts.get())) in
+            let z2 = u.last.set(n) in
+            n
+## the table of texts: two halves of 4096 places of 128 bytes; an entry goes to the half that fills up now, and when that is full the older half is given back and
+## takes its place. Words: 0 hash (0 = free), 1 the bytes of the text, 2 how many, 3 font, 4 width, 5 layout (0 = went to the other half), 6 was measured, 7 width,
+## 8 height, 9 lines, 10 above the first base line, 11 of the first line, 12 options of the draw,
+## 13 its runs of glyphs, 14 they were asked for (1 = there, 2 = draw the layout)
+fn uw_te(u, e, k) = buf_get_u64le(u.tc, e + 8 * k)
+fn uw_tp(u, e, k, v) = buf_get_u64le(buf_set_u64le(u.tc, e + 8 * k, v), e + 8 * k)
+fn uw_tc_go(u, e, last) =
+    if e >= last then 0
+    else if uw_te(u, e, 0) == 0 then uw_tc_go(u, e + 128, last)
+    else
+        let r = (unsafe uw_rel(uw_te(u, e, 5))) in
+        let g = (unsafe uw_runs_free(uw_te(u, e, 13))) in
+        let z13 = uw_tp(u, e, 13, 0) in
+        let f = (unsafe uw_free(uw_te(u, e, 1))) in
+        let z0 = uw_tp(u, e, 0, 0) in
+        let z1 = uw_tp(u, e, 1, 0) in
+        let z5 = uw_tp(u, e, 5, 0) in
+        uw_tc_go(u, e + 128, last)
+fn uw_tc_clear(u, half) = let z = uw_tc_go(u, half * 524288, half * 524288 + 524288) in let y = (if uw_g(u, 20) == half then uw_p(u, 21, 0) + uw_p(u, 22, 0) else 0) in z
+unsafe fn uw_tc_same(u, e, h, k, n, fw) =
+    if uw_te(u, e, 0) != h or uw_te(u, e, 5) == 0 or uw_te(u, e, 2) != n or uw_te(u, e, 3) != fw.id or uw_te(u, e, 4) != fw.w then false
+    else if n == 0 then true
+    else uw_c3(u, uw_g(u, 19), uw_te(u, e, 1), k, n) == n
+unsafe fn uw_tc_look(u, base, i, h, k, n, fw) =
+    let e = base + 128 * i in
+    if uw_te(u, e, 0) == 0 then 0 - 1 - e else if uw_tc_same(u, e, h, k, n, fw) then e else uw_tc_look(u, base, bit_and(i + 1, 4095), h, k, n, fw)
+fn uw_tc_fill(u, e, h, key, n, fw) =
+    let z0 = uw_tp(u, e, 0, h) in
+    let z1 = uw_tp(u, e, 1, key) in
+    let z2 = uw_tp(u, e, 2, n) in
+    let z3 = uw_tp(u, e, 3, fw.id) in
+    let z4 = uw_tp(u, e, 4, fw.w) in
+    let z6 = uw_tp(u, e, 6, 0) in
+    let z13 = uw_tp(u, e, 13, 0) in
+    let z14 = uw_tp(u, e, 14, 0) in
+    let c1 = uw_p(u, 21, uw_g(u, 21) + 1) in
+    let c2 = uw_p(u, 22, uw_g(u, 22) + n) in
+    e
+fn uw_tc_move(u, e, o, k) = if k > 14 then e else let z = uw_tp(u, e, k, uw_te(u, o, k)) in uw_tc_move(u, e, o, k + 1)
+## glyphs of colours cost Direct2D a second look at each run, so they are asked for (ENABLE_COLOR_FONT 4) only when the text has a character that may have them: from U+203C on
+fn uw_may_colour(b, i, n) = if i >= n then false else if buf_get(b, 2 * i + 1) >= 32 then true else uw_may_colour(b, i + 1, n)
+## the entry of a text in a font, wrapped at w (0 = one line); -1 when DirectWrite made none
+fn uw_layout(u, font, text, w) =
+    let f = uw_font(u, font) in
+    if f.one == 0 or f.many == 0 then 0 - 1
+    else
+        let n = count(text) in
+        let kb = buf_from_str(text) in
+        let k = buf_addr(kb) in
+        let fw = {id: f.id, w: w} in
+        let h0 = bit_xor(bit_xor((unsafe mem_crc64(k, n)), f.id * 40503), w * 2654435) in
+        let h = (if h0 == 0 then 1 else h0) in
+        let full = uw_g(u, 21) >= 3000 or uw_g(u, 22) > 16777216 in
+        let turn = (if full then (let o = 1 - uw_g(u, 20) in let c = uw_tc_clear(u, o) in let y = uw_p(u, 20, o) in uw_p(u, 21, 0) + uw_p(u, 22, 0)) else 0) in
+        let base = uw_g(u, 20) * 524288 in
+        let e = (unsafe uw_tc_look(u, base, bit_and(h, 4095), h, k, n, fw)) in
+        if e >= 0 and buf_len(kb) >= n then e
+        else
+            let o = (unsafe uw_tc_look(u, 524288 - base, bit_and(h, 4095), h, k, n, fw)) in
+            let new = 0 - 1 - e in
+            if o >= 0 then
+                let m = uw_tc_move(u, new, o, 0) in
+                let z1 = uw_tp(u, o, 1, 0) in
+                let z5 = uw_tp(u, o, 5, 0) in
+                let z13 = uw_tp(u, o, 13, 0) in
+                let c1 = uw_p(u, 21, uw_g(u, 21) + 1) in
+                let c2 = uw_p(u, 22, uw_g(u, 22) + n) in
+                new
+            else
+                let wd = uw_wide(text) in
+                let wa = buf_addr(wd.b) in
+                let l = (unsafe uw_make(uw_g(u, 6), 18, ws_l5(wa, wd.n, if w > 0 then f.many else f.one, uw_fb(if w > 0 then w else 67108864, 6), uw_fb(67108864, 6)))) in
+                if l == 0 then uw_fail(u, "DirectWrite made no layout") - 1
+                else
+                    let key = (if n == 0 then 0 else uw_alloc(n)) in
+                    let c = (if key == 0 then 0 else (unsafe uw_out(key, kb, n))) in
+                    let z = uw_tp(u, new, 5, l) in
+                    let z12 = uw_tp(u, new, 12, if uw_may_colour(wd.b, 0, wd.n) then 4 else 0) in
+                    if n > 0 and key == 0 then (let r = (unsafe uw_rel(l)) in let z2 = uw_tp(u, new, 5, 0) in uw_fail(u, "no memory") - 1) else uw_tc_fill(u, new, h, key, n, fw)
+## DWRITE_TEXT_METRICS: width with the spaces at the end 12, height 16, lines 32. DWRITE_LINE_METRICS (24 bytes): units 0, height 12, base line 16
+fn uw_metrics(u, e) =
+    if e < 0 or uw_te(u, e, 6) == 1 then e
+    else
+        let l = uw_te(u, e, 5) in
+        let m = buf_new(40) in
+        let ma = buf_addr(m) in
+        let r = (unsafe ws_vcall(l, 60, ws_l1(ma))) in
+        let ln = buf_new(24) in
+        let c = buf_new(8) in
+        let la = buf_addr(ln) in
+        let ca = buf_addr(c) in
+        let q = (unsafe ws_vcall(l, 59, ws_l3(la, 1, ca))) in
+        let z7 = uw_tp(u, e, 7, uw_fi(ws_u32(m, 12))) in
+        let z8 = uw_tp(u, e, 8, uw_fi(ws_u32(m, 16))) in
+        let z9 = uw_tp(u, e, 9, ws_u32(m, 32)) in
+        let za = uw_tp(u, e, 10, uw_fi(ws_u32(ln, 16))) in
+        let zb = uw_tp(u, e, 11, uw_fi(ws_u32(ln, 12))) in
+        let z6 = uw_tp(u, e, 6, 1) in
+        e
+fn uw_measure(u, font, text) = let e = uw_metrics(u, uw_layout(u, font, text, 0)) in if e < 0 then {w: 0, asc: 0, desc: 0} else {w: uw_te(u, e, 7), asc: uw_te(u, e, 10), desc: uw_te(u, e, 11) - uw_te(u, e, 10)}
+fn uw_text_size(u, font, text, w) = let e = uw_metrics(u, uw_layout(u, font, text, w)) in if e < 0 then {w: 0, h: 0, lines: 0} else {w: uw_te(u, e, 7), h: uw_te(u, e, 8), lines: uw_te(u, e, 9)}
+## DWRITE_HIT_TEST_METRICS (36 bytes): unit 0, units 4, left 8, top 12, width 16, height 20
+fn uw_hit(u, font, text, w, x, y) =
+    let e = uw_layout(u, font, text, w) in
+    if e < 0 then 0
+    else
+        let m = buf_new(48) in
+        let ma = buf_addr(m) in
+        let r = (unsafe ws_vcall(uw_te(u, e, 5), 64, ws_l5(uw_fb(x, 6), uw_fb(y, 6), ma + 40, ma + 44, ma))) in
+        if r != 0 then 0 else uw_units_to_byte(text, ws_u32(m, 0) + (if ws_u32(m, 40) != 0 then ws_u32(m, 4) else 0))
+fn uw_caret(u, font, text, w, off) =
+    let e = uw_layout(u, font, text, w) in
+    if e < 0 then {x: 0, y: 0, h: 0}
+    else
+        let m = buf_new(48) in
+        let ma = buf_addr(m) in
+        let k = uw_byte_to_units(text, off) in
+        let r = (unsafe ws_vcall(uw_te(u, e, 5), 65, ws_l5(k, 0, ma + 40, ma + 44, ma))) in
+        if r != 0 then {x: 0, y: 0, h: 0} else {x: uw_fi(ws_u32(m, 40)), y: uw_fi(ws_u32(m, 44)), h: uw_fi(ws_u32(m, 20))}
+## where each line after the first begins, in bytes
+fn uw_wrap(u, font, text, w) =
+    let e = uw_metrics(u, uw_layout(u, font, text, w)) in
+    let n = (if e < 0 then 0 else uw_te(u, e, 9)) in
+    if n <= 1 then Nil
+    else
+        let b = buf_new(24 * n) in
+        let c = buf_new(8) in
+        let ba = buf_addr(b) in
+        let ca = buf_addr(c) in
+        let r = (unsafe ws_vcall(uw_te(u, e, 5), 59, ws_l3(ba, n, ca))) in
+        if r != 0 then Nil else uw_wrap_go(text, b, 0, n - 1, 0, Nil)
+fn uw_wrap_go(text, b, i, n, at0, acc) = if i >= n then ws_rev(acc, Nil) else let o = uw_u2b(text, at0, count(text), ws_u32(b, 24 * i)) in uw_wrap_go(text, b, i + 1, n, o, Cons(o, acc))
+
+## --- images ------------------------------------------------------------------------------------------------------------------------------
+## words: 0 used, 1 generation, 2 / 3 size, 4 the pixels in memory of the system (colours times alpha), 5 the bitmap of the device. The pixels stay, so that an image
+## outlives a device that was lost
+fn uw_ig(u, i, k) = buf_get_u64le(u.im, 64 * i + 8 * k)
+fn uw_ip(u, i, k, v) = buf_get_u64le(buf_set_u64le(u.im, 64 * i + 8 * k, v), 64 * i + 8 * k)
+fn uw_ii(u, h) = if h <= 0 then 0 - 1 else let i = (h - 1) % 4096 in if uw_ig(u, i, 0) == 1 and uw_ig(u, i, 1) == (h - 1) / 4096 then i else 0 - 1
+fn uw_islot(u, i) = if i >= 4096 then 0 - 1 else if uw_ig(u, i, 0) == 0 then i else uw_islot(u, i + 1)
+fn uw_opaque(b, i, n) = if i >= n then true else if buf_get(b, 4 * i + 3) != 255 then false else uw_opaque(b, i + 1, n)
+fn uw_premul(b, o, i, n) =
+    if i >= n then o
+    else
+        let k = 4 * i in
+        let a = buf_get(b, k + 3) in
+        let z0 = buf_set(o, k, (buf_get(b, k) * a + 127) / 255) in
+        let z1 = buf_set(o, k + 1, (buf_get(b, k + 1) * a + 127) / 255) in
+        let z2 = buf_set(o, k + 2, (buf_get(b, k + 2) * a + 127) / 255) in
+        let z3 = buf_set(o, k + 3, a) in
+        uw_premul(b, o, i + 1, n)
+fn uw_image_ok(b, w, h) = w > 0 and h > 0 and w <= 16384 and h <= 16384 and buf_len(b) >= 4 * w * h
+fn uw_image_put(p, b, w, h) = let n = w * h in let q = (if uw_opaque(b, 0, n) then b else uw_premul(b, buf_new(4 * n), 0, n)) in (unsafe uw_out(p, q, 4 * n))
+fn uw_image(u, b, w, h) =
+    if uw_image_ok(b, w, h) == false then uw_fail(u, "an image needs 1 to 16384 pixels each way and 4 bytes a pixel")
+    else
+        let i = uw_islot(u, 0) in
+        let p = (if i < 0 then 0 else uw_alloc(4 * w * h)) in
+        if p == 0 then uw_fail(u, if i < 0 then "4096 images are open" else "no memory for the image")
+        else
+            let c = uw_image_put(p, b, w, h) in
+            let g = uw_ip(u, i, 1, uw_ig(u, i, 1) + 1) in
+            let z = uw_ip(u, i, 0, 1) + uw_ip(u, i, 2, w) + uw_ip(u, i, 3, h) + uw_ip(u, i, 5, 0) in
+            let y = uw_ip(u, i, 4, p) in
+            1 + i + 4096 * g
+## other pixels for the same image (a video): the size may not change
+fn uw_image_set(u, h, b) =
+    let i = uw_ii(u, h) in
+    if i < 0 then uw_fail(u, "no such image")
+    else if uw_image_ok(b, uw_ig(u, i, 2), uw_ig(u, i, 3)) == false then uw_fail(u, "too few bytes for the image")
+    else
+        let c = uw_image_put(uw_ig(u, i, 4), b, uw_ig(u, i, 2), uw_ig(u, i, 3)) in
+        let m = uw_ig(u, i, 5) in
+        let r = (if m == 0 then 0 else (unsafe ws_vcall(m, 10, ws_l3(0, uw_ig(u, i, 4), 4 * uw_ig(u, i, 2))))) in
+        if r == 0 then 1 else uw_hr(u, "CopyFromMemory", r)
+fn uw_image_free(u, h) =
+    let i = uw_ii(u, h) in
+    if i < 0 then 0
+    else
+        let r = (unsafe uw_rel(uw_ig(u, i, 5))) in
+        let f = (unsafe uw_free(uw_ig(u, i, 4))) in
+        let z = uw_ip(u, i, 0, 0) + uw_ip(u, i, 4, 0) + uw_ip(u, i, 5, 0) in
+        1
+## BITMAP_PROPERTIES (16 bytes): format, alpha (1 the colours are multiplied), dpi
+unsafe fn uw_upload(u, bits, w, h, format, stride) = let p = uw_bp1(format, 1, 0) in let pa = buf_addr(p) in uw_make(uw_g(u, 5), 4, ws_l4(ws_pt(w, h), bits, stride, pa))
+fn uw_image_bmp(u, i) = if uw_ig(u, i, 5) != 0 then uw_ig(u, i, 5) else uw_ip(u, i, 5, (unsafe uw_upload(u, uw_ig(u, i, 4), uw_ig(u, i, 2), uw_ig(u, i, 3), 87, 4 * uw_ig(u, i, 2))))
+
+## --- shadows --------------------------------------------------------------------------------------------------------------------------------
+## The blurred corner of a rounded box, once for each blur and radius, as a mask of alpha; a shadow of any size and colour is its nine parts. Three boxes in a
+## row are a Gaussian to the eye.
+fn uw_inside(x, y, a, z, r) =
+    if x < a or y < a or x >= z or y >= z then 0
+    else
+        let dx = (if x < a + r then 2 * (a + r - x) - 1 else if x >= z - r then 2 * (x - z + r) + 1 else 0) in
+        let dy = (if y < a + r then 2 * (a + r - y) - 1 else if y >= z - r then 2 * (y - z + r) + 1 else 0) in
+        if dx > 0 and dy > 0 and dx * dx + dy * dy > 4 * r * r then 0 else 65280
+fn uw_shape(b, i, n, a, r) = if i >= n * n then b else uw_shape(buf_set_u64le(b, 8 * i, uw_inside(i % n, i / n, a, n - a, r)), i + 1, n, a, r)
+## one line of n values, step apart, from at0: each becomes the mean of itself and br on each side; what is outside is 0
+fn uw_box(b, o, p, i, sum) =
+    if i >= p.n then 0
+    else
+        let last = i + p.br in
+        let gone = i - p.br - 1 in
+        let s = sum + (if last < p.n then buf_get_u64le(b, 8 * (p.at0 + p.step * last)) else 0) - (if gone >= 0 then buf_get_u64le(b, 8 * (p.at0 + p.step * gone)) else 0) in
+        let z = buf_set_u64le(o, 8 * (p.at0 + p.step * i), s / (2 * p.br + 1)) in
+        uw_box(b, o, p, i + 1, s)
+fn uw_box_first(b, p, i, sum) = if i >= p.br or i >= p.n then sum else uw_box_first(b, p, i + 1, sum + buf_get_u64le(b, 8 * (p.at0 + p.step * i)))
+fn uw_boxes(b, o, n, br, k, across) = if k >= n then o else let p = {n: n, br: br, at0: if across then n * k else k, step: if across then 1 else n} in let z = uw_box(b, o, p, 0, uw_box_first(b, p, 0, 0)) in uw_boxes(b, o, n, br, k + 1, across)
+fn uw_blur(b, o, n, br, k) = if k == 0 then b else let x = uw_boxes(b, o, n, br, 0, true) in let y = uw_boxes(o, b, n, br, 0, false) in uw_blur(b, o, n, br, k - 1)
+fn uw_bytes(b, o, i, m) = if i >= m then o else uw_bytes(b, buf_set(o, i, (buf_get_u64le(b, 8 * i) + 128) / 256), i + 1, m)
+fn uw_shade_find(xs, blur, r) = match xs
+    Nil        => {blur: 0, r: 0, bmp: 0, n: 0, c: 0, ext: 0}
+    Cons(h, t) => if h.blur == blur and h.r == r then h else uw_shade_find(t, blur, r)
+fn uw_shade(u, blur, r) =
+    let f = uw_shade_find(u.shades.get(), blur, r) in
+    if f.bmp != 0 then f
+    else
+        let full = ws_len(u.shades.get(), 0) >= 64 in
+        let z0 = (if full then (let a = uw_shades_free(u.shades.get()) in u.shades.set([])) else u.shades.set(u.shades.get())) in
+        let br = (if blur < 3 then 1 else (blur * 47 + 50) / 100) in
+        let ext = 3 * br in
+        let c = 2 * ext + r in
+        let n = 2 * c + 1 in
+        let m = uw_blur(uw_shape(buf_new(8 * n * n), 0, n, ext, r), buf_new(8 * n * n), n, br, 3) in
+        let px = uw_bytes(m, buf_new(n * n), 0, n * n) in
+        let pa = buf_addr(px) in
+        let bmp = (unsafe uw_upload(u, pa, n, n, 65, n)) in
+        let e = {blur: blur, r: r, bmp: if buf_len(px) > 0 then bmp else 0, n: n, c: c, ext: ext} in
+        let z1 = (if bmp == 0 then u.shades.set(u.shades.get()) else u.shades.set(Cons(e, u.shades.get()))) in
+        e
+
+## --- the display list ---------------------------------------------------------------------------------------------------------------------------
+## t: {dpi, sc, ox, oy}. sc = 0: no scale, ox and oy (1/64) are added here and edges go to whole pixels; else the scale in 2^-20 and ox, oy in 2^-16 are in the
+## transform of Direct2D and the numbers go as they are
+fn uw_px(v, dpi) = uw_fdiv(v * dpi + 3072, 6144)
+fn uw_pxf(px, dpi) = if dpi == 96 then uw_fb(px, 0) else uw_fb(uw_fdiv(px * 6291456 + dpi / 2, dpi), 16)
+## the same from a table for the pixels 0 to 4095, filled when they are met: most edges of a picture are there. uw_paint empties it when the scale is another
+fn uw_edge(u, v, dpi) =
+    let px = uw_fdiv(v * dpi + 3072, 6144) in
+    if px < 1 or px > 4095 then uw_pxf(px, dpi)
+    else let b = buf_get_u64le(u.q, 8 * px) in if b != 0 then b else buf_get_u64le(buf_set_u64le(u.q, 8 * px, uw_pxf(px, dpi)), 8 * px)
+fn uw_colour(u, c) =
+    if uw_g(u, 15) == c then 0
+    else
+        let z0 = (unsafe uw_pf(u, 96, buf_get_u64le(u.ct, 8 * bit_and(bit_shr(c, 16), 255)))) in
+        let z1 = (unsafe uw_pf(u, 100, buf_get_u64le(u.ct, 8 * bit_and(bit_shr(c, 8), 255)))) in
+        let z2 = (unsafe uw_pf(u, 104, buf_get_u64le(u.ct, 8 * bit_and(c, 255)))) in
+        let z3 = (unsafe uw_pf(u, 108, buf_get_u64le(u.ct, 8 * bit_and(bit_shr(c, 24), 255)))) in
+        let z4 = (unsafe uw_c2(u, uw_g(u, 16), uw_g(u, 7), u.fa + 96)) in
+        uw_p(u, 15, c)
+## the box of a command as four floats at 0
+fn uw_box4(u, t, x, y, w, h) =
+    if t.sc != 0 then
+        let z0 = (unsafe uw_pf(u, 0, uw_fb(x, 6))) in
+        let z1 = (unsafe uw_pf(u, 4, uw_fb(y, 6))) in
+        let z2 = (unsafe uw_pf(u, 8, uw_fb(x + w, 6))) in
+        (unsafe uw_pf(u, 12, uw_fb(y + h, 6)))
+    else
+        let z0 = (unsafe uw_pf(u, 0, uw_edge(u, x + t.ox, t.dpi))) in
+        let z1 = (unsafe uw_pf(u, 4, uw_edge(u, y + t.oy, t.dpi))) in
+        let z2 = (unsafe uw_pf(u, 8, uw_edge(u, x + t.ox + w, t.dpi))) in
+        (unsafe uw_pf(u, 12, uw_edge(u, y + t.oy + h, t.dpi)))
+fn uw_radius(u, r) = let f = uw_fb(r, 6) in let z = (unsafe uw_pf(u, 16, f)) in (unsafe uw_pf(u, 20, f))
+fn uw_fill(u, r) =
+    let a = uw_arg(u, 1, u.fa) in
+    let b = uw_arg(u, 2, uw_g(u, 7)) in
+    if r > 0 then (let q = uw_radius(u, r) in (unsafe uw_go(u, 19, 3))) else (unsafe uw_go(u, 17, 3))
+fn uw_d_rect(u, t, c) = if c.w <= 0 or c.h <= 0 then 0 else let k = uw_colour(u, c.c) in let b = uw_box4(u, t, c.x, c.y, c.w, c.h) in uw_fill(u, c.r)
+fn uw_first(xs, v) = match xs
+    Nil        => v
+    Cons(h, t) => h
+## a border is drawn inside its box, at least one pixel wide
+fn uw_d_border(u, t, c) =
+    let d = uw_first(c.d, 64) in
+    if c.w <= 0 or c.h <= 0 or d <= 0 then 0
+    else
+        let k = uw_colour(u, c.c) in
+        let px0 = uw_px(d, t.dpi) in
+        let px = (if px0 < 1 then 1 else px0) in
+        let half = (if t.sc != 0 then uw_fb(d, 7) else uw_pxf2(px, t.dpi)) in
+        let b = (if t.sc != 0 then uw_inset(u, c, d) else uw_inset_px(u, t, c, px)) in
+        let r = uw_radius(u, if c.r > d / 2 then c.r - d / 2 else 0) in
+        let a1 = uw_arg(u, 1, u.fa) in
+        let a2 = uw_arg(u, 2, uw_g(u, 7)) in
+        let a3 = uw_arg(u, 3, if t.sc != 0 then uw_fb(d, 6) else uw_pxf(px, t.dpi)) in
+        let a4 = uw_arg(u, 4, 0) in
+        (unsafe uw_go(u, if c.r > 0 then 18 else 16, 5))
+## half pixels
+fn uw_pxf2(h, dpi) = uw_fb(uw_fdiv(h * 3145728 + dpi / 2, dpi), 16)
+fn uw_inset(u, c, d) =
+    let z0 = (unsafe uw_pf(u, 0, uw_fb(2 * c.x + d, 7))) in
+    let z1 = (unsafe uw_pf(u, 4, uw_fb(2 * c.y + d, 7))) in
+    let z2 = (unsafe uw_pf(u, 8, uw_fb(2 * (c.x + c.w) - d, 7))) in
+    (unsafe uw_pf(u, 12, uw_fb(2 * (c.y + c.h) - d, 7)))
+fn uw_inset_px(u, t, c, px) =
+    let z0 = (unsafe uw_pf(u, 0, uw_pxf2(2 * uw_px(c.x + t.ox, t.dpi) + px, t.dpi))) in
+    let z1 = (unsafe uw_pf(u, 4, uw_pxf2(2 * uw_px(c.y + t.oy, t.dpi) + px, t.dpi))) in
+    let z2 = (unsafe uw_pf(u, 8, uw_pxf2(2 * uw_px(c.x + t.ox + c.w, t.dpi) - px, t.dpi))) in
+    (unsafe uw_pf(u, 12, uw_pxf2(2 * uw_px(c.y + t.oy + c.h, t.dpi) - px, t.dpi)))
+## a line that is level or upright is a box of whole pixels
+fn uw_d_line(u, t, c) =
+    let k = uw_colour(u, c.c) in
+    let d = (if c.r <= 0 then 64 else c.r) in
+    if t.sc == 0 and (c.h == 0 or c.w == 0) then
+        let px0 = uw_px(d, t.dpi) in
+        let px = (if px0 < 1 then 1 else px0) in
+        let x0 = (if c.w < 0 then c.x + c.w else c.x) + t.ox in
+        let y0 = (if c.h < 0 then c.y + c.h else c.y) + t.oy in
+        let l = (if c.h == 0 then uw_px(x0, t.dpi) else uw_px(x0 - d / 2, t.dpi)) in
+        let tp = (if c.h == 0 then uw_px(y0 - d / 2, t.dpi) else uw_px(y0, t.dpi)) in
+        let r = (if c.h == 0 then uw_px(x0 + ws_lm_abs(c.w), t.dpi) else l + px) in
+        let b = (if c.h == 0 then tp + px else uw_px(y0 + ws_lm_abs(c.h), t.dpi)) in
+        let z0 = (unsafe uw_pf(u, 0, uw_pxf(l, t.dpi))) in
+        let z1 = (unsafe uw_pf(u, 4, uw_pxf(tp, t.dpi))) in
+        let z2 = (unsafe uw_pf(u, 8, uw_pxf(r, t.dpi))) in
+        let z3 = (unsafe uw_pf(u, 12, uw_pxf(b, t.dpi))) in
+        uw_fill(u, 0)
+    else
+        ## the two points go in the words 1 and 2, two floats each
+        let z0 = (unsafe mmio_volatile_write32(u.aa + 8, uw_fb(c.x + t.ox * uw_soft(t), 6))) in
+        let z1 = (unsafe mmio_volatile_write32(u.aa + 12, uw_fb(c.y + t.oy * uw_soft(t), 6))) in
+        let z2 = (unsafe mmio_volatile_write32(u.aa + 16, uw_fb(c.x + c.w + t.ox * uw_soft(t), 6))) in
+        let z3 = (unsafe mmio_volatile_write32(u.aa + 20, uw_fb(c.y + c.h + t.oy * uw_soft(t), 6))) in
+        let a3 = uw_arg(u, 3, uw_g(u, 7)) in
+        let a4 = uw_arg(u, 4, uw_fb(d, 6)) in
+        let a5 = uw_arg(u, 5, uw_g(u, 17)) in
+        (unsafe uw_go(u, 15, 6))
+fn uw_soft(t) = if t.sc == 0 then 1 else 0
+## the runs of an entry; none for a text that may have colours, which Direct2D draws from the layout. IDWriteTextLayout::Draw 58
+fn uw_glyphs(u, e) =
+    if uw_te(u, e, 14) != 0 then uw_te(u, e, 14)
+    else if uw_te(u, e, 12) != 0 then uw_tp(u, e, 14, 2)
+    else
+        let m = uw_module_of(u) in
+        let o = (if m == 0 then 0 else (unsafe uw_object(m, 0, 5, 0, 0, [12]))) in
+        let c = buf_new(8) in
+        let ca = buf_addr(c) in
+        let r = (if o == 0 then 1 else (unsafe ws_vcall(uw_te(u, e, 5), 58, ws_l4(ca, o, 0, 0)))) in
+        let f = (if o == 0 then 0 else (unsafe uw_release(o))) in
+        let p = buf_get_u64le(c, 0) in
+        if r != 0 then (let x = (unsafe uw_runs_free(p)) in uw_tp(u, e, 14, 2)) else let z = uw_tp(u, e, 13, p) in uw_tp(u, e, 14, 1)
+fn uw_module_of(u) = if uw_g(u, 1) != 0 then uw_g(u, 1) else if uw_self("lume_uw_proc") == 0 then 0 else uw_p(u, 1, uw_module())
+## the base line goes on a whole pixel, as Direct2D does with a layout
+unsafe fn uw_runs(u, t, p, x, y) =
+    if p == 0 then 0
+    else
+        let by = y + uw_r64(p + 16) in
+        let z0 = mmio_volatile_write32(u.aa + 8, uw_fb(x + uw_r64(p + 8), 6)) in
+        let z1 = mmio_volatile_write32(u.aa + 12, if t.sc != 0 then uw_fb(by, 6) else uw_edge(u, by, t.dpi)) in
+        let a2 = uw_arg(u, 2, p + 32) in
+        let a3 = uw_arg(u, 3, uw_g(u, 7)) in
+        let a4 = uw_arg(u, 4, uw_r64(p + 24)) in
+        let d = uw_go(u, 29, 5) in
+        uw_runs(u, t, uw_r64(p), x, y)
+fn uw_d_text(u, t, c) =
+    if c.t == "" then 0
+    else
+        let e = uw_layout(u, c.f, c.t, if c.w > 0 then c.w else 0) in
+        if e < 0 then 0
+        else
+            let k = uw_colour(u, c.c) in
+            let s = uw_soft(t) in
+            if uw_glyphs(u, e) == 1 then (unsafe uw_runs(u, t, uw_te(u, e, 13), c.x + t.ox * s, c.y + t.oy * s))
+            else
+                let z0 = (unsafe mmio_volatile_write32(u.aa + 8, uw_fb(c.x + t.ox * s, 6))) in
+                let z1 = (unsafe mmio_volatile_write32(u.aa + 12, uw_fb(c.y + t.oy * s, 6))) in
+                let a2 = uw_arg(u, 2, uw_te(u, e, 5)) in
+                let a3 = uw_arg(u, 3, uw_g(u, 7)) in
+                let a4 = uw_arg(u, 4, uw_te(u, e, 12)) in
+                (unsafe uw_go(u, 28, 5))
+fn uw_d_image(u, t, c) =
+    let i = uw_ii(u, uw_first(c.d, 0)) in
+    let b = (if i < 0 or c.w <= 0 or c.h <= 0 then 0 else uw_image_bmp(u, i)) in
+    if b == 0 then 0
+    else
+        let k = uw_box4(u, t, c.x, c.y, c.w, c.h) in
+        let a1 = uw_arg(u, 1, b) in
+        let a2 = uw_arg(u, 2, u.fa) in
+        let a3 = uw_arg(u, 3, if c.r <= 0 or c.r >= 1000 then uw_fb(1, 0) else uw_fb(c.r * 65536 / 1000, 16)) in
+        let a4 = uw_arg(u, 4, 1) in
+        let a5 = uw_arg(u, 5, 0) in
+        (unsafe uw_go(u, 26, 6))
+fn uw_points(xs, b, i, ox, oy) = match xs
+    Nil        => i
+    Cons(x, r) => (match r
+        Nil         => i
+        Cons(y, r2) => let z = ws_put32(ws_put32(b, 8 * i, uw_fb(x + ox, 6)), 8 * i + 4, uw_fb(y + oy, 6)) in uw_points(r2, b, i + 1, ox, oy))
+## a geometry for one draw. curve: the points are those of cubics, else of lines
+fn uw_d_path(u, t, c, curve) =
+    let n0 = ws_len(c.d, 0) / 2 in
+    let pts = buf_new(8 * n0 + 8) in
+    let n = uw_points(c.d, pts, 0, t.ox * uw_soft(t), t.oy * uw_soft(t)) in
+    if n < 2 or (curve and n < 4) then 0
+    else
+        let k = uw_colour(u, c.c) in
+        let g = (unsafe uw_make(uw_g(u, 3), 10, Nil)) in
+        let s = (if g == 0 then 0 else (unsafe uw_make(g, 17, Nil))) in
+        let pa = buf_addr(pts) in
+        let fill = c.r <= 0 and not curve in
+        let ok = (if s == 0 then 1 else
+            let b = (unsafe ws_vcall(s, 5, ws_l2(buf_get_u64le(pts, 0), if fill then 0 else 1))) in
+            let l = (if curve then (unsafe ws_vcall(s, 7, ws_l2(pa + 8, (n - 1) / 3))) else (unsafe ws_vcall(s, 6, ws_l2(pa + 8, n - 1)))) in
+            let e = (unsafe ws_vcall(s, 8, ws_l1(if fill then 1 else 0))) in
+            (unsafe ws_vcall(s, 9, Nil))) in
+        let r1 = (unsafe uw_rel(s)) in
+        let a1 = uw_arg(u, 1, g) in
+        let a2 = uw_arg(u, 2, uw_g(u, 7)) in
+        let a3 = uw_arg(u, 3, if fill then 0 else uw_fb(if c.r <= 0 then 64 else c.r, 6)) in
+        let a4 = uw_arg(u, 4, uw_g(u, 17)) in
+        let d = (if ok != 0 or buf_len(pts) == 0 then 0 else if fill then (unsafe uw_go(u, 23, 4)) else (unsafe uw_go(u, 22, 5))) in
+        let r2 = (unsafe uw_rel(g)) in
+        0
+## one part of a shadow: from the mask to the box, both as four edges in pixels
+unsafe fn uw_part(u, t, bmp, l, tp, r, b, s) =
+    if r <= l or b <= tp then 0
+    else
+        let q = (fn(v) => if t.sc != 0 then uw_fb(v, 6) else uw_pxf(v, t.dpi)) in
+        let z0 = uw_pf(u, 0, q(l)) in
+        let z1 = uw_pf(u, 4, q(tp)) in
+        let z2 = uw_pf(u, 8, q(r)) in
+        let z3 = uw_pf(u, 12, q(b)) in
+        let z4 = uw_pf(u, 32, uw_fb(s.l, 0)) in
+        let z5 = uw_pf(u, 36, uw_fb(s.t, 0)) in
+        let z6 = uw_pf(u, 40, uw_fb(s.r, 0)) in
+        let z7 = uw_pf(u, 44, uw_fb(s.b, 0)) in
+        let a1 = uw_arg(u, 1, bmp) in
+        let a2 = uw_arg(u, 2, uw_g(u, 7)) in
+        let a3 = uw_arg(u, 3, 0) in
+        let a4 = uw_arg(u, 4, u.fa) in
+        let a5 = uw_arg(u, 5, u.fa + 32) in
+        uw_go(u, 25, 6)
+fn uw_second(xs, v) = match xs
+    Nil        => v
+    Cons(h, t) => uw_first(t, v)
+fn uw_d_shadow(u, t, c) =
+    let px = (fn(v) => if t.sc != 0 then uw_fdiv(v + 32, 64) else uw_px(v, t.dpi)) in
+    let blur0 = px(c.r) in
+    let rad0 = px(uw_first(c.d, 0)) in
+    let blur = (if blur0 > 64 then 64 else blur0) in
+    let rad = (if rad0 < 0 then 0 else if rad0 > 128 then 128 else rad0) in
+    if blur < 1 or c.w <= 0 or c.h <= 0 then 0
+    else
+        let m = uw_shade(u, blur, rad) in
+        if m.bmp == 0 then 0
+        else
+            let k = uw_colour(u, c.c) in
+            ## the unit of the box: pixels, or 1/64 inside a scale
+            let q = (if t.sc != 0 then 64 else 1) in
+            let e = (fn(v) => if t.sc != 0 then v else uw_px(v, t.dpi)) in
+            let dy = uw_second(c.d, 0) in
+            let l = e(c.x + t.ox * uw_soft(t)) - m.ext * q in
+            let tp = e(c.y + dy + t.oy * uw_soft(t)) - m.ext * q in
+            let r = e(c.x + c.w + t.ox * uw_soft(t)) + m.ext * q in
+            let b = e(c.y + dy + c.h + t.oy * uw_soft(t)) + m.ext * q in
+            let cw = (if (r - l) / q / 2 < m.c then (r - l) / q / 2 else m.c) in
+            let ch = (if (b - tp) / q / 2 < m.c then (b - tp) / q / 2 else m.c) in
+            let n = m.n in
+            let xs = [{a: l, b: l + cw * q, s: 0, e: cw}, {a: l + cw * q, b: r - cw * q, s: m.c, e: m.c + 1}, {a: r - cw * q, b: r, s: n - cw, e: n}] in
+            let ys = [{a: tp, b: tp + ch * q, s: 0, e: ch}, {a: tp + ch * q, b: b - ch * q, s: m.c, e: m.c + 1}, {a: b - ch * q, b: b, s: n - ch, e: n}] in
+            let a1 = uw_arg(u, 1, 1) in
+            let g1 = (unsafe uw_go(u, 32, 2)) in
+            let p = uw_parts(u, t, m.bmp, xs, ys, 0) in
+            let a0 = uw_arg(u, 1, 0) in
+            (unsafe uw_go(u, 32, 2))
+fn uw_parts(u, t, bmp, xs, ys, i) =
+    if i >= 9 then 0
+    else
+        let x = xs[i % 3] in
+        let y = ys[i / 3] in
+        let z = (unsafe uw_part(u, t, bmp, x.a, y.a, x.b, y.b, {l: x.s, t: y.s, r: x.e, b: y.e})) in
+        uw_parts(u, t, bmp, xs, ys, i + 1)
+fn uw_clip(u, t, c) =
+    let b = uw_box4(u, t, c.x, c.y, if c.w < 0 then 0 else c.w, if c.h < 0 then 0 else c.h) in
+    let a1 = uw_arg(u, 1, u.fa) in
+    let a2 = uw_arg(u, 2, if t.sc != 0 then 0 else 1) in
+    (unsafe uw_go(u, 45, 3))
+fn uw_unclip(u) = (unsafe uw_go(u, 46, 1))
+## the matrix of a scaled state: sc 0 0 sc ox oy
+fn uw_matrix(u, t) =
+    let s = (if t.sc == 0 then uw_fb(1, 0) else uw_fb(t.sc, 20)) in
+    let z0 = (unsafe uw_pf(u, 0, s)) in
+    let z1 = (unsafe uw_pf(u, 4, 0)) in
+    let z2 = (unsafe uw_pf(u, 8, 0)) in
+    let z3 = (unsafe uw_pf(u, 12, s)) in
+    let z4 = (unsafe uw_pf(u, 16, if t.sc == 0 then 0 else uw_fb(t.ox, 16))) in
+    let z5 = (unsafe uw_pf(u, 20, if t.sc == 0 then 0 else uw_fb(t.oy, 16))) in
+    let a1 = uw_arg(u, 1, u.fa) in
+    (unsafe uw_go(u, 30, 2))
+fn uw_scaled(t, c) =
+    let r = (if c.r <= 0 then 1000 else c.r) in
+    if t.sc == 0 and r == 1000 then {dpi: t.dpi, sc: 0, ox: t.ox + c.x, oy: t.oy + c.y}
+    else if t.sc == 0 then {dpi: t.dpi, sc: r * 1048576 / 1000, ox: (t.ox + c.x) * 1024, oy: (t.oy + c.y) * 1024}
+    else {dpi: t.dpi, sc: t.sc * r / 1000, ox: t.ox + uw_fdiv(c.x * t.sc, 1024), oy: t.oy + uw_fdiv(c.y * t.sc, 1024)}
+## cl: clips that are open. A clip or a push too many is closed at the end, one too few is not looked at
+fn uw_run(u, xs, t, st, cl) = match xs
+    Nil        => let a = uw_unclips(u, cl) in if t.sc != 0 then uw_matrix(u, {dpi: t.dpi, sc: 0, ox: 0, oy: 0}) else 0
+    Cons(c, r) =>
+        let o = (if c.k == "" then 0 else ord_at(c.k, 0)) in
+        if o == 116 then (let z = uw_d_text(u, t, c) in uw_run(u, r, t, st, cl))
+        else if o == 114 then (let z = uw_d_rect(u, t, c) in uw_run(u, r, t, st, cl))
+        else if o == 98 then (let z = uw_d_border(u, t, c) in uw_run(u, r, t, st, cl))
+        else if o == 108 then (let z = uw_d_line(u, t, c) in uw_run(u, r, t, st, cl))
+        else if o == 105 then (let z = uw_d_image(u, t, c) in uw_run(u, r, t, st, cl))
+        else if o == 115 then (let z = uw_d_shadow(u, t, c) in uw_run(u, r, t, st, cl))
+        else if c.k == "clip" then (let z = uw_clip(u, t, c) in uw_run(u, r, t, st, cl + 1))
+        else if c.k == "unclip" then (let z = (if cl > 0 then uw_unclip(u) else 0) in uw_run(u, r, t, st, if cl > 0 then cl - 1 else 0))
+        else if c.k == "path" then (let z = uw_d_path(u, t, c, false) in uw_run(u, r, t, st, cl))
+        else if c.k == "curve" then (let z = uw_d_path(u, t, c, true) in uw_run(u, r, t, st, cl))
+        else if c.k == "push" then (let t2 = uw_scaled(t, c) in let z = (if t2.sc != 0 then uw_matrix(u, t2) else 0) in uw_run(u, r, t2, Cons(t, st), cl))
+        else if c.k == "pop" then (match st
+            Nil          => uw_run(u, r, t, st, cl)
+            Cons(p, st2) => let z = (if t.sc != 0 then uw_matrix(u, p) else 0) in uw_run(u, r, p, st2, cl))
+        else uw_run(u, r, t, st, cl)
+fn uw_unclips(u, n) = if n <= 0 then 0 else let z = uw_unclip(u) in uw_unclips(u, n - 1)
+
+## --- one picture ----------------------------------------------------------------------------------------------------------------------------------
+fn uw_client_size(h) = let b = buf_new(16) in let ba = buf_addr(b) in let r = (unsafe ws_call("user32.dll", "GetClientRect", ws_l2(h, ba))) in {w: ws_s32(b, 8), h: ws_s32(b, 12)}
+fn uw_iconic(h) = (unsafe ws_call("user32.dll", "IsIconic", ws_l1(h))) != 0
+## D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED / HUNG / RESET, D2DERR_WRONG_RESOURCE_DOMAIN
+fn uw_is_lost(hr) = hr == 2289696780 or hr == 2289435653 or hr == 2289435654 or hr == 2289435655 or hr == 2289696789
+## what is dirty in pixels, inside the canvas; the whole when w <= 0
+fn uw_dirty(d, dpi, w, h) =
+    if d.w <= 0 then {l: 0, t: 0, r: w, b: h, all: 1}
+    else
+        let l = uw_fdiv(d.x * dpi, 6144) in
+        let t = uw_fdiv(d.y * dpi, 6144) in
+        let r = 0 - uw_fdiv(0 - (d.x + d.w) * dpi, 6144) in
+        let b = 0 - uw_fdiv(0 - (d.y + d.h) * dpi, 6144) in
+        let l1 = (if l < 0 then 0 else l) in
+        let t1 = (if t < 0 then 0 else t) in
+        let r1 = (if r > w then w else r) in
+        let b1 = (if b > h then h else b) in
+        {l: l1, t: t1, r: r1, b: b1, all: if l1 == 0 and t1 == 0 and r1 == w and b1 == h then 1 else 0}
+fn uw_paint(u, i, xs, d, dpi) =
+    let rt = uw_g(u, 5) in
+    let tb = (if uw_g(u, 24) == dpi then 0 else let b = u.q in let ba = buf_addr(b) in let z = (unsafe ws_callq("kernel32.dll", "RtlZeroMemory", ws_l2(ba, 32768))) in uw_p(u, 24, dpi)) in
+    let gdi = uw_g(u, 8) == 3 in
+    let rc = ws_put32(ws_put32(buf_new(16), 8, uw_wg(u, i, 4)), 12, uw_wg(u, i, 5)) in
+    let ra = buf_addr(rc) in
+    let b = (if gdi then (unsafe ws_vcall(rt, 57, ws_l2(uw_wg(u, i, 11), ra))) else (unsafe ws_vcall(rt, 74, ws_l1(uw_wg(u, i, 9))))) in
+    let p = (unsafe ws_vcall(rt, 51, ws_l2(uw_fb(dpi, 0), uw_fb(dpi, 0)))) in
+    let g = (unsafe uw_go(u, 48, 1)) in
+    let m = uw_matrix(u, {dpi: dpi, sc: 0, ox: 0, oy: 0}) in
+    let z0 = (unsafe uw_pf(u, 0, uw_pxf(d.l, dpi))) in
+    let z1 = (unsafe uw_pf(u, 4, uw_pxf(d.t, dpi))) in
+    let z2 = (unsafe uw_pf(u, 8, uw_pxf(d.r, dpi))) in
+    let z3 = (unsafe uw_pf(u, 12, uw_pxf(d.b, dpi))) in
+    let a1 = uw_arg(u, 1, u.fa) in
+    let a2 = uw_arg(u, 2, 1) in
+    let c = (unsafe uw_go(u, 45, 3)) in
+    let k = uw_colour(u, uw_wg(u, i, 16)) in
+    let e1 = uw_arg(u, 1, u.fa + 96) in
+    let e = (if d.all == 1 then (unsafe uw_clear(u, uw_wg(u, i, 16))) else 0) in
+    let r = uw_run(u, xs, {dpi: dpi, sc: 0, ox: 0, oy: 0}, Nil, 0) in
+    let q = uw_unclip(u) in
+    let hr = (unsafe ws_vcall(rt, 49, ws_l2(0, 0))) in
+    let o = (if gdi then 0 else (unsafe ws_vcall(rt, 74, ws_l1(0)))) in
+    hr
+unsafe fn uw_clear(u, c) =
+    let z = uw_p(u, 15, 0 - 1) in
+    let k = uw_colour(u, c) in
+    let a = uw_arg(u, 1, u.fa + 96) in
+    uw_go(u, 47, 2)
+## a driver keeps something of each picture until one is shown (0.3 KB each on Intel, for ever when none is). So after 64 pictures nobody sees, one of 8 x 8 pixels is
+## shown on a swap chain that belongs to no window: CreateSwapChainForComposition 24
+unsafe fn uw_unseen(u) =
+    let n = uw_p(u, 25, uw_g(u, 25) + 1) in
+    if n % 64 != 0 or uw_g(u, 9) == 0 then 0
+    else
+        let d = ws_put32(ws_put32(ws_put32(ws_put32(buf_new(48), 0, 8), 4, 8), 8, 87), 16, 1) in
+        let e = ws_put32(ws_put32(ws_put32(ws_put32(d, 24, 32), 28, 2), 36, 3), 40, 3) in
+        let ea = buf_addr(e) in
+        let sc = uw_make(uw_g(u, 9), 24, ws_l3(uw_g(u, 2), ea, 0)) in
+        if sc == 0 then 0 else let p = ws_vcall(sc, 8, ws_l2(0, 0)) in uw_rel(sc)
+unsafe fn uw_show_canvas(u, i, d) =
+    let w = uw_wg(u, i, 4) in
+    let h = uw_wg(u, i, 5) in
+    if uw_wg(u, i, 2) == 0 then uw_unseen(u) * 0
+    else if uw_g(u, 8) == 3 then
+        let dc = ws_callq("user32.dll", "GetDC", ws_l1(uw_wg(u, i, 2))) in
+        let f = ws_call("gdi32.dll", "GdiFlush", Nil) in
+        let b = ws_call("gdi32.dll", "BitBlt", ws_app(ws_l5(dc, d.l, d.t, d.r - d.l, d.b - d.t), ws_l4(uw_wg(u, i, 11), d.l, d.t, 13369376))) in
+        let r = ws_call("user32.dll", "ReleaseDC", ws_l2(uw_wg(u, i, 2), dc)) in
+        0
+    else
+        let c = ws_vcall(uw_wg(u, i, 8), 8, ws_l3(0, uw_wg(u, i, 9), 0)) in
+        let rc = ws_put32(ws_put32(ws_put32(ws_put32(buf_new(16), 0, d.l), 4, d.t), 8, d.r), 12, d.b) in
+        let ra = buf_addr(rc) in
+        let pp = buf_set_u64le(ws_put32(buf_new(32), 0, if d.all == 1 then 0 else 1), 8, if d.all == 1 then 0 else ra) in
+        let pa = buf_addr(pp) in
+        if c != 0 then c else let r = ws_vcall(uw_wg(u, i, 7), 22, ws_l3(1, 0, pa)) in if buf_len(rc) == 16 then r else 0
+fn uw_lost(u) = let z = uw_dev_down(u) in 0 - 1
+fn uw_draw(u, win, xs, dirty) =
+    let i = uw_wi(u, win) in
+    if i < 0 then uw_fail(u, "no such window")
+    else if uw_dev(u) == 0 then 0
+    else
+        let hw = uw_wg(u, i, 2) in
+        let sz = (if hw == 0 then {w: uw_wg(u, i, 20), h: uw_wg(u, i, 21)} else if uw_iconic(hw) then {w: 0, h: 0} else uw_client_size(hw)) in
+        if sz.w <= 0 or sz.h <= 0 then 0
+        else if uw_canvas(u, i, sz.w, sz.h) == 0 or (unsafe uw_chain(u, i, sz.w, sz.h)) == 0 then (if uw_removed(u) then uw_lost(u) else 0)
+        else
+            let dpi = uw_dpi_of(u, i) in
+            let d = uw_dirty(dirty, dpi, sz.w, sz.h) in
+            if d.all == 0 and uw_wg(u, i, 15) == 0 then 0 - 1
+            else if d.r <= d.l or d.b <= d.t then 1
+            else
+                let hr = uw_paint(u, i, xs, d, dpi) in
+                if uw_is_lost(hr) then uw_lost(u)
+                else if hr != 0 then uw_hr(u, "Direct2D", hr)
+                else
+                    let k = (if d.all == 1 then uw_wp(u, i, 15, 1) else 0) in
+                    let p = (unsafe uw_show_canvas(u, i, d)) in
+                    if uw_is_lost(p) then uw_lost(u)
+                    else let s = uw_first_show(u, i) in 1
+## the device is gone: ID3D11Device::GetDeviceRemovedReason
+fn uw_removed(u) = uw_g(u, 2) != 0 and (unsafe ws_vcall(uw_g(u, 2), 39, Nil)) != 0
+fn uw_dpi_of(u, i) = let b = uw_wg(u, i, 3) in if b == 0 then uw_wg(u, i, 6) else (unsafe uw_r64(b + 48))
+## a window is seen when it has its first picture, so it is never white
+fn uw_first_show(u, i) =
+    if uw_wg(u, i, 17) == 1 or uw_wg(u, i, 2) == 0 or uw_wg(u, i, 18) == 0 then 0
+    else let z = uw_wp(u, i, 17, 1) in (unsafe ws_call("user32.dll", "ShowWindow", ws_l2(uw_wg(u, i, 2), uw_wg(u, i, 18))))
+## the picture of a window as {w, h, bgra}: what draw() made last
+fn uw_pixels(u, win) =
+    let i = uw_wi(u, win) in
+    let none = {w: 0, h: 0, bgra: buf_new(0)} in
+    if i < 0 then none
+    else if uw_wg(u, i, 15) == 0 then none
+    else
+        let w = uw_wg(u, i, 4) in
+        let h = uw_wg(u, i, 5) in
+        if uw_g(u, 8) == 3 then {w: w, h: h, bgra: uw_solid((unsafe uw_in(uw_wg(u, i, 13), 4 * w * h)), 0, w * h)}
+        else
+            let m = (unsafe uw_bitmap1(u, w, h, 6)) in
+            if m == 0 then none
+            else
+                let c = (unsafe ws_vcall(m, 8, ws_l3(0, uw_wg(u, i, 9), 0))) in
+                let r = buf_new(16) in
+                let ra = buf_addr(r) in
+                let k = (if c != 0 then 1 else (unsafe ws_vcall(m, 14, ws_l2(1, ra)))) in
+                let o = buf_new(4 * w * h) in
+                let g = (if k != 0 then 0 else let y = (unsafe uw_rows(o, buf_get_u64le(r, 8), ws_u32(r, 0), 4 * w, 0, h)) in (unsafe ws_vcall(m, 15, Nil))) in
+                let f = (unsafe uw_rel(m)) in
+                if k != 0 then none else {w: w, h: h, bgra: uw_solid(o, 0, w * h)}
+unsafe fn uw_rows(o, bits, pitch, row, y, h) = if y >= h then o else let oa = buf_addr(o) in let c = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(oa + row * y, bits + pitch * y, row)) in uw_rows(o, bits, pitch, row, y + 1, h)
+fn uw_solid(b, i, n) = if i >= n then b else uw_solid(buf_set(b, 4 * i + 3, 255), i + 1, n)
+
+## --- the theme ---------------------------------------------------------------------------------------------------------------------------------------
+fn uw_theme() =
+    let l = reg_get_dword("HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme") in
+    let a = reg_get_dword("HKCU", "Software\\Microsoft\\Windows\\DWM", "AccentColor") in
+    {dark: if l == 0 then 1 else 0, accent: if a < 0 then 4278221012 else 4278190080 + bit_shl(bit_and(a, 255), 16) + bit_and(a, 65280) + bit_and(bit_shr(a, 16), 255)}
+## DWMWA_USE_IMMERSIVE_DARK_MODE 20
+fn uw_title_dark(h, dark) = let b = ws_put32(buf_new(8), 0, dark) in let ba = buf_addr(b) in (unsafe ws_call("dwmapi.dll", "DwmSetWindowAttribute", ws_l4(h, 20, ba, 4)))
+
+## --- the window procedure --------------------------------------------------------------------------------------------------------------------------------
+## mods: 1 shift, 2 ctrl, 4 alt, 8 the Windows key. AltGr is ctrl of the left and alt of the right together: neither is told
+unsafe fn uw_keys(b) = let k = buf_new(256) in let ka = buf_addr(k) in let r = uw_callp(uw_mf(uw_r64(b + 184), 8), ws_l1(ka)) in k
+fn uw_down(k, vk) = bit_and(buf_get(k, vk), 128) != 0
+fn uw_mods_of(k) =
+    let altgr = uw_down(k, 165) and uw_down(k, 162) and not uw_down(k, 163) in
+    (if uw_down(k, 16) then 1 else 0) + (if uw_down(k, 17) and not altgr then 2 else 0) + (if uw_down(k, 18) and not altgr then 4 else 0) + (if uw_down(k, 91) or uw_down(k, 92) then 8 else 0)
+fn uw_vk_names() = [{v: 13, n: "enter"}, {v: 9, n: "tab"}, {v: 27, n: "esc"}, {v: 8, n: "backspace"}, {v: 46, n: "delete"}, {v: 45, n: "insert"}, {v: 36, n: "home"}, {v: 35, n: "end"}, {v: 33, n: "pageup"}, {v: 34, n: "pagedown"},
+    {v: 37, n: "left"}, {v: 39, n: "right"}, {v: 38, n: "up"}, {v: 40, n: "down"}, {v: 32, n: "space"}, {v: 16, n: "shift"}, {v: 17, n: "ctrl"}, {v: 18, n: "alt"}, {v: 91, n: "win"}, {v: 92, n: "win"}, {v: 93, n: "menu"}, {v: 20, n: "capslock"}, {v: 19, n: "pause"},
+    {v: 144, n: "numlock"}, {v: 145, n: "scrolllock"}, {v: 44, n: "printscreen"}, {v: 106, n: "*"}, {v: 107, n: "+"}, {v: 109, n: "-"}, {v: 111, n: "/"}]
+fn uw_vk_go(xs, v) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.v == v then h.n else uw_vk_go(t, v)
+## MAPVK_VK_TO_CHAR 2: the character of the key without shift in the layout of the user (bit 31: a dead key)
+unsafe fn uw_key_name(b, vk) =
+    if vk >= 112 and vk <= 135 then "f" + str(vk - 111)
+    else if vk >= 96 and vk <= 105 then str(vk - 96)
+    else
+        let n = uw_vk_go(uw_vk_names(), vk) in
+        if n != "" then n
+        else
+            let c = bit_and(uw_callp(uw_mf(uw_r64(b + 184), 10), ws_l2(vk, 2)), 65535) in
+            if c < 33 then "" else utf8_chr(if c >= 65 and c <= 90 then c + 32 else c)
+unsafe fn uw_on_key(b, kind, w, l) =
+    let n = uw_key_name(b, w) in
+    if n == "" then 0 else uw_push(b, kind, 0, 0, if uw_utf8_one(n) then (uw_cp(n, 0, count(n))).cp else 0, if kind == 6 then bit_and(bit_shr(l, 30), 1) else 0, uw_mods_of(uw_keys(b)), n)
+fn uw_utf8_one(s) = let r = uw_cp(s, 0, count(s)) in r.n == count(s)
+## a unit of UTF-16: the halves of a pair come one after the other
+unsafe fn uw_on_char(b, c) =
+    let hi = uw_r64(b + 80) in
+    if c >= 55296 and c < 56320 then uw_w64(b + 80, c)
+    else
+        let z = uw_w64(b + 80, 0) in
+        let cp = (if c >= 56320 and c < 57344 then (if hi != 0 then 65536 + (hi - 55296) * 1024 + c - 56320 else 0) else c) in
+        if cp < 32 or cp == 127 then 0 else uw_push(b, 8, 0, 0, cp, 0, uw_mods_of(uw_keys(b)), utf8_chr(cp))
+unsafe fn uw_lx(b, l) = uw_to64(ws_s16(l), uw_r64(b + 48))
+unsafe fn uw_ly(b, l) = uw_to64(ws_s16(bit_shr(l, 16)), uw_r64(b + 48))
+unsafe fn uw_on_move(b, h, l) =
+    let t = (if uw_r64(b + 64) != 0 then 0 else
+        ## TRACKMOUSEEVENT: size 24, TME_LEAVE 2, the window
+        let e = buf_set_u64le(ws_put32(ws_put32(buf_new(24), 0, 24), 4, 2), 8, h) in
+        let ea = buf_addr(e) in
+        let r = uw_callp(uw_mf(uw_r64(b + 184), 3), ws_l1(ea)) in
+        uw_w64(b + 64, 1)) in
+    uw_push(b, 1, uw_lx(b, l), uw_ly(b, l), 0, 0, uw_mods_of(uw_keys(b)), "")
+## the pointer stays with the window while a button is held. Clicks: the same button, in time, within 4 pixels
+unsafe fn uw_on_down(b, h, btn, l) =
+    let m = uw_r64(b + 184) in
+    let held = uw_r64(b + 72) in
+    let c = (if held == 0 then uw_callp(uw_mf(m, 1), ws_l1(h)) else 0) in
+    let z = uw_w64(b + 72, bit_or(held, bit_shl(1, btn))) in
+    let now = uw_lo32(uw_callp(uw_mf(m, 4), Nil)) in
+    let x = ws_s16(l) in
+    let y = ws_s16(bit_shr(l, 16)) in
+    let near = uw_r64(b + 88) == btn and uw_lo32(now - uw_r64(b + 96)) <= uw_lo32(uw_callp(uw_mf(m, 5), Nil)) and ws_lm_abs(x - uw_r64(b + 104)) <= 4 and ws_lm_abs(y - uw_r64(b + 112)) <= 4 in
+    let n = (if near and uw_r64(b + 120) < 3 then uw_r64(b + 120) + 1 else 1) in
+    let z1 = uw_w64(b + 88, btn) in
+    let z2 = uw_w64(b + 96, now) in
+    let z3 = uw_w64(b + 104, x) in
+    let z4 = uw_w64(b + 112, y) in
+    let z5 = uw_w64(b + 120, n) in
+    uw_push(b, 2, uw_lx(b, l), uw_ly(b, l), btn, n, uw_mods_of(uw_keys(b)), "")
+unsafe fn uw_on_up(b, btn, l) =
+    let held = bit_and(uw_r64(b + 72), bit_not(bit_shl(1, btn))) in
+    let z = uw_w64(b + 72, held) in
+    let p = uw_push(b, 3, uw_lx(b, l), uw_ly(b, l), btn, uw_r64(b + 120), uw_mods_of(uw_keys(b)), "") in
+    if held == 0 then uw_callp(uw_mf(uw_r64(b + 184), 2), Nil) else 0
+## what a notch of the wheel is worth: SPI_GETWHEELSCROLLLINES 104 (all ones: a page), CHARS 108; 20 logical pixels each
+unsafe fn uw_notch(b, across) =
+    let v = buf_new(8) in
+    let va = buf_addr(v) in
+    let r = uw_callp(uw_mf(uw_r64(b + 184), 13), ws_l4(if across then 108 else 104, 0, va, 0)) in
+    let n = (if uw_lo32(r) == 0 then 3 else ws_u32(v, 0)) in
+    if n > 100 then uw_to64(uw_r64(b + if across then 32 else 40), uw_r64(b + 48)) else n * 1280
+unsafe fn uw_on_wheel(b, w, l, across) =
+    let d = ws_s16(bit_shr(w, 16)) in
+    let c = uw_client(b, ws_s16(l), ws_s16(bit_shr(l, 16))) in
+    let v = uw_fdiv(d * uw_notch(b, across) + 60, 120) in
+    uw_push(b, 4, uw_to64(c.x, uw_r64(b + 48)), uw_to64(c.y, uw_r64(b + 48)), if across then v else 0, if across then 0 else 0 - v, uw_mods_of(uw_keys(b)), "")
+unsafe fn uw_on_size(b, w, l) =
+    let st = (if w == 1 then 1 else if w == 2 then 2 else 0) in
+    let old = uw_r64(b + 176) in
+    let z = uw_w64(b + 176, st) in
+    let s = (if st != old then uw_push(b, 22, 0, 0, st, 0, 0, "") else 0) in
+    let cw = bit_and(l, 65535) in
+    let ch = bit_and(bit_shr(l, 16), 65535) in
+    if st == 1 or (cw == uw_r64(b + 32) and ch == uw_r64(b + 40)) then 0
+    else
+        let z1 = uw_w64(b + 32, cw) in
+        let z2 = uw_w64(b + 40, ch) in
+        uw_push(b, 11, uw_to64(cw, uw_r64(b + 48)), uw_to64(ch, uw_r64(b + 48)), 0, 0, 0, "")
+## the new scale, then the box Windows proposes (RECT at l); SWP_NOZORDER | SWP_NOACTIVATE
+unsafe fn uw_on_dpi(b, h, w, l) =
+    let dpi = bit_and(w, 65535) in
+    let r = uw_in(l, 16) in
+    let z = (if dpi < 48 or dpi > 960 then 0 else let z1 = uw_w64(b + 48, dpi) in uw_push(b, 12, 0, 0, dpi, 0, 0, "")) in
+    let p = uw_callp(uw_mf(uw_r64(b + 184), 14), ws_l7(h, 0, ws_s32(r, 0), ws_s32(r, 4), ws_s32(r, 8) - ws_s32(r, 0), ws_s32(r, 12) - ws_s32(r, 4), 20)) in
+    uw_push(b, 11, uw_to64(uw_r64(b + 32), uw_r64(b + 48)), uw_to64(uw_r64(b + 40), uw_r64(b + 48)), 0, 0, 0, "")
+unsafe fn uw_on_theme(b, h) =
+    let t = uw_theme() in
+    let v = t.accent * 2 + t.dark in
+    if uw_r64(b + 240) == v then 0
+    else let z = uw_w64(b + 240, v) in let d = (if uw_r64(b + 264) == 0 then uw_title_dark(h, t.dark) else 0) in uw_push(b, 21, 0, 0, t.dark, t.accent, 0, "")
+## the frame in memory (the way without Direct3D) is copied when Windows asks; PAINTSTRUCT 72 bytes
+unsafe fn uw_on_paint(b, h) =
+    let p = buf_new(72) in
+    let pa = buf_addr(p) in
+    let dc = uw_callp(uw_mf(uw_r64(b + 184), 11), ws_l2(h, pa)) in
+    let m = uw_r64(b + 216) in
+    let c = (if m == 0 then 0 else ws_call("gdi32.dll", "BitBlt", ws_app(ws_l5(dc, 0, 0, uw_r64(b + 224), uw_r64(b + 232)), ws_l4(m, 0, 0, 13369376)))) in
+    uw_callp(uw_mf(uw_r64(b + 184), 12), ws_l2(h, pa))
+## the text of the input method: GCS_COMPSTR 8, GCS_CURSORPOS 128, GCS_RESULTSTR 2048
+unsafe fn uw_ime_text(c, what) =
+    let n = uw_s32v(ws_callq("imm32.dll", "ImmGetCompositionStringW", ws_l4(c, what, 0, 0))) in
+    if n <= 0 then ""
+    else let t = buf_new(n + 8) in let ta = buf_addr(t) in let r = ws_callq("imm32.dll", "ImmGetCompositionStringW", ws_l4(c, what, ta, n)) in uw_utf8(t, n / 2)
+unsafe fn uw_chars(b, t, i) = if i >= count(t) then 0 else let r = uw_cp(t, i, count(t)) in let p = (if r.cp < 32 then 0 else uw_push(b, 8, 0, 0, r.cp, 0, 0, slice(t, i, i + r.n))) in uw_chars(b, t, i + r.n)
+unsafe fn uw_on_comp(b, h, l) =
+    let c = ws_callq("imm32.dll", "ImmGetContext", ws_l1(h)) in
+    if c == 0 then 0
+    else
+        let r = (if bit_and(l, 2048) != 0 then uw_ime_text(c, 2048) else "") in
+        let t = (if bit_and(l, 8) != 0 then uw_ime_text(c, 8) else "") in
+        let k = (if bit_and(l, 128) != 0 then uw_s32v(ws_callq("imm32.dll", "ImmGetCompositionStringW", ws_l4(c, 128, 0, 0))) else 0) in
+        let f = ws_call("imm32.dll", "ImmReleaseContext", ws_l2(h, c)) in
+        uw_ime_tell(b, r, t, k)
+## what was accepted comes as characters, what is being written as "ime"
+unsafe fn uw_ime_tell(b, done, t, caret) =
+    let a = (if done == "" then 0 else let e = uw_push(b, 9, 0, 0, 0, 0, 0, "") in uw_chars(b, done, 0)) in
+    if t != "" or done == "" then uw_push(b, 9, 0, 0, uw_units_to_byte(t, caret), 0, 0, t) else a
+## the list of the input method goes under the caret: CANDIDATEFORM CFS_EXCLUDE 128 (the box of the line stays free), COMPOSITIONFORM CFS_POINT 2
+unsafe fn uw_ime_place(b, h) =
+    let c = ws_callq("imm32.dll", "ImmGetContext", ws_l1(h)) in
+    if c == 0 then 0
+    else
+        let x = uw_r64(b + 128) in
+        let y = uw_r64(b + 136) in
+        let hh = uw_r64(b + 144) in
+        let f = ws_put32(ws_put32(ws_put32(buf_new(32), 4, 128), 8, x), 12, y + hh) in
+        let g = ws_put32(ws_put32(ws_put32(ws_put32(f, 16, x), 20, y), 24, x + 1), 28, y + hh) in
+        let ga = buf_addr(g) in
+        let r = ws_call("imm32.dll", "ImmSetCandidateWindow", ws_l2(c, ga)) in
+        let p = ws_put32(ws_put32(ws_put32(buf_new(28), 0, 2), 4, x), 8, y) in
+        let pa = buf_addr(p) in
+        let s = ws_call("imm32.dll", "ImmSetCompositionWindow", ws_l2(c, pa)) in
+        ws_call("imm32.dll", "ImmReleaseContext", ws_l2(h, c))
+unsafe fn uw_on_minmax(b, l) = let w = uw_r64(b + 160) in let h = uw_r64(b + 168) in let z = (if w > 0 then uw_w32(l + 24, w) else 0) in if h > 0 then uw_w32(l + 28, h) else 0
+unsafe fn uw_def(b, h, m, w, l) = uw_callp(uw_mf(uw_r64(b + 184), 0), ws_l4(h, m, w, l))
+## the window goes: nobody drops on it, UI Automation forgets it, its block has no window and is given back when the last who holds it lets go
+unsafe fn uw_on_gone(b, h) =
+    let t = uw_r64(b + 256) in
+    let r = (if t == 0 then 0 else let q = ws_call("ole32.dll", "RevokeDragDrop", ws_l1(h)) in uw_release(t)) in
+    let z1 = uw_w64(b + 256, 0) in
+    if uw_r64(b + 208) == 0 then 0 else ws_callq("uiautomationcore.dll", "UiaReturnRawElementProvider", ws_l4(h, 0, 0, 0))
+unsafe fn uw_on_end(b, h, m, w, l) =
+    let r = uw_def(b, h, m, w, l) in
+    let s = ws_callq("user32.dll", "SetWindowLongPtrW", ws_l3(h, 0 - 21, 0)) in
+    let z = uw_w64(b + 192, 0) in
+    let d = uw_b_drop(b) in
+    r
+unsafe fn uw_message(b, h, m, w, l) =
+    if m == 512 then (let z = uw_on_move(b, h, l) in 0)
+    else if m == 132 or m == 160 then uw_def(b, h, m, w, l)
+    else if m == 32 then (if bit_and(l, 65535) == 1 and uw_r64(b + 56) >= 0 then (let c = uw_callp(uw_mf(uw_r64(b + 184), 6), ws_l1(uw_r64(b + 56))) in 1) else uw_def(b, h, m, w, l))
+    else if m == 15 then (let z = uw_on_paint(b, h) in 0)
+    else if m == 20 then 1
+    else if m == 513 then (let z = uw_on_down(b, h, 1, l) in 0)
+    else if m == 514 then (let z = uw_on_up(b, 1, l) in 0)
+    else if m == 516 then (let z = uw_on_down(b, h, 2, l) in 0)
+    else if m == 517 then (let z = uw_on_up(b, 2, l) in 0)
+    else if m == 519 then (let z = uw_on_down(b, h, 3, l) in 0)
+    else if m == 520 then (let z = uw_on_up(b, 3, l) in 0)
+    else if m == 523 then (let z = uw_on_down(b, h, 3 + bit_and(bit_shr(w, 16), 3), l) in 1)
+    else if m == 524 then (let z = uw_on_up(b, 3 + bit_and(bit_shr(w, 16), 3), l) in 1)
+    else if m == 522 or m == 526 then (let z = uw_on_wheel(b, w, l, m == 526) in 0)
+    else if m == 675 then (let z = uw_w64(b + 64, 0) in let p = uw_push(b, 5, 0, 0, 0, 0, 0, "") in 0)
+    else if m == 533 then (let had = uw_r64(b + 72) in let z = uw_w64(b + 72, 0) in let p = (if had != 0 then uw_push(b, 24, 0, 0, 0, 0, 0, "") else 0) in 0)
+    else if m == 256 then (let z = uw_on_key(b, 6, w, l) in 0)
+    else if m == 257 then (let z = uw_on_key(b, 7, w, l) in 0)
+    else if m == 258 then (let z = uw_on_char(b, w) in 0)
+    ## with Alt: F4 and Alt+Space stay with Windows; Alt alone does not take the keyboard to a menu there is not
+    else if m == 260 then (let z = uw_on_key(b, 6, w, l) in if w == 115 or w == 32 then uw_def(b, h, m, w, l) else 0)
+    else if m == 261 then (let z = uw_on_key(b, 7, w, l) in 0)
+    else if m == 262 then (if w == 32 then uw_def(b, h, m, w, l) else 0)
+    else if m == 274 then (if bit_and(w, 65520) == 61696 and l != 32 then 0 else uw_def(b, h, m, w, l))
+    else if m == 5 then (let z = uw_on_size(b, w, l) in 0)
+    else if m == 736 then (let z = uw_on_dpi(b, h, w, l) in 0)
+    else if m == 36 then (let z = uw_on_minmax(b, l) in 0)
+    else if m == 7 then (let z = uw_push(b, 13, 0, 0, 0, 0, 0, "") in 0)
+    else if m == 8 then (let z = uw_push(b, 14, 0, 0, 0, 0, 0, "") in 0)
+    else if m == 16 then (let z = uw_push(b, 15, 0, 0, 0, 0, 0, "") in 0)
+    else if m == 275 then (let z = uw_push(b, 19, 0, 0, w, 0, 0, "") in 0)
+    else if m == 32769 then (let z = uw_push(b, 20, 0, 0, w, 0, 0, "") in 0)
+    else if m == 26 or m == 800 or m == 794 then (let z = uw_on_theme(b, h) in uw_def(b, h, m, w, l))
+    ## the composition is drawn by the program (without ISC_SHOWUICOMPOSITIONWINDOW), the list by the input method
+    else if m == 641 then uw_def(b, h, m, w, bit_and(l, 2147483647))
+    else if m == 269 then (let z = uw_w64(b + 248, 1) in let p = uw_ime_place(b, h) in 0)
+    else if m == 271 then (let z = uw_on_comp(b, h, l) in 0)
+    else if m == 270 then (let z = uw_w64(b + 248, 0) in let p = uw_push(b, 10, 0, 0, 0, 0, 0, "") in 0)
+    else if m == 61 and uw_s32v(l) == 0 - 25 then uw_getobject(b, h, w, l)
+    else if m == 2 then (let z = uw_on_gone(b, h) in 0)
+    else if m == 130 then uw_on_end(b, h, m, w, l)
+    else uw_def(b, h, m, w, l)
+## GWLP_USERDATA (-21) has the block; it comes with WM_NCCREATE (0x81), first in CREATESTRUCT
+unsafe fn uw_proc(h, m, w, l) =
+    if m == 129 then
+        let b = uw_r64(l) in
+        let s = ws_callq("user32.dll", "SetWindowLongPtrW", ws_l3(h, 0 - 21, b)) in
+        let z = uw_w64(b + 192, h) in
+        uw_def(b, h, m, w, l)
+    else
+        let b = ws_callq("user32.dll", "GetWindowLongPtrW", ws_l2(h, 0 - 21)) in
+        if b == 0 then ws_callq("user32.dll", "DefWindowProcW", ws_l4(h, m, w, l)) else uw_message(b, h, m, w, l)
+pub extern "c" fn lume_uw_proc(h: int, m: int, w: int, l: int) -> int / {io, sys} = (unsafe uw_proc(h, bit_and(m, 4294967295), w, l))
+
+## --- open and close ----------------------------------------------------------------------------------------------------------------------------------------
+fn uw_class_name() = "LumeUiWindow"
+## WNDCLASSEXW (80 bytes): size 0, procedure 8, instance 24, icon 32, cursor 40, name 64, small icon 72. No brush: nothing is ever painted white
+fn uw_class(u) =
+    if uw_g(u, 18) == 1 then 1
+    else
+        let p = uw_self("lume_uw_proc") in
+        let m = (if p == 0 then 0 else uw_module_of(u)) in
+        if m == 0 then uw_fail(u, "the program does not export its window procedure (build it as an executable with this toolchain)")
+        else
+            let hi = (unsafe ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0))) in
+            let cn = ws_wstr(uw_class_name()) in
+            let ca = buf_addr(cn) in
+            let cur = (unsafe ws_callq("user32.dll", "LoadCursorW", ws_l2(0, 32512))) in
+            let c0 = buf_set_u64le(buf_set_u64le(ws_put32(buf_new(80), 0, 80), 8, p), 24, hi) in
+            let c1 = buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_set_u64le(c0, 32, win_icon_load("", 0)), 40, cur), 64, ca), 72, win_icon_load("", 16)) in
+            let c1a = buf_addr(c1) in
+            let r = (unsafe ws_call("user32.dll", "RegisterClassExW", ws_l1(c1a))) in
+            let e = (if r == 0 then (unsafe ws_call("kernel32.dll", "GetLastError", Nil)) else 0) in
+            if r == 0 and e != 1410 and buf_len(cn) > 0 then uw_fail(u, "RegisterClassExW failed with error " + str(e))
+            else
+                ## OLE needs the thread in the single-threaded form of COM, which is the one form every module of the library starts (win_com_start of
+                ## std/winsys), in any order. Only a thread somebody else put in the multithreaded form (a host, or the program by a call of its own) is
+                ## refused by OLE: its windows take no drops and start no drags, and err() says so
+                let cs = win_com_start() in
+                let hr = bit_and((unsafe ws_call("ole32.dll", "OleInitialize", ws_l1(0))), 4294967295) in
+                let o = uw_p(u, 11, if hr == 0 or hr == 1 then 1 else 0) in
+                let n = (if hr == 0 or hr == 1 then 0 else uw_fail(u, "nothing can be dropped on the windows nor dragged out of them: OleInitialize answered " + str(hr) + (if hr == 2147549446 then " (COM runs on this thread in the multithreaded form, which no module of the library starts: the program or its host called CoInitializeEx that way)" else ""))) in
+                uw_p(u, 18, 1)
+fn uw_win_new(u, hwnd, b, dpi) =
+    let i = uw_wslot(u, 0) in
+    if i < 0 then uw_fail(u, "64 windows are open")
+    else
+        let g = uw_wg(u, i, 1) + 1 in
+        let c = uw_wclear(u, i, 2) in
+        let z = uw_wp(u, i, 0, 1) + uw_wp(u, i, 1, g) + uw_wp(u, i, 6, dpi) + uw_wp(u, i, 18, 1) in
+        let y = uw_wp(u, i, 2, hwnd) in
+        let x = uw_wp(u, i, 3, b) in
+        let t = uw_theme() in
+        let w = uw_wp(u, i, 16, if t.dark == 1 then 4280295456 else 4294177779) in
+        1 + i + 64 * g
+fn uw_wclear(u, i, k) = if k >= 32 then 0 else let z = uw_wp(u, i, k, 0) in uw_wclear(u, i, k + 1)
+## the outside size of a window whose inside has w x h pixels: WS_OVERLAPPEDWINDOW
+fn uw_outer(w, h, dpi) = let r = ws_put32(ws_put32(buf_new(16), 8, w), 12, h) in let ra = buf_addr(r) in let a = (unsafe ws_call("user32.dll", "AdjustWindowRectExForDpi", ws_l5(ra, 13565952, 0, 0, dpi))) in {w: ws_s32(r, 8) - ws_s32(r, 0), h: ws_s32(r, 12) - ws_s32(r, 4)}
+## the window is made hidden and is seen with its first picture
+fn uw_open(u, title, w, h) =
+    if w <= 0 or h <= 0 or w > 4194304 or h > 4194304 then uw_fail(u, "a window needs a size")
+    else if uw_wslot(u, 0) < 0 then uw_fail(u, "64 windows are open")
+    else
+        let a = win_dpi_aware() in
+        if uw_class(u) == 0 or uw_dev(u) == 0 then 0
+        else
+            let b = uw_b_new(uw_g(u, 1)) in
+            let hi = (unsafe ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0))) in
+            let cn = ws_wstr(uw_class_name()) in
+            let tn = uw_wide(title) in
+            let ca = buf_addr(cn) in
+            let ta = buf_addr(tn.b) in
+            let cu = (if b == 0 then 0 else (unsafe uw_w64(b + 56, uw_cursor_of("arrow")))) in
+            let dp = (if b == 0 then 0 else (unsafe uw_w64(b + 48, 96))) in
+            let d = 2147483648 in
+            ## held once more while it is made: when that fails, the window may have been there for a moment and let go of its own hold, or not
+            let hold = (unsafe uw_b_hold(b)) in
+            let hw = (if b == 0 then 0 else (unsafe ws_callq("user32.dll", "CreateWindowExW", ws_app(ws_l7(0, ca, ta, 13565952, d, d, d), ws_l5(d, 0, 0, hi, b))))) in
+            if hw == 0 or buf_len(cn) == 0 then
+                let ec = (unsafe ws_call("kernel32.dll", "GetLastError", Nil)) in
+                let left = (unsafe uw_b_drop(b)) in
+                let f = (if left > 0 then (unsafe uw_b_drop(b)) else 0) in
+                uw_fail(u, if b == 0 then "no memory for a window" else "CreateWindowExW failed with error " + str(ec))
+            else
+                let one = (unsafe uw_b_drop(b)) in
+                let dpi0 = (unsafe ws_call("user32.dll", "GetDpiForWindow", ws_l1(hw))) in
+                let dpi = (if dpi0 < 48 then 96 else dpi0) in
+                let z = (unsafe uw_w64(b + 48, dpi)) in
+                let o = uw_outer(uw_topx(w, dpi), uw_topx(h, dpi), dpi) in
+                let s = (unsafe ws_call("user32.dll", "SetWindowPos", ws_l7(hw, 0, 0, 0, o.w, o.h, 22))) in
+                let t = uw_theme() in
+                let k = (unsafe uw_w64(b + 240, t.accent * 2 + t.dark)) in
+                let dk = uw_title_dark(hw, t.dark) in
+                let lm = win_window_live_move(hw, 1) in
+                let dt = (unsafe uw_drop_on(u, b, hw)) in
+                let first = (unsafe uw_drain(b, Nil)) in
+                uw_win_new(u, hw, b, dpi)
+unsafe fn uw_drop_on(u, b, hw) =
+    let t = (if uw_g(u, 11) == 1 then uw_drop_target(b) else 0) in
+    if t == 0 then 0 else if ws_call("ole32.dll", "RegisterDragDrop", ws_l2(hw, t)) != 0 then uw_release(t) else uw_w64(b + 256, t)
+## a window nobody sees, w x h of 1/64 logical pixels at a scale: for tests and for printing
+fn uw_offscreen(u, w, h, dpi) =
+    let pw = uw_topx(w, dpi) in
+    let ph = uw_topx(h, dpi) in
+    if dpi < 48 or dpi > 960 or pw <= 0 or ph <= 0 or pw > 16384 or ph > 16384 then uw_fail(u, "a picture needs 1 to 16384 pixels each way and 48 to 960 dots an inch")
+    else if uw_dev(u) == 0 then 0
+    else let n = uw_win_new(u, 0, 0, dpi) in let i = uw_wi(u, n) in if i < 0 then 0 else let z = uw_wp(u, i, 20, pw) + uw_wp(u, i, 21, ph) in n
+fn uw_win_close(u, win) =
+    let i = uw_wi(u, win) in
+    if i < 0 then 0
+    else
+        let r = (unsafe uw_win_unload(u, i)) in
+        let h = uw_wg(u, i, 2) in
+        let z = uw_wp(u, i, 0, 0) + uw_wp(u, i, 3, 0) + uw_wp(u, i, 2, 0) in
+        let d = (if h == 0 then 0 else let p = win_window_live_move(h, 0) in (unsafe ws_call("user32.dll", "DestroyWindow", ws_l1(h)))) in
+        1
+fn uw_size(u, win) =
+    let i = uw_wi(u, win) in
+    if i < 0 then {w: 0, h: 0, dpi: 0}
+    else
+        let dpi = uw_dpi_of(u, i) in
+        let s = (if uw_wg(u, i, 2) == 0 then {w: uw_wg(u, i, 20), h: uw_wg(u, i, 21)} else uw_client_size(uw_wg(u, i, 2))) in
+        {w: uw_to64(s.w, dpi), h: uw_to64(s.h, dpi), dpi: dpi}
+fn uw_closes(u, i) = if i >= 64 then 0 else let z = (if uw_wg(u, i, 0) == 1 then uw_win_close(u, 1 + i + 64 * uw_wg(u, i, 1)) else 0) in uw_closes(u, i + 1)
+fn uw_images_free(u, i) = if i >= 4096 then 0 else let z = (if uw_ig(u, i, 0) == 1 then uw_image_free(u, 1 + i + 4096 * uw_ig(u, i, 1)) else 0) in uw_images_free(u, i + 1)
+## closes every window and gives everything back; the back end may be used again
+fn uw_end(u) =
+    let a = uw_closes(u, 0) in
+    let b = uw_images_free(u, 0) in
+    let c = uw_tc_clear(u, 0) in
+    let d = uw_tc_clear(u, 1) in
+    let e = uw_fonts_free(u.fonts.get()) in
+    let f = u.fonts.set([]) in
+    let l = u.last.set({fam: "", size: 0 - 1, weight: 0, italic: 0, mono: 0, id: 0, one: 0, many: 0}) in
+    let g = uw_dev_down(u) in
+    let h = (unsafe uw_rel(uw_g(u, 3))) in
+    let i = (unsafe uw_rel(uw_g(u, 6))) in
+    let j = uw_p(u, 3, 0) + uw_p(u, 6, 0) in
+    1
+
+## --- events ---------------------------------------------------------------------------------------------------------------------------------------------------
+## reads the messages of the thread, of every window of it, and never waits. A window that is dragged by its title or sized is moved here, so the program goes on
+fn uw_pump(m, ma, n) =
+    if n > 4096 then n
+    else if (unsafe ws_call("user32.dll", "PeekMessageW", ws_l5(ma, 0, 0, 0, 1))) == 0 then n
+    else if ws_lm_takes(ws_u64(m, 0), ws_u32(m, 8), ws_u64(m, 16), ws_u64(m, 24)) then uw_pump(m, ma, n + 1)
+    else let t = (unsafe ws_call("user32.dll", "TranslateMessage", ws_l1(ma))) in let d = (unsafe ws_callq("user32.dll", "DispatchMessageW", ws_l1(ma))) in uw_pump(m, ma, n + 1)
+fn uw_events(u, win) =
+    let i = uw_wi(u, win) in
+    if i < 0 then Nil
+    else if uw_wg(u, i, 2) == 0 then Nil
+    else
+        let m = buf_new(48) in
+        let n = uw_pump(m, buf_addr(m), 0) in
+        let b = uw_wg(u, i, 3) in
+        ## a handler of the messages may have closed the window
+        if buf_len(m) == 0 or uw_wi(u, win) < 0 then Nil
+        else if (unsafe uw_r64(b + 192)) == 0 then Nil
+        else let t = ws_lm_tick(uw_wg(u, i, 2)) in (unsafe uw_drain(b, Nil))
+fn uw_waits(u, win) = let i = uw_wi(u, win) in if i < 0 then Nil else if uw_wg(u, i, 10) == 0 then Nil else [uw_wg(u, i, 10)]
+
+## sleeps until a message of the thread, one of the handles, or ms (under 0: no limit); 1 = something came. MsgWaitForMultipleObjectsEx: QS_ALLINPUT 0x4FF,
+## MWMO_INPUTAVAILABLE 4 (a message that was seen and not taken counts too). At most 63 handles: Windows takes no more
+fn uw_handles(xs, b, n) = match xs
+    Nil        => n
+    Cons(h, t) => if n >= 63 then n else if h <= 0 then uw_handles(t, b, n) else let z = buf_set_u64le(b, 8 * n, h) in uw_handles(t, b, n + 1)
+fn uw_wait(u, win, handles, ms) =
+    let b = buf_new(512) in
+    let n = uw_handles(ws_app(uw_waits(u, win), handles), b, 0) in
+    let ba = buf_addr(b) in
+    let r = uw_lo32((unsafe ws_call("user32.dll", "MsgWaitForMultipleObjectsEx", ws_l5(n, ba, if ms < 0 then 4294967295 else ms, 1279, 4)))) in
+    if buf_len(b) > 0 and r <= n then 1 else 0
+## SPI_GETCLIENTAREAANIMATION 0x1042: 1 when the user asked for no animations
+fn uw_reduced() = let b = ws_put32(buf_new(8), 0, 1) in let ba = buf_addr(b) in let r = (unsafe ws_call("user32.dll", "SystemParametersInfoW", ws_l4(4162, 0, ba, 0))) in if r != 0 and ws_u32(b, 0) == 0 then 1 else 0
+
+## --- the rest of the window -------------------------------------------------------------------------------------------------------------------------------------
+fn uw_cursor_id(kind) = if kind == "text" then 32513 else if kind == "hand" then 32649 else if kind == "wait" then 32514 else if kind == "cross" then 32515 else if kind == "ew" then 32644 else if kind == "ns" then 32645 else if kind == "nwse" then 32642 else if kind == "nesw" then 32643 else if kind == "move" then 32646 else if kind == "no" then 32648 else 32512
+fn uw_cursor_of(kind) = if kind == "none" then 0 else (unsafe ws_callq("user32.dll", "LoadCursorW", ws_l2(0, uw_cursor_id(kind))))
+## the cursor of the program; it is put on at once only when the pointer is in the window
+fn uw_cursor(u, win, kind) =
+    let i = uw_wi(u, win) in
+    let b = (if i < 0 then 0 else uw_wg(u, i, 3)) in
+    if b == 0 then 0
+    else
+        let c = uw_cursor_of(kind) in
+        if (unsafe uw_r64(b + 56)) == c then 1
+        else let z = (unsafe uw_w64(b + 56, c)) in let s = (if (unsafe uw_r64(b + 64)) != 0 then (unsafe ws_callq("user32.dll", "SetCursor", ws_l1(c))) else 0) in 1
+fn uw_ime_at(u, win, x, y, h) =
+    let i = uw_wi(u, win) in
+    let b = (if i < 0 then 0 else uw_wg(u, i, 3)) in
+    if b == 0 then 0
+    else
+        let dpi = uw_dpi_of(u, i) in
+        let z1 = (unsafe uw_w64(b + 128, uw_topx(x, dpi))) in
+        let z2 = (unsafe uw_w64(b + 136, uw_topx(y, dpi))) in
+        let z3 = (unsafe uw_w64(b + 144, uw_topx(h, dpi))) in
+        let p = (if (unsafe uw_r64(b + 248)) != 0 then (unsafe uw_ime_place(b, uw_wg(u, i, 2))) else 0) in
+        1
+fn uw_hwnd(u, win) = let i = uw_wi(u, win) in if i < 0 then 0 else uw_wg(u, i, 2)
+fn uw_title(u, win, t) = let h = uw_hwnd(u, win) in if h == 0 then 0 else let w = uw_wide(t) in let wa = buf_addr(w.b) in let r = (unsafe ws_call("user32.dll", "SetWindowTextW", ws_l2(h, wa))) in if r != 0 and buf_len(w.b) > 0 then 1 else 0
+## "min" "max" "normal" "show" "hide", and before the first picture "quiet" (the window is shown without taking the focus); "dark" and "light" for the title
+fn uw_set_state(u, win, what) =
+    let i = uw_wi(u, win) in
+    let h = uw_hwnd(u, win) in
+    if h == 0 then 0
+    else if what == "quiet" then (let s = (unsafe ws_callq("user32.dll", "SetWindowLongPtrW", ws_l3(h, 0 - 20, 134217856))) in uw_wp(u, i, 18, 4) / 4)
+    else if what == "dark" or what == "light" then (let k = (unsafe uw_w64(uw_wg(u, i, 3) + 264, 1)) in let d = uw_title_dark(h, if what == "dark" then 1 else 0) in let c = uw_wp(u, i, 16, if what == "dark" then 4280295456 else 4294177779) in 1)
+    else
+        let n = (if what == "min" then 6 else if what == "max" then 3 else if what == "normal" then 9 else if what == "show" then 5 else if what == "hide" then 0 else 0 - 1) in
+        if n < 0 then 0
+        else if uw_wg(u, i, 17) == 0 then (let z = uw_wp(u, i, 18, if n == 3 then 3 else if n == 0 then 0 else 1) in 1)
+        else let s = (unsafe ws_call("user32.dll", "ShowWindow", ws_l2(h, n))) in 1
+fn uw_least(u, win, w, h) = let i = uw_wi(u, win) in let b = (if i < 0 then 0 else uw_wg(u, i, 3)) in if b == 0 then 0 else let d = uw_dpi_of(u, i) in let o = uw_outer(uw_topx(w, d), uw_topx(h, d), d) in let z1 = (unsafe uw_w64(b + 160, o.w)) in let z2 = (unsafe uw_w64(b + 168, o.h)) in 1
+fn uw_wake(u, win) = let h = uw_hwnd(u, win) in if h == 0 then 0 else if (unsafe ws_call("user32.dll", "PostMessageW", ws_l4(h, 32769, 0, 0))) != 0 then 1 else 0
+fn uw_timer(u, win, id, ms) =
+    let h = uw_hwnd(u, win) in
+    if h == 0 or id <= 0 then 0
+    else if ms <= 0 then (let k = (unsafe ws_call("user32.dll", "KillTimer", ws_l2(h, id))) in 1)
+    else if (unsafe ws_callq("user32.dll", "SetTimer", ws_l4(h, id, ms, 0))) != 0 then 1 else 0
+## the tree goes to the clients of UI Automation. While nobody asked for it, it is kept at most four times a second
+fn uw_a11y(u, win, tree) =
+    let i = uw_wi(u, win) in
+    let b = (if i < 0 then 0 else uw_wg(u, i, 3)) in
+    if b == 0 then 0
+    else
+        let now = os_monotonic_ns() / 1000000 in
+        if (unsafe uw_r64(b + 208)) == 0 and uw_wg(u, i, 19) != 0 and now - uw_wg(u, i, 19) < 250 then 1
+        else
+            let t = uw_tree(tree) in
+            if t == 0 then uw_fail(u, "no memory for the tree")
+            else let z = uw_wp(u, i, 19, now) in let s = (unsafe uw_tree_set(b, t)) in 1
+## DoDragDrop, which goes on until the button is let go; without a button held there is nothing to drag and it is not begun. data: {text, files}
+fn uw_drag(u, win, data) =
+    let h = uw_hwnd(u, win) in
+    let held = (win_key_state(1)).down + (win_key_state(2)).down + (win_key_state(4)).down in
+    if h == 0 or held == 0 or uw_g(u, 11) == 0 then 0
+    else
+        let d = (unsafe uw_data_object(uw_g(u, 1), data.text, data.files)) in
+        let s = (unsafe uw_drop_source(uw_g(u, 1))) in
+        let e = buf_new(8) in
+        let ea = buf_addr(e) in
+        let r = (if d == 0 or s == 0 then 1 else (unsafe ws_call("ole32.dll", "DoDragDrop", ws_l4(d, s, 3, ea)))) in
+        let f1 = (if d == 0 then 0 else (unsafe uw_release(d))) in
+        let f2 = (if s == 0 then 0 else (unsafe uw_release(s))) in
+        if r != 262400 then 0 else ws_u32(e, 0)
+
+## --- the clipboard ------------------------------------------------------------------------------------------------------------------------------------------------
+fn uw_clip_format(name) = let n = ws_wstr(name) in let na = buf_addr(n) in let r = (unsafe ws_call("user32.dll", "RegisterClipboardFormatW", ws_l1(na))) in if buf_len(n) > 0 then r else 0
+fn uw_clip_get(fmt) =
+    if fmt == 0 or ws_clip_open(50) == 0 then buf_new(0)
+    else
+        let h = (unsafe ws_callq("user32.dll", "GetClipboardData", ws_l1(fmt))) in
+        let n = (if h == 0 then 0 else (unsafe ws_callq("kernel32.dll", "GlobalSize", ws_l1(h)))) in
+        let p = (if n <= 0 or n > 1073741824 then 0 else (unsafe ws_callq("kernel32.dll", "GlobalLock", ws_l1(h)))) in
+        let b = (if p == 0 then buf_new(0) else let c = (unsafe uw_in(p, n)) in let g = (unsafe ws_call("kernel32.dll", "GlobalUnlock", ws_l1(h))) in c) in
+        let c = (unsafe ws_call("user32.dll", "CloseClipboard", Nil)) in
+        b
+fn uw_clip_puts(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => uw_clip_puts(t, n + ws_clip_global(h.f, h.b, buf_len(h.b)))
+## what is there goes away, then each {f, b}: a format and its bytes
+fn uw_clip_set(xs) =
+    if ws_clip_open(50) == 0 then 0
+    else
+        let e = (unsafe ws_call("user32.dll", "EmptyClipboard", Nil)) in
+        let n = uw_clip_puts(xs, 0) in
+        let c = (unsafe ws_call("user32.dll", "CloseClipboard", Nil)) in
+        if n == ws_len(xs, 0) then 1 else 0
+fn uw_pad10(n) = let s = str(n) in slice("0000000000", 0, 10 - count(s)) + s
+## the format "HTML Format": a head with four places in bytes, then a page with the piece between two marks
+fn uw_html_pack(html) =
+    let nl = chr(13) + chr(10) in
+    let pre = "<html><body>" + nl + "<!--StartFragment-->" in
+    let post = "<!--EndFragment-->" + nl + "</body></html>" in
+    let head = (fn(a, b, c, d) => "Version:0.9" + nl + "StartHTML:" + uw_pad10(a) + nl + "EndHTML:" + uw_pad10(b) + nl + "StartFragment:" + uw_pad10(c) + nl + "EndFragment:" + uw_pad10(d) + nl) in
+    let n = count(head(0, 0, 0, 0)) in
+    let s = n + count(pre) in
+    head(n, s + count(html) + count(post), s, s + count(html)) + pre + html + post
+fn uw_find_at(s, part, i) = if i + count(part) > count(s) then 0 - 1 else if slice(s, i, i + count(part)) == part then i else uw_find_at(s, part, i + 1)
+fn uw_digits(s, i, v) = if i >= count(s) then v else let c = ord_at(s, i) in if c < 48 or c > 57 or v > 1000000000 then v else uw_digits(s, i + 1, v * 10 + c - 48)
+fn uw_html_unpack(s) =
+    let head = (if count(s) > 1024 then slice(s, 0, 1024) else s) in
+    let a = uw_find_at(head, "StartFragment:", 0) in
+    let b = uw_find_at(head, "EndFragment:", 0) in
+    let x = (if a < 0 then 0 else uw_digits(head, a + 14, 0)) in
+    let y = (if b < 0 then 0 else uw_digits(head, b + 12, 0)) in
+    if x <= 0 or y < x or y > count(s) then "" else slice(s, x, y)
+fn uw_zend(b, i) = if i >= buf_len(b) then i else if buf_get(b, i) == 0 then i else uw_zend(b, i + 1)
+fn uw_clip_html() = let b = uw_clip_get(uw_clip_format("HTML Format")) in uw_html_unpack(buf_to_str(b, 0, uw_zend(b, 0)))
+fn uw_clip_html_set(html, text) = let w = uw_wide(text) in uw_clip_set([{f: 13, b: buf_slice(w.b, 0, 2 * w.n + 2)}, {f: uw_clip_format("HTML Format"), b: buf_from_str(uw_html_pack(html) + chr(0))}])
+## a DIB of 32 bits (BITMAPV5HEADER, 124 bytes, with its masks and sRGB) for who reads alpha, and Windows makes CF_DIB and CF_BITMAP of it
+fn uw_dib_pack(bgra, w, h) =
+    let b = ws_put32(ws_put16(ws_put16(ws_put32(ws_put32(ws_put32(buf_new(124 + 4 * w * h), 0, 124), 4, w), 8, h), 12, 1), 14, 32), 16, 3) in
+    let c = ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(b, 20, 4 * w * h), 40, 16711680), 44, 65280), 48, 255), 52, 4278190080) in
+    let d = ws_put32(ws_put32(c, 56, 1934772034), 108, 4) in
+    uw_dib_rows(d, bgra, w, h, 0)
+fn uw_dib_rows(d, bgra, w, h, y) = if y >= h then d else let z = buf_copy(d, 124 + 4 * w * (h - 1 - y), bgra, 4 * w * y, 4 * w) in uw_dib_rows(d, bgra, w, h, y + 1)
+fn uw_none_image() = {w: 0, h: 0, bgra: buf_new(0)}
+## a DIB of 24 or 32 bits, from the bottom up or from the top down, as BGRA; what has no alpha anywhere is opaque
+fn uw_dib_unpack(b) =
+    if buf_len(b) < 40 then uw_none_image()
+    else
+        let hs = ws_u32(b, 0) in
+        let w = ws_s32(b, 4) in
+        let h0 = ws_s32(b, 8) in
+        let h = ws_lm_abs(h0) in
+        let bits = ws_u32(b, 14) % 65536 in
+        let comp = ws_u32(b, 16) in
+        let pal = (if bits <= 8 then 0 else 4 * ws_u32(b, 32)) in
+        let at0 = hs + pal + (if hs == 40 and comp == 3 then 12 else 0) in
+        let row = (w * bits + 31) / 32 * 4 in
+        if hs < 40 or hs > 124 or w <= 0 or h <= 0 or w > 32768 or h > 32768 or (bits != 24 and bits != 32) or (comp != 0 and comp != 3) or pal > 1024 or at0 + row * h > buf_len(b) then uw_none_image()
+        else
+            let o = buf_new(4 * w * h) in
+            let any = uw_dib_go(b, o, {at0: at0, row: row, w: w, h: h, step: bits / 8, up: h0 > 0}, 0, 0) in
+            {w: w, h: h, bgra: if any == 0 then uw_solid(o, 0, w * h) else o}
+fn uw_dib_go(b, o, p, i, any) =
+    if i >= p.w * p.h then any
+    else
+        let y = i / p.w in
+        let s = p.at0 + p.row * (if p.up then p.h - 1 - y else y) + p.step * (i % p.w) in
+        let a = (if p.step == 4 then buf_get(b, s + 3) else 0) in
+        let z = buf_set(buf_set(buf_set(buf_set(o, 4 * i, buf_get(b, s)), 4 * i + 1, buf_get(b, s + 1)), 4 * i + 2, buf_get(b, s + 2)), 4 * i + 3, a) in
+        uw_dib_go(b, o, p, i + 1, bit_or(any, a))
+fn uw_clip_image() = let b = uw_clip_get(17) in let r = uw_dib_unpack(b) in if r.w > 0 then r else uw_dib_unpack(uw_clip_get(8))
+fn uw_clip_image_set(b, w, h) = if uw_image_ok(b, w, h) == false then 0 else uw_clip_set([{f: 17, b: uw_dib_pack(b, w, h)}])
+
+## --- the record -----------------------------------------------------------------------------------------------------------------------------------------------------
+## what each function does is in uidraw.src
+fn uidraw_win_record(u) =
+    {name: "windows",
+     open: fn(title, w, h) => uw_open(u, title, w, h),
+     close: fn(win) => uw_win_close(u, win),
+     size: fn(win) => uw_size(u, win),
+     measure: fn(font, text) => uw_measure(u, font, text),
+     hit: fn(font, text, x) => uw_hit(u, font, text, 0, x, 0),
+     caret: fn(font, text, off) => (uw_caret(u, font, text, 0, off)).x,
+     wrap: fn(font, text, w) => uw_wrap(u, font, text, w),
+     text_size: fn(font, text, w) => uw_text_size(u, font, text, w),
+     hit2: fn(font, text, w, x, y) => uw_hit(u, font, text, w, x, y),
+     caret2: fn(font, text, w, off) => uw_caret(u, font, text, w, off),
+     draw: fn(win, list, dirty) => uw_draw(u, win, list, dirty),
+     wait_handles: fn(win) => uw_waits(u, win),
+     events: fn(win) => uw_events(u, win),
+     wait: fn(win, handles, ms) => uw_wait(u, win, handles, ms),
+     now: fn() => os_monotonic_ns() / 1000000,
+     reduced: fn() => uw_reduced(),
+     clip_get: fn() => clipboard_get_text(),
+     clip_set: fn(text) => let w = uw_wide(text) in uw_clip_set([{f: 13, b: buf_slice(w.b, 0, 2 * w.n + 2)}]),
+     clip_get_html: fn() => uw_clip_html(),
+     clip_set_html: fn(html, text) => uw_clip_html_set(html, text),
+     clip_get_image: fn() => uw_clip_image(),
+     clip_set_image: fn(bgra, w, h) => uw_clip_image_set(bgra, w, h),
+     clip_files: fn() => clipboard_get_files(),
+     cursor: fn(win, kind) => uw_cursor(u, win, kind),
+     ime_at: fn(win, x, y, h) => uw_ime_at(u, win, x, y, h),
+     title: fn(win, t) => uw_title(u, win, t),
+     state: fn(win, what) => uw_set_state(u, win, what),
+     least: fn(win, w, h) => uw_least(u, win, w, h),
+     image: fn(bgra, w, h) => uw_image(u, bgra, w, h),
+     image_set: fn(h, bgra) => uw_image_set(u, h, bgra),
+     image_free: fn(h) => uw_image_free(u, h),
+     drag_start: fn(win, data) => uw_drag(u, win, data),
+     a11y: fn(win, tree) => uw_a11y(u, win, tree),
+     theme: fn() => uw_theme(),
+     wake: fn(win) => uw_wake(u, win),
+     timer: fn(win, id, ms) => uw_timer(u, win, id, ms),
+     offscreen: fn(w, h, dpi) => uw_offscreen(u, w, h, dpi),
+     pixels: fn(win) => uw_pixels(u, win),
+     native: fn(win) => uw_hwnd(u, win),
+     way: fn() => let k = uw_g(u, 8) in if k == 1 then "gpu" else if k == 2 then "warp" else if k == 3 then "gdi" else "",
+     end: fn() => uw_end(u),
+     err: fn() => u.er.get()}

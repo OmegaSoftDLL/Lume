@@ -1,0 +1,376 @@
+## mnist.src -- IDX and gzipped-IDX MNIST loader, f32/u8 batching, and accuracy (item H3).
+## Prefix: mni_. Reuses dataset.src and deflate.src; reads directory from LUME_MNIST_DIR.
+## Never downloads anything from the network.
+
+use std/dataset
+use std/deflate
+use std/ndarray
+use std/tensor
+
+fn mni_rev_go(xs, acc) = match xs
+    Nil => acc
+    Cons(h, t) => mni_rev_go(t, Cons(h, acc))
+
+fn mni_rev(xs) = mni_rev_go(xs, Nil)
+
+fn mni_len(xs) = match xs
+    Nil => 0
+    Cons(h, t) => 1 + mni_len(t)
+
+fn mni_nth(xs, i, dflt) = match xs
+    Nil => dflt
+    Cons(h, t) => if i == 0 then h else mni_nth(t, i - 1, dflt)
+
+fn mni_join_path(dir, name) =
+    let n = count(dir) in
+    if n == 0 then name
+    else
+        let last = ord_at(dir, n - 1) in
+        if last == 47 or last == 92 then dir + name else dir + "/" + name
+
+fn mni_pick_file(dir, cands) = match cands
+    Nil => ""
+    Cons(nm, rest) =>
+        let p = mni_join_path(dir, nm) in
+        if fs_path_exists(p) then p else mni_pick_file(dir, rest)
+
+fn mni_read_pair(label, img_path, lbl_path) =
+    if img_path == "" then
+        {ok: false, split: None, error: label + " images file not found"}
+    else if lbl_path == "" then
+        {ok: false, split: None, error: label + " labels file not found"}
+    else
+        let bi = nda_read_buf_file(img_path) in
+        if not bi.ok then
+            {ok: false, split: None, error: label + " images (" + img_path + "): " + bi.err}
+        else
+            let bl = nda_read_buf_file(lbl_path) in
+            if not bl.ok then
+                {ok: false, split: None, error: label + " labels (" + lbl_path + "): " + bl.err}
+            else
+                let ri = ds_read_idx_buf(bi.buf) in
+                if not ri.ok then
+                    {ok: false, split: None, error: label + " images (" + img_path + "): " + ri.err}
+                else if ri.raw_type != 8 then
+                    {ok: false, split: None, error: label + " images: expected unsigned byte (0x08) IDX magic, got " + str(ri.raw_type)}
+                else
+                    let rl = ds_read_idx_buf(bl.buf) in
+                    if not rl.ok then
+                        {ok: false, split: None, error: label + " labels (" + lbl_path + "): " + rl.err}
+                    else if rl.raw_type != 8 then
+                        {ok: false, split: None, error: label + " labels: expected unsigned byte (0x08) IDX magic, got " + str(rl.raw_type)}
+                    else
+                        let idims = ri.dims in
+                        let ldims = rl.dims in
+                        let i_nd = mni_len(idims) in
+                        let l_nd = mni_len(ldims) in
+                        let feat =
+                            if i_nd == 3 then mni_nth(idims, 1, 0) * mni_nth(idims, 2, 0)
+                            else if i_nd == 2 then mni_nth(idims, 1, 0)
+                            else 0 in
+                        if i_nd != 3 and i_nd != 2 then
+                            {ok: false, split: None, error: label + " images: expected IDX3 [N,28,28] or IDX2 [N,784], got " + str(i_nd) + " dims"}
+                        else if feat != 784 then
+                            {ok: false, split: None, error: label + " images: expected 784 pixels per image, got " + str(feat)}
+                        else if l_nd != 1 then
+                            {ok: false, split: None, error: label + " labels: expected IDX1 [N], got " + str(l_nd) + " dims"}
+                        else
+                            let ni = mni_nth(idims, 0, 0) in
+                            let nl = mni_nth(ldims, 0, 0) in
+                            if ni != nl then
+                                {ok: false, split: None, error: label + " count mismatch: images=" + str(ni) + " labels=" + str(nl)}
+                            else
+                                let idxs = ds_mk_range(ni, buf_new(ni * 8), 0) in
+                                let sp = {
+                                    n: ni,
+                                    sample_shape: [784],
+                                    label_shape: Nil,
+                                    images: ri.arr,
+                                    labels: rl.arr,
+                                    indices: idxs
+                                } in
+                                {ok: true, split: sp, error: ""}
+
+## Load MNIST train and test splits from directory `dir`.
+## Accepts raw IDX or gzipped `.gz` files in standard Yann LeCun filenames.
+fn mni_load_dir(dir) =
+    if dir == "" then
+        {ok: false, train: None, test: None, error: "MNIST directory is empty"}
+    else
+        let tr_img = mni_pick_file(dir, ["train-images-idx3-ubyte", "train-images-idx3-ubyte.gz", "train-images.idx3-ubyte", "train-images.idx3-ubyte.gz"]) in
+        let tr_lbl = mni_pick_file(dir, ["train-labels-idx1-ubyte", "train-labels-idx1-ubyte.gz", "train-labels.idx1-ubyte", "train-labels.idx1-ubyte.gz"]) in
+        let te_img = mni_pick_file(dir, ["t10k-images-idx3-ubyte", "t10k-images-idx3-ubyte.gz", "t10k-images.idx3-ubyte", "t10k-images.idx3-ubyte.gz"]) in
+        let te_lbl = mni_pick_file(dir, ["t10k-labels-idx1-ubyte", "t10k-labels-idx1-ubyte.gz", "t10k-labels.idx1-ubyte", "t10k-labels.idx1-ubyte.gz"]) in
+        let tr = mni_read_pair("train", tr_img, tr_lbl) in
+        if not tr.ok then {ok: false, train: None, test: None, error: tr.error}
+        else
+            let te = mni_read_pair("test", te_img, te_lbl) in
+            if not te.ok then {ok: false, train: None, test: None, error: te.error}
+            else {ok: true, train: tr.split, test: te.split, error: ""}
+
+## Load MNIST from the directory named by environment variable `LUME_MNIST_DIR`.
+fn mni_load() =
+    let dir = os_getenv("LUME_MNIST_DIR") in
+    if dir == "" then
+        {ok: false, train: None, test: None, error: "LUME_MNIST_DIR is not set"}
+    else
+        mni_load_dir(dir)
+
+fn mni_gather_f32_784(src_arr, idxs, start, i, cnt, out_buf) =
+    if i >= cnt then out_buf
+    else
+        let srow = buf_get_u64le(idxs, (start + i) * 8) in
+        let _p = mni_copy_pixels_norm(src_arr, srow * 784, out_buf, i * 784, 0) in
+        mni_gather_f32_784(src_arr, idxs, start, i + 1, cnt, out_buf)
+
+fn mni_copy_pixels_norm(src_arr, sbase, out_buf, dbase, k) =
+    if k >= 784 then 0
+    else
+        let px = nda_buf_read_val(src_arr.buf, src_arr.dtype, sbase + k) in
+        let _w = nda_buf_write_val(out_buf, "f32", dbase + k, px / 255.0) in
+        mni_copy_pixels_norm(src_arr, sbase, out_buf, dbase, k + 1)
+
+fn mni_gather_u8(src_arr, idxs, start, i, cnt, out_buf) =
+    if i >= cnt then out_buf
+    else
+        let srow = buf_get_u64le(idxs, (start + i) * 8) in
+        let lv = f64_int(nda_buf_read_val(src_arr.buf, src_arr.dtype, srow)) in
+        let _w = buf_set(out_buf, i, lv) in
+        mni_gather_u8(src_arr, idxs, start, i + 1, cnt, out_buf)
+
+fn mni_batches_lp(sp, bsz, start, acc) =
+    if start >= sp.n then mni_rev(acc)
+    else
+        let cnt = if start + bsz > sp.n then sp.n - start else bsz in
+        let ib = mni_gather_f32_784(sp.images, sp.indices, start, 0, cnt, buf_new(cnt * 784 * 4)) in
+        let lb = mni_gather_u8(sp.labels, sp.indices, start, 0, cnt, buf_new(cnt)) in
+        let it = tz_t({dtype: "f32", shape: [cnt, 784], strides: [784, 1], offset: 0, buf: ib}) in
+        let lt = tz_t({dtype: "u8", shape: [cnt], strides: [1], offset: 0, buf: lb}) in
+        mni_batches_lp(sp, bsz, start + cnt, Cons({images: it, labels: lt, size: cnt}, acc))
+
+## Return deterministically shuffled mini-batches of `{images: tensor[f32, k, 784], labels: tensor[u8, k], size: k}`.
+fn mni_batches(split, n, seed) =
+    if n <= 0 then ctfail("mnist: batch size must be > 0\n")
+    else
+        let sh = ds_shuffle(split, seed) in
+        mni_batches_lp(sh, n, 0, Nil)
+
+## Materialize the full split's normalized images as `tensor[f32, n, 784]` in [0.0, 1.0].
+fn mni_images_f32(split) =
+    let ib = mni_gather_f32_784(split.images, split.indices, 0, 0, split.n, buf_new(split.n * 784 * 4)) in
+    tz_t({dtype: "f32", shape: [split.n, 784], strides: [784, 1], offset: 0, buf: ib})
+
+fn mni_argmax_row(t, r, c, cols, best_c, best_v) =
+    if c >= cols then best_c
+    else
+        let v = nda_buf_read_val(t.buf, t.dtype, r * cols + c) in
+        if c == 0 or v > best_v then mni_argmax_row(t, r, c + 1, cols, c, v)
+        else mni_argmax_row(t, r, c + 1, cols, best_c, best_v)
+
+fn mni_preds_to_list(preds, n) =
+    if tensor_is(preds) then
+        let nd = mni_len(preds.shape) in
+        if nd == 2 then
+            let cols = mni_nth(preds.shape, 1, 0) in
+            mni_argmax_all(preds, 0, mni_nth(preds.shape, 0, 0), cols, Nil)
+        else preds.to_list()
+    else preds
+
+fn mni_argmax_all(t, r, rows, cols, acc) =
+    if r >= rows then mni_rev(acc)
+    else mni_argmax_all(t, r + 1, rows, cols, Cons(mni_argmax_row(t, r, 0, cols, 0, 0.0), acc))
+
+fn mni_count_correct(preds, lbl_arr, idxs, i, n, ok_cnt) = match preds
+    Nil => ok_cnt
+    Cons(p, rest) =>
+        if i >= n then ok_cnt
+        else
+            let srow = buf_get_u64le(idxs, i * 8) in
+            let truth = f64_int(nda_buf_read_val(lbl_arr.buf, lbl_arr.dtype, srow)) in
+            let hit = if p == truth then 1 else 0 in
+            mni_count_correct(rest, lbl_arr, idxs, i + 1, n, ok_cnt + hit)
+
+## Evaluate predictor `f(images_f32_784)` on `split`.
+## `f` may return either a 2D logits Tensor `[N, C]`, a 1D Tensor `[N]`, or a list of `N` predicted labels.
+fn mni_accuracy(split, f) =
+    if split.n <= 0 then 0.0
+    else
+        let xs = mni_images_f32(split) in
+        let raw_preds = f(xs) in
+        let preds = mni_preds_to_list(raw_preds, split.n) in
+        let correct = mni_count_correct(preds, split.labels, split.indices, 0, split.n, 0) in
+        f64(correct) / f64(split.n)
+
+## --- Unit tests (synthetic IDX & IDX.gz, ZERO downloads) --------------------
+
+fn mni_write_buf_file(path, buf) =
+    nda_write_buf_file(path, buf)
+
+fn mni_mk_pixels(n, seed) =
+    mni_mk_pixels_lp(0, n * 784, seed, Nil)
+
+fn mni_mk_pixels_lp(i, total, seed, acc) =
+    if i >= total then mni_rev(acc)
+    else mni_mk_pixels_lp(i + 1, total, seed, Cons((i * 13 + seed) % 256, acc))
+
+fn mni_mk_labels(n, start) =
+    mni_mk_labels_lp(0, n, start, Nil)
+
+fn mni_mk_labels_lp(i, n, start, acc) =
+    if i >= n then mni_rev(acc)
+    else mni_mk_labels_lp(i + 1, n, start, Cons((start + i) % 10, acc))
+
+fn mni_rm_dir_files(dir, names) = match names
+    Nil => fs_rmdir(dir)
+    Cons(nm, rest) =>
+        let _r = fs_remove(mni_join_path(dir, nm)) in
+        mni_rm_dir_files(dir, rest)
+
+fn test_mni_load_raw_and_gz_env_dir() =
+    let dir = "build/_mni_t1_" + str(os_getpid()) in
+    let _mk = fs_mkdir(dir) in
+    let tr_i = ds_write_idx_u8_gz([6, 28, 28], mni_mk_pixels(6, 5)) in
+    let tr_l = ds_write_idx_u8_gz([6], mni_mk_labels(6, 1)) in
+    let te_i = ds_write_idx_u8([4, 28, 28], mni_mk_pixels(4, 17)) in
+    let te_l = ds_write_idx_u8([4], mni_mk_labels(4, 3)) in
+    let f1 = "train-images-idx3-ubyte.gz" in
+    let f2 = "train-labels-idx1-ubyte.gz" in
+    let f3 = "t10k-images-idx3-ubyte" in
+    let f4 = "t10k-labels-idx1-ubyte" in
+    let _w1 = mni_write_buf_file(mni_join_path(dir, f1), tr_i) in
+    let _w2 = mni_write_buf_file(mni_join_path(dir, f2), tr_l) in
+    let _w3 = mni_write_buf_file(mni_join_path(dir, f3), te_i) in
+    let _w4 = mni_write_buf_file(mni_join_path(dir, f4), te_l) in
+    let _env = os_setenv("LUME_MNIST_DIR", dir) in
+    let loaded = mni_load() in
+    let _un = os_unsetenv("LUME_MNIST_DIR") in
+    let _cl = mni_rm_dir_files(dir, [f1, f2, f3, f4]) in
+    let bs = if loaded.ok then mni_batches(loaded.train, 4, 42) else Nil in
+    let bs2 = if loaded.ok then mni_batches(loaded.train, 4, 42) else Nil in
+    let b0 = mni_nth(bs, 0, None) in
+    let b1 = mni_nth(bs, 1, None) in
+    let b0_2 = mni_nth(bs2, 0, None) in
+    let px0 = if b0 != None then nda_buf_read_val(b0.images.buf, "f32", 0) else 0.0 - 1.0 in
+    let lbl0 = if b0 != None then buf_get(b0.labels.buf, 0) else 0 - 1 in
+    let lbl0_2 = if b0_2 != None then buf_get(b0_2.labels.buf, 0) else 0 - 2 in
+    loaded.ok and loaded.train.n == 6 and loaded.test.n == 4 and
+    mni_len(bs) == 2 and b0 != None and b1 != None and
+    b0.images.dtype == "f32" and b0.images.shape == [4, 784] and
+    b0.labels.dtype == "u8" and b0.labels.shape == [4] and
+    b1.images.shape == [2, 784] and b1.labels.shape == [2] and
+    px0 >= 0.0 and px0 <= 1.0 and lbl0 == lbl0_2
+
+fn test_mni_accuracy() =
+    let img_b = ds_write_idx_u8([4, 28, 28], mni_mk_pixels(4, 1)) in
+    let lbl_b = ds_write_idx_u8([4], [2, 0, 3, 1]) in
+    let ri = ds_read_idx_buf(img_b) in
+    let rl = ds_read_idx_buf(lbl_b) in
+    let sp = {n: 4, sample_shape: [784], label_shape: Nil, images: ri.arr, labels: rl.arr, indices: ds_mk_range(4, buf_new(32), 0)} in
+    let a_all = mni_accuracy(sp, |xs| [2, 0, 3, 1]) in
+    let a_half = mni_accuracy(sp, |xs| [2, 9, 3, 9]) in
+    let a_zero = mni_accuracy(sp, |xs| [0, 1, 0, 2]) in
+    let a_logits = mni_accuracy(sp, |xs|
+        let lb = buf_new(4 * 4 * 4) in
+        let _w0 = nda_buf_write_val(lb, "f32", 0 * 4 + 2, 10.0) in
+        let _w1 = nda_buf_write_val(lb, "f32", 1 * 4 + 0, 10.0) in
+        let _w2 = nda_buf_write_val(lb, "f32", 2 * 4 + 3, 10.0) in
+        let _w3 = nda_buf_write_val(lb, "f32", 3 * 4 + 1, 10.0) in
+        tz_t({dtype: "f32", shape: [4, 4], strides: [4, 1], offset: 0, buf: lb})) in
+    f64_abs(a_all - 1.0) < 0.0001 and
+    f64_abs(a_half - 0.5) < 0.0001 and
+    f64_abs(a_zero - 0.0) < 0.0001 and
+    f64_abs(a_logits - 1.0) < 0.0001
+
+fn test_mni_errors_missing_truncated_magic_mismatch() =
+    let _un = os_unsetenv("LUME_MNIST_DIR") in
+    let no_env = mni_load() in
+    let dir = "build/_mni_t2_" + str(os_getpid()) in
+    let _mk = fs_mkdir(dir) in
+    let missing = mni_load_dir(dir) in
+    let f1 = "train-images-idx3-ubyte" in
+    let f2 = "train-labels-idx1-ubyte" in
+    let f3 = "t10k-images-idx3-ubyte" in
+    let f4 = "t10k-labels-idx1-ubyte" in
+    let good_i = ds_write_idx_u8([2, 28, 28], mni_mk_pixels(2, 1)) in
+    let good_l = ds_write_idx_u8([2], [1, 2]) in
+    let _w3 = mni_write_buf_file(mni_join_path(dir, f3), good_i) in
+    let _w4 = mni_write_buf_file(mni_join_path(dir, f4), good_l) in
+    ## 1) Wrong magic
+    let bad_m = buf_new(16) in
+    let _bm = buf_set(bad_m, 0, 99) in
+    let _w1a = mni_write_buf_file(mni_join_path(dir, f1), bad_m) in
+    let _w2a = mni_write_buf_file(mni_join_path(dir, f2), good_l) in
+    let r_magic = mni_load_dir(dir) in
+    ## 2) Truncated file
+    let trunc = buf_new(100) in
+    let _tc = buf_copy(trunc, 0, good_i, 0, 100) in
+    let _w1b = mni_write_buf_file(mni_join_path(dir, f1), trunc) in
+    let r_trunc = mni_load_dir(dir) in
+    ## 3) Count mismatch (2 images vs 3 labels)
+    let _w1c = mni_write_buf_file(mni_join_path(dir, f1), good_i) in
+    let _w2c = mni_write_buf_file(mni_join_path(dir, f2), ds_write_idx_u8([3], [0, 1, 2])) in
+    let r_cnt = mni_load_dir(dir) in
+    let _cl = mni_rm_dir_files(dir, [f1, f2, f3, f4]) in
+    not no_env.ok and not missing.ok and
+    not r_magic.ok and not r_trunc.ok and not r_cnt.ok
+
+## --- what a program writes --------------------------------------------------------------------------------------------
+##   use std.data (mnist)
+##   for (x, y) in mnist.train.batches(128)       x: tensor[f32, 128, 784] of 0.0 to 1.0, y: tensor[u8, 128]; another order each time
+##   mnist.test.accuracy(m)                       how much of the pictures m.forward (or a function) tells right, 0.0 to 1.0
+## The four files are read once, at the first use, from the folder LUME_MNIST_DIR names, or from `mnist` beside the program.
+type MnistSplit = record
+    name: str
+const train = MnistSplit(name: "train")
+const test = MnistSplit(name: "test")
+const mni_kept = __lume_cell_new(0)
+const mni_turn = __lume_cell_new(0)
+fn mni_split(name: str) -> any
+    let k = __lume_cell_get(mni_kept)
+    if __lume_kind(k) != 0
+        return if name == "train" then k.train else k.test
+    let dir = os_getenv("LUME_MNIST_DIR")
+    let r = mni_load_dir(if dir == "" then "mnist" else dir)
+    if not r.ok
+        ctfail("mnist: " + r.error + "\n  the files train-images-idx3-ubyte, train-labels-idx1-ubyte, t10k-images-idx3-ubyte and t10k-labels-idx1-ubyte (or the same with .gz) go in the folder LUME_MNIST_DIR names, or in mnist/\n")
+    let z = __lume_cell_set(mni_kept, {train: r.train, test: r.test})
+    if name == "train" then r.train else r.test
+## one batch at a time: 60000 pictures as f32 would be 188 MB
+fn mni_batch(sp: any, start: int, size: int) -> any
+    let n = if start + size > sp.n then sp.n - start else size
+    let ib = mni_gather_f32_784(sp.images, sp.indices, start, 0, n, buf_new(n * 784 * 4))
+    let lb = mni_gather_u8(sp.labels, sp.indices, start, 0, n, buf_new(n))
+    (tz_t({dtype: "f32", shape: [n, 784], strides: [784, 1], offset: 0, buf: ib}), tz_t({dtype: "u8", shape: [n], strides: [1], offset: 0, buf: lb}))
+fn mni_each(sp: any, size: int) -> any
+    var at_ = 0
+    while at_ < sp.n
+        yield mni_batch(sp, at_, size)
+        at_ += size
+impl MnistSplit
+    fn batches(self, size: int) -> any
+        if size <= 0
+            ctfail("mnist: a batch of {size} pictures\n")
+        let z = __lume_cell_set(mni_turn, __lume_cell_get(mni_turn) + 1)
+        mni_each(ds_shuffle(mni_split(self.name), __lume_cell_get(mni_turn)), size)
+    fn accuracy(self, m0: any) -> f64
+        var right = 0
+        let md = if __lume_kind(m0) == 3 and __lume_isty(m0, ",__fn_id,") == 0 then m0 else MniFn(f: m0)
+        let sp = mni_split(self.name)
+        for (x, y) in mni_each(sp, 1000)
+            right += mni_right(md, x, y)
+        if sp.n == 0 then 0.0 else f64(right) / f64(sp.n)
+## a function tells as a model does
+type MniFn = record
+    f: any
+impl MniFn
+    fn forward(self, x: any) -> any = let f = self.f in f(x)
+fn mni_right(m: any, x: any, y: any) -> int
+    let p = m.forward(x)
+    let want = y.to_list()
+    let got = mni_preds_to_list(p, count(want))
+    mni_same(got, want, 0)
+fn mni_same(a: any, b: any, n: int) -> int = match a
+    Cons(h, t) => match b
+        Cons(k, u) => mni_same(t, u, if h == k then n + 1 else n)
+        _          => n
+    _ => n

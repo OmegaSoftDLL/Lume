@@ -1,0 +1,216 @@
+## kprune.src: the image of a kernel carries only what the kernel uses (ledger 877).
+##
+## The assembly of a kernel holds the whole runtime a kernel may ask for and every function of the modules it imports. Here the text is cut in
+## blocks at the labels, the blocks reached from the start are found by the names they write, and the others are left out, with the
+## rows of the table of functions (`__lume_fntab`) that name them. What is not certain stays: a name in a line of code or of data
+## counts as a use, whatever the line does with it; a block that does not end with a jump or a return (or, in the data, with a text) reaches the one after it.
+##
+##   kpr_prune(asm)   the text without what nothing reaches; the text itself when it is not the one of a kernel
+
+## a persistent map from a text to a value: a binary trie over a hash
+type KprMap = KprNil | KprLeaf(any) | KprFork(any, any)
+type KprEnt = {k: str, h: int, v: any}
+
+fn kpr_hash(s, i, n, h) = if i >= n then h else kpr_hash(s, i + 1, n, (h * 131 + ord_at(s, i)) % 1073741789)
+fn kpr_key(s) = kpr_hash(s, 0, count(s), 7)
+fn kpr_seek(xs, k) = match xs
+    Nil        => Nil
+    Cons(e, t) => if e.k == k then Cons(e.v, Nil) else kpr_seek(t, k)
+fn kpr_find(m, h, k) = match m
+    KprNil        => Nil
+    KprLeaf(xs)   => kpr_seek(xs, k)
+    KprFork(a, b) => if h % 2 == 0 then kpr_find(a, h / 2, k) else kpr_find(b, h / 2, k)
+## the value of k in a list of one, or Nil
+fn kpr_get(m, k) = kpr_find(m, kpr_key(k), k)
+fn kpr_nil(xs) = match xs
+    Nil        => true
+    Cons(h, t) => false
+fn kpr_has(m, k) = kpr_nil(kpr_get(m, k)) == false
+fn kpr_without(xs, k) = match xs
+    Nil        => Nil
+    Cons(e, t) => if e.k == k then t else Cons(e, kpr_without(t, k))
+fn kpr_side(xs, p, b, acc) = match xs
+    Nil        => acc
+    Cons(e, t) => kpr_side(t, p, b, if e.h / p % 2 == b then Cons(e, acc) else acc)
+fn kpr_ins(m, e, p) = match m
+    KprNil        => KprLeaf(Cons(e, Nil))
+    KprLeaf(xs)   => let ys = Cons(e, kpr_without(xs, e.k)) in if len(ys) <= 4 or p >= 536870912 then KprLeaf(ys) else KprFork(KprLeaf(kpr_side(ys, p, 0, Nil)), KprLeaf(kpr_side(ys, p, 1, Nil)))
+    KprFork(a, b) => if e.h / p % 2 == 0 then KprFork(kpr_ins(a, e, p * 2), b) else KprFork(a, kpr_ins(b, e, p * 2))
+fn kpr_put(m, k, v) = kpr_ins(m, {k: k, h: kpr_key(k), v: v}, 1)
+
+fn kpr_begins(s, p) = slice(s, 0, count(p)) == p
+fn kpr_eol(s, n, i) = if i >= n then n else if ord_at(s, i) == 10 then i else kpr_eol(s, n, i + 1)
+fn kpr_lines(s, n, i, acc) = if i >= n then kpr_rev(acc) else let e = kpr_eol(s, n, i) in kpr_lines(s, n, e + 1, Cons(slice(s, i, e), acc))
+fn kpr_name_ch(c) = c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or c == 46 or c == 36
+fn kpr_name_end(s, n, i) = if i < n and kpr_name_ch(ord_at(s, i)) then kpr_name_end(s, n, i + 1) else i
+fn kpr_blank(s, n, i) = if i < n and (ord_at(s, i) == 32 or ord_at(s, i) == 9) then kpr_blank(s, n, i + 1) else i
+## the label a line in the first column defines, or ""
+fn kpr_label(s) =
+    let n = count(s) in
+    if n < 2 or ord_at(s, 0) == 32 or ord_at(s, 0) == 35 or (ord_at(s, 0) >= 48 and ord_at(s, 0) <= 57) then ""
+    else let e = kpr_name_end(s, n, 0) in if e > 0 and e < n and ord_at(s, e) == 58 then slice(s, 0, e) else ""
+fn kpr_word(s) = let n = count(s) in let a = kpr_blank(s, n, 0) in slice(s, a, kpr_name_end(s, n, a))
+fn kpr_ends(w) = w == "jmp" or w == "ret" or w == "iretq" or w == "hlt" or w == "ud2" or w == "sysretq"
+
+## a block: its label, its lines (last first), whether it goes on into the next one, the label of the next one
+type KprBlock = {name: str, lines: any, falls: bool, next: str}
+type KprRead = {blocks: any, owner: any}
+## in the code a block is a routine with all of its places; in the data every label is one
+fn kpr_cuts(lab, code) = if lab == "" then false else if code == false then true else kpr_begins(lab, ".L") == false
+fn kpr_code(s, code) = if kpr_begins(s, "    .section ") then kpr_begins(s, "    .section .text") else code
+## the lines that say where the next label stands (`.p2align`, `.balign`) are of the block they come before: the entries of the exceptions are
+## found by their distance from the first
+fn kpr_align(s) = let w = kpr_word(s) in w == ".p2align" or w == ".balign"
+fn kpr_aligns(xs) = match xs
+    Nil        => Nil
+    Cons(s, t) => if kpr_align(s) then Cons(s, kpr_aligns(t)) else Nil
+fn kpr_no_aligns(xs) = match xs
+    Nil        => Nil
+    Cons(s, t) => if kpr_align(s) then kpr_no_aligns(t) else xs
+fn kpr_read(xs, code, b, blocks, owner) = match xs
+    Nil        => {blocks: kpr_rev(Cons(b, blocks)), owner: owner}
+    Cons(s, t) =>
+        let lab = kpr_label(s) in
+        let c2 = kpr_code(s, code) in
+        if kpr_cuts(lab, code) then kpr_read(t, c2, {name: lab, lines: Cons(s, kpr_aligns(b.lines)), falls: true, next: ""}, Cons({b with next: lab, lines: kpr_no_aligns(b.lines)}, blocks), kpr_put(owner, lab, lab))
+        else let w = (if lab != "" then "" else kpr_word(s)) in
+        let falls = (if w == ".asciz" then false else if w == "" or ord_at(w, 0) == 46 then b.falls else kpr_ends(w) == false) in
+        kpr_read(t, c2, {b with lines: Cons(s, b.lines), falls: falls}, blocks, if lab == "" then owner else kpr_put(owner, lab, b.name))
+
+## the names a line uses, before those in acc
+fn kpr_uses(s, owner, live, acc) =
+    let n = count(s) in
+    let a = kpr_blank(s, n, 0) in
+    if a >= n or ord_at(s, a) == 35 then acc
+    else let w = kpr_word(s) in
+    if w == ".asciz" or w == ".ascii" or w == ".section" or w == ".byte" then acc else kpr_uses_at(s, n, a + count(w), owner, live, acc)
+fn kpr_uses_at(s, n, i, owner, live, acc) =
+    if i >= n then acc
+    else let c = ord_at(s, i) in
+    if c == 37 then kpr_uses_at(s, n, kpr_name_end(s, n, i + 1), owner, live, acc)
+    else if c == 36 then kpr_uses_at(s, n, i + 1, owner, live, acc)
+    else if kpr_name_ch(c) == false then kpr_uses_at(s, n, i + 1, owner, live, acc)
+    else let e = kpr_name_end(s, n, i) in
+    let o = kpr_get(owner, slice(s, i, e)) in
+    kpr_uses_at(s, n, e, owner, live, match o
+        Nil        => acc
+        Cons(b, t) => if kpr_has(live, b) then acc else Cons(b, acc))
+fn kpr_uses_all(xs, owner, live, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => kpr_uses_all(t, owner, live, kpr_uses(s, owner, live, acc))
+fn kpr_reach(todo, map, owner, live) = match todo
+    Nil         => live
+    Cons(nm, t) => if kpr_has(live, nm) then kpr_reach(t, map, owner, live) else kpr_reach(kpr_step(kpr_get(map, nm), owner, kpr_put(live, nm, 1), t), map, owner, kpr_put(live, nm, 1))
+fn kpr_step(got, owner, live, todo) = match got
+    Nil        => todo
+    Cons(b, t) => kpr_uses_all(if b.name == "__lume_fntab" then Nil else b.lines, owner, live, if b.falls and b.next != "" then Cons(b.next, todo) else todo)
+fn kpr_map(bs, m) = match bs
+    Nil        => m
+    Cons(b, t) => kpr_map(t, kpr_put(m, b.name, b))
+## what is kept without being named: the lines before the first label, the start, the two marks round the functions of the program, and the 32 entries of the
+## exceptions, whose places the start works out from the first
+fn kpr_roots(bs, acc) = match bs
+    Nil        => acc
+    Cons(b, t) => kpr_roots(t, if b.name == "" or b.name == "_start" or kpr_begins(b.name, "__lume_uf_") or kpr_begins(b.name, "__krn_exc_") then Cons(b.name, acc) else acc)
+
+## the rows of the table of functions: four words each, the first the function; after them how many places of lines follow, and two words for each: the
+## place and its line. A row goes with the code it is of
+type KprRows = {n: int, lines: any, texts: any, rest: any, m: int, lns: any}
+fn kpr_quad(s) = let n = count(s) in let a = kpr_blank(s, n, 0) in let b = kpr_blank(s, n, a + 5) in slice(s, b, kpr_name_end(s, n, b))
+fn kpr_rows(xs, k, owner, live, r) = if k <= 0 then {r with rest: xs} else match xs
+    Cons(a, t1) => match t1
+        Cons(b, t2) => match t2
+            Cons(c, t3) => match t3
+                Cons(d, t4) => kpr_rows(t4, k - 1, owner, live, if kpr_live_of(kpr_get(owner, kpr_quad(a)), live) then {r with n: r.n + 1, lines: Cons(d, Cons(c, Cons(b, Cons(a, r.lines)))), texts: Cons(kpr_quad(c), Cons(kpr_quad(b), r.texts))} else r)
+                _           => r
+            _           => r
+        _           => r
+    _           => r
+fn kpr_lns(xs, owner, live, r) = match xs
+    Cons(a, t1) => match t1
+        Cons(b, t2) => kpr_lns(t2, owner, live, if kpr_live_of(kpr_get(owner, kpr_quad(a)), live) then {r with m: r.m + 1, lns: Cons(b, Cons(a, r.lns))} else r)
+        _           => r
+    _           => r
+fn kpr_tab(q, owner, live) =
+    let r = kpr_rows(kpr_drop2(q), toint(kpr_quad(kpr_first(q))), owner, live, kpr_tab0()) in
+    match r.rest
+        Cons(a, t) => kpr_lns(t, owner, live, r)
+        _          => r
+fn kpr_tab0() = {n: 0, lines: Nil, texts: Nil, rest: Nil, m: 0, lns: Nil}
+fn kpr_first(xs) = match xs
+    Cons(a, t) => a
+    _          => "    .quad 0"
+fn kpr_live_of(o, live) = match o
+    Nil        => true
+    Cons(b, t) => kpr_has(live, b)
+fn kpr_quads(xs, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => kpr_quads(t, if kpr_word(s) == ".quad" then Cons(s, acc) else acc)
+fn kpr_drop2(xs) = match xs
+    Cons(a, t) => match t
+        Cons(b, r) => r
+        _          => Nil
+    _          => Nil
+fn kpr_second(xs) = match xs
+    Cons(a, t) => match t
+        Cons(b, r) => b
+        _          => ""
+    _          => ""
+fn kpr_seed(xs, map, acc) = match xs
+    Nil        => acc
+    Cons(x, t) => kpr_seed(t, map, if kpr_has(map, x) then Cons(x, acc) else acc)
+
+## the text again. A block that goes leaves the lines that say which part of the program follows, the sizes the program asks for, and the places of the memory without a value: they are not in the image, and their order means something to who looks for references there
+fn kpr_stays(w) = w == ".section" or w == ".lcomm" or w == ".kernel" or w == ".globl"
+fn kpr_sections(xs, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => kpr_sections(t, if kpr_stays(kpr_word(s)) then Cons(s, acc) else acc)
+fn kpr_over(xs, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => kpr_over(t, Cons(s, acc))
+fn kpr_rev(xs) = kpr_over(xs, Nil)
+fn kpr_write(bs, live, tab, acc) = match bs
+    Nil        => kpr_rev(acc)
+    Cons(b, t) =>
+        if b.name == "__lume_fntab" and kpr_nil(tab.lines) == false then kpr_write(t, live, tab, kpr_over(kpr_rev(tab.lns), Cons("    .quad " + str(tab.m), kpr_over(kpr_rev(tab.lines), Cons("    .quad __lume_uf_end", Cons("    .quad " + str(tab.n), Cons("__lume_fntab:", Cons("    .balign 8", acc))))))))
+        else if kpr_has(live, b.name) then kpr_write(t, live, tab, kpr_over(kpr_rev(b.lines), acc))
+        else kpr_write(t, live, tab, kpr_over(kpr_sections(b.lines, Nil), acc))
+fn kpr_join(xs) = match xs
+    Nil        => ""
+    Cons(a, t) => match t
+        Nil        => a
+        Cons(b, r) => kpr_join(kpr_pairs(xs, Nil))
+fn kpr_pairs(xs, acc) = match xs
+    Nil        => kpr_rev(acc)
+    Cons(a, t) => match t
+        Nil        => kpr_rev(Cons(a, acc))
+        Cons(b, r) => kpr_pairs(r, Cons(a + b, acc))
+fn kpr_nls(xs, acc) = match xs
+    Nil        => kpr_rev(acc)
+    Cons(s, t) => kpr_nls(t, Cons(s + "\n", acc))
+
+fn kpr_at(s, p, i, n) = if i + count(p) > n then false else if ord_at(s, i) == ord_at(p, 0) and slice(s, i, i + count(p)) == p then true else kpr_at(s, p, i + 1, n)
+## the start of a kernel takes the stack lasm makes for it; in the text of a program that only talks about it the line break is written `\n`
+fn kpr_is(asm) = kpr_at(asm, "\n    leaq __krn_stack_top(%rip), %rsp\n", 0, count(asm))
+pub fn kpr_prune(asm: str) -> str = if kpr_is(asm) == false then asm else kpr_go(asm)
+fn kpr_go(asm) =
+    let r = kpr_read(kpr_lines(asm, count(asm), 0, Nil), true, {name: "", lines: Nil, falls: false, next: ""}, Nil, KprNil) in
+    let map = kpr_map(r.blocks, KprNil) in
+    let l1 = kpr_reach(kpr_roots(r.blocks, Nil), map, r.owner, KprNil) in
+    let q = match kpr_get(map, "__lume_fntab")
+        Nil        => Nil
+        Cons(b, t) => kpr_quads(b.lines, Nil)
+    in
+    let tab = (if kpr_quad(kpr_second(q)) == "__lume_uf_end" then kpr_tab(q, r.owner, l1) else kpr_tab0()) in
+    if kpr_has(map, "__lume_fntab") and kpr_nil(tab.lines) then asm
+    else kpr_join(kpr_nls(kpr_write(r.blocks, kpr_reach(kpr_seed(tab.texts, map, Nil), map, r.owner, l1), tab, Nil), Nil))
+
+fn kpr_t_small() = "    .section .rodata\n.Ls_a:\n    .asciz \"gone\"\n.Ls_b:\n    .asciz \"gone kept\"\n__lume_fntab:\n    .quad 2\n    .quad __lume_uf_end\n    .quad kept\n    .quad .Lst0\n    .quad 0\n    .quad 0\n    .quad gone\n    .quad .Lst1\n    .quad 0\n    .quad 0\n    .quad 2\n    .quad .Llng\n    .quad 5\n    .quad .Llnk\n    .quad 7\n.Lst0:\n    .asciz \"kept\"\n.Lst1:\n    .asciz \"gone\"\n    .section .text\n    .globl _start\n__lume_uf_begin:\nkept:\n.Llnk:\n    leaq .Ls_b(%rip), %rdi\n    jne .Lk\n    ret\n.Lk:\n    movq $1, %rax\nafter:\n    ret\n    .p2align 5\ngone:\n.Llng:\n    leaq .Ls_a(%rip), %rdi\n    call other\n    ret\n    .p2align 5\nother:\n    ret\n    .p2align 4\n__krn_exc_0:\n    ret\n__lume_uf_end:\n_start:\n    leaq __krn_stack_top(%rip), %rsp\n    leaq __lume_fntab(%rip), %r11\n    call kept\n    hlt\n"
+fn kpr_t_lines() = kpr_prune(kpr_t_small())
+fn kpr_t_has(p) = let t = kpr_t_lines() in kpr_at(t, p, 0, count(t))
+fn test_kprune_keeps_what_the_start_reaches() = kpr_t_has("\nkept:\n") and kpr_t_has("\nafter:\n") and kpr_t_has(".Ls_b:\n") and kpr_t_has("\n__lume_uf_end:\n")
+fn test_kprune_leaves_out_the_rest() = kpr_t_has("gone:") == false and kpr_t_has("other:") == false and kpr_t_has(".Ls_a:") == false and kpr_t_has(".Lst1:") == false
+fn test_kprune_the_table_counts_its_rows() = kpr_t_has("    .balign 8\n__lume_fntab:\n    .quad 1\n    .quad __lume_uf_end\n    .quad kept\n    .quad .Lst0\n    .quad 0\n    .quad 0\n    .quad 1\n    .quad .Llnk\n    .quad 7\n.Lst0:\n")
+fn test_kprune_a_place_keeps_its_alignment() = kpr_t_has("    ret\n    .p2align 4\n__krn_exc_0:\n") and kpr_t_has(".p2align 5") == false
+fn test_kprune_twice_is_once() = kpr_prune(kpr_t_lines()) == kpr_t_lines()
+fn test_kprune_another_program_is_not_touched() = kpr_prune("a:\n    ret\nb:\n    ret\n") == "a:\n    ret\nb:\n    ret\n"

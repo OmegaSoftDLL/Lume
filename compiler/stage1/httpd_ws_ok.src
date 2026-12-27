@@ -1,0 +1,402 @@
+## httpd_ws_ok.src -- the WebSocket routes of std/httpd running (httpd_websocket), plain and under TLS: the handshake and who may open one, text and
+## binary, a message of 100 KiB in pieces, ping and pong, the codes of an end, what must be refused (RFC 6455), time, a broadcast that reaches
+## clients in two processes, the stop of the server. The client is the one of std/websocket, and the WebSocket of Node when Node is here.
+use httpd
+use websocket
+use cookie
+use tls
+use h2wire
+use lchameleon
+use netctl
+use text
+use testing
+
+## a root, a certificate for localhost and 127.0.0.1 under it, and its key: the ones of httpd2_ok.src, made for the tests, trusted by nobody
+fn wo_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn wo_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn wo_sec1() = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDgA8P+mJF2VGtiVX0QxhimNerD7F0l76+jOGdm/mxGAoAoGCCqGSM49
+AwEHoUQDQgAE3myCygWJSd7i7tjzraIR36TnbjA7+Du2YNR3WbyAB4FCvSDLuK/6
+TCH5PYMLLSIL+MWamGfNY5SEMmLWZBGLXg==
+-----END EC PRIVATE KEY-----
+"""
+
+## --- the server of the tests ---------------------------------------------------------------------------------------------------------
+fn wo_echo(st, m) =
+    if m.kind == "text" and m.data == "boom" then
+        ctfail("a message that cannot be\n")
+    else if m.kind == "text" and m.data == "latin" then
+        httpd_ws_says(st, [httpd_ws_text("caf" + chr(233))])
+    else if m.kind == "text" and m.data == "bye" then
+        httpd_ws_end(httpd_ws_says(st, [httpd_ws_text("going")]), 4001, "asked")
+    else if m.kind == "text" and m.data == "n" then
+        httpd_ws_says(st + 1, [httpd_ws_text(str(st))])
+    else
+        httpd_ws_says(st + 1, [m])
+fn wo_room(hub, st, m) =
+    if m.data == "leave" then
+        httpd_ws_leave(httpd_ws_says(st, [httpd_ws_text("left")]), "room")
+    else
+        let z = httpd_ws_cast(hub, "room", m) in httpd_ws_says(st, Nil)
+fn wo_tick(n) = if n == 3 then httpd_ws_end(httpd_ws_says(n, [httpd_ws_text("done")]), 4000, "ticks") else httpd_ws_in(httpd_ws_says(n + 1, [httpd_ws_text("tick " + str(n))]), 80)
+fn wo_app(hub, log) = httpd_app([
+    httpd_route("GET", "/hello", fn(q) => httpd_text(200, "hello")),
+    httpd_route("POST", "/say", fn(q) => httpd_text(200, str(httpd_ws_cast(hub, httpd_query(q, "to"), httpd_ws_text(q.body))))),
+    httpd_websocket("/echo", {httpd_ws() with msg: fn(st, m) => wo_echo(st, m), max: 200000}),
+    httpd_websocket("/log", {httpd_ws() with msg: fn(st, m) => wo_echo(st, m), close: fn(st, code, why) => fs_append_sync(log, str(code) + " " + why + "|")}),
+    httpd_websocket("/any", {httpd_ws() with origins: ["*"]}),
+    httpd_websocket("/friends", {httpd_ws() with origins: ["https://panel.example"]}),
+    httpd_websocket("/guard", {httpd_ws() with open: fn(q) => if cookie_get(httpd_header(q, "cookie"), "sid") == "s3cret" then httpd_ws_says(0, [httpd_ws_text("in")]) else httpd_ws_refuse(httpd_text(401, "no session\n"))}),
+    httpd_websocket("/proto", {httpd_ws() with open: fn(q) => httpd_ws_proto(httpd_ws_says(0, Nil), httpd_query(q, "p"))}),
+    httpd_websocket("/quiet", {httpd_ws() with idle: 500, ping: 0}),
+    httpd_websocket("/pinged", {httpd_ws() with idle: 900, ping: 250}),
+    httpd_websocket("/tick", {httpd_ws() with open: fn(q) => httpd_ws_in(httpd_ws_says(0, Nil), 80), tick: fn(n) => wo_tick(n)}),
+    httpd_websocket("/room", {httpd_ws() with open: fn(q) => httpd_ws_join(httpd_ws_says(0, [httpd_ws_text("pid " + str(os_getpid()))]), "room"), msg: fn(st, m) => wo_room(hub, st, m)}),
+    httpd_websocket("/slow", {httpd_ws() with queue: 100000, open: fn(q) => httpd_ws_join(httpd_ws_says(0, Nil), "slow"), close: fn(st, code, why) => fs_append_sync(log, str(code) + " " + why + "|")}),
+    httpd_websocket("/upper", {httpd_ws() with open: fn(q) => httpd_ws_join(httpd_ws_says(0, [httpd_ws_text("pid " + str(os_getpid()))]), "room"), cast: [fn(st, m) => httpd_ws_says(st + 1, [httpd_ws_text("#" + str(st) + " " + m.data)])]})
+  ], [fn(q, next) => if q.path == "/echo" and httpd_query(q, "key") == "no" then httpd_text(401, "who are you?\n") else httpd_with(next(q), "X-Mw", "1")])
+fn wo_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in wo_port(f, n - 1)
+fn wo_silent(p, n) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 300) in if fd < 0 then true else let z = net_close(fd) + os_sleep_ms(50) in n > 0 and wo_silent(p, n - 1)
+fn wo_with(tls, workers, test) =
+    let me = "httpd_ws_ok_" + str(os_getpid()) in
+    let f = me + ".port" in
+    let a = fs_remove(f) + (if tls then fs_write_sync(me + ".pem", wo_leaf() + wo_ca()) + fs_write_sync(me + ".key", wo_sec1()) + fs_write_sync(me + ".ca", wo_ca()) else 0) in
+    let hub = httpd_ws_hub(262144) in
+    let o = {httpd_options("127.0.0.1", 0) with workers: workers, log: 0, wait: 1500, drain: 3000, hub: [hub], ready: fn(p) => fs_write_sync(f, str(p)), tls: if tls then [httpd_cert(me + ".pem", me + ".key")] else Nil} in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = httpd_run(o, wo_app(hub, me + ".log")) in let z = os_fd_write(2, r + "\n") in let e = os_exit(0) in false)
+    else
+        let p = wo_port(f, 200) in
+        let s = {port: p, pid: pid, tls: tls, log: me + ".log", hub: hub, ca: me + ".ca"} in
+        let r = p > 0 and wo_up(s, 40) and test(s) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + fs_remove(f) + fs_remove(me + ".pem") + fs_remove(me + ".key") + fs_remove(me + ".ca") + fs_remove(me + ".log") + net_close(hub.tx) in
+        r and wo_silent(p, 100)
+## each test once without TLS and once with it
+fn wo_both(workers, test) = wo_with(false, workers, test) and wo_with(true, workers, test)
+
+## --- a connection of the test: plain or TLS ------------------------------------------------------------------------------------------
+fn wo_conn(p, tls) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    if not tls then
+        (let ep = epoll_create_fd() in let a = epoll_add(ep, fd, 1, 1) in {ok: fd >= 0, tls: false, fd: fd, ep: ep, conn: buf_new(1)})
+    else
+        let t = tls_upgrade_roots(fd, "localhost", 5000, "http/1.1", wo_ca()) in {ok: t.ok == 1, tls: true, fd: fd, ep: 0 - 1, conn: t.conn}
+fn wo_put(t, s) = if not t.ok then false else if t.tls then (tls_send(t.conn, s)).ok == 1 else net_send_str(t.fd, s) >= 0
+## {n, data}: n -2 when nothing came in ms, 0 at the end
+fn wo_get(t, ms) =
+    if not t.ok then
+        {n: 0, data: ""}
+    else if t.tls then
+        (let r = tls_recv(t.conn, 65536, ms) in if r.ok == 1 then {n: count(r.data), data: r.data} else if r.closed == 1 then {n: 0, data: ""} else {n: 0 - 2, data: ""})
+    else
+        let e = epoll_wait_ev(t.ep, ms) in
+        if e.tag < 0 then {n: 0 - 2, data: ""} else let r = net_recv_some(t.fd, 65536) in if r.n < 0 and r.n != 0 - 2 then {n: 0, data: ""} else r
+fn wo_end(t) = if not t.ok then 0 else if t.tls then tls_close(t.conn) else net_close(t.ep) + net_close(t.fd)
+fn wo_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else wo_find(s, w, i + 1)
+fn wo_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + slice(got, 0, 700) + "\nwant: " + slice(want, 0, 700) + "\n") in false
+## a request of HTTP and all that comes until the server ends the connection
+fn wo_all(t, acc) = let g = wo_get(t, 3000) in if g.n <= 0 then acc else wo_all(t, acc + g.data)
+fn wo_http(s, text) = let t = wo_conn(s.port, s.tls) in let a = wo_put(t, text) in let r = wo_all(t, "") in let z = wo_end(t) in r
+fn wo_req(line, more) = line + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + more + "\r\n"
+fn wo_code(r) = slice(r, 9, 12)
+fn wo_up(s, n) = if wo_code(wo_http(s, wo_req("GET /hello", ""))) == "200" then true else if n == 0 then false else let z = os_sleep_ms(100) in wo_up(s, n - 1)
+
+## --- the client: the request of std/websocket, its frames with a mask, its reader ----------------------------------------------------
+fn wo_key4() = let n = os_monotonic_ns() in chr(n % 251) + chr(n / 7 % 253) + chr(n / 131 % 255) + chr(n / 1009 % 256)
+fn wo_host(s) = "localhost:" + str(s.port)
+fn wo_head(t, acc, n) =
+    let i = wo_find(acc, "\r\n\r\n", 0) in
+    if i >= 0 then
+        {head: slice(acc, 0, i), rest: slice(acc, i + 4, count(acc))}
+    else
+        let g = wo_get(t, 3000) in
+        if g.n <= 0 or n == 0 then {head: acc, rest: ""} else wo_head(t, acc + g.data, n - 1)
+fn wo_client(s, path, heads) =
+    let t = wo_conn(s.port, s.tls) in
+    let key = "0123456789abcdef" in
+    let rq = websocket_request(wo_host(s), path, key) in
+    let a = wo_put(t, slice(rq, 0, count(rq) - 2) + heads + "\r\n") in
+    let r = wo_head(t, "", 50) in
+    {t: t, ok: a and websocket_agrees(r.head, key), head: r.head, rd: websocket_client(2000000), evs: Nil, first: r.rest, over: false}
+fn wo_say(c, kind, data) = wo_put(c.t, websocket_mask(kind, data, wo_key4()))
+## a frame with another first byte (a piece of a message, bits that may not be set)
+fn wo_raw(c, first, data) = let f = websocket_mask("binary", data, wo_key4()) in wo_put(c.t, chr(first) + slice(f, 1, count(f)))
+fn wo_bye(c) = wo_end(c.t)
+## the next thing that came: {kind, data} of the reader, or the kind "none" (nothing in ms), "eof" (the server ended the connection), "bad" (what the
+## server sent is not WebSocket)
+fn wo_next(c, ms) = match c.evs
+    Cons(e, t) => {c: {c with evs: t}, e: e}
+    Nil        =>
+        if c.over then
+            {c: c, e: {kind: "eof", data: ""}}
+        else if c.first != "" then
+            wo_fed({c with first: ""}, c.first, ms)
+        else
+            let g = wo_get(c.t, ms) in
+            if g.n == 0 - 2 then {c: c, e: {kind: "none", data: ""}} else if g.n <= 0 then {c: {c with over: true}, e: {kind: "eof", data: ""}} else wo_fed(c, g.data, ms)
+fn wo_fed(c, data, ms) = let r = websocket_feed(c.rd, data) in if r.bad != "" then {c: {c with rd: r.w}, e: {kind: "bad", data: r.bad}} else wo_next({c with rd: r.w, evs: r.events}, ms)
+fn wo_sum(s, i, v) = if i >= count(s) then v else wo_sum(s, i + 1, (v * 31 + ord_at(s, i) + 1) % 1000003)
+fn wo_show(e) = e.kind + "=" + (if count(e.data) > 60 then "#" + str(count(e.data)) + ":" + str(wo_sum(e.data, 0, 7)) else e.data) + ";"
+## the next n things as a text, "text=hi;close=1000 bye;eof=;"; it stops at the first "none", "eof" or "bad". A close is answered with a close, as a client does
+fn wo_take(c, n, ms, acc) =
+    if n == 0 then
+        {c: c, s: acc}
+    else
+        let r = wo_next(c, ms) in
+        let a = (if r.e.kind == "close" then wo_say(r.c, "close", "") else false) in
+        if r.e.kind == "eof" or r.e.kind == "none" or r.e.kind == "bad" then {c: r.c, s: acc + wo_show(r.e)} else wo_take(r.c, n - 1, ms, acc + wo_show(r.e))
+## one conversation: what is sent (raw frames as texts are made by the caller), then the next n things
+fn wo_talk(s, path, sends, n) =
+    let c = wo_client(s, path, "") in
+    let a = wo_puts(c, sends) in
+    let r = wo_take(c, n, 3000, if c.ok then "" else "no handshake: " + c.head) in
+    let z = wo_bye(r.c) in
+    r.s
+fn wo_puts(c, xs) = match xs
+    Nil        => true
+    Cons(h, t) => wo_put(c.t, h) and wo_puts(c, t)
+fn wo_m(kind, data) = websocket_mask(kind, data, "wxyz")
+fn wo_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + wo_rep(s, n - 1) else let h = wo_rep(s, n / 2) in h + h
+fn wo_bytes(i, n, acc) = if i >= n then str_join(acc, "") else wo_bytes(i + 1, n, Cons(chr((n - 1 - i) * 7 % 256), acc))
+
+## --- the handshake -------------------------------------------------------------------------------------------------------------------
+fn wo_opens(s, path, heads) = let c = wo_client(s, path, heads) in let z = wo_bye(c) in (if c.ok then "101" else wo_code(c.head)) + " "
+fn wo_shakes(s) =
+    let c = wo_client(s, "/echo", "") in
+    let z = wo_bye(c) in
+    let plain = wo_http(s, wo_req("GET /echo", "")) in
+    let old = wo_http(s, wo_req("GET /echo", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 8\r\n")) in
+    let short = wo_http(s, wo_req("GET /echo", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2hvcnQ=\r\nSec-WebSocket-Version: 13\r\n")) in
+    let post = wo_http(s, wo_req("POST /echo", "Content-Length: 0\r\n")) in
+    wo_is(str(c.ok) + " " + str(wo_find(c.head, "Sec-WebSocket-Accept: BACScCJPNqyz+UBoqMH89VmURoA=", 0) > 0) + " " + str(wo_find(c.head, "X-Mw: 1", 0) > 0) + " " + str(wo_find(c.head, "\r\nDate: ", 0) > 0), "1 1 1 1") and
+    wo_is(wo_code(plain) + " " + str(wo_find(plain, "\r\nUpgrade: websocket\r\n", 0) > 0) + " " + str(wo_find(plain, "\r\nSec-WebSocket-Version: 13\r\n", 0) > 0) + " " + wo_code(old) + " " + wo_code(short) + " " + wo_code(post), "426 1 1 426 426 405") and
+    wo_is(wo_opens(s, "/echo?key=no", "") + wo_opens(s, "/none", "") + wo_opens(s, "/echo?key=yes", ""), "401 404 101 ")
+fn test_ws_handshake() = wo_both(1, fn(s) => wo_shakes(s))
+
+## who may open one: a page of the same site (and what is no browser, which names no Origin), the sites the route names, any site with "*"; then what the
+## program says of the request: here the cookie of a session; and the protocol, one of those the client offered
+fn wo_origin(o) = "Origin: " + o + "\r\n"
+fn wo_guards(s) =
+    let mine = (if s.tls then "https://" else "http://") + wo_host(s) in
+    wo_is(wo_opens(s, "/echo", wo_origin(mine)) + wo_opens(s, "/echo", wo_origin("https://" + wo_host(s))) + wo_opens(s, "/echo", wo_origin("https://evil.example")) + wo_opens(s, "/echo", wo_origin("null")) + wo_opens(s, "/any", wo_origin("https://evil.example")) + wo_opens(s, "/friends", wo_origin("https://panel.example")) + wo_opens(s, "/friends", wo_origin("https://panel.example.evil.example")) + wo_opens(s, "/friends", wo_origin(mine)), "101 101 403 403 101 101 403 101 ") and
+    wo_is(wo_opens(s, "/guard", "") + wo_opens(s, "/guard", "Cookie: sid=wrong\r\n") + wo_opens(s, "/guard", "Cookie: a=1; sid=s3cret\r\n"), "401 401 101 ") and
+    wo_protos(s)
+fn wo_protos(s) =
+    let a = wo_client(s, "/proto?p=scada.v2", "Sec-WebSocket-Protocol: scada.v1, scada.v2\r\n") in
+    let b = wo_client(s, "/proto?p=other", "Sec-WebSocket-Protocol: scada.v1, scada.v2\r\n") in
+    let d = wo_client(s, "/proto?p=", "Sec-WebSocket-Protocol: scada.v1\r\n") in
+    let z = wo_bye(a) + wo_bye(b) + wo_bye(d) in
+    wo_is(str(a.ok) + " " + str(wo_find(a.head, "\r\nSec-WebSocket-Protocol: scada.v2", 0) > 0) + " " + wo_code(b.head) + " " + str(d.ok) + " " + str(wo_find(d.head, "Sec-WebSocket-Protocol", 0)), "1 1 500 1 -1")
+fn test_ws_who_may_open() = wo_both(1, fn(s) => wo_guards(s))
+
+## --- messages ------------------------------------------------------------------------------------------------------------------------
+fn wo_echoes(s) =
+    let all = wo_bytes(0, 256, Nil) in
+    wo_is(wo_talk(s, "/echo", [wo_m("text", "olá, mundo"), wo_m("binary", all), wo_m("text", ""), wo_m("text", "n"), wo_m("binary", "")], 5), "text=olá, mundo;binary=" + slice(wo_show({kind: "", data: all}), 1, 99) + "text=;text=3;binary=;") and
+    wo_is(wo_talk(s, "/echo", [wo_m("text", "a") + wo_m("text", "b") + slice(wo_m("text", "cde"), 0, 4), slice(wo_m("text", "cde"), 4, 99)], 3), "text=a;text=b;text=cde;")
+fn test_ws_echo_text_and_binary() = wo_both(1, fn(s) => wo_echoes(s))
+
+## 100 KiB in seven pieces, a ping between two of them (5.4: a control frame may come in the middle of a message)
+fn wo_pieces(s) =
+    let d = wo_bytes(0, 102400, Nil) in
+    let c = wo_client(s, "/echo", "") in
+    let a = wo_raw(c, 2, slice(d, 0, 16000)) and wo_raw(c, 0, slice(d, 16000, 32000)) and wo_raw(c, 0, slice(d, 32000, 32001)) and wo_say(c, "ping", "between") and wo_raw(c, 0, slice(d, 32001, 64000)) and wo_raw(c, 0, "") and wo_raw(c, 0, slice(d, 64000, 100000)) and wo_raw(c, 128, slice(d, 100000, 102400)) in
+    let r = wo_take(c, 2, 5000, "") in
+    let z = wo_bye(r.c) in
+    wo_is(str(c.ok) + str(a) + " " + r.s, "11 pong=between;" + wo_show({kind: "binary", data: d}))
+fn test_ws_a_message_of_100_kib_in_pieces() = wo_both(1, fn(s) => wo_pieces(s))
+
+## the server answers a ping with the same bytes; it sends its own when the client is silent, and a client that answers them stays; one that is silent for
+## `idle` is ended with 1001
+fn wo_pong(c, n, acc) =
+    if n == 0 then
+        {c: c, s: acc}
+    else
+        let r = wo_next(c, 2000) in
+        let a = (if r.e.kind == "ping" then wo_say(r.c, "pong", r.e.data) else false) in
+        wo_pong(r.c, n - 1, acc + wo_show(r.e))
+fn wo_pings(s) =
+    let t0 = os_monotonic_ns() in
+    let c = wo_client(s, "/pinged", "") in
+    let r = wo_pong(c, 5, "") in
+    let alive = (os_monotonic_ns() - t0) / 1000000 in
+    let e = wo_take(r.c, 3, 3000, "") in
+    let ms = (os_monotonic_ns() - t0) / 1000000 - alive in
+    let z = wo_bye(e.c) in
+    let q0 = os_monotonic_ns() in
+    let q = wo_talk(s, "/quiet", Nil, 2) in
+    let qms = (os_monotonic_ns() - q0) / 1000000 in
+    wo_is(wo_talk(s, "/echo", [wo_m("ping", "are you there"), wo_m("ping", ""), wo_m("pong", "nobody asked"), wo_m("text", "after")], 3), "pong=are you there;pong=;text=after;") and
+    wo_is(r.s + " " + e.s + " " + str(alive > 1100 and alive < 3000) + " " + str(ms > 700 and ms < 2500), "ping=;ping=;ping=;ping=;ping=; ping=;close=1001 idle;eof=; 1 1") and
+    wo_is(q + " " + str(qms > 400 and qms < 2500), "close=1001 idle;eof=; 1")
+fn test_ws_ping_pong_and_silence() = wo_both(1, fn(s) => wo_pings(s))
+
+## --- the end -------------------------------------------------------------------------------------------------------------------------
+fn wo_wait_log(f, want, n) = let t = fs_read_file(f) in if t == want or n == 0 then t else let z = os_sleep_ms(50) in wo_wait_log(f, want, n - 1)
+fn wo_ends(s) =
+    let cut = wo_client(s, "/log", "") in
+    let a = wo_say(cut, "text", "x") in
+    let b = wo_take(cut, 1, 3000, "") in
+    let z = wo_bye(b.c) in
+    wo_is(wo_talk(s, "/log", [wo_m("close", "1000 bye")], 2), "close=1000 ;eof=;") and wo_is(wo_talk(s, "/log", [wo_m("close", "")], 2), "close=;eof=;") and
+    wo_is(wo_talk(s, "/log", [wo_m("text", "bye"), wo_m("close", "4001 "), wo_m("text", "too late")], 3), "text=going;close=4001 asked;eof=;") and
+    wo_is(wo_talk(s, "/log", [wo_m("text", "boom")], 2), "close=1011 ;eof=;") and wo_is(wo_talk(s, "/echo", [wo_m("text", "latin")], 2), "close=1011 ;eof=;") and wo_is(wo_talk(s, "/log", [wo_m("close", "3999 ours") + wo_m("text", "after the end")], 2), "close=3999 ;eof=;") and
+    wo_is(b.s + wo_wait_log(s.log, "1006 |1000 bye|1005 |4001 asked|1011 |3999 ours|", 60), "text=x;1006 |1000 bye|1005 |4001 asked|1011 |3999 ours|") and
+    wo_is(wo_talk(s, "/tick", Nil, 6), "text=tick 0;text=tick 1;text=tick 2;text=done;close=4000 ticks;eof=;")
+fn test_ws_close_codes() = wo_both(1, fn(s) => wo_ends(s))
+
+## what RFC 6455 says a server must refuse, each with its code, and the connection ends: a frame without a mask (5.1), a text that is not UTF-8 (8.1), a
+## control frame of more than 125 bytes or in pieces (5.5), bits and kinds that do not exist (5.2), pieces out of order (5.4), a message over `max`, a
+## code of an end that may not be on the wire (7.4.1), a length written longer than it needs (5.2)
+fn wo_r1(first, data) = let f = wo_m("binary", data) in chr(first) + slice(f, 1, count(f))
+fn wo_refusals(s) =
+    wo_is(wo_talk(s, "/echo", [websocket_frame("text", "no mask")], 2) + wo_talk(s, "/echo", [wo_m("text", "ok" + chr(255))], 2) + wo_talk(s, "/echo", [wo_r1(1, chr(206)) + wo_r1(128, chr(169) + chr(237) + chr(160) + chr(128))], 2), "close=1002 ;eof=;close=1007 ;eof=;close=1007 ;eof=;") and
+    wo_is(wo_talk(s, "/echo", [wo_r1(137, wo_rep("p", 126))], 2) + wo_talk(s, "/echo", [wo_r1(9, "piece")], 2) + wo_talk(s, "/echo", [wo_r1(136, wo_rep("c", 126))], 2), "close=1002 ;eof=;close=1002 ;eof=;close=1002 ;eof=;") and
+    wo_is(wo_talk(s, "/echo", [wo_r1(193, "rsv")], 2) + wo_talk(s, "/echo", [wo_r1(131, "kind 3")], 2) + wo_talk(s, "/echo", [wo_r1(139, "kind 11")], 2), "close=1002 ;eof=;close=1002 ;eof=;close=1002 ;eof=;") and
+    wo_is(wo_talk(s, "/echo", [wo_r1(128, "no beginning")], 2) + wo_talk(s, "/echo", [wo_r1(1, "a") + wo_r1(129, "another")], 2), "close=1002 ;eof=;close=1002 ;eof=;") and
+    wo_is(wo_talk(s, "/echo", [wo_m("binary", wo_rep("x", 200001))], 2) + wo_talk(s, "/echo", [wo_r1(2, wo_rep("x", 150000)) + wo_r1(128, wo_rep("x", 50001))], 2) + wo_talk(s, "/echo", [wo_m("binary", wo_rep("x", 200000))], 1), "close=1009 ;eof=;close=1009 ;eof=;" + wo_show({kind: "binary", data: wo_rep("x", 200000)})) and
+    wo_is(wo_talk(s, "/echo", [wo_m("close", "1005 ")], 2) + wo_talk(s, "/echo", [wo_m("close", "999 x")], 2) + wo_talk(s, "/echo", [wo_r1(136, "x")], 2) + wo_talk(s, "/echo", [wo_r1(136, chr(3) + chr(232) + chr(255))], 2), "close=1002 ;eof=;close=1002 ;eof=;close=1002 ;eof=;close=1007 ;eof=;") and
+    wo_is(wo_talk(s, "/echo", [chr(130) + chr(254) + chr(0) + chr(5) + "wxyzhello"], 2) + wo_talk(s, "/echo", [wo_m("text", "still served")], 1), "close=1002 ;eof=;text=still served;")
+fn test_ws_refuses_what_the_protocol_forbids() = wo_both(1, fn(s) => wo_refusals(s))
+
+## --- to all: a broadcast reaches the connections of every process ----------------------------------------------------------------------
+## clients of /room until two of them are in different processes (each is told the process it is in); the ones before stay open. The server says that it is
+## ready before its processes exist, and on Windows making one takes time: a moment between two tries
+fn wo_pid(s, path) = let c = wo_client(s, path, "") in let r = wo_next(c, 3000) in {c: r.c, pid: if r.e.kind == "text" then r.e.data else "none"}
+fn wo_other(s, a, n, extra) = let b = wo_pid(s, "/room") in if b.pid != a.pid and b.pid != "none" then {b: b, extra: extra} else if n == 0 then {b: b, extra: extra} else let z = os_sleep_ms(100) in wo_other(s, a, n - 1, Cons(b, extra))
+fn wo_byes(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => wo_bye(h.c) + wo_byes(t)
+fn wo_hearers(s, want, n) = let h = httpd_ws_hearers(s.hub) in if h == want or n == 0 then h else let z = os_sleep_ms(50) in wo_hearers(s, want, n - 1)
+fn wo_heard(c, ms) = let r = wo_take(c, 1, ms, "") in r
+fn wo_casts(s) =
+    let a = wo_pid(s, "/room") in
+    let o = wo_other(s, a, 60, Nil) in
+    let b = o.b in
+    let u = wo_pid(s, "/upper") in
+    let e = wo_client(s, "/echo", "") in
+    let n = 3 + count(o.extra) in
+    let h1 = wo_hearers(s, n, 60) in
+    ## from a connection: its process writes to the hub, both processes give it to their own
+    let s1 = wo_say(a.c, "text", "from a client") in
+    let a1 = wo_heard(a.c, 3000) in
+    let b1 = wo_heard(b.c, 3000) in
+    let u1 = wo_heard(u.c, 3000) in
+    ## from a route of HTTP, in whichever process answers it
+    let say = wo_http(s, wo_req("POST /say?to=room", "Content-Length: 9\r\n") + "from http") in
+    let a2 = wo_heard(a1.c, 3000) in
+    let b2 = wo_heard(b1.c, 3000) in
+    let u2 = wo_heard(u1.c, 3000) in
+    ## from a process that is no worker of the server: this one, which made the hub
+    let c3 = httpd_ws_cast(s.hub, "room", httpd_ws_binary("from" + chr(0) + "outside")) and httpd_ws_cast(s.hub, "nobody hears this", httpd_ws_text("x")) and not httpd_ws_cast(s.hub, "room", httpd_ws_text(wo_rep("x", 70000))) and not httpd_ws_cast(s.hub, "room", httpd_ws_text("caf" + chr(233))) in
+    let a3 = wo_heard(a2.c, 3000) in
+    let b3 = wo_heard(b2.c, 3000) in
+    ## one that left hears no more; the others do
+    let s4 = wo_say(a3.c, "text", "leave") in
+    let a4 = wo_heard(a3.c, 3000) in
+    let h2 = wo_hearers(s, n - 1, 60) in
+    let c5 = httpd_ws_cast(s.hub, "room", httpd_ws_text("after a left")) in
+    let b5 = wo_heard(b3.c, 3000) in
+    let a5 = wo_heard(a4.c, 300) in
+    let e5 = wo_heard(e, 100) in
+    let z = wo_bye(a5.c) + wo_bye(b5.c) + wo_bye(u2.c) + wo_bye(e5.c) + wo_byes(o.extra) in
+    let h3 = wo_hearers(s, 0, 60) in
+    wo_is(str(a.pid != b.pid) + " " + str(slice(a.pid, 0, 4) == "pid " and slice(b.pid, 0, 4) == "pid ") + " " + str(h1 == n) + " " + str(h2 == n - 1) + " " + str(h3) + " " + str(httpd_ws_lost(s.hub)), "1 1 1 1 0 0") and
+    wo_is(a1.s + b1.s + u1.s, "text=from a client;text=from a client;text=#0 from a client;") and
+    wo_is(slice(say, wo_find(say, "\r\n\r\n", 0) + 4, count(say)) + " " + a2.s + b2.s + u2.s, "1 text=from http;text=from http;text=#1 from http;") and
+    wo_is(str(c3) + " " + a3.s + b3.s, "1 binary=from" + chr(0) + "outside;binary=from" + chr(0) + "outside;") and
+    wo_is(str(s4 and c5) + " " + a4.s + b5.s + a5.s + e5.s, "1 text=left;text=after a left;none=;none=;")
+fn test_ws_broadcast_reaches_two_processes() = wo_both(2, fn(s) => wo_casts(s))
+
+## a process that reads the hub too late loses messages and they are counted: here nobody is late, and 300 messages of 1 KiB (more than the hub
+## holds at once) all arrive, in order, at a client of each process
+fn wo_flood(hub, i, n) = if i >= n then true else httpd_ws_cast(hub, "room", httpd_ws_text(str(i) + " " + wo_rep("m", 1000))) and (let z = (if i % 20 == 19 then os_sleep_ms(30) else 0) in wo_flood(hub, i + 1, n))
+fn wo_drink(c, i, n) = if i >= n then {c: c, s: "all"} else let r = wo_next(c, 3000) in if r.e.kind == "text" and slice(r.e.data, 0, count(str(i)) + 1) == str(i) + " " and count(r.e.data) == count(str(i)) + 1001 then wo_drink(r.c, i + 1, n) else {c: r.c, s: "at " + str(i) + ": " + wo_show(r.e)}
+fn wo_floods(s) =
+    let a = wo_pid(s, "/room") in
+    let o = wo_other(s, a, 60, Nil) in
+    let h = wo_hearers(s, 2 + count(o.extra), 60) in
+    let f = wo_flood(s.hub, 0, 300) in
+    let ra = wo_drink(a.c, 0, 300) in
+    let rb = wo_drink(o.b.c, 0, 300) in
+    let z = wo_bye(ra.c) + wo_bye(rb.c) + wo_byes(o.extra) in
+    wo_is(str(a.pid != o.b.pid) + str(f) + " " + ra.s + " " + rb.s + " " + str(httpd_ws_lost(s.hub)), "11 all all 0")
+fn test_ws_many_broadcasts_in_order() = wo_with(false, 2, fn(s) => wo_floods(s))
+
+## a client that does not read: when more than `queue` bytes wait for it after a broadcast the server ends the connection, and the program is told
+fn wo_pour(s, i, n) = if i >= n or httpd_ws_hearers(s.hub) == 0 then i else let a = httpd_ws_cast(s.hub, "slow", httpd_ws_binary(wo_rep("s", 50000))) in let z = os_sleep_ms(10) in wo_pour(s, i + 1, n)
+fn wo_slows(s) =
+    let c = wo_client(s, "/slow", "") in
+    let h = wo_hearers(s, 1, 60) in
+    let n = wo_pour(s, 0, 2000) in
+    let l = wo_wait_log(s.log, "1008 it does not take what it is sent|", 60) in
+    let z = wo_bye(c) in
+    wo_is(str(c.ok) + " " + str(h) + " " + str(n > 1 and n < 2000) + " " + l, "1 1 1 1008 it does not take what it is sent|")
+fn test_ws_a_client_that_does_not_read_is_cut() = wo_both(1, fn(s) => wo_slows(s))
+
+## --- the stop of the server: every WebSocket is ended with 1001, and the server waits for the answer of each ---------------------------
+fn wo_stops(s) =
+    let c = wo_client(s, "/echo", "") in
+    let a = wo_say(c, "text", "before") in
+    let r = wo_take(c, 1, 3000, "") in
+    let k = os_kill(s.pid, 15) in
+    let e = wo_take(r.c, 1, 4000, "") in
+    let f = wo_take(e.c, 1, 4000, "") in
+    let z = wo_bye(f.c) in
+    wo_is(r.s + e.s + f.s, "text=before;close=1001 the server stops;eof=;")
+fn test_ws_the_server_stops() = wo_both(2, fn(s) => wo_stops(s))
+
+## --- over HTTP/2 the address answers "HTTP/1.1 is needed" (RST_STREAM 13) and the connection goes on: a browser opens its WebSocket by HTTP/1.1 ---
+fn wo_h2all(t, acc, n) = let g = wo_get(t, 700) in if g.n <= 0 or n == 0 then acc else wo_h2all(t, acc + g.data, n - 1)
+fn wo_h2get(sid, path) = h2_head_frames(hp_encode([{k: ":method", v: "GET"}, {k: ":scheme", v: "http"}, {k: ":path", v: path}, {k: ":authority", v: "localhost"}], ""), sid, 16384, true, true)
+fn wo_h2(s) =
+    let t = wo_conn(s.port, false) in
+    let a = wo_put(t, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame_bytes(4, 0, 0, "") + wo_h2get(1, "/echo") + wo_h2get(3, "/hello")) in
+    let r = wo_h2all(t, "", 20) in
+    let z = wo_end(t) in
+    wo_is(str(a) + " " + str(wo_find(r, chr(0) + chr(0) + chr(4) + chr(3) + chr(0) + chr(0) + chr(0) + chr(0) + chr(1) + chr(0) + chr(0) + chr(0) + chr(13), 0) > 0) + " " + str(wo_find(r, "hello", 0) > 0), "1 1 1")
+fn test_ws_http2_says_http11_is_needed() = wo_with(false, 1, fn(s) => wo_h2(s))
+
+## --- the WebSocket of Node (another implementation of the protocol and of TLS), when Node is on this machine ---------------------------
+fn wo_node() = """const p = process.argv[1], scheme = process.argv[2], out = [];
+(async () => {{
+  const ws = new WebSocket(scheme + '://127.0.0.1:' + p + '/echo'); ws.binaryType = 'arraybuffer';
+  await new Promise((ok, no) => {{ ws.onopen = ok; ws.onerror = e => no('no connection ' + (e.message || '')); });
+  const next = () => new Promise(ok => {{ ws.onmessage = e => ok(e.data); });
+  let m = next(); ws.send('olá do Node'); out.push(await m);
+  const big = new Uint8Array(100000).map((_, i) => i * 7 % 256);
+  m = next(); ws.send(big); const b = new Uint8Array(await m); out.push(b.length === big.length && b.every((v, i) => v === big[i]));
+  m = next(); const end = new Promise(ok => {{ ws.onclose = e => ok(e.code + ' ' + e.reason + ' ' + e.wasClean); });
+  ws.send('bye'); out.push(await m); out.push(await end);
+  console.log(out.join('|')); process.exit(0);
+})().catch(e => {{ console.log('failed ' + e); process.exit(1); });
+"""
+fn wo_exec(prog, args) = let f = "httpd_ws_ok_" + str(os_getpid()) + ".out" in let r = os_run_capture_timeout(prog, args, f, f, 60000) in let o = fs_read_file(f) in let z = fs_remove(f) in o
+fn wo_nodes(s) =
+    let node = chameleon_runtime("node") in
+    let e = (if s.tls then os_setenv("NODE_EXTRA_CA_CERTS", s.ca) else 0) in
+    node == "" or wo_is(wo_exec(node, ["-e", wo_node(), str(s.port), if s.tls then "wss" else "ws"]), "olá do Node|true|going|4001 asked true\n")
+fn test_ws_with_the_client_of_node() = wo_both(1, fn(s) => wo_nodes(s))

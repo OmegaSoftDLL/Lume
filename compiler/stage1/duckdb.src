@@ -1,0 +1,175 @@
+## duckdb.src -- DuckDB through the chameleon (`use std/duckdb`): the real DuckDB library (its C API), not a
+## reimplementation. One module for every system: it is written against a chameleon door value.
+##     Linux, macOS: use std/cabi      ... duckdb_open(cabi_door(), "app.duckdb")       (libduckdb.so of the system)
+##     Windows:  use lchameleon    ... duckdb_open_lib(chameleon_door(), lib, path) (duckdb.dll opened by the program)
+##     macOS:    use std/cabi      ... duckdb_open_lib(cabi_door(), lib, path)      (libduckdb.dylib, under contract)
+## Run against libduckdb 2.0.1 on Linux and macOS (duckdb_ok.src with LUME_TEST_DUCKDB_LIB) and on Windows
+## (tests/chameleon/db/db_windows_ok.src).
+## DuckDB is seldom a system library: where it is a file the program brought, open it under contract with
+## (door.open_pinned)(path, sha256) and pass the library to duckdb_open_lib.
+##
+##   duckdb_open(door, path) -> {ok, db, err}             path of the database file (created when absent), ":memory:"
+##   duckdb_open_lib(door, lib, path)                     the same over a library the program opened itself
+##   duckdb_exec(db, sql) -> {ok, err}                    statements without results (several, separated by ;)
+##   duckdb_query(db, sql, params) -> {ok, cols, rows, changed, err}
+##                                                        one statement; params is a list of values bound to $1 $2 ...
+##                                                        (or ? in order), each as what it is: an int as BIGINT, a float as
+##                                                        DOUBLE, a decimal as DECIMAL, a bool, a buffer as BLOB, None as
+##                                                        NULL, a text as VARCHAR; cols: list of column names; rows: list of
+##                                                        rows, a row is a list of strings (NULL is ""); changed: the
+##                                                        rows an insert, update or delete touched
+##   duckdb_query_typed(db, sql, params)                  the same, a cell is {t, v}: t "null" "bool" "int" "float"
+##                                                        "numeric" "text" "blob" "date" "time" "timestamp" "interval"
+##                                                        "uuid" "other"; v is DuckDB's text for the value
+##   duckdb_source(db)          for std/data: table[Row].in_db(duckdb_source(db), "table") is a table that query asks here
+##   duckdb_version(db) -> str                            the library's version ("v1.1.3")
+##   duckdb_close(db) -> 1/0
+use dbvalue
+fn dk_fail(err) = {ok: 0, db: {ok: 0, h: 0, con: 0, door: {ok: 0}, lib: {ok: 0, h: 0, err: ""}}, err: err}
+fn dk_f(db, name) = (db.door.sym)(db.lib, name)
+fn dk_call(db, name, sig, args) = (db.door.call)(dk_f(db, name), sig, args)
+fn dk_missing(door, lib, names) = match names
+    Nil        => ""
+    Cons(h, t) => if (door.sym)(lib, h) == 0 then h else dk_missing(door, lib, t)
+fn duckdb_open_lib(door, lib, path) =
+    if door.ok != 1 or lib.ok != 1 then
+        dk_fail(if door.ok != 1 then "no chameleon door" else lib.err)
+    else
+        let miss = dk_missing(door, lib, ["duckdb_open", "duckdb_connect", "duckdb_disconnect", "duckdb_close", "duckdb_query", "duckdb_prepare", "duckdb_prepare_error", "duckdb_bind_varchar", "duckdb_bind_int64", "duckdb_bind_double", "duckdb_bind_boolean", "duckdb_bind_decimal", "duckdb_bind_blob", "duckdb_bind_null", "duckdb_execute_prepared", "duckdb_destroy_prepare", "duckdb_result_error", "duckdb_column_count", "duckdb_row_count", "duckdb_column_name", "duckdb_column_type", "duckdb_value_is_null", "duckdb_value_varchar", "duckdb_rows_changed", "duckdb_destroy_result", "duckdb_free", "duckdb_library_version"]) in
+        if miss != "" then
+            dk_fail("the library does not export " + miss)
+        else
+            let pdb = buf_new(8) in
+            let pcon = buf_new(8) in
+            let name = (door.cstr)(path) in
+            let rc = (door.call)((door.sym)(lib, "duckdb_open"), "wii", [buf_addr(name), buf_addr(pdb)]) in
+            let h = buf_get_u64le(pdb, 0) in
+            if buf_len(name) == 0 or rc != 0 or h == 0 then
+                dk_fail("cannot open " + path)
+            else
+                let rc2 = (door.call)((door.sym)(lib, "duckdb_connect"), "wii", [h, buf_addr(pcon)]) in
+                let con = buf_get_u64le(pcon, 0) in
+                if rc2 != 0 or con == 0 then
+                    (let c = (door.call)((door.sym)(lib, "duckdb_close"), "vi", [buf_addr(pdb)]) in let kept = buf_len(pdb) in dk_fail("cannot connect to " + path))
+                else
+                    {ok: 1, db: {ok: 1, h: h, con: con, door: door, lib: lib}, err: ""}
+fn duckdb_open(door, path) = if door.ok != 1 then dk_fail("no chameleon door") else duckdb_open_lib(door, (door.open)(if door.os == "windows" then "duckdb.dll" else "libduckdb.so"), path)
+## duckdb_disconnect and duckdb_close take the ADDRESS of the handle
+fn duckdb_close(db) =
+    if db.ok != 1 or db.h == 0 then
+        0
+    else
+        let pcon = buf_set_u64le(buf_new(8), 0, db.con) in
+        let pdb = buf_set_u64le(buf_new(8), 0, db.h) in
+        let a = dk_call(db, "duckdb_disconnect", "vi", [buf_addr(pcon)]) in
+        let b = dk_call(db, "duckdb_close", "vi", [buf_addr(pdb)]) in
+        if buf_len(pcon) == 8 and buf_len(pdb) == 8 then 1 else 0
+fn duckdb_version(db) = if db.ok != 1 then "" else (db.door.str_at)(dk_call(db, "duckdb_library_version", "i", Nil), 64)
+fn dk_type_name(t) =
+    if t == 1 then "bool"
+    else if (t >= 2 and t <= 9) or t == 16 or t == 32 then "int"
+    else if t == 10 or t == 11 then "float"
+    else if t == 12 or (t >= 20 and t <= 22) or t == 31 then "timestamp"
+    else if t == 13 then "date"
+    else if t == 14 or t == 30 then "time"
+    else if t == 15 then "interval"
+    else if t == 17 then "text"
+    else if t == 18 then "blob"
+    else if t == 19 then "numeric"
+    else if t == 27 then "uuid"
+    else "other"
+fn dk_cols(db, res, i, acc) = if i < 0 then acc else dk_cols(db, res, i - 1, Cons((db.door.str_at)(dk_call(db, "duckdb_column_name", "iii", [buf_addr(res), i]), 1024), acc))
+fn dk_types(db, res, i, acc) = if i < 0 then acc else dk_types(db, res, i - 1, Cons(dk_type_name(dk_call(db, "duckdb_column_type", "wii", [buf_addr(res), i])), acc))
+fn dk_nth(xs, i) = match xs
+    Nil        => "other"
+    Cons(h, t) => if i == 0 then h else dk_nth(t, i - 1)
+## the text of a cell is a copy DuckDB allocates: it is read, then given back with duckdb_free
+fn dk_cell_text(db, res, c, r) = let p = dk_call(db, "duckdb_value_varchar", "iiii", [buf_addr(res), c, r]) in if p == 0 then "" else let s = (db.door.str_at)(p, 1073741824) in let f = dk_call(db, "duckdb_free", "vi", [p]) in s
+## a C bool comes back in the low byte only
+fn dk_is_null(db, res, c, r) = bit_and(dk_call(db, "duckdb_value_is_null", "wiii", [buf_addr(res), c, r]), 255) != 0
+fn dk_row(db, res, r, c, types, typed, acc) =
+    if c < 0 then
+        acc
+    else
+        let empty = dk_is_null(db, res, c, r) in
+        let v = (if empty then "" else dk_cell_text(db, res, c, r)) in
+        dk_row(db, res, r, c - 1, types, typed, Cons((if typed == 1 then {t: (if empty then "null" else dk_nth(types, c)), v: v} else v), acc))
+fn dk_rows(db, res, r, nc, types, typed, acc) = if r < 0 then acc else dk_rows(db, res, r - 1, nc, types, typed, Cons(dk_row(db, res, r, nc - 1, types, typed, Nil), acc))
+fn dk_qfail(err) = {ok: 0, cols: Nil, rows: Nil, changed: 0, err: err}
+## res is the caller's duckdb_result (48 bytes, 64 given); it is destroyed here whatever the outcome
+fn dk_result(db, res, rc, typed) =
+    if rc != 0 then
+        (let e = (db.door.str_at)(dk_call(db, "duckdb_result_error", "ii", [buf_addr(res)]), 65536) in let d = dk_call(db, "duckdb_destroy_result", "vi", [buf_addr(res)]) in dk_qfail(if e == "" or buf_len(res) != 64 then "the statement failed" else e))
+    else
+        let nc = dk_call(db, "duckdb_column_count", "ii", [buf_addr(res)]) in
+        let nr = dk_call(db, "duckdb_row_count", "ii", [buf_addr(res)]) in
+        let cols = dk_cols(db, res, nc - 1, Nil) in
+        let types = (if typed == 1 then dk_types(db, res, nc - 1, Nil) else Nil) in
+        let rows = dk_rows(db, res, nr - 1, nc, types, typed, Nil) in
+        let changed = dk_call(db, "duckdb_rows_changed", "ii", [buf_addr(res)]) in
+        let d = dk_call(db, "duckdb_destroy_result", "vi", [buf_addr(res)]) in
+        if buf_len(res) != 64 then dk_qfail("out of memory") else {ok: 1, cols: cols, rows: rows, changed: changed, err: ""}
+## every parameter under its own type; "" or what is wrong
+fn dk_bind(db, st, params, i) = match params
+    Nil        => ""
+    Cons(p, t) => let e = dk_bind1(db, st, dv_of(p), i) in if e != "" then e else dk_bind(db, st, t, i + 1)
+fn dk_bind1(db, st, d, i) =
+    if d.k == "text" then
+        (let b = (db.door.cstr)(d.s) in let rc = dk_call(db, "duckdb_bind_varchar", "wiii", [st, i, buf_addr(b)]) in if buf_len(b) == 0 then "out of memory" else dk_bound(rc, i))
+    else if d.k == "int" then
+        dk_bound(dk_call(db, "duckdb_bind_int64", "wiii", [st, i, dv_int(d)]), i)
+    else if d.k == "bool" then
+        dk_bound(dk_call(db, "duckdb_bind_boolean", "wiiw", [st, i, dv_int(d)]), i)
+    else if d.k == "float" then
+        dk_bound(dk_call(db, "duckdb_bind_double", "wiid", [st, i, f64_bits(d.v)]), i)
+    else if d.k == "decimal" and (dv_decimal(d.s)).ok == 1 then
+        dk_decimal(db, st, dv_decimal(d.s), i)
+    else if d.k == "null" then
+        dk_bound(dk_call(db, "duckdb_bind_null", "wii", [st, i]), i)
+    else if d.k == "bytes" then
+        dk_blob(db, st, d.v, i)
+    else
+        dv_refusal(d.k, i)
+## duckdb_decimal: width and scale in a byte each, then the number as two words of 64 bits, the low one first
+fn dk_decimal(db, st, d, i) =
+    let b = buf_new(24) in
+    let z = buf_set_u64le(buf_set_u64le(buf_set(buf_set(b, 0, 18), 1, d.scale), 8, d.coef), 16, if d.coef < 0 then 0 - 1 else 0) in
+    let rc = dk_call(db, "duckdb_bind_decimal", "wii{{bbii}}", [st, i, buf_addr(b)]) in
+    if buf_len(b) == 0 then "out of memory" else dk_bound(rc, i)
+fn dk_blob(db, st, b, i) =
+    let c = buf_new(buf_len(b) + 1) in
+    let n = buf_copy(c, 0, b, 0, buf_len(b)) in
+    let rc = dk_call(db, "duckdb_bind_blob", "wiiii", [st, i, buf_addr(c), buf_len(b)]) in
+    if buf_len(c) == 0 then "out of memory" else dk_bound(rc, i)
+fn dk_bound(rc, i) = if rc == 0 then "" else "parameter " + str(i) + " was refused (the statement has fewer parameters, or out of memory)"
+fn dk_prepared(db, sql, params, typed) =
+    let pst = buf_new(8) in
+    let text = (db.door.cstr)(sql) in
+    let rc = dk_call(db, "duckdb_prepare", "wiii", [db.con, buf_addr(text), buf_addr(pst)]) in
+    let st = buf_get_u64le(pst, 0) in
+    if rc != 0 or st == 0 or buf_len(text) == 0 then
+        (let e = (if st == 0 then "" else (db.door.str_at)(dk_call(db, "duckdb_prepare_error", "ii", [st]), 65536)) in let d = dk_call(db, "duckdb_destroy_prepare", "vi", [buf_addr(pst)]) in dk_qfail(if e == "" then "the statement cannot be prepared" else e))
+    else
+        let bad = dk_bind(db, st, params, 1) in
+        if bad != "" then
+            (let d = dk_call(db, "duckdb_destroy_prepare", "vi", [buf_addr(pst)]) in dk_qfail("bind: " + bad))
+        else
+            let res = buf_new(64) in
+            let rc2 = dk_call(db, "duckdb_execute_prepared", "wii", [st, buf_addr(res)]) in
+            let r = dk_result(db, res, rc2, typed) in
+            let d = dk_call(db, "duckdb_destroy_prepare", "vi", [buf_addr(pst)]) in
+            if buf_len(pst) == 8 then r else dk_qfail("out of memory")
+fn dk_plain(db, sql, typed) =
+    let res = buf_new(64) in
+    let text = (db.door.cstr)(sql) in
+    let rc = dk_call(db, "duckdb_query", "wiii", [db.con, buf_addr(text), buf_addr(res)]) in
+    if buf_len(text) == 0 then dk_qfail("out of memory") else dk_result(db, res, rc, typed)
+fn dk_query(db, sql, params, typed) = if db.ok != 1 or db.h == 0 then dk_qfail("the database is not open") else match params
+    Nil        => dk_plain(db, sql, typed)
+    Cons(h, t) => dk_prepared(db, sql, params, typed)
+fn duckdb_query(db, sql, params) = dk_query(db, sql, params, 0)
+fn duckdb_query_typed(db, sql, params) = dk_query(db, sql, params, 1)
+fn duckdb_exec(db, sql) = let r = dk_query(db, sql, Nil, 0) in {ok: r.ok, err: r.err}
+
+## what std/data asks a table of this database through
+fn duckdb_source(db) = {name: "duckdb", id: db.con, ask: fn(sql, texts) => duckdb_query_typed(db, sql, texts), tx: fn() => ["BEGIN", "COMMIT", "ROLLBACK"]}

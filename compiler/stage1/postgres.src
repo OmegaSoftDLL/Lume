@@ -1,0 +1,177 @@
+## postgres.src -- PostgreSQL through the chameleon (`use std/postgres`): the real client library of PostgreSQL
+## (libpq), not a reimplementation of the wire protocol. One module for every system: it is written against a
+## chameleon door value.
+##     Linux, macOS: use std/cabi      ... postgres_open(cabi_door(), "host=db.example dbname=app user=me")   (libpq.so.5)
+##     Windows:  use lchameleon    ... postgres_open_lib(chameleon_door(), lib, conninfo): libpq.dll is not part of
+##               Windows, so the program opens it itself, a signed one with (door.open) or any other under contract
+##               with (door.open_pinned)(path, sha256); with the DLLs beside it (libssl, libcrypto, ...) as
+##               (door.open_pinned_set)(pins), each file under its SHA-256, libpq.dll last
+##     macOS:    use std/cabi      ... postgres_open_lib(cabi_door(), cabi_open_pinned_set(pins), conninfo): libpq is
+##               not part of macOS and needs the libraries beside it (libssl, libcrypto, Kerberos): pins names
+##               each of them and libpq last, every file under its SHA-256
+## Run against PostgreSQL 18.7 on Linux (postgres_ok.src) and Windows (tests/chameleon/db/db_windows_ok.src) and 17.6
+## on macOS (postgres_ok.src).
+##
+##   postgres_open(door, conninfo) -> {ok, db, err}       conninfo is libpq's own text: "host=... port=5432 dbname=...
+##                                                        user=... password=... sslmode=require", or a postgresql:// URI
+##   postgres_open_lib(door, lib, conninfo)               the same over a library the program opened itself
+##   postgres_exec(db, sql) -> {ok, err}                  statements without results (several, separated by ;)
+##   postgres_query(db, sql, params) -> {ok, cols, rows, changed, err}
+##                                                        one statement; params is a list of values bound to $1 $2 ...,
+##                                                        each as what it is: an int as int4 (int8 when it is larger), a
+##                                                        float as float8, a decimal as numeric, a bool, a buffer as bytea,
+##                                                        None as NULL; a text takes the type the server finds for its place
+##                                                        (sent apart from the SQL text: nothing is spliced into it);
+##                                                        cols: list of column names; rows: list of rows, a row is a
+##                                                        list of strings (NULL is ""); changed: the rows an insert,
+##                                                        update or delete touched
+##   postgres_query_typed(db, sql, params)                the same, a cell is {t, v}: t "null" "bool" "int" "float"
+##                                                        "numeric" "text" "bytea" "date" "time" "timestamp" "json"
+##                                                        "uuid" "other"; v is the server's text for the value
+##   postgres_version(db) -> str                          the server's version ("16.4")
+##   postgres_close(db) -> 1/0
+use dbvalue
+fn pg_fail(err) = {ok: 0, db: {ok: 0, h: 0, door: {ok: 0}, lib: {ok: 0, h: 0, err: ""}}, err: err}
+fn pg_f(db, name) = (db.door.sym)(db.lib, name)
+fn pg_call(db, name, sig, args) = (db.door.call)(pg_f(db, name), sig, args)
+## libpq ends its messages with a line break
+fn pg_trim(s, n) = if n > 0 and (ord_at(s, n - 1) == 10 or ord_at(s, n - 1) == 13 or ord_at(s, n - 1) == 32) then pg_trim(s, n - 1) else slice(s, 0, n)
+fn pg_text(db, addr) = let s = (db.door.str_at)(addr, 65536) in pg_trim(s, count(s))
+fn pg_errmsg(db) = pg_text(db, pg_call(db, "PQerrorMessage", "ii", [db.h]))
+fn pg_missing(door, lib, names) = match names
+    Nil        => ""
+    Cons(h, t) => if (door.sym)(lib, h) == 0 then h else pg_missing(door, lib, t)
+fn postgres_open_lib(door, lib, conninfo) =
+    if door.ok != 1 or lib.ok != 1 then
+        pg_fail(if door.ok != 1 then "no chameleon door" else lib.err)
+    else
+        let miss = pg_missing(door, lib, ["PQconnectdb", "PQstatus", "PQerrorMessage", "PQfinish", "PQexec", "PQexecParams", "PQresultStatus", "PQresultErrorMessage", "PQntuples", "PQnfields", "PQfname", "PQftype", "PQgetvalue", "PQgetlength", "PQgetisnull", "PQcmdTuples", "PQclear", "PQserverVersion"]) in
+        if miss != "" then
+            pg_fail("the library does not export " + miss)
+        else
+            let text = (door.cstr)(conninfo) in
+            let h = (door.call)((door.sym)(lib, "PQconnectdb"), "ii", [buf_addr(text)]) in
+            let db = {ok: 1, h: h, door: door, lib: lib} in
+            if buf_len(text) == 0 or h == 0 then
+                pg_fail("PQconnectdb failed")
+            else if pg_call(db, "PQstatus", "wi", [h]) != 0 then
+                (let e = pg_errmsg(db) in let c = pg_call(db, "PQfinish", "vi", [h]) in pg_fail("cannot connect: " + e))
+            else
+                {ok: 1, db: db, err: ""}
+fn postgres_open(door, conninfo) =
+    if door.ok != 1 then
+        pg_fail("no chameleon door")
+    else if door.os == "windows" then
+        pg_fail("libpq.dll is not part of Windows: open it with the door (signed, or pinned by its SHA-256) and call postgres_open_lib")
+    else
+        postgres_open_lib(door, (door.open)("libpq.so.5"), conninfo)
+fn postgres_close(db) = if db.ok != 1 or db.h == 0 then 0 else let c = pg_call(db, "PQfinish", "vi", [db.h]) in 1
+fn postgres_version(db) = if db.ok != 1 or db.h == 0 then "" else let v = pg_call(db, "PQserverVersion", "wi", [db.h]) in if v <= 0 then "" else if v >= 100000 then str(v / 10000) + "." + str(v % 10000) else str(v / 10000) + "." + str((v / 100) % 100) + "." + str(v % 100)
+fn pg_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => pg_len(t, n + 1)
+fn pg_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pg_rev(t, Cons(h, acc))
+## the parameters as dv_of tells them, and the first that no column holds
+fn pg_args(params) = match params
+    Nil        => Nil
+    Cons(p, t) => Cons(dv_of(p), pg_args(t))
+fn pg_bad(ds, i) = match ds
+    Nil        => ""
+    Cons(d, t) => if d.k == "other" then dv_refusal(d.k, i) else pg_bad(t, i + 1)
+## the type a parameter is sent under, as the server reads the same value written in a statement; 0: the server finds it
+fn pg_oid(d) = if d.k == "int" then (if d.v >= 0 - 2147483648 and d.v <= 2147483647 then 23 else 20) else if d.k == "float" then 701 else if d.k == "decimal" then 1700 else if d.k == "bool" then 16 else if d.k == "bytes" then 17 else 0
+## the parameters as C strings; the list keeps every one alive until the call has returned
+fn pg_cstrs(db, ds, acc) = match ds
+    Nil        => pg_rev(acc, Nil)
+    Cons(d, t) => pg_cstrs(db, t, Cons(if d.k == "bytes" then d.v else (db.door.cstr)(d.s), acc))
+## ptrs: the addresses (0 is NULL); meta: from 0 the types, from 4 * n the lengths, from 8 * n the forms (1: bytes as they are)
+fn pg_w4(b, off, n) = buf_len(buf_set(buf_set(buf_set(buf_set(b, off, n % 256), off + 1, (n / 256) % 256), off + 2, (n / 65536) % 256), off + 3, n / 16777216))
+fn pg_fill(ptrs, meta, ds, hold, i, n) = match hold
+    Nil        => i
+    Cons(b, t) => match ds
+        Nil         => i
+        Cons(d, dt) =>
+            let a = buf_set_u64le(ptrs, 8 * i, if d.k == "null" then 0 else buf_addr(if d.k == "bytes" and buf_len(b) == 0 then ptrs else b)) in
+            let m = pg_w4(meta, 4 * i, pg_oid(d)) + pg_w4(meta, 4 * (n + i), if d.k == "bytes" then buf_len(b) else 0) + pg_w4(meta, 4 * (2 * n + i), if d.k == "bytes" then 1 else 0) in
+            pg_fill(ptrs, meta, dt, t, i + 1, n)
+fn pg_held(ds, hold, n) = match hold
+    Nil        => n
+    Cons(b, t) => match ds
+        Nil         => n
+        Cons(d, dt) => pg_held(dt, t, if d.k == "bytes" or buf_len(b) > 0 then n + 1 else n)
+fn pg_type_name(oid) =
+    if oid == 16 then "bool"
+    else if oid == 20 or oid == 21 or oid == 23 or oid == 26 then "int"
+    else if oid == 700 or oid == 701 then "float"
+    else if oid == 1700 then "numeric"
+    else if oid == 25 or oid == 1043 or oid == 1042 or oid == 18 or oid == 19 then "text"
+    else if oid == 17 then "bytea"
+    else if oid == 1082 then "date"
+    else if oid == 1083 or oid == 1266 then "time"
+    else if oid == 1114 or oid == 1184 then "timestamp"
+    else if oid == 114 or oid == 3802 then "json"
+    else if oid == 2950 then "uuid"
+    else "other"
+fn pg_cols(db, res, i, acc) = if i < 0 then acc else pg_cols(db, res, i - 1, Cons((db.door.str_at)(pg_call(db, "PQfname", "iiw", [res, i]), 1024), acc))
+fn pg_types(db, res, i, acc) = if i < 0 then acc else pg_types(db, res, i - 1, Cons(pg_type_name(pg_call(db, "PQftype", "uiw", [res, i])), acc))
+fn pg_cell_text(db, res, r, c) = let n = pg_call(db, "PQgetlength", "wiww", [res, r, c]) in let p = pg_call(db, "PQgetvalue", "iiww", [res, r, c]) in if p == 0 or n <= 0 then "" else let b = (db.door.bytes_at)(p, n) in buf_to_str(b, 0, n)
+fn pg_nth(xs, i) = match xs
+    Nil        => "other"
+    Cons(h, t) => if i == 0 then h else pg_nth(t, i - 1)
+fn pg_row(db, res, r, c, types, typed, acc) =
+    if c < 0 then
+        acc
+    else
+        let empty = pg_call(db, "PQgetisnull", "wiww", [res, r, c]) in
+        let v = (if empty == 1 then "" else pg_cell_text(db, res, r, c)) in
+        pg_row(db, res, r, c - 1, types, typed, Cons((if typed == 1 then {t: (if empty == 1 then "null" else pg_nth(types, c)), v: v} else v), acc))
+fn pg_rows(db, res, r, nf, types, typed, acc) = if r < 0 then acc else pg_rows(db, res, r - 1, nf, types, typed, Cons(pg_row(db, res, r, nf - 1, types, typed, Nil), acc))
+fn pg_qfail(err) = {ok: 0, cols: Nil, rows: Nil, changed: 0, err: err}
+fn pg_count_text(s) = if s == "" then 0 else toint(s)
+fn pg_result(db, res, typed) =
+    if res == 0 then
+        pg_qfail(pg_errmsg(db))
+    else
+        let st = pg_call(db, "PQresultStatus", "wi", [res]) in
+        if st != 1 and st != 2 then
+            (let e = pg_text(db, pg_call(db, "PQresultErrorMessage", "ii", [res])) in let c = pg_call(db, "PQclear", "vi", [res]) in pg_qfail(if e == "" then "the statement failed (status " + str(st) + ")" else e))
+        else
+            let nf = pg_call(db, "PQnfields", "wi", [res]) in
+            let nr = pg_call(db, "PQntuples", "wi", [res]) in
+            let cols = pg_cols(db, res, nf - 1, Nil) in
+            let types = (if typed == 1 then pg_types(db, res, nf - 1, Nil) else Nil) in
+            let rows = pg_rows(db, res, nr - 1, nf, types, typed, Nil) in
+            let changed = pg_count_text((db.door.str_at)(pg_call(db, "PQcmdTuples", "ii", [res]), 32)) in
+            let c = pg_call(db, "PQclear", "vi", [res]) in
+            {ok: 1, cols: cols, rows: rows, changed: changed, err: ""}
+fn pg_query(db, sql, params, typed) =
+    if db.ok != 1 or db.h == 0 then
+        pg_qfail("the database is not open")
+    else
+        let ds = pg_args(params) in
+        let bad = pg_bad(ds, 1) in
+        if bad != "" then pg_qfail("bind: " + bad) else pg_run(db, sql, ds, pg_len(ds, 0), typed)
+fn pg_run(db, sql, ds, n, typed) =
+    let hold = pg_cstrs(db, ds, Nil) in
+    let ptrs = buf_new(8 * n + 8) in
+    let meta = buf_new(12 * n + 8) in
+    let filled = pg_fill(ptrs, meta, ds, hold, 0, n) in
+    let text = (db.door.cstr)(sql) in
+    let ma = (if n == 0 then 0 else buf_addr(meta)) in
+    let res = pg_call(db, "PQexecParams", "iiiwiiiiw", [db.h, buf_addr(text), n, ma, (if n == 0 then 0 else buf_addr(ptrs)), (if n == 0 then 0 else ma + 4 * n), (if n == 0 then 0 else ma + 8 * n), 0]) in
+    if buf_len(text) == 0 or filled != n or pg_held(ds, hold, 0) < n or buf_len(ptrs) != 8 * n + 8 or buf_len(meta) != 12 * n + 8 then
+        pg_qfail("out of memory")
+    else
+        pg_result(db, res, typed)
+fn postgres_query(db, sql, params) = pg_query(db, sql, params, 0)
+fn postgres_query_typed(db, sql, params) = pg_query(db, sql, params, 1)
+fn postgres_exec(db, sql) =
+    if db.ok != 1 or db.h == 0 then
+        {ok: 0, err: "the database is not open"}
+    else
+        let text = (db.door.cstr)(sql) in
+        let res = pg_call(db, "PQexec", "iii", [db.h, buf_addr(text)]) in
+        let r = (if buf_len(text) == 0 then pg_qfail("out of memory") else pg_result(db, res, 0)) in
+        {ok: r.ok, err: r.err}

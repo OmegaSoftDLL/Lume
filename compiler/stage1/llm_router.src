@@ -1,0 +1,79 @@
+## llm_router.src -- REAL quota-aware multi-provider LLM router + top-2 MoE gating (depth-hardening docs/45 P2.2,
+## domain 17 LLM_Router_Bonsai_MoE: M -> R). The sovereign model (lume_llm_core.src llm_select_tier) was a 3-way
+## predicate choosing tier 0/1/2 from complexity + offline + api-key flags -- no multi-provider selection by
+## cost/quota, no MoE top-k expert routing, no failover. This module is the real router: among providers it picks the
+## cheapest one that is healthy AND has quota for the request, skipping unhealthy or exhausted ones (failover), and
+## deducts the served tokens; and a Mixture-of-Experts gate routes each token to its top-2 scoring experts.
+##
+## Oracle (self-verifiable, no constant table): the router picks the minimum-cost FEASIBLE provider (an unhealthy
+## cheaper one and a quota-short one are skipped); a request exceeding every quota fails (-1); quota decreases exactly
+## by the served amount. The MoE gate selects exactly the two highest-scoring experts, verified independently -- the
+## two selected values are each >= every non-selected score. A tier predicate expresses none of this.
+
+## --- quota-aware multi-provider routing ---------------------------------------------------------------------------------
+## a provider: {id, cost, quota, healthy}
+fn feasible(p, need) = if p.healthy == 1 and p.quota >= need then 1 else 0
+fn pick(ps, need, best) = match ps
+    Nil        => best
+    Cons(p, t) =>
+        if feasible(p, need) == 0 then pick(t, need, best)
+        else if best.id == (0 - 1) then pick(t, need, p)
+        else if p.cost < best.cost then pick(t, need, p)
+        else pick(t, need, best)
+## route a request of `need` tokens; returns the chosen provider, or a sentinel with id -1 if none is feasible
+fn route(ps, need) = pick(ps, need, {id: 0 - 1, cost: 0, quota: 0, healthy: 0})
+## deduct the served tokens from the chosen provider's quota
+fn deduct(ps, pid, need) = match ps
+    Nil        => Nil
+    Cons(p, t) => if p.id == pid then Cons({id: p.id, cost: p.cost, quota: p.quota - need, healthy: p.healthy}, deduct(t, pid, need)) else Cons(p, deduct(t, pid, need))
+fn quota_of(ps, pid) = match ps
+    Nil        => 0 - 1
+    Cons(p, t) => if p.id == pid then p.quota else quota_of(t, pid)
+
+## --- top-2 MoE expert gating --------------------------------------------------------------------------------------------
+fn val_at(xs, i) = match xs
+    Nil        => 0 - 2000000000
+    Cons(x, t) => if i == 0 then x else val_at(t, i - 1)
+fn argmax(xs, i, best_i, best_v) = match xs
+    Nil        => best_i
+    Cons(x, t) => if x > best_v then argmax(t, i + 1, i, x) else argmax(t, i + 1, best_i, best_v)
+fn set_low(xs, idx, j) = match xs
+    Nil        => Nil
+    Cons(x, t) => Cons(if j == idx then 0 - 2000000000 else x, set_low(t, idx, j + 1))
+fn top2(scores) =
+    let i1 = argmax(scores, 0, 0 - 1, 0 - 2000000000) in
+    let i2 = argmax(set_low(scores, i1, 0), 0, 0 - 1, 0 - 2000000000) in
+    {a: i1, b: i2}
+
+## --- fixtures -----------------------------------------------------------------------------------------------------------
+## provider 2 is the cheapest (cost 5) but UNHEALTHY; provider 4 is cheap (7) but low quota (10)
+fn providers() = [
+    {id: 1, cost: 10, quota: 100, healthy: 1},
+    {id: 2, cost: 5, quota: 100, healthy: 0},
+    {id: 3, cost: 8, quota: 50, healthy: 1},
+    {id: 4, cost: 7, quota: 10, healthy: 1}]
+fn scores() = [3, 9, 1, 7, 5]
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## a 20-token request routes to provider 3: cheapest healthy provider with enough quota (2 is unhealthy, 4 lacks quota)
+fn test_route_cheapest_feasible() = route(providers(), 20).id == 3
+## a 5-token request routes to provider 4 (cost 7 beats 8 and 10, and it now has the quota)
+fn test_route_small_request() = route(providers(), 5).id == 4
+## the unhealthy cheapest provider (2) is never selected
+fn test_route_skips_unhealthy() = route(providers(), 5).id != 2 and route(providers(), 50).id != 2
+## a request larger than every quota fails
+fn test_route_overflow_fails() = route(providers(), 200).id == (0 - 1)
+## serving deducts exactly the requested tokens from the chosen provider's quota
+fn test_route_quota_deducted() =
+    let chosen = route(providers(), 20).id in
+    quota_of(deduct(providers(), chosen, 20), 3) == 30
+## the MoE gate routes to the two highest-scoring experts: indices 1 (score 9) and 3 (score 7)
+fn test_moe_top2_indices() =
+    let r = top2(scores()) in r.a == 1 and r.b == 3
+## the two selected experts' scores are each >= every non-selected score (independent check)
+fn test_moe_top2_are_maxima() =
+    let r = top2(scores()) in
+    let third = argmax(set_low(set_low(scores(), r.a, 0), r.b, 0), 0, 0 - 1, 0 - 2000000000) in
+    val_at(scores(), r.a) == 9 and val_at(scores(), r.b) == 7 and val_at(scores(), third) <= 7
+
+print "llm_router ready"

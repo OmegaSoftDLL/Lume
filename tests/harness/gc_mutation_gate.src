@@ -1,0 +1,200 @@
+## tests/harness/gc_mutation_gate.src - the collector made wrong, one change at a time: each change has to be refused.
+##
+## The program of tests/runtime/gc_heap_work.src is compiled once; then one line of the collector is changed (rt/rt_gc.src, one of the
+## decisions of rt/rt_gcr.src, or the assembly of the allocator in runtime_core.lume), the changed routines take the place of the right
+## ones in the assembly of the program, and it runs with LUME_GC_VERIFY=on, with a mark stack of 256 bytes, and with both and a collection
+## every 5000 allocations. A change is refused when
+##   verifier   the second look (rt/rt_gcv.src) stops the program and says what is wrong,
+##   proof      or `lume certify compiler/stage1/gc_proof.src` no longer passes with the changed decision (the proof is about the same
+##              text, so it is asked for every change of a decision, whatever the run says),
+##   program    or, neither of them having spoken, the program ends in another way or with another answer.
+## The gate fails when a change is refused by none, when one meant for the verifier or the proof is refused only by the program, when the
+## collector as it is does not pass, or when a line to change is no longer in the source (then this table has to follow it).
+##
+## stdin: @root <repo>   [@only <word>: only the changes whose name holds it]   [@tmp <dir>]
+use hostio
+
+fn gm_line_end(s, i) = if i >= count(s) or at(s, i) == "\n" then i else gm_line_end(s, i + 1)
+fn gm_get(s, key, i) = if i >= count(s) then "" else let e = gm_line_end(s, i) in let n = count(key) in if e - i > n + 2 and slice(s, i, i + n + 2) == "@" + key + " " then slice(s, i + n + 2, e) else gm_get(s, key, e + 1)
+fn gm_index(s, sub, i) = gm_index2(s, sub, i, count(s) - count(sub), ord_at(sub, 0))
+fn gm_index2(s, sub, i, last, c) = if i > last then 0 - 1 else if ord_at(s, i) == c and slice(s, i, i + count(sub)) == sub then i else gm_index2(s, sub, i + 1, last, c)
+fn gm_has(s, sub) = gm_index(s, sub, 0) >= 0
+fn gm_put(s, i, was, now) = slice(s, 0, i) + now + slice(s, i + count(was), count(s))
+
+## --- the changes: name, where (`gc`: rt_gc.src, `rule`: rt_gcr.src, `asm`: the assembly of the allocator), the text before which nothing
+## is looked at, the text to change, what takes its place
+type Change = {nm: str, k: str, from: str, was: str, now: str}
+fn gm_c(nm: str, k: str, from: str, was: str, now: str) -> Change = {nm: nm, k: k, from: from, was: was, now: now}
+fn gm_changes() -> [Change] = [
+    gm_c("marking: an object is marked and not pushed", "gc", "fn __gc_mark_small", "__gc_push(top, base + load64(base + 24) + slot * load64(base), base + 64 + slot)", "top"),
+    gm_c("marking: a large object is marked and not pushed", "gc", "fn __gc_mark_large", "__gc_push(top, head + load64(head + 24), head + 64)", "top"),
+    gm_c("marking: the mask of a chunk is one bit short", "gc", "fn __gc_mark(", "bit_and(off, 0 - 65536) + lo", "bit_and(off, 0 - 131072) + lo"),
+    gm_c("marking: a pointer into a later chunk of a large object is no pointer", "gc", "fn __gc_mark(", "__gc_mark_large(bit_xor(e, 0 - 1), off, lo, top)", "top"),
+    gm_c("marking: a small object is pushed one slot late", "gc", "fn __gc_mark_small", "+ slot * load64(base), base", "+ (slot + 1) * load64(base), base"),
+    gm_c("marking: the count of a chunk does not grow", "gc", "fn __gc_mark_small", "let c = store64(base + 48, load64(base + 48) + 1) in", "let c = 0 in"),
+    gm_c("marking: the last word of an object is not read", "gc", "fn __gc_drain", "load64(top - 8) + load64(__gc_cbase(load64(top - 8)))", "load64(top - 8) + load64(__gc_cbase(load64(top - 8))) - 8"),
+    gm_c("roots: the words of the program are not read", "gc", "fn __gc_collect_lume", "__gc_scan(sym_addr(\"__gc_bss_lo\"), sym_addr(\"__gc_bss_hi\"), t1)", "t1"),
+    gm_c("roots: the arenas are not read", "gc", "fn __gc_collect_lume", "__gc_scan_arenas(sym_addr(\".Lrt_ar_table\"), sym_addr(\"__rt_az\"), sym_addr(\".Lrt_ar_table\") + 96, t2)", "t2"),
+    gm_c("roots: the stack is read from 40 words on", "gc", "fn __gc_collect_lume", "__gc_scan(sp, ", "__gc_scan(sp + 320, "),
+    gm_c("order: the sweep runs before the stack is empty", "gc", "fn __gc_collect_lume", "let t4 = __gc_drain(base, __rt_x_roots(t3)) in", "let t4 = __gc_sweep(sp) in"),
+    gm_c("overflow: no walk after a full stack", "gc", "fn __gc_collect_lume", "let ag = __gc_again(base) in", "let ag = 0 in"),
+    gm_c("overflow: an object that did not fit is not noted", "gc", "fn __gc_push", "let o = store8(m, 3) in", "let o = 0 in"),
+    gm_c("overflow: the flag is not set", "gc", "fn __gc_push", "let f = store64(sym_addr(\"__gc_ms_ovf\"), 1) in", "let f = 0 in"),
+    gm_c("overflow: the walk begins at the second slot", "gc", "fn __gc_rescan_loop", "__gc_rescan_small(ch, 0, load64(ch + 8)", "__gc_rescan_small(ch, 1, load64(ch + 8)"),
+    gm_c("overflow: the walk reads what was noted and does not empty the stack", "gc", "fn __gc_rescan_small", "__gc_drain(base, __gc_read(p, p + esz, base))", "__gc_read(p, p + esz, base)"),
+    gm_c("unmark: the marks of the last collection stay", "gc", "fn __gc_collect_lume", "let um = __gc_unmark() in", "let um = 0 in"),
+    gm_c("sweep: a dead chunk is kept", "gc", "fn __gc_sweep_dead", "let z = store64(load64(sym_addr(\"__gc_tab\")) + i * 8, 0) in", "let z = 0 in"),
+    gm_c("sweep: a dead chunk is not counted free", "gc", "fn __gc_sweep_dead", "load64(sym_addr(\"__gc_nfree\")) + 1", "load64(sym_addr(\"__gc_nfree\"))"),
+    gm_c("sweep: one chunk of a dead large object stays", "gc", "fn __gc_sweep_large_dead", "load64(sym_addr(\"__gc_tab\")), i, rc)", "load64(sym_addr(\"__gc_tab\")), i, rc - 1)"),
+    gm_c("sweep: a live chunk is left out of its list", "gc", "fn __gc_sweep_small", "let lv = store64(cls + 40, base) in", "let lv = 0 in"),
+    gm_c("sweep: the free lists of before stay", "gc", "fn __gc_sweep_reset", "let a = store64(cls, 0) in", "let a = 0 in"),
+    gm_c("sweep: the bytes in use are counted without the last chunk", "gc", "fn __gc_sweep_small", "let u2 = used + load64(base + 48) * load64(base) in", "let u2 = load64(base + 48) * load64(base) in"),
+    gm_c("sweep: the wiping begins one slot late", "gc", "fn __gc_sweep_small", "base + load64(base + 24), base + 64 + load64(base + 8)", "base + load64(base + 24) + load64(base), base + 64 + load64(base + 8)"),
+    gm_c("sweep: a dead slot is not wiped to its end", "gc", "fn __gc_wipe_dead", "__gc_wipe_slot(p, p + esz)", "__gc_wipe_slot(p, p + esz - 8)"),
+    gm_c("marking: the words of a cell are not looked at", "gc", "fn __gc_markv", "then __gc_mark(w, top) else top", "then top else top"),
+    gm_c("decision: no word of a cell is the address of a cell", "rule", "fn gcr_cell(", "low == 0", "low == 8"),
+    gm_c("decision: the address of a cell with addresses inside counts only into a text", "rule", "fn gcr_names(", "low == 0 or leaf != 0", "leaf != 0"),
+    gm_c("decision: the slot after the last one is a slot", "rule", "fn gcr_in(", "d < size", "d <= size"),
+    gm_c("decision: a leaf is read and the others are not", "rule", "fn gcr_read(", "leaf == 0", "leaf != 0"),
+    gm_c("decision: the mark stack may run over its end", "rule", "fn gcr_room(", "top < hi", "top <= hi"),
+    gm_c("decision: a full stack asks for no other walk", "rule", "fn gcr_again(", "ovf != 0", "ovf == 2"),
+    gm_c("decision: what is owed is taken for read", "rule", "fn gcr_owed(", "mark == 3", "mark == 2"),
+    gm_c("decision: a chunk with one live object is dead", "rule", "fn gcr_dead(", "count == 0", "count <= 1"),
+    gm_c("decision: a live slot is wiped", "rule", "fn gcr_wipe(", "mark == 0", "mark <= 1"),
+    gm_c("decision: the next collection is due under what is alive", "rule", "fn gcr_floor(", "then step else 8388608", "then step else 0 - 1") ,
+    gm_c("allocator: a chunk is swept and its live slots are given away", "asm", "__gc_so:\n", "    je __gc_sod\n", "    jne __gc_sod\n"),
+    gm_c("allocator: a chunk has more slots than fit with their marks", "asm", "__gc_fill2:\n", "    movq $65472, %rax\n", "    movq $65536, %rax\n"),
+    gm_c("allocator: the slots begin over the marks", "asm", "__gc_fill2:\n", "    leaq 71(%rbx), %rdi\n", "    leaq 55(%rbx), %rdi\n"),
+    gm_c("allocator: a large object gets one chunk too few", "asm", "__gc_l0:\n", "    leaq 67591(%r14), %rax\n", "    leaq 65535(%r14), %rax\n"),
+    gm_c("allocator: the free list of a fresh page names a slot twice", "asm", "__gc_c1:\n", "    movq %rdi, 8(%r12)\n", "    movq %rax, 8(%r12)\n")
+]
+
+## --- building -----------------------------------------------------------------------------------------------------------------
+fn gm_say(s) = os_fd_write(1, s + "\n")
+fn gm_exe(d, nm) = d + "/" + nm + (if os_platform() == "windows" then ".exe" else ".bin")
+## `lumec --raw` on the rules and the collector, as gen_runtime.src does it
+fn gm_named(c) = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 46
+fn gm_patterns(s, i, start, acc) = if i + 4 > count(s) then acc + slice(s, start, count(s)) else if ord_at(s, i) == 103 and slice(s, i, i + 4) == "gcr_" and (i == 0 or gm_named(ord_at(s, i - 1)) == false) then gm_patterns(s, i + 4, i + 4, acc + slice(s, start, i) + "__rt_xm_gcr_") else gm_patterns(s, i + 1, start, acc)
+fn gm_raw(cfg, rules, gc) =
+    let w = fs_write_sync(cfg.d + "/raw.src", gm_patterns(rules + "\n" + gc, 0, 0, "")) in
+    let rc = os_run_input_capture_timeout(cfg.bin + "/lumec", ["--raw"], cfg.d + "/raw.src", cfg.d + "/raw.s", cfg.d + "/raw.err", 120000) in
+    if rc != 0 then ctfail("gc_mutation_gate: lumec --raw: " + fs_read_file(cfg.d + "/raw.err") + "\n") else fs_read_file(cfg.d + "/raw.s")
+## the routines of a runtime text: from the alignment mark before a label to the next one
+fn gm_blocks(s, i, acc) =
+    let j = gm_index(s, "    #p2align\n", i + 1) in
+    if j < 0 then gm_rev(Cons(slice(s, i, count(s)), acc), Nil) else gm_blocks(s, j, Cons(slice(s, i, j), acc))
+fn gm_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => gm_rev(t, Cons(h, acc))
+## the program with each routine that differs between the two texts changed; `n` counts them
+fn gm_splice(prog, a, b, n) = match a
+    Nil        => {text: prog, n: n}
+    Cons(h, t) => match b
+        Nil        => {text: prog, n: 0 - 1}
+        Cons(k, u) =>
+            if h == k then
+                gm_splice(prog, t, u, n)
+            else
+                let i = gm_index(prog, slice(h, 13, count(h)), 0) in
+                if i < 0 then {text: prog, n: 0 - 1} else gm_splice(gm_put(prog, i, slice(h, 13, count(h)), slice(k, 13, count(k))), t, u, n + 1)
+fn gm_link(cfg, text, nm) =
+    let w = fs_write_sync(cfg.d + "/" + nm + ".s", text) in
+    let rc = os_run_capture(cfg.bin + "/lasm", hio_aflags(cfg.d + "/" + nm + ".s"), gm_exe(cfg.d, nm), cfg.d + "/" + nm + ".err") in
+    if rc != 0 then fs_read_file(cfg.d + "/" + nm + ".err") else let x = fs_make_executable(gm_exe(cfg.d, nm)) in ""
+
+## --- running ------------------------------------------------------------------------------------------------------------------
+fn gm_env(verify, stress) = let a = (if verify == "" then os_unsetenv("LUME_GC_VERIFY") else os_setenv("LUME_GC_VERIFY", verify)) in if stress == "" then os_unsetenv("LUME_GC_STRESS") else os_setenv("LUME_GC_STRESS", stress)
+fn gm_run(cfg, nm, verify, stress) =
+    let e = gm_env(verify, stress) in
+    let rc = os_run_input_capture_timeout(gm_exe(cfg.d, nm), Nil, cfg.d + "/empty", cfg.d + "/run.out", cfg.d + "/run.err", 120000) in
+    let z = gm_env("", "") in
+    {rc: rc, out: fs_read_file(cfg.d + "/run.out"), err: fs_read_file(cfg.d + "/run.err")}
+fn gm_first_line(s) = slice(s, 0, gm_line_end(s, 0))
+## what the runs say: "" (all as they should be), "verifier: .." or "program: .."
+fn gm_runs(cfg, nm, k, seen) =
+    if k >= 3 then
+        seen
+    else
+        let r = gm_run(cfg, nm, (if k == 0 then "on" else "256"), (if k == 2 then "5000" else "")) in
+        let i = gm_index(r.err, "LUME_GC_VERIFY: ", 0) in
+        if i >= 0 then
+            "verifier: " + slice(r.err, i + 16, gm_line_end(r.err, i))
+        else
+            gm_runs(cfg, nm, k + 1, if seen == "" and (r.rc != 0 or r.out != cfg.want) then "program: status " + str(r.rc) + " " + gm_first_line(r.err) else seen)
+fn gm_certify(cfg, rules) =
+    let p = fs_read_file(cfg.root + "/compiler/stage1/gc_proof.src") in
+    let i = gm_index(p, "\nuse rt/rt_gcr\n", 0) in
+    let w = fs_write_sync(cfg.d + "/proof.src", rules + gm_put(p, i, "\nuse rt/rt_gcr\n", "\n")) in
+    os_run_input_capture_timeout(cfg.bin + "/lume_driver", ["certify", cfg.d + "/proof.src"], cfg.d + "/empty", cfg.d + "/cert.out", cfg.d + "/cert.err", 300000)
+
+fn gm_one(cfg, c, k) =
+    let src = (if c.k == "gc" then cfg.gc else if c.k == "rule" then cfg.rules else cfg.prog) in
+    let f = gm_index(src, c.from, 0) in
+    let i = (if f < 0 then f else gm_index(src, c.was, f)) in
+    if i < 0 then
+        gm_bad(k, c.nm, "the line to change is not in the source any more")
+    else
+        let ch = gm_put(src, i, c.was, c.now) in
+        let sp = (if c.k == "asm" then {text: ch, n: 1} else gm_splice(cfg.prog, cfg.blocks, gm_blocks(gm_raw(cfg, (if c.k == "rule" then ch else cfg.rules), (if c.k == "gc" then ch else cfg.gc)), 0, Nil), 0)) in
+        if sp.n < 1 then
+            gm_bad(k, c.nm, "the changed routine was not found in the program")
+        else
+            let l = gm_link(cfg, sp.text, "m") in
+            if l != "" then
+                gm_bad(k, c.nm, "lasm: " + l)
+            else
+                let s = gm_runs(cfg, "m", 0, "") in
+                let p = (if c.k == "rule" then (if gm_certify(cfg, ch) != 0 then 1 else 0) else 0) in
+                if s == "" and p == 0 then
+                    gm_bad(k, c.nm, "NOT REFUSED")
+                else if p == 0 and slice(s, 0, 9) != "verifier:" then
+                    gm_bad(k, c.nm, "refused only by the " + s)
+                else
+                    gm_ok(k, c.nm, s, p)
+fn gm_ok(k, nm, s, p) = let z = gm_say("  ok " + str(k) + "  " + nm + "\n        " + s + (if p == 1 then (if s == "" then "" else "; ") + "proof: not certified" else "")) in 0
+fn gm_bad(k, nm, what) = let z = gm_say("  FAILED " + str(k) + "  " + nm + ": " + what) in 1
+fn gm_all(cfg, cs, i, n, bad) =
+    if i >= count(cs) then
+        {n: n, bad: bad}
+    else if cfg.only != "" and gm_has(cs[i].nm, cfg.only) == false then
+        gm_all(cfg, cs, i + 1, n, bad)
+    else
+        gm_all(cfg, cs, i + 1, n + 1, bad + gm_one(cfg, cs[i], i + 1))
+
+## the program without its `use` line, behind the module it uses
+fn gm_program(root) =
+    let w = fs_read_file(root + "/tests/runtime/gc_heap_work.src") in
+    let i = gm_index(w, "\nuse std/arena\n", 0) in
+    fs_read_file(root + "/compiler/stage1/arena.src") + "\n" + gm_put(w, i, "\nuse std/arena\n", "\n") + "\nprint hw_work()\n"
+fn gm_main(input) =
+    let root = gm_get(input, "root", 0) in
+    if root == "" then
+        ctfail("the collector's mutation gate requires @root\n")
+    else
+        let t = gm_get(input, "tmp", 0) in
+        let d = (if t == "" then root + "/build/tmp_gc_mutation" else t) in
+        let m = fs_mkdir(d) in
+        let e = fs_write_sync(d + "/empty", "") in
+        let w = fs_write_sync(d + "/work.src", gm_program(root)) in
+        let bin = hio_bin_dir(root) in
+        let rc = os_run_input_capture_timeout(bin + "/lumec", hio_cflags(), d + "/work.src", d + "/work.s", d + "/work.err", 300000) in
+        if rc != 0 then
+            ctfail("gc_mutation_gate: lumec: " + fs_read_file(d + "/work.err") + "\n")
+        else
+            let cfg0 = {root: root, d: d, bin: bin, only: gm_get(input, "only", 0), prog: fs_read_file(d + "/work.s"), gc: fs_read_file(root + "/compiler/stage1/rt/rt_gc.src"), rules: fs_read_file(root + "/compiler/stage1/rt/rt_gcr.src"), blocks: Nil, want: ""} in
+            gm_main2(cfg0, gm_link(cfg0, cfg0.prog, "right"))
+fn gm_main2(c, l) =
+    if l != "" then
+        ctfail("gc_mutation_gate: lasm: " + l + "\n")
+    else
+        let r = gm_run(c, "right", "", "") in
+        let cfg = {root: c.root, d: c.d, bin: c.bin, only: c.only, prog: c.prog, gc: c.gc, rules: c.rules, blocks: gm_blocks(gm_raw(c, c.rules, c.gc), 0, Nil), want: r.out} in
+        let s = gm_runs(cfg, "right", 0, "") in
+        let p = gm_certify(cfg, cfg.rules) in
+        if r.rc != 0 or r.out == "" or s != "" or p != 0 then
+            ctfail("gc_mutation_gate: the collector as it is does not pass: status " + str(r.rc) + ", " + s + ", certify " + str(p) + "\n")
+        else
+            let z = gm_say("  the collector as it is: the answer is " + gm_first_line(r.out) + " in every run, and the proof is certified") in
+            let a = gm_all(cfg, gm_changes(), 0, 0, 0) in
+            if a.bad != 0 then ctfail("GC MUTATION GATE: FAILED, " + str(a.bad) + " of " + str(a.n) + "\n") else "GC MUTATION GATE: OK, " + str(a.n) + " changes, all refused"
+print gm_main(readall())

@@ -1,0 +1,451 @@
+## http_stream_ok.src -- http_open, http_read and sse_open against servers made here, one task for each connection: what comes cut at every byte,
+## answers that break off, limits, time, TLS 1.3, and many streams at once in the tasks of one process
+use http
+use sse
+use tlsd
+use tls
+use netctl
+use text
+use deflate
+use h2wire
+use hash
+
+fn hs_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn hs_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn hs_sec1() = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDgA8P+mJF2VGtiVX0QxhimNerD7F0l76+jOGdm/mxGAoAoGCCqGSM49
+AwEHoUQDQgAE3myCygWJSd7i7tjzraIR36TnbjA7+Du2YNR3WbyAB4FCvSDLuK/6
+TCH5PYMLLSIL+MWamGfNY5SEMmLWZBGLXg==
+-----END EC PRIVATE KEY-----
+"""
+
+## --- the server: a list of steps for each path; a number is ms of silence, a text goes out as it is --------------------------------------
+type Step = enum Say(s: str) | Rest(ms: int) | Bytes(s: str) | Reset
+fn hs_ok(more) = "HTTP/1.1 200 OK\r\n" + more + "\r\n"
+fn hs_event(n) = "event: tick\nid: " + str(n) + "\ndata: \{\"n\":" + str(n) + ",\"t\":\"ol" + chr(195) + chr(161) + "\"\}\n\n"
+fn hs_chunk(s) = hs_hex(count(s)) + "\r\n" + s + "\r\n"
+fn hs_hex(n) = if n < 16 then at("0123456789abcdef", n) else hs_hex(n / 16) + at("0123456789abcdef", n % 16)
+fn hs_ticks(i, n, ms) = if i > n then [Say("0\r\n\r\n")] else Cons(Say(hs_chunk(hs_event(i))), Cons(Rest(ms), hs_ticks(i + 1, n, ms)))
+## each event a member of gzip of its own: what a server that flushes after each event sends can be read event by event
+fn hs_gzticks(i, n, ms) = if i > n then [Say("0\r\n\r\n")] else Cons(Say(hs_chunk(gzip_str(hs_event(i)))), Cons(Rest(ms), hs_gzticks(i + 1, n, ms)))
+fn hs_zlib(s) = let b = buf_from_str(s) in let g = zlib_compress(b, buf_len(b)) in buf_to_str(g.buf, 0, g.n)
+fn hs_raw(s) = let b = buf_from_str(s) in let g = deflate_buf(b, 0, buf_len(b)) in buf_to_str(g.buf, 0, g.n)
+fn hs_all(i, n) = if i > n then "" else hs_event(i) + hs_all(i + 1, n)
+fn hs_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + hs_rep(s, n - 1) else let h = hs_rep(s, n / 2) in h + h
+fn hs_sse() = "Content-Type: text/event-stream; charset=utf-8\r\n"
+fn hs_script(path, head) =
+    if path == "/chunked" then [Say(hs_ok("Transfer-Encoding: chunked\r\n")), Say("5;a=b\r\nhel"), Rest(40), Say("lo\r\n6\r\n world\r\n0\r\n\r\n")]
+    else if path == "/bytes" then [Bytes(hs_ok(hs_sse() + "Transfer-Encoding: chunked\r\n") + hs_chunk(hs_event(1)) + hs_chunk(hs_event(2)) + "0\r\n\r\n")]
+    else if path == "/sized" then [Say(hs_ok("Content-Length: 10\r\n") + "01234"), Rest(40), Say("56789more that is not of it")]
+    else if path == "/until" then [Say(hs_ok("") + "abc"), Rest(40), Say("def")]
+    else if path == "/cut" then [Say(hs_ok("Content-Length: 10\r\n") + "0123")]
+    else if path == "/cutchunk" then [Say(hs_ok("Transfer-Encoding: chunked\r\n") + "a\r\n0123")]
+    else if path == "/badchunk" then [Say(hs_ok("Transfer-Encoding: chunked\r\n") + "3\r\nabcX\r\n0\r\n\r\n"), Rest(200)]
+    else if path == "/gzip" then [Say(hs_ok("Content-Encoding: gzip\r\nContent-Length: 3\r\n") + "abc"), Rest(200)]
+    else if path == "/br" then [Say(hs_ok("Content-Encoding: br\r\nContent-Length: 3\r\n") + "abc"), Rest(200)]
+    else if path == "/gz" then (let g = gzip_str(hs_all(1, 30)) in let k = count(g) / 3 in [Say(hs_ok("Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n") + hs_chunk(slice(g, 0, k))), Rest(30), Say(hs_chunk(slice(g, k, 2 * k))), Rest(30), Say(hs_chunk(slice(g, 2 * k, count(g))) + "0\r\n\r\n")])
+    else if path == "/gzbytes" then (let g = gzip_str(hs_all(1, 3)) in [Bytes(hs_ok("Content-Encoding: x-gzip\r\nContent-Length: " + str(count(g)) + "\r\n") + g)])
+    else if path == "/zlib" then (let g = hs_zlib(hs_all(1, 9)) in [Say(hs_ok("Content-Encoding: deflate\r\nContent-Length: " + str(count(g)) + "\r\n") + g)])
+    else if path == "/rawdeflate" then (let g = hs_raw(hs_all(1, 9)) in [Say(hs_ok("Content-Encoding: deflate\r\nContent-Length: " + str(count(g)) + "\r\n") + g)])
+    else if path == "/gzbad" then (let g = gzip_str(hs_all(1, 9)) in [Say(hs_ok("Content-Encoding: gzip\r\nContent-Length: " + str(count(g)) + "\r\n") + slice(g, 0, count(g) - 6) + "XXXXXX")])
+    else if path == "/gzcut" then (let g = gzip_str(hs_all(1, 9)) in [Say(hs_ok("Content-Encoding: gzip\r\nContent-Length: " + str(count(g) - 9) + "\r\n") + slice(g, 0, count(g) - 9))])
+    else if path == "/gznone" then [Say(hs_ok("Content-Encoding: gzip\r\nContent-Length: 0\r\n"))]
+    else if path == "/gzbomb" then (let g = gzip_str(buf_to_str(buf_new(8000000), 0, 8000000)) in [Say(hs_ok("Content-Encoding: gzip\r\nX-Wire: " + str(count(g)) + "\r\nContent-Length: " + str(count(g)) + "\r\n") + g)])
+    else if path == "/gzticks" then Cons(Say(hs_ok(hs_sse() + "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n")), hs_gzticks(1, 5, 150))
+    else if path == "/early" then [Say("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n"), Rest(20), Say(hs_ok("Content-Length: 2\r\n") + "ok")]
+    else if path == "/silent" then [Rest(3000)]
+    else if path == "/reset" then [Say(hs_ok("Content-Length: 100\r\n") + "abc"), Rest(100), Reset]
+    else if path == "/there" then [Say("HTTP/1.1 307 Go\r\nLocation: /sized\r\nContent-Length: 0\r\n\r\n")]
+    else if path == "/busy" then [Say("HTTP/1.1 429 Slow down\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n\{\"wait\":true\}")]
+    else if path == "/ticks" then Cons(Say(hs_ok(hs_sse() + "Transfer-Encoding: chunked\r\n")), hs_ticks(1, 20, 15))
+    else if path == "/long" then [Say(hs_ok(hs_sse()) + "data: " + hs_rep("0123456789", 200)), Rest(300)]
+    else if path == "/again" then
+        (if str_contains(head, "Last-Event-ID: 2") == 1 then [Say(hs_ok(hs_sse()) + hs_event(3))]
+         else if str_contains(head, "Last-Event-ID: 3") == 1 then [Say("HTTP/1.1 204 No\r\n\r\n")]
+         else [Say(hs_ok(hs_sse()) + "retry: 20\n" + hs_event(1) + hs_event(2) + "data: half of")])
+    else if path == "/echo" then [Say(hs_ok("Connection: close\r\n") + head)]
+    else if path == "/big" then [Say(hs_ok("Content-Length: 4000000\r\n")), Say(hs_rep("0123456789abcdef", 250000))]
+    else [Say("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n")]
+fn hs_path(h) = let a = str_find(h, " ", 0) in slice(h, a + 1, str_find(h, " ", a + 1))
+fn hs_out(c, s) = ht_sendall(c, s, 5000, 0)
+fn hs_send(c, t, s) = match t
+    Nil        => let z = ht_sendall(c, s, 5000, 0) in t
+    Cons(x, r) => let o = tlsd_out(x, s) in let z = hs_out(c, o.out) in [o.t]
+fn hs_bytes(c, t, s, i) = if i >= count(s) then t else hs_bytes(c, hs_send(c, t, at(s, i)), s, i + 1)
+fn hs_play(c, t, steps) = match steps
+    Nil        => let z = (match t
+        Nil        => 0
+        Cons(x, r) => hs_out(c, (tlsd_end(x)).out)) in net_close(c)
+    Cons(h, r) => match h
+        Say(s)   => hs_play(c, hs_send(c, t, s), r)
+        Rest(ms) => let z = os_sleep_ms(ms) in hs_play(c, t, r)
+        Bytes(s) => hs_play(c, hs_bytes(c, t, s, 0), r)
+        Reset    => net_tcp_abort(c)
+fn hs_head(c, t, acc) =
+    if str_find(acc, "\r\n\r\n", 0) >= 0 then
+        {t: t, h: acc}
+    else
+        let d = net_recv_str(c, 4096) in
+        if d == "" then
+            {t: t, h: ""}
+        else
+            match t
+                Nil        => hs_head(c, t, acc + d)
+                Cons(x, r) => let i = tlsd_in(x, d) in let z = (if i.out == "" then 0 else hs_out(c, i.out)) in hs_head(c, [i.t], acc + i.data)
+## --- the same server in HTTP/2, when the client chose it: stream 1, frames written by hand -------------------------------------------------------
+## w: {t ([the state of TLS]), buf (bytes that came and are not read), eof}
+fn hs2_more(c, w) =
+    let d = net_recv_str(c, 65536) in
+    if d == "" then
+        {t: w.t, buf: w.buf, eof: true}
+    else
+        match w.t
+            Nil        => {t: w.t, buf: w.buf + d, eof: false}
+            Cons(x, r) => let i = tlsd_in(x, d) in let z = (if i.out == "" then 0 else hs_out(c, i.out)) in {t: [i.t], buf: w.buf + i.data, eof: false}
+## the next frame: {w, ft (-1: the client went away), fl, sid, p}
+fn hs2_frame(c, w) =
+    if count(w.buf) >= 9 and count(w.buf) >= 9 + h2_g24(w.buf, 0) then
+        let n = h2_g24(w.buf, 0) in
+        {w: {t: w.t, buf: slice(w.buf, 9 + n, count(w.buf)), eof: w.eof}, ft: ord_at(w.buf, 3), fl: ord_at(w.buf, 4), sid: h2_g32(w.buf, 5), p: slice(w.buf, 9, 9 + n)}
+    else if w.eof then
+        {w: w, ft: 0 - 1, fl: 0, sid: 0, p: ""}
+    else
+        hs2_frame(c, hs2_more(c, w))
+fn hs2_say(c, w, s) = {t: hs_send(c, w.t, s), buf: w.buf, eof: w.eof}
+fn hs2_set(p, i, id, v) = if i + 6 > count(p) then v else hs2_set(p, i + 6, id, if h2_g16(p, i) == id then h2_g32(p, i + 2) else v)
+## the request: q is {path, body, win (what the client takes on the stream), cwin (and on the connection), acks (answers to a PING)}. Each DATA frame
+## of the client is given back to its windows at once
+fn hs2_req(c, w0, q) =
+    let f = hs2_frame(c, w0) in
+    if f.ft < 0 then
+        {w: f.w, q: {q with path: ""}}
+    else if f.ft == 4 and not h2_flag(f.fl, 1) then
+        hs2_req(c, hs2_say(c, f.w, h2_frame_bytes(4, 1, 0, "")), {q with win: hs2_set(f.p, 0, 4, q.win)})
+    else if f.ft == 8 and f.sid == 0 then
+        hs2_req(c, f.w, {q with cwin: q.cwin + h2_g32(f.p, 0)})
+    else if f.ft == 1 then
+        let hd = hp_decode(f.p, 0, hp_new(), Nil) in
+        let q2 = {q with path: ht_hget(hd.hs, ":path"), head: hs2_lines(hd.hs)} in
+        if h2_flag(f.fl, 1) then {w: f.w, q: q2} else hs2_req(c, f.w, q2)
+    else if f.ft == 0 then
+        let w = hs2_say(c, f.w, h2_frame_bytes(8, 0, 0, h2_u32(count(f.p))) + h2_frame_bytes(8, 0, 1, h2_u32(count(f.p)))) in
+        let q2 = {q with body: q.body + f.p} in
+        if h2_flag(f.fl, 1) then {w: w, q: q2} else hs2_req(c, w, q2)
+    else
+        hs2_req(c, f.w, q)
+fn hs2_lines(hs) = match hs
+    Nil        => ""
+    Cons(h, t) => h.k + ": " + h.v + "\n" + hs2_lines(t)
+fn hs2_head(fl, hs) = h2_frame_bytes(1, fl, 1, hp_encode(hs, ""))
+fn hs2_200(more) = hs2_head(4, Cons({k: ":status", v: "200"}, more))
+fn hs2_data(s, last) = h2_frame_bytes(0, (if last then 1 else 0), 1, s)
+fn hs2_ticks(i, n, ms) = if i > n then [Say(hs2_data("", true))] else Cons(Say(hs2_data(hs_event(i), false)), Cons(Rest(ms), hs2_ticks(i + 1, n, ms)))
+fn hs2_big(n) = if n <= 0 then [Say(hs2_data("", true))] else Cons(Say(hs2_data(hs_rep("0123456789abcdef", 1000), false)), hs2_big(n - 1))
+fn hs2_script(q) =
+    let path = q.path in
+    if path == "/sized" then [Say(hs2_200([{k: "content-length", v: "10"}]) + hs2_data("01234", false)), Rest(40), Say(hs2_data("56789", true))]
+    else if path == "/ticks" then Cons(Say(hs2_200([{k: "content-type", v: "text/event-stream"}])), hs2_ticks(1, 20, 15))
+    else if path == "/bytes" then [Bytes(hs2_200([{k: "content-type", v: "text/event-stream"}]) + hs2_data(hs_event(1), false) + hs2_data(hs_event(2), true))]
+    else if path == "/shapes" then
+        ## an answer of the 100s first; the head in a HEADERS frame with padding and a priority, cut in two CONTINUATION frames; DATA with padding; a
+        ## PING and a frame of a kind nobody knows in between; trailers at the end
+        (let blk = hp_encode([{k: ":status", v: "200"}, {k: "x-long", v: hs_rep("v", 300)}, {k: "content-type", v: "text/plain"}], "") in
+         [Say(hs2_head(4, [{k: ":status", v: "103"}, {k: "link", v: "x"}])), Rest(20),
+          Say(h2_frame_bytes(1, 8 + 32, 1, chr(3) + hs_rep(chr(0), 4) + chr(9) + slice(blk, 0, 10) + hs_rep(chr(0), 3)) + h2_frame_bytes(9, 0, 1, slice(blk, 10, 200)) + h2_frame_bytes(9, 4, 1, slice(blk, 200, count(blk)))),
+          Say(h2_frame_bytes(0, 8, 1, chr(4) + "padded " + hs_rep(chr(0), 4)) + h2_frame_bytes(6, 0, 0, "12345678") + h2_frame_bytes(250, 0, 0, "??") + hs2_data("body", false)),
+          Say(hs2_head(5, [{k: "x-trailer", v: "1"}])), Rest(60)])
+    else if path == "/cut" then [Say(hs2_200([{k: "content-length", v: "10"}]) + hs2_data("0123", false)), Rest(60), Reset]
+    else if path == "/short" then [Say(hs2_200([{k: "content-length", v: "10"}]) + hs2_data("0123", true)), Rest(100)]
+    else if path == "/rst" then [Say(hs2_200(Nil) + hs2_data("abc", false)), Rest(50), Say(h2_frame_bytes(3, 0, 1, h2_u32(2))), Rest(100)]
+    else if path == "/goaway" then [Say(h2_frame_bytes(7, 0, 0, h2_u32(0) + h2_u32(11))), Rest(100)]
+    else if path == "/nostatus" then [Say(hs2_head(4, [{k: "content-type", v: "text/plain"}])), Rest(100)]
+    else if path == "/gz" then (let g = gzip_str(hs_all(1, 30)) in let k = count(g) / 2 in [Say(hs2_200([{k: "content-encoding", v: "gzip"}]) + hs2_data(slice(g, 0, k), false)), Rest(30), Say(hs2_data(slice(g, k, count(g)), true))])
+    else if slice(path, 0, 5) == "/echo" then [Say(hs2_200(Nil) + hs2_data(q.head, true))]
+    else if path == "/post" then [Say(hs2_200(Nil) + hs2_data(str(count(q.body)) + " " + str(crc32(q.body)), true))]
+    else if path == "/there" then [Say(hs2_head(5, [{k: ":status", v: "307"}, {k: "location", v: "/sized"}]))]
+    else if path == "/busy" then [Say(hs2_head(4, [{k: ":status", v: "429"}, {k: "content-type", v: "application/json"}]) + hs2_data("\{\"wait\":true\}", true))]
+    else if path == "/big" then Cons(Say(hs2_200([{k: "content-length", v: "4000000"}])), hs2_big(250))
+    else [Say(hs2_head(5, [{k: ":status", v: "404"}]))]
+## 3 MiB, as far as the windows of the client let them go. When they are used up the server waits for the client to give some back, and the last bytes
+## say how long after the head the client first gave some back and how much had gone before it: "W<ms>,<bytes>."
+fn hs2_flood(c, w, st) =
+    if st.left <= 0 then
+        hs2_say(c, w, hs2_data("W" + str(st.waited) + "," + str(st.before) + ".", true))
+    else if st.win <= 0 or st.cwin <= 0 then
+        let f = hs2_frame(c, w) in
+        let ms = (os_monotonic_ns() - st.t0) / 1000000 in
+        ## the first frame that gives some of the window back (the answer of the client to SETTINGS comes before it and is not one)
+        let st2 = (if st.before < 0 and f.ft == 8 then {st with waited: ms, before: 3145728 - st.left} else st) in
+        if f.ft < 0 then
+            f.w
+        else if f.ft == 8 then
+            hs2_flood(c, f.w, if f.sid == 0 then {st2 with cwin: st2.cwin + h2_g32(f.p, 0)} else {st2 with win: st2.win + h2_g32(f.p, 0)})
+        else
+            hs2_flood(c, f.w, st2)
+    else
+        let n = h2_min(16384, h2_min(st.left, h2_min(st.win, st.cwin))) in
+        hs2_flood(c, hs2_say(c, w, hs2_data(hs_rep("x", n), false)), {st with left: st.left - n, win: st.win - n, cwin: st.cwin - n})
+## the end: the server reads until the client goes away, and closes then. A socket closed with bytes of the client not read (its answer to a PING, what it
+## gives back to the window) would take with it what the client has not read yet
+fn hs2_drain(c, w) = let f = hs2_frame(c, w) in if f.ft < 0 then f.w else hs2_drain(c, f.w)
+fn hs2_end(c, w0) = let w = hs2_drain(c, w0) in let z = (match w.t
+    Nil        => 0
+    Cons(x, r) => hs_out(c, (tlsd_end(x)).out)) in net_close(c)
+fn hs2_bytes(c, w, s, i) = if i >= count(s) then w else hs2_bytes(c, hs2_say(c, w, slice(s, i, i + 1)), s, i + 1)
+fn hs2_play(c, w, steps) = match steps
+    Nil        => hs2_end(c, w)
+    Cons(h, r) => match h
+        Say(s)   => hs2_play(c, hs2_say(c, w, s), r)
+        Rest(ms) => let z = os_sleep_ms(ms) in hs2_play(c, w, r)
+        Bytes(s) => hs2_play(c, hs2_bytes(c, w, s, 0), r)
+        Reset    => net_tcp_abort(c)
+fn hs2_one(c, t, got) =
+    let w0 = hs2_say(c, {t: t, buf: got, eof: false}, h2_frame_bytes(4, 0, 0, "")) in
+    let w1 = hs2_need(c, w0, 24) in
+    let r = hs2_req(c, {t: w1.t, buf: slice(w1.buf, 24, count(w1.buf)), eof: w1.eof}, {path: "", head: "", body: "", win: 65535, cwin: 65535}) in
+    if r.q.path == "" then
+        net_close(c)
+    else if r.q.path == "/window" then
+        hs2_end(c, hs2_flood(c, hs2_say(c, r.w, hs2_200(Nil)), {left: 3145728, win: r.q.win, cwin: r.q.cwin, waited: 0, before: 0 - 1, t0: os_monotonic_ns()}))
+    else if r.q.path == "/ping" then
+        ## a PING: the answer of the client must come back with the same eight bytes
+        (let w2 = hs2_say(c, r.w, hs2_200(Nil) + h2_frame_bytes(6, 0, 0, "lumeping")) in
+         let f = hs2_pong(c, w2) in
+         hs2_end(c, hs2_say(c, f.w, hs2_data((if f.ft == 6 and h2_flag(f.fl, 1) and f.p == "lumeping" then "pong" else "silence"), true))))
+    else
+        hs2_play(c, r.w, hs2_script(r.q))
+fn hs2_pong(c, w) = let f = hs2_frame(c, w) in if f.ft < 0 or f.ft == 6 then f else hs2_pong(c, f.w)
+fn hs2_need(c, w, n) = if count(w.buf) >= n or w.eof then w else hs2_need(c, hs2_more(c, w), n)
+fn hs_one(c, key) =
+    let r = hs_head(c, (if key == Nil then Nil else [tlsd_new(key, ["h2", "http/1.1"])]), "") in
+    if r.h == "" then net_close(c) else if slice(r.h, 0, 14) == "PRI * HTTP/2.0" then hs2_one(c, r.t, r.h) else hs_play(c, r.t, hs_script(hs_path(r.h), r.h))
+fn hs_serve(l, key) =
+    scope s
+        while true
+            let c = net_tcp_accept(l)
+            if c >= 0
+                s.spawn hs_one(c, key)
+fn hs_with(key, test) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let z = hs_serve(l, key) in os_exit(0))
+    else
+        let z = net_close(l) in
+        let ok = test("127.0.0.1:" + str(port)) in
+        let k = os_kill(pid, 9) + os_waitpid(pid) in
+        ok
+fn hs_plain(test) = hs_with(Nil, |a| test("http://" + a))
+fn hs_o() = {http_options() with roots: hs_ca(), protocols: "http/1.1"}
+fn hs_o2() = {http_options() with roots: hs_ca()}
+fn hs_tls(test) = hs_with([tlsd_key(hs_leaf(), hs_sec1())], |a| test("https://" + a))
+fn hs_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+
+## every piece of an answer: its bytes, then "." for the end or "!why"
+fn hs_read(s, acc) =
+    let r = http_read(s, 3000) in
+    if r.k == "data" then hs_read(s, acc + r.data) else acc + (if r.k == "end" then "." else "!" + (if r.k == "none" then "none" else r.why))
+fn hs_get(url) = hs_get_with(url, hs_o())
+fn hs_get_with(url, o) = let s = http_open_with("GET", url, Nil, "", o) in if s.ok == 0 then "x" + s.why else let r = hs_read(s, "") in let z = http_close(s) in str(s.status) + " " + r
+fn hs_get2(url) = hs_get_with(url, hs_o2())
+fn hs_bodies(b) =
+    hs_is("chunked", hs_get(b + "/chunked"), "200 hello world.") and
+    hs_is("sized", hs_get(b + "/sized"), "200 0123456789.") and
+    hs_is("until", hs_get(b + "/until"), "200 abcdef.") and
+    hs_is("cut", hs_get(b + "/cut"), "200 0123!cut") and
+    hs_is("cutchunk", hs_get(b + "/cutchunk"), "200 0123!cut") and
+    hs_is("badchunk", hs_get(b + "/badchunk"), "200 abc!protocol") and
+    hs_is("not gzip", hs_get(b + "/gzip"), "200 !encoding") and
+    hs_is("br", hs_get(b + "/br"), "xencoding") and
+    hs_is("early", hs_get(b + "/early"), "200 ok.") and
+    hs_is("there", hs_get(b + "/there"), "200 0123456789.") and
+    hs_is("none", hs_get(b + "/none"), "404 .") and
+    hs_is("big", str(count(hs_get(b + "/big"))), "4000005")
+fn test_open_reads_every_kind_of_body() = hs_plain(hs_bodies)
+fn test_open_over_tls() = hs_tls(|b| hs_bodies(b) and hs_is("untrusted", (http_open("GET", b + "/sized", Nil, "", 3000)).why, "tls"))
+fn test_open_errors_and_time() = hs_plain(|b|
+    let t = os_monotonic_ns() in
+    let a = http_open("GET", b + "/silent", Nil, "", 200) in
+    let ms = (os_monotonic_ns() - t) / 1000000 in
+    let r = hs_get(b + "/reset") in
+    hs_is("silent", a.why, "time") and ms < 2500 and hs_is("reset", r, "200 abc!cut") and
+    hs_is("refused", (http_open("GET", "http://127.0.0.1:1/", Nil, "", 2000)).why, "connect") and
+    hs_is("address", (http_open("GET", "nothing", Nil, "", 2000)).why, "address") and
+    hs_is("line end", (http_open("GET", b, [{k: "A", v: "x\r\nB: y"}], "", 2000)).why, "address") and
+    hs_is("https only", (http_open_with("GET", b, Nil, "", {http_options() with transport: "https"})).why, "address"))
+## without waiting: what is not there is "none", at once; a stream is given up in the middle, and is closed only once
+fn test_read_without_waiting_and_cancel() = hs_plain(|b|
+    let s = http_open("GET", b + "/ticks", Nil, "", 3000) in
+    let first = http_read(s, 1000) in
+    let t = os_monotonic_ns() in
+    let now = hs_nows(s, 100, 0) in
+    let took = os_monotonic_ns() - t in
+    let fd = http_fd(s) in
+    let c = http_close(s) in
+    let after = http_read(s, 0) in
+    first.k == "data" and now > 50 and took < 1000000000 and fd >= 0 and c == 1 and http_close(s) == 0 and http_fd(s) == 0 - 1 and after.k == "error" and after.why == "closed")
+fn hs_nows(s, n, acc) = if n == 0 then acc else hs_nows(s, n - 1, if (http_read(s, 0)).k == "none" then acc + 1 else acc)
+fn test_rest_and_headers() = hs_plain(|b|
+    let s = http_open("POST", b + "/busy", [{k: "Content-Type", v: "application/json"}], "\{\}", 3000) in
+    let body = http_rest(s, 1000, 3000) in
+    let z = http_close(s) in
+    let e = http_open("GET", b + "/echo", Nil, "", 3000) in
+    let q = http_rest(e, 100000, 3000) in
+    s.status == 429 and http_header(s, "Content-Type") == "application/json" and body == "\{\"wait\":true\}" and str_contains(q, "Accept-Encoding: gzip, deflate") == 1 and hs_plainly(b))
+fn hs_plainly(b) =
+    let e = http_open_with("GET", b + "/echo", Nil, "", {http_options() with encoding: "identity"}) in
+    let q = http_rest(e, 100000, 3000) in
+    let o = http_open("GET", b + "/echo", [{k: "Accept-Encoding", v: "br"}], "", 3000) in
+    let p = http_rest(o, 100000, 3000) in
+    str_contains(q, "Accept-Encoding: identity") == 1 and str_contains(q, "gzip") == 0 and str_contains(p, "Accept-Encoding: br") == 1 and str_contains(p, "gzip") == 0
+
+## --- a body in gzip or deflate is opened as it comes ---------------------------------------------------------------------------------------
+fn hs_packed(b) =
+    hs_is("gz", hs_get(b + "/gz"), "200 " + hs_all(1, 30) + ".") and
+    hs_is("gz by bytes", hs_get(b + "/gzbytes"), "200 " + hs_all(1, 3) + ".") and
+    hs_is("zlib", hs_get(b + "/zlib"), "200 " + hs_all(1, 9) + ".") and
+    hs_is("raw deflate", hs_get(b + "/rawdeflate"), "200 " + hs_all(1, 9) + ".") and
+    hs_is("gz broken", hs_get(b + "/gzbad"), "200 " + hs_all(1, 9) + "!encoding") and
+    hs_is("gz cut", hs_cutgz(hs_get(b + "/gzcut")), "cut after a part of the text") and
+    hs_is("gz of nothing", hs_get(b + "/gznone"), "200 .") and
+    hs_is("as it is", hs_asis(b + "/gzbytes"), gzip_str(hs_all(1, 3)))
+## the text of a gzip body that lost its last 9 bytes: a start of the document, then the error
+fn hs_cutgz(r) = let want = "200 " + hs_all(1, 9) in let n = count(r) - 4 in if n > 100 and slice(r, n, n + 4) == "!cut" and slice(r, 0, n) == slice(want, 0, n) then "cut after a part of the text" else r
+## with an Accept-Encoding of its own the program gets the bytes of the server
+fn hs_asis(url) = let s = http_open_with("GET", url, [{k: "Accept-Encoding", v: "gzip"}], "", hs_o()) in let r = http_rest(s, 100000, 3000) in let z = http_close(s) in r
+fn test_compressed_bodies() = hs_plain(hs_packed)
+fn test_compressed_bodies_over_tls() = hs_tls(hs_packed)
+## 8 MB of zeros in 8 KB of gzip: no call gives more than 256 KiB and 258 bytes, and all of it comes
+fn hs_pieces(s, n, most) =
+    let r = http_read(s, 5000) in
+    if r.k == "data" then hs_pieces(s, n + count(r.data), if count(r.data) > most then count(r.data) else most) else {k: r.k, n: n, most: most}
+fn test_a_small_answer_that_opens_large_comes_by_pieces() = hs_plain(|b|
+    let s = http_open("GET", b + "/gzbomb", Nil, "", 20000) in
+    let r = hs_pieces(s, 0, 0) in
+    let z = http_close(s) in
+    s.ok == 1 and toint(http_header(s, "X-Wire")) < 20000 and r.k == "end" and r.n == 8000000 and r.most <= 262144 + 258 and r.most >= 262144)
+## each event of a stream in gzip is given when it came, not when the stream ends: the first of five, 150 ms apart, is there long before the last
+fn test_events_in_gzip_come_one_by_one() = hs_plain(|b|
+    let t = os_monotonic_ns() in
+    let s = sse_open("GET", b + "/gzticks", Nil, "", sse_options()) in
+    let first = sse_next(s, 3000) in
+    let ms = (os_monotonic_ns() - t) / 1000000 in
+    let rest = hs_events(s, "") in
+    let all = (os_monotonic_ns() - t) / 1000000 in
+    let z = sse_close(s) in
+    first.k == "event" and first.id == "1" and hs_is("rest", rest, slice(hs_want(1, 5), count(hs_want(1, 1)), count(hs_want(1, 5))) + ".") and all - ms >= 400)
+
+## --- HTTP/2, chosen by the handshake ----------------------------------------------------------------------------------------------------------
+fn hs_bodies2(b) =
+    hs_is("h2 sized", hs_get2(b + "/sized"), "200 0123456789.") and
+    hs_is("h2 shapes", hs_get2(b + "/shapes"), "200 padded body.") and
+    hs_is("h2 cut", hs_get2(b + "/cut"), "200 0123!cut") and
+    hs_is("h2 short", hs_get2(b + "/short"), "200 0123!cut") and
+    hs_is("h2 rst", hs_get2(b + "/rst"), "200 abc!cut") and
+    hs_is("h2 goaway", hs_get2(b + "/goaway"), "xcut") and
+    hs_is("h2 no status", hs_get2(b + "/nostatus"), "xprotocol") and
+    hs_is("h2 gz", hs_get2(b + "/gz"), "200 " + hs_all(1, 30) + ".") and
+    hs_is("h2 there", hs_get2(b + "/there"), "200 0123456789.") and
+    hs_is("h2 none", hs_get2(b + "/none"), "404 .") and
+    hs_is("h2 ping", hs_get2(b + "/ping"), "200 pong.") and
+    hs_is("h2 big", str(count(hs_get2(b + "/big"))), "4000005") and
+    hs_is("the one asked for", hs_get(b + "/sized"), "200 0123456789.")
+fn test_http2_reads_every_kind_of_body() = hs_tls(hs_bodies2)
+fn test_http2_request_and_headers() = hs_tls(|b|
+    let e = http_open_with("GET", b + "/echo?a=1", [{k: "X-Mine", v: "yes"}, {k: "Connection", v: "close"}], "", hs_o2()) in
+    let q = http_rest(e, 100000, 3000) in
+    let body = hs_rep("0123456789abcdef", 20000) in
+    let p = http_open_with("POST", b + "/post", [{k: "Content-Type", v: "text/plain"}], body, hs_o2()) in
+    let got = http_rest(p, 1000, 5000) in
+    let s = http_open_with("POST", b + "/busy", Nil, "\{\}", hs_o2()) in
+    let said = http_rest(s, 1000, 3000) in
+    hs_is("h2 head", q, ":method: GET\n:scheme: https\n:authority: " + slice(b, 8, count(b)) + "\n:path: /echo?a=1\nuser-agent: lume-http/1.0\naccept-encoding: gzip, deflate\nx-mine: yes\n") and
+    hs_is("h2 body larger than the window", got, "320000 " + str(crc32(body))) and
+    s.status == 429 and http_header(s, "Content-Type") == "application/json" and said == "\{\"wait\":true\}")
+## the server may send 1 MiB ahead of the program and no more: while the program does not read, the server waits
+fn test_http2_a_slow_reader_holds_the_server() = hs_tls(|b|
+    let s = http_open_with("GET", b + "/window", Nil, "", hs_o2()) in
+    let z = os_sleep_ms(500) in
+    let r = hs_read(s, "") in
+    let w = str_find(r, "W", 0) in
+    let c = str_find(r, ",", w) in
+    let waited = toint(slice(r, w + 1, c)) in
+    let before = toint(slice(r, c + 1, count(r) - 2)) in
+    let y = os_fd_write(2, "  the server sent " + str(before) + " bytes, then waited " + str(waited) + " ms for the reader\n") in
+    s.ok == 1 and w == 3145728 and slice(r, count(r) - 2, count(r)) == ".." and before == 1048576 and waited >= 350)
+fn test_http2_events() = hs_tls(|b|
+    let o = {sse_options() with roots: hs_ca()} in
+    hs_is("h2 ticks", hs_sse_get(b + "/ticks", o), hs_want(1, 20) + ".") and
+    hs_is("h2 bytes", hs_sse_get(b + "/bytes", o), hs_want(1, 2) + ".") and
+    hs_is("h2 type", hs_sse_get(b + "/sized", o), "!type") and
+    hs_is("h2 status", hs_sse_get(b + "/busy", o), "!status"))
+
+## --- events ---------------------------------------------------------------------------------------------------------------------------
+fn hs_events(s, acc) =
+    let r = sse_next(s, 3000) in
+    if r.k == "event" then hs_events(s, acc + r.event + ":" + r.data + "#" + r.id + ";") else acc + (if r.k == "end" then "." else "!" + (if r.k == "none" then "none" else r.why))
+fn hs_want(i, n) = if i > n then "" else "tick:\{\"n\":" + str(i) + ",\"t\":\"ol" + chr(195) + chr(161) + "\"\}#" + str(i) + ";" + hs_want(i + 1, n)
+fn hs_sse_get(url, o) = let s = sse_open("GET", url, Nil, "", {o with roots: hs_ca()}) in let r = hs_events(s, "") in let z = sse_close(s) in r
+fn hs_sse_all(b) =
+    let o = {sse_options() with protocols: "http/1.1"} in
+    hs_is("ticks", hs_sse_get(b + "/ticks", o), hs_want(1, 20) + ".") and
+    hs_is("bytes", hs_sse_get(b + "/bytes", o), hs_want(1, 2) + ".") and
+    hs_is("once", hs_sse_get(b + "/again", o), hs_want(1, 2) + ".") and
+    hs_is("again", hs_sse_get(b + "/again", {o with again: 2}), hs_want(1, 3) + ".") and
+    hs_is("limit", hs_sse_get(b + "/long", {o with max: 1000}), "!limit") and
+    hs_is("type", hs_sse_get(b + "/sized", o), "!type") and
+    hs_is("status", hs_sse_get(b + "/busy", o), "!status")
+fn test_events() = hs_plain(hs_sse_all)
+fn test_events_over_tls() = hs_tls(hs_sse_all)
+
+## --- many streams in the tasks of one process, and a task that wakes every 16 ms: a connection, a handshake or a silent server holds nobody ---
+fn hs_ticker(on, worst, n) =
+    var last = os_monotonic_ns()
+    while on.get()
+        sleep(16)
+        let now = os_monotonic_ns()
+        if now - last > worst.get()
+            worst.set(now - last)
+        last = now
+        n.set(n.get() + 1)
+fn hs_crowd(b) =
+    let on = cell(true)
+    let worst = cell(0)
+    let turns = cell(0)
+    let t0 = os_monotonic_ns()
+    var got = []
+    scope s
+        let tick = s.spawn hs_ticker(on, worst, turns)
+        let slow = s.spawn hs_get(b + "/silent")
+        let hs = [s.spawn hs_sse_get(b + "/ticks", sse_options()) for i in 1..=8]
+        got = [h.await for h in hs]
+        let z = slow.cancel()
+        on.set(false)
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = os_fd_write(2, "  9 streams in tasks: " + str(ms) + " ms, the 16 ms task woke " + str(turns.get()) + " times, latest " + str(worst.get() / 1000) + " us\n")
+    got.all(|g| g == hs_want(1, 20) + ".") and ms < 2500
+fn test_many_streams_in_tasks() = hs_plain(hs_crowd)
+fn test_many_streams_in_tasks_over_tls() = hs_tls(hs_crowd)

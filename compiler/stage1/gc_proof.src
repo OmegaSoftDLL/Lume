@@ -1,0 +1,254 @@
+## compiler/stage1/gc_proof.src - what is proven about the garbage collector (rt/rt_gc.src). `lume prove` finds the proofs, `lume certify`
+## has the independent kernel (lcert) check each of them.
+##
+## The decisions are not copied here: gcr_new, gcr_room, gcr_again .. are the functions of rt/rt_gcr.src, the same text the collector is
+## compiled from. What this file adds is the order things may happen in. A history is a value: `SeeU(top, hi, p)` is "after the history
+## p, a word that points to u was met while the mark stack had its top at `top` and its end at `hi`". The laws hold for every history,
+## by induction over it, so for every heap and every order the collector could take, longer or shorter than any real run.
+##
+## Nothing here says that the loads and stores of rt_gc.src are the steps of these histories: LUME_GC_VERIFY (rt/rt_gcv.src) compares
+## each collection with a second computation of what is reachable, and tests/harness/gc_mutation_gate.src changes the collector in many
+## ways and looks that each of them is refused.
+use rt/rt_gcr
+
+## 1. MARKING. u is any object with pointers inside, v any object one of those pointers leads to
+type Run = enum Start | SeeU(int, int, Run) | SeeV(int, Run) | ReadU(Run) | Round(Run) | WalkU(Run)
+## the mark byte of u: seen for the first time it is 1 when it fits in the stack, 3 when it does not; the walk over the heap turns 3 to 1
+fn mark_u(r) = match r
+    Start           => 0
+    SeeU(top, hi, p) => if gcr_new(mark_u(p)) then (if gcr_room(top, hi) then 1 else 3) else mark_u(p)
+    SeeV(lost, p)   => mark_u(p)
+    ReadU(p)        => mark_u(p)
+    Round(p)        => mark_u(p)
+    WalkU(p)        => if walking(p) != 0 then (if gcr_owed(mark_u(p)) then 1 else mark_u(p)) else mark_u(p)
+## u waits in the mark stack
+fn stacked(r) = match r
+    Start           => 0
+    SeeU(top, hi, p) => if gcr_new(mark_u(p)) then (if gcr_room(top, hi) then 1 else stacked(p)) else stacked(p)
+    SeeV(lost, p)   => stacked(p)
+    ReadU(p)        => 0
+    Round(p)        => stacked(p)
+    WalkU(p)        => stacked(p)
+## v is marked: a word to it was met somewhere, or u was read (taken from the stack, or by the walk because it was owed)
+fn mark_v(r) = match r
+    Start           => 0
+    SeeU(top, hi, p) => mark_v(p)
+    SeeV(lost, p)   => 1
+    ReadU(p)        => if stacked(p) != 0 then 1 else mark_v(p)
+    Round(p)        => mark_v(p)
+    WalkU(p)        => if walking(p) != 0 then (if gcr_owed(mark_u(p)) then 1 else mark_v(p)) else mark_v(p)
+## the flag of a full stack: u did not fit, or another object did not (`lost`); a new walk clears it
+fn over(r) = match r
+    Start           => 0
+    SeeU(top, hi, p) => if gcr_new(mark_u(p)) then (if gcr_room(top, hi) then over(p) else 1) else over(p)
+    SeeV(lost, p)   => if lost != 0 then 1 else over(p)
+    ReadU(p)        => over(p)
+    Round(p)        => if gcr_again(over(p)) then 0 else over(p)
+    WalkU(p)        => over(p)
+## a walk over the heap has begun and has not come to u yet
+fn walking(r) = match r
+    Start           => 0
+    SeeU(top, hi, p) => walking(p)
+    SeeV(lost, p)   => walking(p)
+    ReadU(p)        => walking(p)
+    Round(p)        => if gcr_again(over(p)) then 1 else walking(p)
+    WalkU(p)        => 0
+## at every moment: u is not marked, or v is, or something is still going to read u
+law read_or_owed(r: Run) = mark_u(r) == 0 or mark_v(r) != 0 or stacked(r) != 0 or mark_u(r) == 3
+law owed_will_be_read(r: Run) = mark_u(r) != 3 or mark_v(r) != 0 or stacked(r) != 0 or over(r) != 0 or walking(r) != 0
+## so when marking ends (nothing in the stack, no object that did not fit, no walk under way), v is marked if u is. The five numbers are
+## those of the two laws above, the first condition is what they say of them
+law mark_end(mu: int, mv: int, st: int, ov: int, wk: int) = if mu == 0 or mv != 0 or st != 0 or (mu == 3 and (ov != 0 or wk != 0)) then (if st != 0 or gcr_again(ov) or wk != 0 then 1 == 1 else mu == 0 or mv != 0) else 1 == 1
+
+## every object the program can reach is the end of a path from a root. `Hop(m, p)`: from the last object of p a pointer leads to an
+## object whose mark is m; what mark_end gives for that pointer is the condition in `sound`
+type Path = enum Root | Hop(int, Path)
+fn last(p) = match p
+    Root      => 1
+    Hop(m, q) => m
+fn sound(p) = match p
+    Root      => 1
+    Hop(m, q) => if sound(q) != 0 and (last(q) == 0 or m != 0) then 1 else 0
+law reachable_is_marked(p: Path) = if sound(p) == 0 then 1 == 1 else last(p) != 0
+
+## 2. MARKING ENDS. `fresh`: objects not marked yet, `depth`: objects in the stack. To mark one and push it, to mark a leaf or one that
+## does not fit, and to take one from the stack all make 2 * fresh + depth smaller, and it is never negative
+law push_shrinks(fresh: int, depth: int) = if fresh < 1 or depth < 0 then 1 == 1 else 2 * (fresh - 1) + (depth + 1) < 2 * fresh + depth and 2 * (fresh - 1) + (depth + 1) >= 0
+law mark_shrinks(fresh: int, depth: int) = if fresh < 1 or depth < 0 then 1 == 1 else 2 * (fresh - 1) + depth < 2 * fresh + depth and 2 * (fresh - 1) + depth >= 0
+law pop_shrinks(fresh: int, depth: int) = if fresh < 0 or depth < 1 then 1 == 1 else 2 * fresh + (depth - 1) < 2 * fresh + depth and 2 * fresh + (depth - 1) >= 0
+## and a walk that asks for another one has marked at least one new object, so there are never more walks than objects
+type Walk = enum Begin | Met(int, int, int, Walk)
+fn asks(w) = match w
+    Begin              => 0
+    Met(m, top, hi, p) => if gcr_new(m) then (if gcr_room(top, hi) then asks(p) else 1) else asks(p)
+fn news(w) = match w
+    Begin              => 0
+    Met(m, top, hi, p) => if gcr_new(m) then news(p) + 1 else news(p)
+law walk_marks_new(w: Walk) = if asks(w) == 0 then news(w) >= 0 else news(w) >= 1
+## a word pushed stays inside the mark stack (the stack is 8 * n bytes from `base`, the top 8 * k)
+law push_in_stack(base: int, k: int, n: int) = if k < 0 then 1 == 1 else if k < n then gcr_room(base + 8 * k, base + 8 * n) and base + 8 * k + 8 <= base + 8 * n else if gcr_room(base + 8 * k, base + 8 * n) then 1 == 0 else 1 == 1
+## the walk goes from the chunk i to i + 1, or past the `run` chunks of a large object whose others are no heads: no head k is jumped
+law walk_meets_every_chunk(i: int, run: int, k: int) = if i >= k or run < 1 or (k >= i + 1 and k < i + run) then 1 == 1 else i + run <= k and i + run > i
+
+## 3. THE SWEEP FREES NOTHING THAT IS MARKED. s is any slot of a chunk; the count of the chunk grows when a mark is new
+type Marks = enum NoMark | MarkS(Marks) | MarkOther(int, Marks)
+fn mark_s(m) = match m
+    NoMark          => 0
+    MarkS(p)        => 1
+    MarkOther(x, p) => mark_s(p)
+fn counted(m) = match m
+    NoMark          => 0
+    MarkS(p)        => if gcr_new(mark_s(p)) then counted(p) + 1 else counted(p)
+    MarkOther(x, p) => if gcr_new(x) then counted(p) + 1 else counted(p)
+law count_covers(m: Marks) = if mark_s(m) == 0 then counted(m) >= 0 else counted(m) >= 1
+law dead_chunk_has_no_mark(mark: int, count: int) = if mark != 0 and count < 1 then 1 == 1 else if gcr_dead(count) then mark == 0 else 1 == 1
+law wiped_slot_has_no_mark(mark: int) = if gcr_wipe(mark) then mark == 0 else mark != 0
+law owed_is_marked(mark: int) = if gcr_owed(mark) then mark != 0 and (if gcr_wipe(mark) then 1 == 0 else 1 == 1) else 1 == 1
+
+## 4. A SLOT IS NEVER GIVEN TWICE. The life of one slot: the allocator gives it, the program loses it, a collection finds it marked or not
+## (`Collect(m, h)`: marked if the program holds it, which is section 1, or whatever m says), and its chunk is swept when more is needed
+type Life = enum Fresh | Give(Life) | Lose(Life) | Collect(int, Life) | Sweep(Life)
+fn free(h) = match h
+    Fresh         => 1
+    Give(p)       => 0
+    Lose(p)       => free(p)
+    Collect(m, p) => 0
+    Sweep(p)      => if waits(p) != 0 then (if gcr_wipe(found(p)) then 1 else free(p)) else free(p)
+fn held(h) = match h
+    Fresh         => 0
+    Give(p)       => if free(p) != 0 then 1 else held(p)
+    Lose(p)       => 0
+    Collect(m, p) => held(p)
+    Sweep(p)      => held(p)
+fn waits(h) = match h
+    Fresh         => 0
+    Give(p)       => waits(p)
+    Lose(p)       => waits(p)
+    Collect(m, p) => 1
+    Sweep(p)      => 0
+fn found(h) = match h
+    Fresh         => 0
+    Give(p)       => found(p)
+    Lose(p)       => found(p)
+    Collect(m, p) => if held(p) != 0 then 1 else m
+    Sweep(p)      => found(p)
+law free_is_not_held(h: Life) = (free(h) == 0 or held(h) == 0) and (waits(h) == 0 or (free(h) == 0 and (found(h) != 0 or held(h) == 0)))
+
+## 5. ARITHMETIC
+law keep_is_a_part(avail: int, total: int) = if total < 0 then 1 == 1 else gcr_keep(avail, total) >= 0 and gcr_keep(avail, total) <= total and (avail < 0 or gcr_keep(avail, total) <= avail)
+## the next collection: never under what is alive, never past 2^48 with a heap of at most 2^46 bytes (the allocator refuses more), so no
+## step of the sum leaves 64 bits
+law more_is_not_negative(used: int, step: int) = used < 0 or used > 70368744177664 or step < 0 or gcr_more(used, step) >= 0
+## .. so the limit, which is gcr_over of that and a floor, is never under what is in use
+law limit_over_used(used: int, more: int, floor: int) = if used < 0 or used > 70368744177664 or more < 0 then 1 == 1 else gcr_over(used, more, floor) >= used and gcr_over(used, more, floor) >= floor
+law limit_fits_a_word(used: int, step: int) = if used < 0 or used > 70368744177664 or step < 0 then 1 == 1 else gcr_limit(used, step) <= 281474976710656
+law limit_leaves_room(used: int, step: int) = if used < 0 or used > 70368744177664 or step < 0 then 1 == 1 else if step == 0 or step >= 8388608 then gcr_limit(used, step) >= 8388608 else gcr_limit(used, step) >= step
+law limit_obeys_step(used: int, step: int) = if used < 0 or used > 70368744177664 or step < 1 then 1 == 1 else gcr_limit(used, step) <= used + step
+## a large object of z bytes in (z + 67591) / 65536 chunks, whatever its place among the 32
+law large_fits(z: int, c: int) = if z < 1 or z > 70368744177664 or c < 0 or c > 31 then 1 == 1 else gcr_holds(z, gcr_color(c), (z + 67591) / 65536)
+law large_is_aligned(c: int) = if c < 0 or c > 31 then 1 == 1 else gcr_color(c) == 8 * (9 + 8 * c)
+law large_inside(z: int, d: int, k: int, x: int) = if gcr_holds(z, d, k) and gcr_in(x - d, z) then x >= 65 and x < k * 65536 else 1 == 1
+
+## 5b. WHAT A WORD NAMES (ledger 387). `low` is the three low bits of a word, 0 to 7; `leaf` is not 0 for an object without addresses inside.
+## In a cell of the program a number (an odd word) and a text of up to 7 bytes (the bits 010) name no cell, whatever the rest of the word is
+law number_names_no_cell(low: int) = if low == 1 or low == 3 or low == 5 or low == 7 then (if gcr_cell(low) then 1 == 0 else 1 == 1) else 1 == 1
+law short_text_names_no_cell(low: int) = if low != 2 then 1 == 1 else if gcr_cell(low) then 1 == 0 else 1 == 1
+## what a cell may name, the stack may name too: a word read as the stack is read loses nothing that the reading of a cell keeps
+law stack_reads_no_less(low: int, leaf: int) = if gcr_cell(low) then gcr_names(low, leaf) else 1 == 1
+## a word of the stack that is not the address of a cell keeps a text or a buffer, and never an object with addresses inside
+law unaligned_word_keeps_only_a_leaf(low: int, leaf: int) = if low == 0 or leaf != 0 then 1 == 1 else if gcr_names(low, leaf) then 1 == 0 else 1 == 1
+## only a cell that begins with the words 3 and 0 is read as a copy of the stack
+law stack_copy_begins_with_three_and_zero(h: int, n: int) = if gcr_copy(h, n) then h == 3 and n == 0 else 1 == 1
+## a piece that has a limit ends: the time spent only grows, and at the limit it is spent
+law a_piece_ends(spent: int, limit: int) = if spent < limit then 1 == 1 else gcr_spent(spent, limit)
+
+## 6. THE SLOTS OF A CHUNK, for each of the 43 sizes, for every n and d with gcr_fits(n, d, size) - what LUME_GC_VERIFY asks of the head of
+## each chunk.
+##   slot_E    a word x bytes into the chunk that falls in its data belongs to the slot (x - d) / E: that slot exists, and x is inside it
+##   apart_E   two different slots share no byte, and both lie behind the mark bytes and inside the 64 KiB
+law slot_16(n: int, d: int, x: int) = if gcr_fits(n, d, 16) and gcr_in(x - d, n * 16) then gcr_in((x - d) / 16, n) and d + (x - d) / 16 * 16 <= x and x < d + (x - d) / 16 * 16 + 16 else 1 == 1
+law apart_16(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 16) and a >= 0 and a < b and b < n then d + a * 16 >= 64 + n and d + a * 16 + 16 <= d + b * 16 and d + b * 16 + 16 <= 65536 else 1 == 1
+law slot_24(n: int, d: int, x: int) = if gcr_fits(n, d, 24) and gcr_in(x - d, n * 24) then gcr_in((x - d) / 24, n) and d + (x - d) / 24 * 24 <= x and x < d + (x - d) / 24 * 24 + 24 else 1 == 1
+law apart_24(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 24) and a >= 0 and a < b and b < n then d + a * 24 >= 64 + n and d + a * 24 + 24 <= d + b * 24 and d + b * 24 + 24 <= 65536 else 1 == 1
+law slot_32(n: int, d: int, x: int) = if gcr_fits(n, d, 32) and gcr_in(x - d, n * 32) then gcr_in((x - d) / 32, n) and d + (x - d) / 32 * 32 <= x and x < d + (x - d) / 32 * 32 + 32 else 1 == 1
+law apart_32(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 32) and a >= 0 and a < b and b < n then d + a * 32 >= 64 + n and d + a * 32 + 32 <= d + b * 32 and d + b * 32 + 32 <= 65536 else 1 == 1
+law slot_40(n: int, d: int, x: int) = if gcr_fits(n, d, 40) and gcr_in(x - d, n * 40) then gcr_in((x - d) / 40, n) and d + (x - d) / 40 * 40 <= x and x < d + (x - d) / 40 * 40 + 40 else 1 == 1
+law apart_40(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 40) and a >= 0 and a < b and b < n then d + a * 40 >= 64 + n and d + a * 40 + 40 <= d + b * 40 and d + b * 40 + 40 <= 65536 else 1 == 1
+law slot_48(n: int, d: int, x: int) = if gcr_fits(n, d, 48) and gcr_in(x - d, n * 48) then gcr_in((x - d) / 48, n) and d + (x - d) / 48 * 48 <= x and x < d + (x - d) / 48 * 48 + 48 else 1 == 1
+law apart_48(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 48) and a >= 0 and a < b and b < n then d + a * 48 >= 64 + n and d + a * 48 + 48 <= d + b * 48 and d + b * 48 + 48 <= 65536 else 1 == 1
+law slot_56(n: int, d: int, x: int) = if gcr_fits(n, d, 56) and gcr_in(x - d, n * 56) then gcr_in((x - d) / 56, n) and d + (x - d) / 56 * 56 <= x and x < d + (x - d) / 56 * 56 + 56 else 1 == 1
+law apart_56(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 56) and a >= 0 and a < b and b < n then d + a * 56 >= 64 + n and d + a * 56 + 56 <= d + b * 56 and d + b * 56 + 56 <= 65536 else 1 == 1
+law slot_64(n: int, d: int, x: int) = if gcr_fits(n, d, 64) and gcr_in(x - d, n * 64) then gcr_in((x - d) / 64, n) and d + (x - d) / 64 * 64 <= x and x < d + (x - d) / 64 * 64 + 64 else 1 == 1
+law apart_64(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 64) and a >= 0 and a < b and b < n then d + a * 64 >= 64 + n and d + a * 64 + 64 <= d + b * 64 and d + b * 64 + 64 <= 65536 else 1 == 1
+law slot_80(n: int, d: int, x: int) = if gcr_fits(n, d, 80) and gcr_in(x - d, n * 80) then gcr_in((x - d) / 80, n) and d + (x - d) / 80 * 80 <= x and x < d + (x - d) / 80 * 80 + 80 else 1 == 1
+law apart_80(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 80) and a >= 0 and a < b and b < n then d + a * 80 >= 64 + n and d + a * 80 + 80 <= d + b * 80 and d + b * 80 + 80 <= 65536 else 1 == 1
+law slot_96(n: int, d: int, x: int) = if gcr_fits(n, d, 96) and gcr_in(x - d, n * 96) then gcr_in((x - d) / 96, n) and d + (x - d) / 96 * 96 <= x and x < d + (x - d) / 96 * 96 + 96 else 1 == 1
+law apart_96(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 96) and a >= 0 and a < b and b < n then d + a * 96 >= 64 + n and d + a * 96 + 96 <= d + b * 96 and d + b * 96 + 96 <= 65536 else 1 == 1
+law slot_112(n: int, d: int, x: int) = if gcr_fits(n, d, 112) and gcr_in(x - d, n * 112) then gcr_in((x - d) / 112, n) and d + (x - d) / 112 * 112 <= x and x < d + (x - d) / 112 * 112 + 112 else 1 == 1
+law apart_112(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 112) and a >= 0 and a < b and b < n then d + a * 112 >= 64 + n and d + a * 112 + 112 <= d + b * 112 and d + b * 112 + 112 <= 65536 else 1 == 1
+law slot_128(n: int, d: int, x: int) = if gcr_fits(n, d, 128) and gcr_in(x - d, n * 128) then gcr_in((x - d) / 128, n) and d + (x - d) / 128 * 128 <= x and x < d + (x - d) / 128 * 128 + 128 else 1 == 1
+law apart_128(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 128) and a >= 0 and a < b and b < n then d + a * 128 >= 64 + n and d + a * 128 + 128 <= d + b * 128 and d + b * 128 + 128 <= 65536 else 1 == 1
+law slot_160(n: int, d: int, x: int) = if gcr_fits(n, d, 160) and gcr_in(x - d, n * 160) then gcr_in((x - d) / 160, n) and d + (x - d) / 160 * 160 <= x and x < d + (x - d) / 160 * 160 + 160 else 1 == 1
+law apart_160(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 160) and a >= 0 and a < b and b < n then d + a * 160 >= 64 + n and d + a * 160 + 160 <= d + b * 160 and d + b * 160 + 160 <= 65536 else 1 == 1
+law slot_192(n: int, d: int, x: int) = if gcr_fits(n, d, 192) and gcr_in(x - d, n * 192) then gcr_in((x - d) / 192, n) and d + (x - d) / 192 * 192 <= x and x < d + (x - d) / 192 * 192 + 192 else 1 == 1
+law apart_192(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 192) and a >= 0 and a < b and b < n then d + a * 192 >= 64 + n and d + a * 192 + 192 <= d + b * 192 and d + b * 192 + 192 <= 65536 else 1 == 1
+law slot_224(n: int, d: int, x: int) = if gcr_fits(n, d, 224) and gcr_in(x - d, n * 224) then gcr_in((x - d) / 224, n) and d + (x - d) / 224 * 224 <= x and x < d + (x - d) / 224 * 224 + 224 else 1 == 1
+law apart_224(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 224) and a >= 0 and a < b and b < n then d + a * 224 >= 64 + n and d + a * 224 + 224 <= d + b * 224 and d + b * 224 + 224 <= 65536 else 1 == 1
+law slot_256(n: int, d: int, x: int) = if gcr_fits(n, d, 256) and gcr_in(x - d, n * 256) then gcr_in((x - d) / 256, n) and d + (x - d) / 256 * 256 <= x and x < d + (x - d) / 256 * 256 + 256 else 1 == 1
+law apart_256(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 256) and a >= 0 and a < b and b < n then d + a * 256 >= 64 + n and d + a * 256 + 256 <= d + b * 256 and d + b * 256 + 256 <= 65536 else 1 == 1
+law slot_320(n: int, d: int, x: int) = if gcr_fits(n, d, 320) and gcr_in(x - d, n * 320) then gcr_in((x - d) / 320, n) and d + (x - d) / 320 * 320 <= x and x < d + (x - d) / 320 * 320 + 320 else 1 == 1
+law apart_320(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 320) and a >= 0 and a < b and b < n then d + a * 320 >= 64 + n and d + a * 320 + 320 <= d + b * 320 and d + b * 320 + 320 <= 65536 else 1 == 1
+law slot_384(n: int, d: int, x: int) = if gcr_fits(n, d, 384) and gcr_in(x - d, n * 384) then gcr_in((x - d) / 384, n) and d + (x - d) / 384 * 384 <= x and x < d + (x - d) / 384 * 384 + 384 else 1 == 1
+law apart_384(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 384) and a >= 0 and a < b and b < n then d + a * 384 >= 64 + n and d + a * 384 + 384 <= d + b * 384 and d + b * 384 + 384 <= 65536 else 1 == 1
+law slot_448(n: int, d: int, x: int) = if gcr_fits(n, d, 448) and gcr_in(x - d, n * 448) then gcr_in((x - d) / 448, n) and d + (x - d) / 448 * 448 <= x and x < d + (x - d) / 448 * 448 + 448 else 1 == 1
+law apart_448(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 448) and a >= 0 and a < b and b < n then d + a * 448 >= 64 + n and d + a * 448 + 448 <= d + b * 448 and d + b * 448 + 448 <= 65536 else 1 == 1
+law slot_512(n: int, d: int, x: int) = if gcr_fits(n, d, 512) and gcr_in(x - d, n * 512) then gcr_in((x - d) / 512, n) and d + (x - d) / 512 * 512 <= x and x < d + (x - d) / 512 * 512 + 512 else 1 == 1
+law apart_512(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 512) and a >= 0 and a < b and b < n then d + a * 512 >= 64 + n and d + a * 512 + 512 <= d + b * 512 and d + b * 512 + 512 <= 65536 else 1 == 1
+law slot_640(n: int, d: int, x: int) = if gcr_fits(n, d, 640) and gcr_in(x - d, n * 640) then gcr_in((x - d) / 640, n) and d + (x - d) / 640 * 640 <= x and x < d + (x - d) / 640 * 640 + 640 else 1 == 1
+law apart_640(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 640) and a >= 0 and a < b and b < n then d + a * 640 >= 64 + n and d + a * 640 + 640 <= d + b * 640 and d + b * 640 + 640 <= 65536 else 1 == 1
+law slot_768(n: int, d: int, x: int) = if gcr_fits(n, d, 768) and gcr_in(x - d, n * 768) then gcr_in((x - d) / 768, n) and d + (x - d) / 768 * 768 <= x and x < d + (x - d) / 768 * 768 + 768 else 1 == 1
+law apart_768(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 768) and a >= 0 and a < b and b < n then d + a * 768 >= 64 + n and d + a * 768 + 768 <= d + b * 768 and d + b * 768 + 768 <= 65536 else 1 == 1
+law slot_896(n: int, d: int, x: int) = if gcr_fits(n, d, 896) and gcr_in(x - d, n * 896) then gcr_in((x - d) / 896, n) and d + (x - d) / 896 * 896 <= x and x < d + (x - d) / 896 * 896 + 896 else 1 == 1
+law apart_896(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 896) and a >= 0 and a < b and b < n then d + a * 896 >= 64 + n and d + a * 896 + 896 <= d + b * 896 and d + b * 896 + 896 <= 65536 else 1 == 1
+law slot_1024(n: int, d: int, x: int) = if gcr_fits(n, d, 1024) and gcr_in(x - d, n * 1024) then gcr_in((x - d) / 1024, n) and d + (x - d) / 1024 * 1024 <= x and x < d + (x - d) / 1024 * 1024 + 1024 else 1 == 1
+law apart_1024(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 1024) and a >= 0 and a < b and b < n then d + a * 1024 >= 64 + n and d + a * 1024 + 1024 <= d + b * 1024 and d + b * 1024 + 1024 <= 65536 else 1 == 1
+law slot_1280(n: int, d: int, x: int) = if gcr_fits(n, d, 1280) and gcr_in(x - d, n * 1280) then gcr_in((x - d) / 1280, n) and d + (x - d) / 1280 * 1280 <= x and x < d + (x - d) / 1280 * 1280 + 1280 else 1 == 1
+law apart_1280(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 1280) and a >= 0 and a < b and b < n then d + a * 1280 >= 64 + n and d + a * 1280 + 1280 <= d + b * 1280 and d + b * 1280 + 1280 <= 65536 else 1 == 1
+law slot_1536(n: int, d: int, x: int) = if gcr_fits(n, d, 1536) and gcr_in(x - d, n * 1536) then gcr_in((x - d) / 1536, n) and d + (x - d) / 1536 * 1536 <= x and x < d + (x - d) / 1536 * 1536 + 1536 else 1 == 1
+law apart_1536(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 1536) and a >= 0 and a < b and b < n then d + a * 1536 >= 64 + n and d + a * 1536 + 1536 <= d + b * 1536 and d + b * 1536 + 1536 <= 65536 else 1 == 1
+law slot_1792(n: int, d: int, x: int) = if gcr_fits(n, d, 1792) and gcr_in(x - d, n * 1792) then gcr_in((x - d) / 1792, n) and d + (x - d) / 1792 * 1792 <= x and x < d + (x - d) / 1792 * 1792 + 1792 else 1 == 1
+law apart_1792(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 1792) and a >= 0 and a < b and b < n then d + a * 1792 >= 64 + n and d + a * 1792 + 1792 <= d + b * 1792 and d + b * 1792 + 1792 <= 65536 else 1 == 1
+law slot_2048(n: int, d: int, x: int) = if gcr_fits(n, d, 2048) and gcr_in(x - d, n * 2048) then gcr_in((x - d) / 2048, n) and d + (x - d) / 2048 * 2048 <= x and x < d + (x - d) / 2048 * 2048 + 2048 else 1 == 1
+law apart_2048(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 2048) and a >= 0 and a < b and b < n then d + a * 2048 >= 64 + n and d + a * 2048 + 2048 <= d + b * 2048 and d + b * 2048 + 2048 <= 65536 else 1 == 1
+law slot_2560(n: int, d: int, x: int) = if gcr_fits(n, d, 2560) and gcr_in(x - d, n * 2560) then gcr_in((x - d) / 2560, n) and d + (x - d) / 2560 * 2560 <= x and x < d + (x - d) / 2560 * 2560 + 2560 else 1 == 1
+law apart_2560(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 2560) and a >= 0 and a < b and b < n then d + a * 2560 >= 64 + n and d + a * 2560 + 2560 <= d + b * 2560 and d + b * 2560 + 2560 <= 65536 else 1 == 1
+law slot_3072(n: int, d: int, x: int) = if gcr_fits(n, d, 3072) and gcr_in(x - d, n * 3072) then gcr_in((x - d) / 3072, n) and d + (x - d) / 3072 * 3072 <= x and x < d + (x - d) / 3072 * 3072 + 3072 else 1 == 1
+law apart_3072(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 3072) and a >= 0 and a < b and b < n then d + a * 3072 >= 64 + n and d + a * 3072 + 3072 <= d + b * 3072 and d + b * 3072 + 3072 <= 65536 else 1 == 1
+law slot_3584(n: int, d: int, x: int) = if gcr_fits(n, d, 3584) and gcr_in(x - d, n * 3584) then gcr_in((x - d) / 3584, n) and d + (x - d) / 3584 * 3584 <= x and x < d + (x - d) / 3584 * 3584 + 3584 else 1 == 1
+law apart_3584(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 3584) and a >= 0 and a < b and b < n then d + a * 3584 >= 64 + n and d + a * 3584 + 3584 <= d + b * 3584 and d + b * 3584 + 3584 <= 65536 else 1 == 1
+law slot_4096(n: int, d: int, x: int) = if gcr_fits(n, d, 4096) and gcr_in(x - d, n * 4096) then gcr_in((x - d) / 4096, n) and d + (x - d) / 4096 * 4096 <= x and x < d + (x - d) / 4096 * 4096 + 4096 else 1 == 1
+law apart_4096(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 4096) and a >= 0 and a < b and b < n then d + a * 4096 >= 64 + n and d + a * 4096 + 4096 <= d + b * 4096 and d + b * 4096 + 4096 <= 65536 else 1 == 1
+law slot_5120(n: int, d: int, x: int) = if gcr_fits(n, d, 5120) and gcr_in(x - d, n * 5120) then gcr_in((x - d) / 5120, n) and d + (x - d) / 5120 * 5120 <= x and x < d + (x - d) / 5120 * 5120 + 5120 else 1 == 1
+law apart_5120(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 5120) and a >= 0 and a < b and b < n then d + a * 5120 >= 64 + n and d + a * 5120 + 5120 <= d + b * 5120 and d + b * 5120 + 5120 <= 65536 else 1 == 1
+law slot_6144(n: int, d: int, x: int) = if gcr_fits(n, d, 6144) and gcr_in(x - d, n * 6144) then gcr_in((x - d) / 6144, n) and d + (x - d) / 6144 * 6144 <= x and x < d + (x - d) / 6144 * 6144 + 6144 else 1 == 1
+law apart_6144(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 6144) and a >= 0 and a < b and b < n then d + a * 6144 >= 64 + n and d + a * 6144 + 6144 <= d + b * 6144 and d + b * 6144 + 6144 <= 65536 else 1 == 1
+law slot_7168(n: int, d: int, x: int) = if gcr_fits(n, d, 7168) and gcr_in(x - d, n * 7168) then gcr_in((x - d) / 7168, n) and d + (x - d) / 7168 * 7168 <= x and x < d + (x - d) / 7168 * 7168 + 7168 else 1 == 1
+law apart_7168(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 7168) and a >= 0 and a < b and b < n then d + a * 7168 >= 64 + n and d + a * 7168 + 7168 <= d + b * 7168 and d + b * 7168 + 7168 <= 65536 else 1 == 1
+law slot_8192(n: int, d: int, x: int) = if gcr_fits(n, d, 8192) and gcr_in(x - d, n * 8192) then gcr_in((x - d) / 8192, n) and d + (x - d) / 8192 * 8192 <= x and x < d + (x - d) / 8192 * 8192 + 8192 else 1 == 1
+law apart_8192(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 8192) and a >= 0 and a < b and b < n then d + a * 8192 >= 64 + n and d + a * 8192 + 8192 <= d + b * 8192 and d + b * 8192 + 8192 <= 65536 else 1 == 1
+law slot_10240(n: int, d: int, x: int) = if gcr_fits(n, d, 10240) and gcr_in(x - d, n * 10240) then gcr_in((x - d) / 10240, n) and d + (x - d) / 10240 * 10240 <= x and x < d + (x - d) / 10240 * 10240 + 10240 else 1 == 1
+law apart_10240(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 10240) and a >= 0 and a < b and b < n then d + a * 10240 >= 64 + n and d + a * 10240 + 10240 <= d + b * 10240 and d + b * 10240 + 10240 <= 65536 else 1 == 1
+law slot_12288(n: int, d: int, x: int) = if gcr_fits(n, d, 12288) and gcr_in(x - d, n * 12288) then gcr_in((x - d) / 12288, n) and d + (x - d) / 12288 * 12288 <= x and x < d + (x - d) / 12288 * 12288 + 12288 else 1 == 1
+law apart_12288(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 12288) and a >= 0 and a < b and b < n then d + a * 12288 >= 64 + n and d + a * 12288 + 12288 <= d + b * 12288 and d + b * 12288 + 12288 <= 65536 else 1 == 1
+law slot_14336(n: int, d: int, x: int) = if gcr_fits(n, d, 14336) and gcr_in(x - d, n * 14336) then gcr_in((x - d) / 14336, n) and d + (x - d) / 14336 * 14336 <= x and x < d + (x - d) / 14336 * 14336 + 14336 else 1 == 1
+law apart_14336(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 14336) and a >= 0 and a < b and b < n then d + a * 14336 >= 64 + n and d + a * 14336 + 14336 <= d + b * 14336 and d + b * 14336 + 14336 <= 65536 else 1 == 1
+law slot_16384(n: int, d: int, x: int) = if gcr_fits(n, d, 16384) and gcr_in(x - d, n * 16384) then gcr_in((x - d) / 16384, n) and d + (x - d) / 16384 * 16384 <= x and x < d + (x - d) / 16384 * 16384 + 16384 else 1 == 1
+law apart_16384(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 16384) and a >= 0 and a < b and b < n then d + a * 16384 >= 64 + n and d + a * 16384 + 16384 <= d + b * 16384 and d + b * 16384 + 16384 <= 65536 else 1 == 1
+law slot_20480(n: int, d: int, x: int) = if gcr_fits(n, d, 20480) and gcr_in(x - d, n * 20480) then gcr_in((x - d) / 20480, n) and d + (x - d) / 20480 * 20480 <= x and x < d + (x - d) / 20480 * 20480 + 20480 else 1 == 1
+law apart_20480(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 20480) and a >= 0 and a < b and b < n then d + a * 20480 >= 64 + n and d + a * 20480 + 20480 <= d + b * 20480 and d + b * 20480 + 20480 <= 65536 else 1 == 1
+law slot_24576(n: int, d: int, x: int) = if gcr_fits(n, d, 24576) and gcr_in(x - d, n * 24576) then gcr_in((x - d) / 24576, n) and d + (x - d) / 24576 * 24576 <= x and x < d + (x - d) / 24576 * 24576 + 24576 else 1 == 1
+law apart_24576(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 24576) and a >= 0 and a < b and b < n then d + a * 24576 >= 64 + n and d + a * 24576 + 24576 <= d + b * 24576 and d + b * 24576 + 24576 <= 65536 else 1 == 1
+law slot_28672(n: int, d: int, x: int) = if gcr_fits(n, d, 28672) and gcr_in(x - d, n * 28672) then gcr_in((x - d) / 28672, n) and d + (x - d) / 28672 * 28672 <= x and x < d + (x - d) / 28672 * 28672 + 28672 else 1 == 1
+law apart_28672(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 28672) and a >= 0 and a < b and b < n then d + a * 28672 >= 64 + n and d + a * 28672 + 28672 <= d + b * 28672 and d + b * 28672 + 28672 <= 65536 else 1 == 1
+law slot_32480(n: int, d: int, x: int) = if gcr_fits(n, d, 32480) and gcr_in(x - d, n * 32480) then gcr_in((x - d) / 32480, n) and d + (x - d) / 32480 * 32480 <= x and x < d + (x - d) / 32480 * 32480 + 32480 else 1 == 1
+law apart_32480(n: int, d: int, a: int, b: int) = if gcr_fits(n, d, 32480) and a >= 0 and a < b and b < n then d + a * 32480 >= 64 + n and d + a * 32480 + 32480 <= d + b * 32480 and d + b * 32480 + 32480 <= 65536 else 1 == 1

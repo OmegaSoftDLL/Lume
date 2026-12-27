@@ -1,0 +1,298 @@
+## noise.src -- a connection between two programs that know each other by key (`use std/noise`): the Noise protocol, revision 34, in its form
+## Noise_IK_25519_ChaChaPoly_SHA256. No certificate, no name, no authority: who connects knows the public key of the other side, who listens
+## learns the key of who connects and decides. What was said stays closed when a key is stolen later, but for the first message.
+##
+##   noise_keys() -> {key, public}         a new pair, 32 bytes each. `key` never leaves the machine; `public` is what the others are given
+##   noise_public(key) -> str              the public one of a key
+##   noise_hex(k), noise_unhex(t)          a key as 64 letters and digits, and back ("" when it is not one)
+##
+## Over a socket of std/netctl:
+##   noise_connect(fd, key, their_public, ms) -> {ok, link, err}
+##   noise_accept(fd, key, allowed, ms) -> {ok, link, peer, err}      allowed(public) -> bool: whether that key may come in
+##   noise_send(link, buffer, ms) -> bool        noise_receive(link, ms) -> {ok, b, err}       a message of up to 16 MiB, whole or not at all
+##   noise_beat(link)                      tells the other side that this one lives; noise_heard(link): when it was heard last (os_monotonic_ns)
+##   noise_silent(link, ms) -> bool        nothing was heard for that long
+##   noise_close(link)
+## Without waiting: noise_some(link, b, at, n) reads up to n bytes (0: nothing there, -1: the end), noise_put(link, b, at, n) takes up to n bytes.
+##
+## The messages alone, to carry them over something else: noise_ask, noise_hear, noise_answer, noise_done, noise_seal, noise_open (below).
+use lcrypto_tls
+use netctl
+
+priv const NS_NAME: str = "Noise_IK_25519_ChaChaPoly_SHA256"
+## ck, h: the chain and the transcript; k, n: the key in use ("" before the first one) and its number
+type NoiseState = {ck: str, h: str, k: str, n: int, e: str, s: str, re: str, rs: str}
+priv fn ns_nonce(n: int) -> str = lcs_zeros(4) + lcs_le64s(n)
+priv fn ns_hash(st: any, d: str) -> any = {st with h: lcs_sha256(st.h + d)}
+priv fn ns_kdf(ck: str, d: str) -> any =
+    let t = lcs_hmac_sha256(ck, d) in
+    let a = lcs_hmac_sha256(t, chr(1)) in
+    {a: a, b: lcs_hmac_sha256(t, a + chr(2))}
+priv fn ns_mix(st: any, d: str) -> any = let r = ns_kdf(st.ck, d) in {st with ck: r.a, k: r.b, n: 0}
+## mixes the secret of two keys; a public key that gives nothing (one of the few of small order) is refused
+priv fn ns_dh(st: any, key: str, public: str) -> any = let x = lcs_x25519_shared(key, public) in if x.ok == 1 then {ok: true, st: ns_mix(st, x.secret)} else {ok: false, st: st}
+priv fn ns_enc(st: any, d: str) -> any = let c = (if st.k == "" then d else lcs_aead_seal(st.k, ns_nonce(st.n), st.h, d)) in {out: c, st: {ns_hash(st, c) with n: st.n + 1}}
+priv fn ns_dec(st: any, c: str) -> any
+    let r = if st.k == "" then {ok: 1, plain: c} else lcs_aead_open(st.k, ns_nonce(st.n), st.h, c)
+    {ok: r.ok == 1, out: r.plain, st: {ns_hash(st, c) with n: st.n + 1}}
+priv fn ns_start(prologue: str, responder: str) -> any = ns_hash(ns_hash({ck: NS_NAME, h: NS_NAME, k: "", n: 0, e: "", s: "", re: "", rs: ""}, prologue), responder)
+
+## who connects. e: a new key made for this connection (noise_keys().key). -> {ok, msg, st, err}
+fn noise_ask(key: str, their_public: str, prologue: str, payload: str, e: str) -> any
+    let s0 = {ns_start(prologue, their_public) with e: e, s: key, rs: their_public}
+    let ep = noise_public(e)
+    let d1 = ns_dh(ns_hash(s0, ep), e, their_public)
+    let c1 = ns_enc(d1.st, noise_public(key))
+    let d2 = ns_dh(c1.st, key, their_public)
+    let c2 = ns_enc(d2.st, payload)
+    if not d1.ok or not d2.ok
+        return {ok: false, msg: "", st: s0, err: "the public key is not one"}
+    {ok: true, msg: ep + c1.out + c2.out, st: c2.st, err: ""}
+## who listens: the first message -> {ok, peer, payload, st, err}; peer: the public key of who connects
+fn noise_hear(key: str, prologue: str, msg: str) -> any
+    let bad = {ok: false, peer: "", payload: "", st: Nil, err: "this is not somebody who knows the key of this side"}
+    if count(msg) < 96
+        return bad
+    let re = slice(msg, 0, 32)
+    let s0 = {ns_start(prologue, noise_public(key)) with s: key, re: re}
+    let d1 = ns_dh(ns_hash(s0, re), key, re)
+    if not d1.ok
+        return bad
+    let c1 = ns_dec(d1.st, slice(msg, 32, 80))
+    if not c1.ok
+        return bad
+    let d2 = ns_dh(c1.st, key, c1.out)
+    if not d2.ok
+        return bad
+    let c2 = ns_dec(d2.st, slice(msg, 80, count(msg)))
+    if not c2.ok
+        return bad
+    {ok: true, peer: c1.out, payload: c2.out, st: {c2.st with rs: c1.out}, err: ""}
+priv fn ns_split(st: any) -> any = let r = ns_kdf(st.ck, "") in {first: r.a, second: r.b, h: st.h}
+## who listens answers. e: a new key -> {ok, msg, send, recv, h}: the two keys of what comes after, and the number of this connection
+fn noise_answer(st: any, payload: str, e: str) -> any
+    let ep = noise_public(e)
+    let d1 = ns_dh(ns_hash(st, ep), e, st.re)
+    let d2 = ns_dh(d1.st, e, st.rs)
+    let c = ns_enc(d2.st, payload)
+    let k = ns_split(c.st)
+    {ok: d1.ok and d2.ok, msg: ep + c.out, send: k.second, recv: k.first, h: k.h}
+## who connected reads the answer -> {ok, payload, send, recv, h}
+fn noise_done(st: any, msg: str) -> any
+    let bad = {ok: false, payload: "", send: "", recv: "", h: ""}
+    if count(msg) < 48
+        return bad
+    let re = slice(msg, 0, 32)
+    let d1 = ns_dh(ns_hash(st, re), st.e, re)
+    let d2 = ns_dh(d1.st, st.s, re)
+    if not d1.ok or not d2.ok
+        return bad
+    let c = ns_dec(d2.st, slice(msg, 32, count(msg)))
+    if not c.ok
+        return bad
+    let k = ns_split(c.st)
+    {ok: true, payload: c.out, send: k.first, recv: k.second, h: k.h}
+## the messages after it: number n counts from 0 on each side and is never used twice with one key
+fn noise_seal(key: str, n: int, plain: str) -> str = lcs_aead_seal(key, ns_nonce(n), "", plain)
+fn noise_open(key: str, n: int, sealed: str) -> any = let r = lcs_aead_open(key, ns_nonce(n), "", sealed) in {ok: r.ok == 1, plain: r.plain}
+
+priv fn ns_str(bs: any, b: any, i: int) -> str = match bs
+    Nil        => buf_to_str(b, 0, 32)
+    Cons(h, t) => ns_str(t, buf_set(b, i, h), i + 1)
+fn noise_keys() -> any = let r = lct_os_random(32) in if r.ok != 1 then ctfail("noise: the system gives no random bytes\n") else let key = ns_str(r.bytes, buf_new(32), 0) in {key: key, public: noise_public(key)}
+fn noise_public(key: str) -> str = if count(key) != 32 then ctfail("noise: a key has 32 bytes\n") else lcs_x25519_base(key)
+fn noise_hex(k: str) -> str = lcs_hex(k)
+priv fn ns_ishex(t: str, i: int) -> bool = i >= count(t) or (let c = ord_at(t, i) in (c >= 48 and c <= 57 or c >= 97 and c <= 102 or c >= 65 and c <= 70) and ns_ishex(t, i + 1))
+fn noise_unhex(t: str) -> str = if count(t) == 64 and ns_ishex(t, 0) then lcs_unhex(t) else ""
+
+## --- over a socket: each piece is two bytes, its length (the high one first), and that many bytes; the first two are the handshake ----------------------
+priv fn ns_ms() -> int = os_monotonic_ns() / 1000000
+priv fn ns_len2(n: int) -> str = chr(n / 256) + chr(n % 256)
+## n bytes in ms milliseconds, or ""
+priv fn ns_take(fd: int, n: int, till: int) -> str
+    var got = ""
+    while count(got) < n
+        let left = till - ns_ms()
+        if left <= 0 or net_wait(fd, 1, left) == 0
+            return ""
+        let r = net_recv_some(fd, n - count(got))
+        if r.n == 0 or r.n == 0 - 1
+            return ""
+        got = got + r.data
+    got
+priv fn ns_give(fd: int, d: str, till: int) -> bool
+    var at_ = 0
+    while at_ < count(d)
+        let left = till - ns_ms()
+        if left <= 0 or bit_and(net_wait(fd, 4, left), 4) == 0
+            return false
+        let r = net_send_some(fd, slice(d, at_, count(d)))
+        if r < 0
+            return false
+        at_ += r
+    true
+priv fn ns_piece(fd: int, till: int) -> str
+    let h = ns_take(fd, 2, till)
+    if h == "" then "" else ns_take(fd, ord_at(h, 0) * 256 + ord_at(h, 1), till)
+priv fn ns_link(fd: int, k: any) -> any = {fd: fd, send: k.send, recv: k.recv, sn: cell(0), rn: cell(0), raw: cell(""), plain: cell(""), out: cell(""), over: cell(false), heard: cell(os_monotonic_ns())}
+priv fn ns_no(why: str) -> any = {ok: false, link: Nil, peer: "", err: why}
+priv const NS_LINK: str = "lume link 1"
+fn noise_connect(fd: int, key: str, their_public: str, ms: int) -> any
+    let till = ns_ms() + ms
+    net_set_nonblocking(fd, 1)
+    if count(their_public) != 32
+        return ns_no("the public key of the other side has 32 bytes")
+    let a = noise_ask(key, their_public, NS_LINK, "", noise_keys().key)
+    if not a.ok
+        return ns_no(a.err)
+    if not ns_give(fd, ns_len2(count(a.msg)) + a.msg, till)
+        return ns_no("the other side does not listen")
+    let m = ns_piece(fd, till)
+    if m == ""
+        return ns_no("the other side does not answer: it has another key, or does not know this one")
+    let r = noise_done(a.st, m)
+    if not r.ok
+        return ns_no("the other side is not who was asked for")
+    let link = ns_link(fd, r)
+    ## who listens starts nothing before this: the first message of somebody else, sent again, does not get here
+    noise_beat(link)
+    {ok: true, link: link, peer: their_public, err: ""}
+fn noise_accept(fd: int, key: str, allowed: fn(str) -> bool, ms: int) -> any
+    let till = ns_ms() + ms
+    net_set_nonblocking(fd, 1)
+    let m = ns_piece(fd, till)
+    if m == ""
+        return ns_no("nothing came")
+    let r = noise_hear(key, NS_LINK, m)
+    if not r.ok
+        return ns_no(r.err)
+    if not allowed(r.peer)
+        return ns_no("the key " + noise_hex(r.peer) + " may not come in")
+    let a = noise_answer(r.st, "", noise_keys().key)
+    if not a.ok or not ns_give(fd, ns_len2(count(a.msg)) + a.msg, till)
+        return ns_no("the other side went away")
+    let link = ns_link(fd, a)
+    let first = ns_piece(fd, till)
+    let o = noise_open(link.recv, 0, first)
+    if first == "" or not o.ok
+        return ns_no("a connection that somebody has copied")
+    link.rn.set(1)
+    {ok: true, link: link, peer: r.peer, err: ""}
+## sends what waits. False: the connection is over
+priv fn ns_flush(l: any) -> bool
+    let d = l.out.get()
+    if d == ""
+        return not l.over.get()
+    let r = net_send_some(l.fd, d)
+    if r < 0
+        l.over.set(true)
+        return false
+    if r > 0
+        l.out.set(slice(d, r, count(d)))
+    true
+priv fn ns_push(l: any, plain: str)
+    let c = noise_seal(l.send, l.sn.get(), plain)
+    l.sn.set(l.sn.get() + 1)
+    l.out.set(l.out.get() + ns_len2(count(c)) + c)
+fn noise_beat(l: any) -> bool
+    if l.out.get() == ""
+        ns_push(l, "")
+    ns_flush(l)
+fn noise_heard(l: any) -> int = l.heard.get()
+fn noise_waits(l: any) -> bool = l.out.get() != ""
+fn noise_put(l: any, b: any, at_: int, n: int) -> int
+    if not ns_flush(l)
+        return 0 - 1
+    if l.out.get() != "" or n <= 0
+        return 0
+    let k = if n > 32768 then 32768 else n
+    ns_push(l, buf_to_str(b, at_, k))
+    if ns_flush(l) then k else 0 - 1
+fn noise_some(l: any, b: any, at_: int, n: int) -> int
+    ns_flush(l)
+    if l.plain.get() == "" and not ns_more(l)
+        return 0 - 1
+    let p = l.plain.get()
+    let k = if count(p) < n then count(p) else n
+    if k > 0
+        buf_copy(b, at_, p, 0, k)
+        l.plain.set(slice(p, k, count(p)))
+    k
+## reads what the socket has and opens the pieces that are whole
+priv fn ns_more(l: any) -> bool
+    if l.over.get()
+        return false
+    let r = net_recv_some(l.fd, 65536)
+    if r.n == 0 or r.n == 0 - 1
+        l.over.set(true)
+        return false
+    if r.n < 0
+        return true
+    let raw = l.raw.get() + r.data
+    var at_ = 0
+    var plain = l.plain.get()
+    while count(raw) - at_ >= 2
+        let n = ord_at(raw, at_) * 256 + ord_at(raw, at_ + 1)
+        if count(raw) - at_ - 2 < n
+            break
+        let o = noise_open(l.recv, l.rn.get(), slice(raw, at_ + 2, at_ + 2 + n))
+        if not o.ok
+            l.over.set(true)
+            return false
+        l.rn.set(l.rn.get() + 1)
+        l.heard.set(os_monotonic_ns())
+        plain = plain + o.plain
+        at_ += 2 + n
+    l.raw.set(slice(raw, at_, count(raw)))
+    l.plain.set(plain)
+    true
+priv fn ns_all(l: any, b: any, till: int) -> bool
+    let n = buf_len(b)
+    var at_ = 0
+    while at_ < n or l.out.get() != ""
+        let r = if at_ < n then noise_put(l, b, at_, n - at_) else if ns_flush(l) then 0 else 0 - 1
+        if r < 0
+            return false
+        at_ += r
+        if l.out.get() != ""
+            let left = till - ns_ms()
+            if left <= 0
+                return false
+            net_wait(l.fd, 4, if left > 100 then 100 else left)
+    true
+priv fn ns_fill(l: any, b: any, till: int) -> bool
+    let n = buf_len(b)
+    var at_ = 0
+    while at_ < n
+        let r = noise_some(l, b, at_, n - at_)
+        if r < 0
+            return false
+        at_ += r
+        if r == 0
+            let left = till - ns_ms()
+            if left <= 0
+                return false
+            net_wait(l.fd, 1, if left > 100 then 100 else left)
+    true
+fn noise_send(l: any, b: any, ms: int) -> bool
+    let h = buf_new(8)
+    buf_set_u64le(h, 0, buf_len(b))
+    ns_all(l, h, ns_ms() + ms) and ns_all(l, b, ns_ms() + ms)
+fn noise_receive(l: any, ms: int) -> any
+    let till = ns_ms() + ms
+    let h = buf_new(8)
+    if not ns_fill(l, h, till)
+        return {ok: false, b: Nil, err: if l.over.get() then "the connection is over" else "nothing in {ms} ms"}
+    if buf_get(h, 7) > 0 or buf_get_u64le(h, 0) > 16777216
+        l.over.set(true)
+        return {ok: false, b: Nil, err: "a message of more than 16 MiB"}
+    let b = buf_new(buf_get_u64le(h, 0))
+    if ns_fill(l, b, till) then {ok: true, b: b, err: ""} else {ok: false, b: Nil, err: "the message did not come whole"}
+fn noise_close(l: any)
+    l.over.set(true)
+    net_close(l.fd)
+## true when nothing was heard of the other side for ms milliseconds, although what the socket holds was read
+fn noise_silent(l: any, ms: int) -> bool
+    if l.plain.get() == ""
+        ns_more(l)
+    l.plain.get() == "" and os_monotonic_ns() - l.heard.get() > ms * 1000000

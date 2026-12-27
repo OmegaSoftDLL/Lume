@@ -1,0 +1,183 @@
+## rt_wasm_vec.src -- the vector intrinsics of `lumec --raw` (SSE2 on x86-64, described in lume/05_codegen.src) as ordinary
+## Lume, one lane after the other, for the WebAssembly target: the same results bit by bit. rt_codec.src and rt_simd.src
+## are compiled against them as they are.
+fn __v_asr(x, k) = if x >= 0 then bit_shr(x, k) else bit_xor(bit_shr(bit_xor(x, 0 - 1), k), 0 - 1)
+fn __v_abs(x) = if x < 0 then 0 - x else x
+fn __v_clip(x) = if x < 0 then 0 else if x > 255 then 255 else x
+fn __v_c3(lo, hi, x) = if x < lo then lo else if x > hi then hi else x
+fn __v_u16(p) = load8(p) + load8(p + 1) * 256
+fn __v_s16(p) = let v = load8(p) + load8(p + 1) * 256 in if v >= 32768 then v - 65536 else v
+fn __v_p16(p, v) = let a = store8(p, bit_and(v, 255)) in store8(p + 1, bit_and(bit_shr(v, 8), 255))
+## the bytes of a word in the opposite order (one instruction on x86-64)
+fn __v_bsw(x, i, acc) = if i >= 8 then acc else __v_bsw(bit_shru(x, 8), i + 1, bit_or(bit_shl(acc, 8), bit_and(x, 255)))
+fn bswap64(x) = __v_bsw(x, 0, 0)
+## the low word of a b + c + (p), the high word in (p): the products of halves of 32 bits
+fn __v_lt(a, b) = bit_shru(bit_or(bit_and(bit_xor(a, 0 - 1), b), bit_and(bit_xor(bit_xor(a, b), 0 - 1), a - b)), 63)
+fn mac64(p, a, b, c) =
+    let m = 4294967295 in
+    let ll = bit_and(a, m) * bit_and(b, m) in
+    let lh = bit_and(a, m) * bit_shru(b, 32) in
+    let hl = bit_shru(a, 32) * bit_and(b, m) in
+    let t = bit_shru(ll, 32) + bit_and(lh, m) + bit_and(hl, m) in
+    let h = bit_shru(a, 32) * bit_shru(b, 32) + bit_shru(lh, 32) + bit_shru(hl, 32) + bit_shru(t, 32) in
+    let x = bit_or(bit_shl(t, 32), bit_and(ll, m)) + c in
+    let y = x + load64(p) in
+    let s = store64(p, h + __v_lt(x, c) + __v_lt(y, x)) in
+    y
+
+## --- sums of differences --------------------------------------------------------------------------------------------------
+fn __v_sad(p, q, n, acc) = if n <= 0 then acc else __v_sad(p + 1, q + 1, n - 1, acc + __v_abs(load8(p) - load8(q)))
+fn vec_sad16(p, q) = __v_sad(p, q, 16, 0)
+fn vec_sad8(p, q) = __v_sad(p, q, 8, 0)
+fn vec_sad4(pa, sa, pb, sb) = __v_sad(pa, pb, 4, 0) + __v_sad(pa + sa, pb + sb, 4, 0) + __v_sad(pa + 2 * sa, pb + 2 * sb, 4, 0) + __v_sad(pa + 3 * sa, pb + 3 * sb, 4, 0)
+fn __v_d(pa, sa, pb, sb, r, c) = load8(pa + r * sa + c) - load8(pb + r * sb + c)
+## coefficient k of the Hadamard transform of row r of the difference
+fn __v_hr(pa, sa, pb, sb, r, k) =
+    let a = __v_d(pa, sa, pb, sb, r, 0) in
+    let b = __v_d(pa, sa, pb, sb, r, 1) in
+    let c = __v_d(pa, sa, pb, sb, r, 2) in
+    let d = __v_d(pa, sa, pb, sb, r, 3) in
+    if k == 0 then a + b + c + d else if k == 1 then a - b + c - d else if k == 2 then a + b - c - d else a - b - c + d
+fn __v_hc(pa, sa, pb, sb, k) =
+    let a = __v_hr(pa, sa, pb, sb, 0, k) in
+    let b = __v_hr(pa, sa, pb, sb, 1, k) in
+    let c = __v_hr(pa, sa, pb, sb, 2, k) in
+    let d = __v_hr(pa, sa, pb, sb, 3, k) in
+    __v_abs(a + b + c + d) + __v_abs(a - b + c - d) + __v_abs(a + b - c - d) + __v_abs(a - b - c + d)
+fn vec_satd4(pa, sa, pb, sb) = 4 * (__v_hc(pa, sa, pb, sb, 0) + __v_hc(pa, sa, pb, sb, 1) + __v_hc(pa, sa, pb, sb, 2) + __v_hc(pa, sa, pb, sb, 3))
+
+## --- transforms of a block of 16 int16 ---------------------------------------------------------------------------------------
+fn __v_f1(p, q, st) =
+    let a = __v_s16(p) in
+    let b = __v_s16(p + st) in
+    let c = __v_s16(p + 2 * st) in
+    let d = __v_s16(p + 3 * st) in
+    let x0 = __v_p16(q, a + d + b + c) in
+    let x1 = __v_p16(q + st, 2 * (a - d) + (b - c)) in
+    let x2 = __v_p16(q + 2 * st, a + d - b - c) in
+    __v_p16(q + 3 * st, a - d - 2 * (b - c))
+fn vec_fdct4(src, dst) =
+    let r0 = __v_f1(src, dst, 2) in
+    let r1 = __v_f1(src + 8, dst + 8, 2) in
+    let r2 = __v_f1(src + 16, dst + 16, 2) in
+    let r3 = __v_f1(src + 24, dst + 24, 2) in
+    let c0 = __v_f1(dst, dst, 8) in
+    let c1 = __v_f1(dst + 2, dst + 2, 8) in
+    let c2 = __v_f1(dst + 4, dst + 4, 8) in
+    let c3 = __v_f1(dst + 6, dst + 6, 8) in
+    0
+## one output of the inverse butterflies of four values
+fn __v_i1(a, b, c, d, k) = if k == 0 then a + c + b + __v_asr(d, 1) else if k == 1 then a - c + __v_asr(b, 1) - d else if k == 2 then a - c - __v_asr(b, 1) + d else a + c - b - __v_asr(d, 1)
+fn __v_ir(src, r, k) = let p = src + 8 * r in __v_i1(__v_s16(p), __v_s16(p + 2), __v_s16(p + 4), __v_s16(p + 6), k)
+fn __v_ic(src, k, sp) =
+    let a = __v_ir(src, 0, k) in
+    let b = __v_ir(src, 1, k) in
+    let c = __v_ir(src, 2, k) in
+    let d = __v_ir(src, 3, k) in
+    let x0 = store64(sp + 32 * k, __v_asr(__v_i1(a, b, c, d, 0) + 32, 6)) in
+    let x1 = store64(sp + 32 * k + 8, __v_asr(__v_i1(a, b, c, d, 1) + 32, 6)) in
+    let x2 = store64(sp + 32 * k + 16, __v_asr(__v_i1(a, b, c, d, 2) + 32, 6)) in
+    store64(sp + 32 * k + 24, __v_asr(__v_i1(a, b, c, d, 3) + 32, 6))
+fn __v_iput(dst, sp, i) = if i >= 16 then 0 else let w = __v_p16(dst + 2 * i, load64(sp + 32 * bit_and(i, 3) + 8 * bit_shr(i, 2))) in __v_iput(dst, sp, i + 1)
+fn vec_idct4(src, dst) =
+    let sp = sym_addr("__w_vec") in
+    let a = __v_ic(src, 0, sp) in
+    let b = __v_ic(src, 1, sp) in
+    let c = __v_ic(src, 2, sp) in
+    let d = __v_ic(src, 3, sp) in
+    __v_iput(dst, sp, 0)
+fn __v_res(pa, sa, pp, dst, i) = if i >= 16 then 0 else let w = __v_p16(dst + 2 * i, load8(pa + bit_shr(i, 2) * sa + bit_and(i, 3)) - load8(pp + i)) in __v_res(pa, sa, pp, dst, i + 1)
+fn vec_res4(pa, sa, pp, dst) = __v_res(pa, sa, pp, dst, 0)
+fn __v_rec(pp, res, d, ds, i) = if i >= 16 then 0 else let w = store8(d + bit_shr(i, 2) * ds + bit_and(i, 3), __v_clip(load8(pp + i) + __v_s16(res + 2 * i))) in __v_rec(pp, res, d, ds, i + 1)
+fn vec_rec4(pp, res, d, ds) = __v_rec(pp, res, d, ds, 0)
+fn __v_qnt(src, dst, mp, add, sh, i) =
+    if i >= 16 then
+        0
+    else
+        let w = __v_s16(src + 2 * i) in
+        let q = bit_shr(bit_and(__v_abs(w) * __v_u16(mp + 2 * bit_and(i, 7)) + add, 4294967295), sh) in
+        let p = __v_p16(dst + 2 * i, if w < 0 then 0 - q else q) in
+        __v_qnt(src, dst, mp, add, sh, i + 1)
+fn vec_quant4(src, dst, mp, fq) = __v_qnt(src, dst, mp, bit_shr(fq, 5), bit_and(fq, 31), 0)
+fn __v_dq(src, dst, vp, m, i) = if i >= 16 then 0 else let w = __v_p16(dst + 2 * i, __v_u16(src + 2 * i) * __v_u16(vp + 2 * bit_and(i, 7)) * m) in __v_dq(src, dst, vp, m, i + 1)
+fn vec_dequant4(src, dst, vp, sh) = if sh >= 16 then __v_dq(src, dst, vp, 0, 0) else __v_dq(src, dst, vp, bit_shl(1, sh), 0)
+
+## --- motion compensation (8.4.2.2.1) ---------------------------------------------------------------------------------------------
+fn __v_six(p, st) = load8(p - 2 * st) - 5 * load8(p - st) + 20 * load8(p) + 20 * load8(p + st) - 5 * load8(p + 2 * st) + load8(p + 3 * st)
+fn __v_hh(src, dst, dw, i) =
+    if i >= 8 then
+        0
+    else
+        let v = __v_six(src + i, 1) in
+        let a = __v_p16(dw + 2 * i, v) in
+        let b = store8(dst + i, __v_clip(__v_asr(v + 16, 5))) in
+        __v_hh(src, dst, dw, i + 1)
+fn vec_hp6h(src, dst, dw) = __v_hh(src, dst, dw, 0)
+fn __v_hv(src, s, dst, i) = if i >= 8 then 0 else let b = store8(dst + i, __v_clip(__v_asr(__v_six(src + i, s) + 16, 5))) in __v_hv(src, s, dst, i + 1)
+fn vec_hp6v(src, s, dst) = __v_hv(src, s, dst, 0)
+fn __v_six16(p, st) = __v_s16(p - 2 * st) - 5 * __v_s16(p - st) + 20 * __v_s16(p) + 20 * __v_s16(p + st) - 5 * __v_s16(p + 2 * st) + __v_s16(p + 3 * st)
+fn __v_hj(src, s, dst, i) = if i >= 8 then 0 else let b = store8(dst + i, __v_clip(__v_asr(__v_six16(src + 2 * i, s) + 512, 10))) in __v_hj(src, s, dst, i + 1)
+fn vec_hp6c(src, s, dst) = __v_hj(src, s, dst, 0)
+fn __v_avg(p, q, d, n) = if n <= 0 then 0 else let b = store8(d, bit_shr(load8(p) + load8(q) + 1, 1)) in __v_avg(p + 1, q + 1, d + 1, n - 1)
+fn vec_avg8(p, q, d) = __v_avg(p, q, d, 8)
+fn vec_avg4(p, q, d) = __v_avg(p, q, d, 4)
+
+## --- deblocking (8.7.2.3 and 8.7.2.4) ------------------------------------------------------------------------------------------------
+## one line across the edge: q0 at a, the samples st bytes apart; ab and tc0 as the intrinsics take them
+fn __v_line(a, st, ab, tc0, strong) =
+    let p0 = load8(a - st) in
+    let q0 = load8(a) in
+    let p1 = load8(a - 2 * st) in
+    let q1 = load8(a + st) in
+    let beta = bit_and(bit_shr(ab, 8), 255) in
+    if tc0 == 255 then
+        0
+    else if __v_abs(p0 - q0) >= bit_and(ab, 255) then
+        0
+    else if __v_abs(p1 - p0) >= beta then
+        0
+    else if __v_abs(q1 - q0) >= beta then
+        0
+    else if bit_and(bit_shr(ab, 16), 255) != 0 then
+        (if strong == 1 then __v_hard(a, st, p0, q0, p1, q1, 0, 0) else __v_soft(a, st, tc0, p0, q0, p1, q1, 0, 0))
+    else
+        let ap = (if __v_abs(load8(a - 3 * st) - p0) < beta then 1 else 0) in
+        let aq = (if __v_abs(load8(a + 2 * st) - q0) < beta then 1 else 0) in
+        let sm = (if __v_abs(p0 - q0) < bit_and(bit_shr(ab, 24), 255) then 1 else 0) in
+        if strong == 1 then __v_hard(a, st, p0, q0, p1, q1, ap * sm, aq * sm) else __v_soft(a, st, tc0, p0, q0, p1, q1, ap, aq)
+fn __v_soft(a, st, tc0, p0, q0, p1, q1, ap, aq) =
+    let tc = tc0 + ap + aq in
+    let d = __v_c3(0 - tc, tc, __v_asr(4 * (q0 - p0) + (p1 - q1) + 4, 3)) in
+    let av = bit_shr(p0 + q0 + 1, 1) in
+    let x = (if ap == 1 then store8(a - 2 * st, __v_c3(p1 - tc0, p1 + tc0, bit_shr(load8(a - 3 * st) + av, 1))) else 0) in
+    let y = (if aq == 1 then store8(a + st, __v_c3(q1 - tc0, q1 + tc0, bit_shr(load8(a + 2 * st) + av, 1))) else 0) in
+    let z = store8(a - st, __v_clip(p0 + d)) in
+    store8(a, __v_clip(q0 - d))
+fn __v_hard(a, st, p0, q0, p1, q1, sp, sq) =
+    let x = __v_side(a - st, 0 - st, p0, p1, q0, q1, sp) in
+    __v_side(a, st, q0, q1, p0, p1, sq)
+fn __v_side(a, st, s0, s1, o0, o1, strong) =
+    if strong == 0 then
+        store8(a, bit_shr(2 * s1 + s0 + o1 + 2, 2))
+    else
+        let s2 = load8(a + 2 * st) in
+        let s3 = load8(a + 3 * st) in
+        let x = store8(a, bit_shr(s2 + 2 * s1 + 2 * s0 + 2 * o0 + o1 + 4, 3)) in
+        let y = store8(a + st, bit_shr(s2 + s1 + s0 + o0 + 2, 2)) in
+        store8(a + 2 * st, bit_shr(2 * s3 + 3 * s2 + s1 + s0 + o0 + 4, 3))
+## lines i .. n - 1, q0 of line i at a + i * lst; tcw holds one byte for each pair of lines
+fn __v_lines(a, lst, st, ab, tcw, strong, i, n) =
+    if i >= n then
+        0
+    else
+        let r = __v_line(a, st, ab, bit_and(bit_shr(tcw, 8 * bit_shr(i, 1)), 255), strong) in
+        __v_lines(a + lst, lst, st, ab, tcw, strong, i + 1, n)
+fn __v_two(p1, p2, lst, st, ab, tcw, strong) =
+    let b = (if p1 == p2 then 0 else __v_lines(p2, lst, st, ab, tcw, strong, 8, 16)) in
+    __v_lines(p1, lst, st, ab, tcw, strong, 0, 8)
+fn vec_dbk16(p, s, ab, tcw, scr) = __v_lines(p, 1, s, ab, tcw, 0, 0, 16)
+fn vec_dbk16s(p, s, ab, tcw, scr) = __v_lines(p, 1, s, ab, tcw, 1, 0, 16)
+fn vec_dbkv(p1, p2, s, ab, tcw, scr) = __v_two(p1, p2, s, 1, ab, tcw, 0)
+fn vec_dbkvs(p1, p2, s, ab, tcw, scr) = __v_two(p1, p2, s, 1, ab, tcw, 1)
+fn vec_dbkh2(p1, p2, s, ab, tcw, scr) = __v_two(p1, p2, 1, s, ab, tcw, 0)
+fn vec_dbkh2s(p1, p2, s, ab, tcw, scr) = __v_two(p1, p2, 1, s, ab, tcw, 1)

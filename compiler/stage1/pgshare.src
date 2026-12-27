@@ -1,0 +1,89 @@
+## pgshare.src -- what the programs of several machines share, kept in PostgreSQL (`use std/pgshare`): a lock that is of one of them at a
+## time, a cache, counters, and the sessions of the users.
+##
+##   pgshare_sql() -> str       the tables lume_lease, lume_cache and lume_session, for a migration (std/pgschema)
+##
+## LOCKS
+##   pgshare_lock(db, name, seconds) -> {ok, got, token, err}      got 1: `name` is of this program for `seconds`, then of whoever asks.
+##         token: a number that grows each time the lock changes hands. A program can stop for longer than its time and not know: give the token
+##         with each write, and let who receives it refuse one that is smaller than the last it saw
+##   pgshare_extend(db, name, token, seconds) -> {ok, got, err}    for longer; got 0: it is of another by now, stop
+##   pgshare_unlock(db, name, token) -> {ok, got, err}
+##   pgshare_alone(db, name, body) -> {ok, out, got, err}          body(d) in a transaction that nobody else is in with this name; got 0, and the
+##         body does not run, when another one is. No time to choose: it ends with the transaction, or with the program
+##
+## CACHE: it may be lost when the server fails, and is never the only place of anything
+##   pgshare_get(db, key) -> {ok, hit, value, err}     pgshare_put(db, key, value, seconds) -> {ok, err}     pgshare_del(db, key) -> {ok, err}
+##   pgshare_fetch(db, key, seconds, f) -> {ok, value, err}        the value, or what f(d) -> {ok, value, err} makes: one program makes it while
+##         the others wait for it, in a transaction
+##   pgshare_count(db, key, by, seconds) -> {ok, n, err}           adds to a counter and tells it; it begins again at 0 `seconds` after its first
+##         addition: so many requests of one address a minute
+##
+##   pgshare_sessions(pool) -> store    for std/session: {session_new("shop", keys) with store: [pgshare_sessions(pgsql_pool(address, 4, 5000))]}
+##
+## Take a lock outside of a transaction: inside one the others wait for its end to know who has it. All times are those of the database.
+## What has ended is taken away by the writes that come after.
+use pgsql
+
+fn pgshare_sql() =
+    "create table lume_lease (name text primary key, token bigint not null, until timestamptz not null);\n" +
+    "create unlogged table lume_cache (key text primary key, value text not null, until timestamptz not null);\n" +
+    "create index lume_cache_until on lume_cache (until);\n" +
+    "create table lume_session (key text primary key, value text not null, until timestamptz not null);\n" +
+    "create index lume_session_until on lume_session (until);\n"
+fn ps_got(q) = {ok: q.ok, got: if q.ok == 1 and q.rows != Nil then 1 else 0, err: q.err}
+fn pgshare_lock(db, name, seconds) =
+    let q = pgsql_query(db, "insert into lume_lease as l (name, token, until) values ($1, 1, clock_timestamp() + make_interval(secs => $2::int)) on conflict (name) do update set token = l.token + 1, until = clock_timestamp() + make_interval(secs => $2::int) where l.until < clock_timestamp() returning token", [name, str(seconds)]) in
+    {ok: q.ok, got: if q.ok == 1 and q.rows != Nil then 1 else 0, token: if q.ok == 1 and q.rows != Nil then toint(q.rows[0][0]) else 0, err: q.err}
+fn pgshare_extend(db, name, token, seconds) = ps_got(pgsql_query(db, "update lume_lease set until = clock_timestamp() + make_interval(secs => $3::int) where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token), str(seconds)]))
+## the row stays, so that the next token is greater
+fn pgshare_unlock(db, name, token) = ps_got(pgsql_query(db, "update lume_lease set until = '-infinity' where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token)]))
+fn pgshare_alone(db, name, body) =
+    let seen = buf_new(8) in
+    let t = pgsql_tx(db, fn(d) => let q = pgsql_query(d, "select pg_try_advisory_xact_lock(hashtextextended($1, 7021))", [name]) in if q.ok != 1 then {ok: 0, out: Nil, err: q.err} else if q.rows[0][0] != "t" then let s = buf_set(seen, 0, 1) in {ok: 0, out: Nil, err: ""} else let r = body(d) in {ok: r.ok, out: [r], err: ""}) in
+    if buf_get(seen, 0) == 1 then {ok: 1, out: Nil, got: 0, err: ""} else {ok: t.ok, out: if t.ok == 1 then t.out.out else Nil, got: 1, err: t.err}
+
+fn ps_get(db, table, key) =
+    let q = pgsql_query(db, "select value from " + table + " where key = $1 and until > clock_timestamp()", [key]) in
+    {ok: q.ok, hit: if q.ok == 1 and q.rows != Nil then 1 else 0, value: if q.ok == 1 and q.rows != Nil then q.rows[0][0] else "", err: q.err}
+fn ps_put(db, table, key, value, seconds) =
+    let q = pgsql_query(db, "insert into " + table + " (key, value, until) values ($1, $2, clock_timestamp() + make_interval(secs => $3::int)) on conflict (key) do update set value = excluded.value, until = excluded.until", [key, value, str(seconds)]) in
+    let c = (if q.ok == 1 and os_monotonic_ns() / 1000 % 8 == 0 then (ps_clean(db, table)).ok else 1) in
+    {ok: q.ok, err: q.err}
+## after the write and apart from it, and it never waits for a row: two programs that write what the other takes away do not block each other
+fn ps_clean(db, table) = pgsql_query(db, "delete from " + table + " where key in (select key from " + table + " where until < now() order by until limit 50 for update skip locked)", Nil)
+fn ps_del(db, table, key) = let q = pgsql_query(db, "delete from " + table + " where key = $1", [key]) in {ok: q.ok, err: q.err}
+fn pgshare_get(db, key) = ps_get(db, "lume_cache", key)
+fn pgshare_put(db, key, value, seconds) = ps_put(db, "lume_cache", key, value, seconds)
+fn pgshare_del(db, key) = ps_del(db, "lume_cache", key)
+fn pgshare_count(db, key, by, seconds) =
+    let q = pgsql_query(db, "insert into lume_cache as c (key, value, until) values ($1, $2, clock_timestamp() + make_interval(secs => $3::int)) on conflict (key) do update set value = case when c.until > clock_timestamp() then (c.value::bigint + $2::bigint)::text else $2 end, until = case when c.until > clock_timestamp() then c.until else excluded.until end returning value", [key, str(by), str(seconds)]) in
+    {ok: q.ok, n: if q.ok == 1 then toint(q.rows[0][0]) else 0, err: q.err}
+fn pgshare_fetch(db, key, seconds, f) =
+    let g = pgshare_get(db, key) in
+    if g.ok != 1 or g.hit == 1 then
+        {ok: g.ok, value: g.value, err: g.err}
+    else
+        let t = pgsql_tx(db, fn(d) => ps_make(d, key, seconds, f)) in
+        if t.ok == 1 then {ok: 1, value: t.out.out, err: ""} else {ok: 0, value: "", err: if t.out.err == "" then t.err else t.out.err}
+fn ps_make(d, key, seconds, f) =
+    let l = pgsql_query(d, "select pg_advisory_xact_lock(hashtextextended($1, 7022))", [key]) in
+    let g = pgshare_get(d, key) in
+    if l.ok != 1 or g.ok != 1 then
+        {ok: 0, out: "", err: l.err + g.err}
+    else if g.hit == 1 then
+        {ok: 1, out: g.value, err: ""}
+    else
+        let r = f(d) in
+        if r.ok != 1 then
+            {ok: 0, out: "", err: r.err}
+        else
+            let p = pgshare_put(d, key, r.value, seconds) in
+            {ok: p.ok, out: r.value, err: p.err}
+## a pool: the processes of a server each have their own connections (a connection does not pass through os_fork)
+fn pgshare_sessions(pool) = {
+    get: fn(i) => (pgsql_with(pool, fn(d) => ps_get(d, "lume_session", i))).value,
+    put: fn(i, t, n) => let r = pgsql_with(pool, fn(d) => ps_put(d, "lume_session", i, t, n)) in ps_tell(r),
+    del: fn(i) => let r = pgsql_with(pool, fn(d) => ps_del(d, "lume_session", i)) in ps_tell(r)}
+## a session that could not be written is a login that does not last: somebody must know why
+fn ps_tell(r) = if r.ok == 1 then 0 else let z = os_fd_write(2, "pgshare: a session was not written: " + r.err + "\n") in 0

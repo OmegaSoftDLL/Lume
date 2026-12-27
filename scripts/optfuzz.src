@@ -1,0 +1,288 @@
+# Random programs give the same answers with every optimization on and off: numbers, buffers and small records in loops, with places
+# outside of a buffer, sums that overflow and divisions by what is not known. Each program runs as it is built by default and with one
+# optimization left out at a time; what it prints, its buffers, its exit statuses and its messages must be the same.
+#   lume run scripts/optfuzz.src [first seed] [how many] [processes]      (LUME_BIN names the driver, LUME_SELFTEST_DIR the work folder)
+# The same seed always makes the same program. One that differs stays in the work folder, with the outputs of each way.
+use std/hostio
+use std/text
+
+fn oz_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn oz_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "/tmp/lume_optfuzz" else e
+
+## --- chance: the state is in a buffer, bytes 0..7 the number, 8..15 the names given so far ---
+fn oz_seed(g, s) = let z = buf_set_u64le(g, 0, s * 7919 % 2147483646 + 1) in let y = buf_set_u64le(g, 8, 0) in g
+fn oz_r(g, n) =
+    let s = buf_get_u64le(g, 0) * 48271 % 2147483647 in
+    let z = buf_set_u64le(g, 0, s) in
+    s / 16 % n
+fn oz_name(g, p) =
+    let k = buf_get_u64le(g, 8) in
+    let z = buf_set_u64le(g, 8, k + 1) in
+    p + str(k)
+fn oz_nth(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if k <= 0 then h else oz_nth(t, k - 1)
+fn oz_pick(g, xs) = oz_nth(xs, oz_r(g, count(xs)))
+fn oz_num(k) = if k < 0 then "(0 - " + str(0 - k) + ")" else str(k)
+fn oz_pickn(g, xs) = match xs
+    Nil        => "0"
+    Cons(h, t) => oz_num(oz_at(xs, oz_r(g, count(xs))))
+fn oz_at(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if k <= 0 then h else oz_at(t, k - 1)
+
+## --- expressions: v.iv the numbers in sight, v.bv the buffers, v.rv the records {lo, hi} ---
+fn oz_lit(g) = oz_pickn(g, [0, 1, 2, 3, 5, 7, 8, 16, 31, 63, 64, 100, 127, 255, 256, 1000, 65535, 65536, 1000003, 1000000007, 2147483647, 4294967295, 0 - 1, 0 - 2, 0 - 3, 0 - 8, 0 - 100])
+fn oz_iv(g, v) = if count(v.rv) > 0 and oz_r(g, 10) < 3 then oz_pick(g, v.rv) + oz_pick(g, [".lo", ".hi"]) else oz_pick(g, v.iv)
+fn oz_ix(g, v) =
+    let r = oz_r(g, 100) in
+    let a = oz_iv(g, v) in
+    let k = str(oz_r(g, 6)) in
+    if r < 25 then a else if r < 50 then a + " + " + k else if r < 68 then a + " - " + k else if r < 76 then a + " * " + oz_pick(g, ["2", "3", "4"]) + " + " + k else if r < 82 then k else if r < 91 then a + " + " + oz_iv(g, v) + " - " + k else "(" + oz_e(g, v, 2) + ") % " + oz_pick(g, ["7", "16", "40"])
+fn oz_e(g, v, d) =
+    let r = oz_r(g, 100) in
+    if d <= 0 or r < 16 then
+        (if oz_r(g, 3) > 0 then oz_iv(g, v) else oz_lit(g))
+    else if r < 46 then
+        let a = oz_e(g, v, d - 1) in
+        let o = oz_pick(g, [" + ", " + ", " - ", " * "]) in
+        "(" + a + o + oz_e(g, v, d - 1) + ")"
+    else if r < 52 then
+        "(" + oz_e(g, v, d - 1) + " * " + oz_lit(g) + ")"
+    else if r < 63 then
+        let a = oz_e(g, v, d - 1) in
+        "(" + a + oz_pick(g, [" / ", " % "]) + oz_pick(g, ["2", "3", "5", "7", "8", "10", "16", "64", "100", "255", "256", "1000003", "1000000007", "2147483647"]) + ")"
+    else if r < 66 then
+        let a = oz_e(g, v, d - 1) in
+        "(" + a + oz_pick(g, [" / ", " % "]) + oz_iv(g, v) + ")"
+    else if r < 79 then
+        "buf_get(" + oz_pick(g, v.bv) + ", " + oz_ix(g, v) + ")"
+    else if r < 81 then
+        "buf_len(" + oz_pick(g, v.bv) + ")"
+    else if r < 88 then
+        let o = oz_pick(g, ["bit_and(", "bit_or(", "bit_xor("]) in
+        let a = oz_e(g, v, d - 1) in
+        o + a + ", " + (if oz_r(g, 2) == 0 then oz_lit(g) else oz_e(g, v, d - 1)) + ")"
+    else if r < 92 then
+        let o = oz_pick(g, ["bit_shr(", "bit_shl("]) in
+        let a = oz_e(g, v, d - 1) in
+        o + a + ", " + str(oz_r(g, 9)) + ")"
+    else if r < 94 then
+        "buf_get_u64le(" + oz_pick(g, v.bv) + ", " + oz_ix(g, v) + ")"
+    else if r < 96 and count(v.rv) > 0 then
+        let a = oz_rec(g, v, 1) in
+        "gap(" + a + ", " + oz_e(g, v, d - 1) + ")"
+    else
+        let c = oz_c(g, v, 1) in
+        let a = oz_e(g, v, d - 1) in
+        "(if " + c + " then " + a + " else " + oz_e(g, v, d - 1) + ")"
+fn oz_c(g, v, d) =
+    if d > 0 and oz_r(g, 4) == 0 then
+        let a = oz_c(g, v, d - 1) in
+        let o = oz_pick(g, [" and ", " or "]) in
+        "(" + a + o + oz_c(g, v, d - 1) + ")"
+    else
+        let a = (if oz_r(g, 5) < 3 then oz_iv(g, v) else oz_e(g, v, 1)) in
+        let o = oz_pick(g, [" < ", " <= ", " > ", " >= ", " == ", " != "]) in
+        a + o + (if oz_r(g, 2) == 0 then oz_lit(g) else oz_e(g, v, 1))
+fn oz_rec(g, v, d) =
+    let r = oz_r(g, 100) in
+    if r < 30 or d <= 0 then
+        oz_pick(g, v.rv)
+    else if r < 55 then
+        let a = oz_e(g, v, 1) in
+        "{{lo: " + a + ", hi: " + oz_e(g, v, 1) + "}"
+    else if r < 70 then
+        let a = oz_rec(g, v, d - 1) in
+        "step(" + a + ", " + oz_e(g, v, 1) + ")"
+    else if r < 85 then
+        let a = oz_pick(g, v.rv) in
+        "{{" + a + " with " + oz_pick(g, ["lo", "hi"]) + ": " + oz_e(g, v, 1) + "}"
+    else
+        let c = oz_c(g, v, 0) in
+        let a = oz_rec(g, v, d - 1) in
+        "(if " + c + " then " + a + " else " + oz_rec(g, v, d - 1) + ")"
+fn oz_val(g, v) =
+    let r = oz_r(g, 100) in
+    if r < 10 then str(oz_r(g, 256)) else if r < 50 then "bit_and(" + oz_e(g, v, 2) + ", 255)" else if r < 65 then "(" + oz_e(g, v, 2) + ") % 256" else if r < 90 then "buf_get(" + oz_pick(g, v.bv) + ", " + oz_ix(g, v) + ")" else oz_e(g, v, 1)
+fn oz_set(g, v) =
+    let b = oz_pick(g, v.bv) in
+    let i = oz_ix(g, v) in
+    "buf_set(" + b + ", " + i + ", " + oz_val(g, v) + ")"
+
+## --- a loop: f = {nm, ps, nb, rec, text}: it ends by calling itself with i further on ---
+fn oz_args(g, v, ps) = match ps
+    Nil        => ""
+    Cons(p, t) =>
+        let r = oz_r(g, 100) in
+        let a = (if r < 35 then p else if r < 52 then p + " + " + str(oz_r(g, 5)) else if r < 62 then p + " - " + str(oz_r(g, 5)) else if r < 75 then "(" + p + " + " + oz_e(g, v, 1) + ") % 1000003" else oz_e(g, v, 2)) in
+        ", " + a + oz_args(g, v, t)
+fn oz_tail(g, v, d, f) =
+    let r = oz_r(g, 100) in
+    if d > 0 and r < 38 then
+        let x = oz_e(g, v, 2 + oz_r(g, 2)) in
+        let n = oz_name(g, "v") in
+        "let " + n + " = " + x + " in " + oz_tail(g, {v with iv: Cons(n, v.iv)}, d - 1, f)
+    else if d > 0 and r < 50 and f.rec == 1 then
+        let x = oz_rec(g, v, 2) in
+        let n = oz_name(g, "r") in
+        "let " + n + " = " + x + " in " + oz_tail(g, {v with rv: Cons(n, v.rv)}, d - 1, f)
+    else if d > 0 and r < 70 then
+        let c = oz_r(g, 5) in
+        let x = (if c == 0 then "(if " + oz_c(g, v, 1) + " then " + oz_set(g, v) + " else 0)" else oz_set(g, v)) in
+        let n = oz_name(g, "z") in
+        "let " + n + " = " + x + " in " + oz_tail(g, v, d - 1, f)
+    else if d > 0 and r < 83 then
+        let c = oz_c(g, v, 1) in
+        let a = (if oz_r(g, 10) < 3 then oz_e(g, v, 1) else oz_tail(g, v, d - 1, f)) in
+        "if " + c + " then " + a + " else " + oz_tail(g, v, d - 1, f)
+    else
+        let i = (if oz_r(g, 10) == 0 then "i + 2" else "i + 1") in
+        let s = (if f.rec == 1 then ", " + oz_rec(g, v, 2) else "") in
+        f.nm + "(a" + (if f.nb == 2 then ", b" else "") + ", " + i + ", n" + s + oz_args(g, v, f.ps) + ")"
+fn oz_ps(k, n) = if k > n then Nil else Cons("p" + str(k), oz_ps(k + 1, n))
+fn oz_sep(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => ", " + h + oz_sep(t)
+fn oz_big(g, n) = if n <= 0 then "" else ", " + oz_pickn(g, [0, 1, 2, 5, 100, 255, 0 - 1, 0 - 7, 70000, 2147483647, 2147483648, 0 - 2147483649, 1152921504606846975, 4611686018427387903, 0 - 4611686018427387904, 9223372036854775807]) + oz_big(g, n - 1)
+fn oz_runs(g, f, k) =
+    if k <= 0 then
+        ""
+    else
+        let len = oz_at([8, 40, 64, 200], oz_r(g, 4)) in
+        let n = oz_at([0, 1, 5, 20, 30, len - 6, len], oz_r(g, 7)) in
+        let i = oz_pick(g, ["0", "0", "1", "5", "6", "0 - 1"]) in
+        let s = (if f.rec == 1 then ", {{lo: " + oz_lit(g) + ", hi: " + oz_lit(g) + "}" else "") in
+        "print one(\"" + f.nm + "\", " + str(len) + ", fn(a, b) => " + f.nm + "(a" + (if f.nb == 2 then ", b" else "") + ", " + i + ", " + str(n) + s + oz_big(g, count(f.ps)) + "))\n" + oz_runs(g, f, k - 1)
+fn oz_fns(g, k, n) =
+    if k > n then
+        {fns: "", runs: ""}
+    else
+        let ps = oz_ps(1, 1 + oz_r(g, 5)) in
+        let nb = 1 + oz_r(g, 2) in
+        let rec = (if oz_r(g, 5) < 2 then 1 else 0) in
+        let f = {nm: "f" + str(k), ps: ps, nb: nb, rec: rec} in
+        let v = {iv: Cons("i", Cons("n", ps)), bv: (if nb == 2 then ["a", "b"] else ["a"]), rv: (if rec == 1 then ["s"] else Nil)} in
+        let last = (if rec == 1 then "s.lo + " else "") + (if oz_r(g, 2) == 0 then "p1" else oz_e(g, v, 1)) in
+        let body = oz_tail(g, v, 2 + oz_r(g, 5), f) in
+        let runs = oz_runs(g, f, 3) in
+        let t = oz_fns(g, k + 1, n) in
+        {fns: "fn " + f.nm + "(a" + (if nb == 2 then ", b" else "") + ", i, n" + (if rec == 1 then ", s" else "") + oz_sep(ps) + ") = if i >= n then " + last + " else " + body + "\n" + t.fns, runs: runs + t.runs}
+fn oz_head() =
+    "fn gap(p, k) = p.hi - p.lo + k\n" +
+    "fn step(p, k) = {{lo: p.hi, hi: p.lo + k}}\n" +
+    "fn fill(b, i, n, s) = if i >= n then b else let z = buf_set(b, i, (i * 37 + s * 11 + i / 5) % 256) in fill(b, i + 1, n, s)\n" +
+    "fn hash(b, i, n, h) = if i >= n then h else hash(b, i + 1, n, (h * 31 + buf_get(b, i)) % 1000000007)\n" +
+    "fn one(nm, len, g) =\n" +
+    "    let a = fill((unsafe buf_shared(len)), 0, len, 1) in\n" +
+    "    let b = fill((unsafe buf_shared(len)), 0, len, 2) in\n" +
+    "    let pid = (unsafe os_fork()) in\n" +
+    "    if pid == 0 then\n" +
+    "        let w = os_fd_write(1, nm + \" = \" + str(g(a, b)) + chr(10)) in\n" +
+    "        os_exit(0)\n" +
+    "    else\n" +
+    "        let s = os_waitpid_status(pid) in\n" +
+    "        nm + \" status \" + str(s) + \" a \" + str(hash(a, 0, len, 7)) + \" b \" + str(hash(b, 0, len, 7))\n"
+fn oz_program(seed) = let g = oz_seed(buf_new(16), seed) in let p = oz_fns(g, 1, 8) in oz_head() + p.fns + p.runs
+
+## --- the ways a program is built. Each is the environment of the compiler; the first is what everybody gets ---
+fn oz_ways() = [{nm: "default", off: Nil}, {nm: "none", off: ["LUME_FL", "LUME_TL", "LUME_RSR", "LUME_RP"]}, {nm: "no-tight-loops", off: ["LUME_TL"]}, {nm: "no-record-split", off: ["LUME_RSR"]}, {nm: "no-registers", off: ["LUME_RP"]}]
+fn oz_env(names, off) = match names
+    Nil        => 0
+    Cons(h, t) => let z = os_setenv(h, if oz_in(off, h) then "off" else "") in oz_env(t, off)
+fn oz_in(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => if h == x then true else oz_in(t, x)
+## the messages of an error without the calls under it (an inlined function has no line of its own there)
+fn oz_msgs(s, i, acc) =
+    if i >= count(s) then
+        str_join(seq_rev(acc, Nil), "\n")
+    else
+        let e = oz_eol(s, i) in
+        let l = slice(s, i, e) in
+        oz_msgs(s, e + 1, if count(str_trim(l)) >= 3 and slice(str_trim(l), 0, 3) == "at " then acc else Cons(l, acc))
+fn oz_eol(s, i) = if i >= count(s) or ord_at(s, i) == 10 then i else oz_eol(s, i + 1)
+fn seq_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => seq_rev(t, Cons(h, acc))
+fn oz_exe() = if os_platform() == "windows" then ".exe" else ""
+fn oz_way(d, w) =
+    let z = oz_env(["LUME_FL", "LUME_TL", "LUME_RSR", "LUME_RP"], w.off) in
+    let exe = d + "/" + w.nm + oz_exe() in
+    let zo = fs_remove(exe) in
+    let b = os_run_capture(oz_bin(), ["build", d + "/p.src", "-o", exe], d + "/build.out", d + "/build.err") in
+    let z2 = oz_env(["LUME_FL", "LUME_TL", "LUME_RSR", "LUME_RP"], Nil) in
+    if b != 0 then
+        "not built: " + fs_read_file(d + "/build.err")
+    else
+        let r = os_run_capture(exe, Nil, d + "/run.out", d + "/run.err") in
+        "exit " + str(r) + "\n" + fs_read_file(d + "/run.out") + "--- messages\n" + oz_msgs(fs_read_file(d + "/run.err"), 0, Nil) + "\n"
+fn oz_cmp(d, ws, first) = match ws
+    Nil        => ""
+    Cons(w, t) =>
+        let r = oz_way(d, w) in
+        let z = fs_write_sync(d + "/" + w.nm + ".txt", r) in
+        if r != first then w.nm else oz_cmp(d, t, first)
+fn oz_kind(s, i, n) = let p = str_find(s, " status 0 ", i) in if p < 0 then n else oz_kind(s, p + 5, n + 1)
+fn oz_add(b, at8, k) =
+    let a = buf_addr(b) in
+    (unsafe atomic_xadd64(a + at8, k))
+## one seed: "" when every way gives the same, or what differs; what was seen is counted in the shared buffer
+fn oz_one(d, seed, tally) =
+    let w = fs_write_sync(d + "/p.src", oz_program(seed)) in
+    let a = oz_way(d, {nm: "default", off: Nil}) in
+    let z = fs_write_sync(d + "/default.txt", a) in
+    let bad = (match oz_ways()
+        Nil        => ""
+        Cons(h, t) => oz_cmp(d, t, a)) in
+    let ended = oz_kind(a, 0, 0) in
+    let y1 = oz_add(tally, 0, 1) in
+    let y2 = oz_add(tally, 8, ended) in
+    let y3 = oz_add(tally, 16, if slice(a, 0, 5) == "exit " then 24 - ended else 0) in
+    let y4 = oz_add(tally, 24, if slice(a, 0, 5) == "exit " then 0 else 1) in
+    if bad == "" then "" else "seed " + str(seed) + ": default and " + bad + " differ\n"
+fn oz_worker(k, jobs, first, n, tally) =
+    let d = oz_work() + "/w" + str(k) in
+    let m = hio_mkdir_p(d) in
+    oz_seeds(d, first + k, first + n, jobs, tally)
+fn oz_seeds(d, s, last, step, tally) =
+    if s >= last then
+        0
+    else
+        let r = oz_one(d, s, tally) in
+        let z = (if r == "" then 0 else oz_keep(d, s, r, tally)) in
+        oz_seeds(d, s + step, last, step, tally)
+fn oz_keep(d, s, r, tally) =
+    let k = oz_work() + "/seed" + str(s) in
+    let m = hio_mkdir_p(k) in
+    let c = oz_copy(d, k, ["p.src", "default.txt", "none.txt", "no-tight-loops.txt", "no-record-split.txt", "no-registers.txt"]) in
+    let y = oz_add(tally, 32, 1) in
+    os_fd_write(1, r)
+fn oz_copy(d, k, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = (if fs_path_exists(d + "/" + h) == 1 then fs_write_sync(k + "/" + h, fs_read_file(d + "/" + h)) else 0) in oz_copy(d, k, t)
+fn oz_start(k, jobs, first, n, tally) =
+    if k >= jobs then
+        Nil
+    else
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            let r = oz_worker(k, jobs, first, n, tally) in
+            let z = os_exit(0) in
+            Nil
+        else
+            Cons(pid, oz_start(k + 1, jobs, first, n, tally))
+fn oz_wait(ps) = match ps
+    Nil        => 0
+    Cons(p, t) => (if os_waitpid_status(p) == 0 then 0 else 1) + oz_wait(t)
+fn oz_arg(k, dflt) = if os_arg_count() > k then toint(os_arg_at(k)) else dflt
+fn oz_main() =
+    let first = oz_arg(1, 1) in
+    let n = oz_arg(2, 12) in
+    let jobs = oz_arg(3, 2) in
+    let tally = (unsafe buf_shared(64)) in
+    let bad = oz_wait(oz_start(0, jobs, first, n, tally)) in
+    let done = buf_get_u64le(tally, 0) in
+    let r = str(done) + " programs, " + str(buf_get_u64le(tally, 8)) + " calls with an answer, " + str(buf_get_u64le(tally, 16)) + " that stop with an error, " + str(buf_get_u64le(tally, 24)) + " programs refused by every way, " + str(buf_get_u64le(tally, 32)) + " different" in
+    if bad > 0 or done != n or buf_get_u64le(tally, 32) > 0 then ctfail(r + "\n") else r + "\noptimizations: ok"
+print oz_main()

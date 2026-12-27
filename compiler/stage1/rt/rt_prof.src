@@ -1,0 +1,101 @@
+## rt_prof.src -- the tree of calls behind `lume run --profile --flame` (Lume --raw). A program built for it calls
+##   __rt_prof_call(t, now, key)     before each call of a function of the program,
+##   __rt_prof_in(t, now, id)        at the start of each function, the collector too (it has an id of its own),
+##   __rt_prof_out(t, now, key)      after the return to the caller,
+##   __rt_prof_end(t, now, path, names, len)  once, before the program ends: the file the driver reads.
+## `now` is the time stamp counter; whoever calls stores it again at t + 16 afterwards, so the time spent here is charged to nobody.
+## key is the stack pointer at the call, the same before and after it: entries left by calls that never came back (a `try` that
+## failed) are under it and go away. t: 128 bytes, then 32768 nodes of 64 bytes, then 262144 waiting calls of 16 bytes {key, node}:
+##   0 current node   8 nodes   16 last stamp   24 waiting calls   32 stamp at the start   40 clock at the start (16 bytes)
+##   56 stamp at the end   64 clock at the end (16 bytes)   80 ended   88 calls not followed   104 the address of t itself
+## node: 0 id   8 caller (a node, 0 at the top)   16 first callee   24 next callee of the same caller   32 time of its own
+##   40 calls   48 allocations   56 bytes allocated. The id holds the depth above bit 32.
+## A function is once in a path: called again under itself, at once or through others, it takes the node it has there. A loop written as
+## two functions that call each other is two nodes, not a tower of them. A path has 200 nodes at most.
+fn __rt_prof_node(t, i) = t + 128 + i * 64
+fn __rt_prof_wait(t, i) = t + 2097280 + i * 16
+fn __rt_prof_id(n) = bit_and(load64(n), 4294967295)
+fn __rt_prof_charge(t, now) = let n = load64(t) in store64(n + 32, load64(n + 32) + now - load64(t + 16))
+fn __rt_prof_find(n, id) = if n == 0 then 0 else if __rt_prof_id(n) == id then n else __rt_prof_find(load64(n + 24), id)
+fn __rt_prof_above(n, id) = if n == 0 then 0 else if __rt_prof_id(n) == id then n else __rt_prof_above(load64(n + 8), id)
+fn __rt_prof_add(t, n, id) =
+    let k = load64(t + 8) in
+    if k >= 32768 then
+        0
+    else
+        let c = __rt_prof_node(t, k) in
+        let a = store64(t + 8, k + 1) in
+        let b = store64(c, id + (bit_shr(load64(n), 32) + 1) * 4294967296) in
+        let d = store64(c + 8, n) in
+        let e = store64(c + 24, load64(n + 16)) in
+        let f = store64(n + 16, c) in
+        c
+fn __rt_prof_to(t, n, id) =
+    if __rt_prof_id(n) == id then
+        n
+    else
+        let c = __rt_prof_find(load64(n + 16), id) in
+        if c != 0 then
+            c
+        else
+            let u = __rt_prof_above(load64(n + 8), id) in
+            if u != 0 then
+                u
+            else if bit_shr(load64(n), 32) >= 200 then
+                0
+            else
+                __rt_prof_add(t, n, id)
+fn __rt_prof_in(t, now, id) =
+    let a = __rt_prof_charge(t, now) in
+    let n = __rt_prof_to(t, load64(t), id) in
+    if n == 0 then
+        store64(t + 88, load64(t + 88) + 1)
+    else
+        let b = store64(n + 40, load64(n + 40) + 1) in
+        store64(t, n)
+fn __rt_prof_call(t, now, key) =
+    let a = __rt_prof_charge(t, now) in
+    let k = load64(t + 24) in
+    if k >= 262144 then
+        store64(t + 88, load64(t + 88) + 1)
+    else
+        let w = __rt_prof_wait(t, k) in
+        let b = store64(w, key) in
+        let c = store64(w + 8, load64(t)) in
+        store64(t + 24, k + 1)
+fn __rt_prof_back(t, k, key) =
+    if k <= 0 then
+        store64(t + 24, 0)
+    else
+        let w = __rt_prof_wait(t, k - 1) in
+        if load64(w) < key then
+            __rt_prof_back(t, k - 1, key)
+        else if load64(w) == key then
+            let a = store64(t, load64(w + 8)) in
+            store64(t + 24, k - 1)
+        else
+            store64(t + 24, k)
+fn __rt_prof_out(t, now, key) = let a = __rt_prof_charge(t, now) in __rt_prof_back(t, load64(t + 24), key)
+fn __rt_prof_write(fd, p, n) = if n <= 0 then 0 else let w = sys_call(1, fd, p, n, 0, 0) in if w <= 0 then 0 else __rt_prof_write(fd, p + w, n - w)
+fn __rt_prof_begin(t, now) =
+    let n = __rt_prof_node(t, 0) in
+    let a = store64(t, n) in
+    let b = store64(t + 8, 1) in
+    let c = store64(n + 40, 1) in
+    let d = store64(t + 32, now) in
+    sys_call(228, 1, t + 40, 0, 0, 0)
+fn __rt_prof_end(t, now, path, names, len) =
+    if load64(t + 80) != 0 then
+        0
+    else
+        let a = store64(t + 80, 1) in
+        let b = __rt_prof_charge(t, now) in
+        let c = store64(t + 56, now) + store64(t + 104, t) in
+        let d = sys_call(228, 1, t + 64, 0, 0, 0) in
+        let fd = sys_call(2, path, 577, 384, 0, 0) in
+        if fd < 0 then
+            0
+        else
+            let w = __rt_prof_write(fd, t, 128 + load64(t + 8) * 64) in
+            let x = __rt_prof_write(fd, names, len) in
+            sys_call(3, fd, 0, 0, 0, 0)

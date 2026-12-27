@@ -1,0 +1,158 @@
+## tls12.src -- the pieces of TLS 1.2 (RFC 5246) the client of std/tls uses when a program asks for it: {tls_options() with tls12: true}. A program
+## uses `tls`, not this module. Only what is still sound of that version is here:
+##   the key exchange    ECDHE over X25519, P-256 and P-384, signed by the certificate of the server (RFC 8422): no RSA key transport, no static DH
+##   the ciphers         AES-128-GCM, AES-256-GCM (RFC 5288, 5289) and ChaCha20-Poly1305 (RFC 7905): no CBC, no RC4, no MAC apart
+##   the master secret   extended_master_secret is demanded (RFC 7627): a server without it is refused
+##   nothing else        no compression, no resumption, no renegotiation, no SHA-1 and no MD5 in a signature
+use tlsrec
+use tlspki
+use lcrypto_tls
+
+## --- the suites --------------------------------------------------------------------------------------------------------
+fn t2_offer() = tl_u16(49195) + tl_u16(49199) + tl_u16(49196) + tl_u16(49200) + tl_u16(52393) + tl_u16(52392)
+fn t2_is(suite) = suite >= 49152
+fn t2_known(suite) = suite == 49195 or suite == 49199 or suite == 49196 or suite == 49200 or suite == 52393 or suite == 52392
+fn t2_chacha(suite) = suite == 52393 or suite == 52392
+fn t2_hash(suite) = if suite == 49196 or suite == 49200 then "sha384" else "sha256"
+fn t2_keylen(suite) = if suite == 49195 or suite == 49199 then 16 else 32
+## the kind of certificate a suite is for
+fn t2_kind(suite) = if suite == 49195 or suite == 49196 or suite == 52393 then "ec" else "rsa"
+
+## --- the pseudo-random function (RFC 5246 section 5) ----------------------------------------------------------------------
+fn t2_rep(v, n) = if n <= 0 then "" else v + t2_rep(v, n - 1)
+fn t2_hmac(hash, secret_k, msg) =
+    if hash == "sha256" then
+        lcs_hmac_sha256(secret_k, msg)
+    else
+        let k0 = (if count(secret_k) > 128 then pki_hash(hash, secret_k) else secret_k) in
+        let k = k0 + pki_zeros(128 - count(k0)) in
+        pki_hash(hash, pki_xor(k, t2_rep(tl_byte(92), 128)) + pki_hash(hash, pki_xor(k, t2_rep(tl_byte(54), 128)) + msg))
+fn t2_prf(hash, secret_k, label, seed, n) = let s = label + seed in slice(t2_prfgo(hash, secret_k, s, t2_hmac(hash, secret_k, s), n, ""), 0, n)
+fn t2_prfgo(hash, secret_k, s, a, n, acc) = if count(acc) >= n then acc else t2_prfgo(hash, secret_k, s, t2_hmac(hash, secret_k, a), n, acc + t2_hmac(hash, secret_k, a + s))
+fn t2_master(suite, pms, transcript) = let h = t2_hash(suite) in t2_prf(h, pms, "extended master secret", pki_hash(h, transcript), 48)
+fn t2_finished(suite, master, who, transcript) = let h = t2_hash(suite) in t2_prf(h, master, who + " finished", pki_hash(h, transcript), 12)
+## the keys of both directions. An iv has 12 bytes always: with AES-GCM the last 8 are zero (the number of the record goes there, and in the record)
+fn t2_keys(suite, master, crnd, srnd) =
+    let kl = t2_keylen(suite) in
+    let il = (if t2_chacha(suite) then 12 else 4) in
+    let b = t2_prf(t2_hash(suite), master, "key expansion", srnd + crnd, 2 * kl + 2 * il) in
+    let iv = fn(i) => slice(b, i, i + il) + pki_zeros(12 - il) in
+    let r = {c: {key: slice(b, 0, kl), iv: iv(2 * kl), seq: 0}, s: {key: slice(b, kl, 2 * kl), iv: iv(2 * kl + il), seq: 0}} in
+    let z = lcs_wipe(b) in
+    r
+
+## --- records ---------------------------------------------------------------------------------------------------------------
+fn t2_aad(seq, ctype, n) = lcs_be64s(seq) + tl_byte(ctype) + tl_u16(771) + tl_u16(n)
+fn t2_seal(suite, k, ctype, data) =
+    let aad = t2_aad(k.seq, ctype, count(data)) in
+    let nonce = tl_nonce(k.iv, k.seq) in
+    let body = (if t2_chacha(suite) then lcs_aead_seal(k.key, nonce, aad, data) else lcs_be64s(k.seq) + lcs_aes_gcm_seal(k.key, nonce, aad, data)) in
+    {rec: tl_byte(ctype) + tl_u16(771) + tl_vec16(body), k: {k with seq: k.seq + 1}}
+## the number an AES-GCM record carries is the choice of the sender (RFC 5288 section 3): the one in the record is used, the real one is under the tag
+fn t2_open(suite, k, rec) =
+    let e = (if t2_chacha(suite) then 0 else 8) in
+    let n = count(rec) - 5 - e - 16 in
+    let no = {ok: 0, ctype: 0, data: "", k: k} in
+    if n < 0 or tl_g16(rec, 1) != 771 then
+        no
+    else
+        let ctype = ord_at(rec, 0) in
+        let aad = t2_aad(k.seq, ctype, n) in
+        let body = slice(rec, 5 + e, count(rec)) in
+        let r = (if e == 0 then lcs_aead_open(k.key, tl_nonce(k.iv, k.seq), aad, body) else lcs_aes_gcm_open(k.key, slice(k.iv, 0, 4) + slice(rec, 5, 13), aad, body)) in
+        if r.ok == 0 then no else {ok: 1, ctype: ctype, data: r.plain, k: {k with seq: k.seq + 1}}
+
+## --- the messages ----------------------------------------------------------------------------------------------------------
+fn t2_msg(t, body) = tl_byte(t) + tl_u24(count(body)) + body
+fn t2_ext(s, i, end, want) = if i + 4 > end then {has: 0, body: ""} else if tl_g16(s, i) == want then {has: 1, body: slice(s, i + 4, i + 4 + tl_g16(s, i + 2))} else t2_ext(s, i + 4 + tl_g16(s, i + 2), end, want)
+fn t2_exts_ok(s, i, end) = if i == end then true else if i + 4 > end or i + 4 + tl_g16(s, i + 2) > end then false else t2_exts_ok(s, i + 4 + tl_g16(s, i + 2), end)
+fn t2_no_hello(err) = {ok: 0, err: err, suite: 0, rnd: "", alpn: "", staple: false}
+## the first message of an answer (what follows it in the record is not looked at): is it a ServerHello of TLS 1.2, that is, one without supported_versions
+fn t2_first(s) = if count(s) < 4 or count(s) < 4 + tl_g24(s, 1) then "" else slice(s, 0, 4 + tl_g24(s, 1))
+fn t2_spoken(s) = let m = t2_first(s) in if count(m) < 42 or ord_at(m, 0) != 2 or tl_g16(m, 4) != 771 then false else let i = 39 + ord_at(m, 38) in if i + 3 > count(m) then false else if i + 3 == count(m) then true else i + 5 <= count(m) and (t2_ext(m, i + 5, count(m), 43)).has == 0
+## sid: the session number this side sent; one that comes back is a session this side never had
+fn t2_hello(m, sid) =
+    let i = 39 + ord_at(m, 38) in
+    let rnd = slice(m, 6, 38) in
+    let suite = tl_g16(m, i) in
+    let x = i + 5 in
+    if ord_at(m, 38) > 32 or ord_at(m, 38) > 0 and slice(m, 39, i) == sid then
+        t2_no_hello("the server answered with a session this client does not have")
+    else if slice(rnd, 24, 31) == "DOWNGRD" and ord_at(rnd, 31) <= 1 then
+        t2_no_hello("the server speaks TLS 1.3 and answered with an older version: somebody changed the messages on the way")
+    else if not t2_known(suite) then
+        t2_no_hello("unexpected cipher suite")
+    else if ord_at(m, i + 2) != 0 then
+        t2_no_hello("the server chose compression")
+    else if count(m) < x or x + tl_g16(m, i + 3) != count(m) or not t2_exts_ok(m, x, count(m)) then
+        t2_no_hello("the server does not know extended_master_secret, which this client demands of TLS 1.2")
+    else if (t2_ext(m, x, count(m), 23)).has == 0 then
+        t2_no_hello("the server does not know extended_master_secret, which this client demands of TLS 1.2")
+    else if (t2_ext(m, x, count(m), 65281)).body != tl_byte(0) and (t2_ext(m, x, count(m), 65281)).has == 1 then
+        t2_no_hello("the server speaks of a renegotiation in a first handshake")
+    else
+        let a = (t2_ext(m, x, count(m), 16)).body in
+        {ok: 1, err: "", suite: suite, rnd: rnd, staple: (t2_ext(m, x, count(m), 5)).has == 1, alpn: if count(a) < 3 or count(a) != 3 + ord_at(a, 2) then "" else slice(a, 3, count(a))}
+## the certificates of a Certificate message (one length each, no extensions)
+fn t2_certs(m) = if count(m) < 7 or 7 + tl_g24(m, 4) != count(m) then Nil else t2_certgo(m, 7)
+fn t2_certgo(m, i) = if i + 3 > count(m) then Nil else let e = i + 3 + tl_g24(m, i) in if e > count(m) then Nil else Cons(slice(m, i + 3, e), t2_certgo(m, e))
+fn t2_clist(ds) = match ds
+    Nil        => ""
+    Cons(h, t) => tl_u24(count(h)) + h + t2_clist(t)
+fn t2_cert(ds) = let l = t2_clist(ds) in t2_msg(11, tl_u24(count(l)) + l)
+## ServerKeyExchange (RFC 8422 section 5.4): {ok, g, pub, alg, sig, said}; said: the parameters, which the signature covers after the two randoms
+fn t2_ske(m) =
+    let no = {ok: 0, g: 0, pub: "", alg: 0, sig: "", said: ""} in
+    if count(m) < 8 or ord_at(m, 4) != 3 then
+        no
+    else
+        let e = 8 + ord_at(m, 7) in
+        if e + 4 > count(m) or e + 4 + tl_g16(m, e + 2) != count(m) then no else {ok: 1, g: tl_g16(m, 5), pub: slice(m, 8, e), alg: tl_g16(m, e), sig: slice(m, e + 4, count(m)), said: slice(m, 4, e)}
+fn t2_group(g) = g == 29 or g == 23 or g == 24
+## in this version the number of an ECDSA signature names its hash and not the curve
+fn t2_sigok(key, alg, what, sig) =
+    let h = (if alg == 1027 or alg == 1025 or alg == 2052 then "sha256" else if alg == 1283 or alg == 1281 or alg == 2053 then "sha384" else if alg == 1537 or alg == 2054 then "sha512" else "") in
+    if h == "" then
+        false
+    else if alg == 1027 or alg == 1283 then
+        key.kind == "ec" and key.curve != "unsupported" and ecdsa_verify(key.curve, key.pub, h, what, sig)
+    else if key.kind != "rsa" then
+        false
+    else if alg >= 2052 then
+        rsa_verify_pss(key.n, key.e, h, what, sig)
+    else
+        rsa_verify_pkcs1(key.n, key.e, h, what, sig)
+## CertificateRequest: the signatures the server takes, as they are written; "" when the message cannot be read
+fn t2_asks(m) = if count(m) < 5 then "" else let i = 5 + ord_at(m, 4) in if i + 2 > count(m) or i + 2 + tl_g16(m, i) > count(m) then "" else slice(m, i + 2, i + 2 + tl_g16(m, i))
+fn t2_in(s, i, v) = if i + 2 > count(s) then false else tl_g16(s, i) == v or t2_in(s, i + 2, v)
+## the signature this side can make among them: 0 when there is none
+fn t2_mine(id, asks) = if id.ok != 1 then 0 else if id.kind == "ec" and t2_in(asks, 0, 1027) then 1027 else if id.kind == "rsa" and t2_in(asks, 0, 2052) then 2052 else if id.kind == "rsa" and t2_in(asks, 0, 1025) then 1025 else 0
+fn t2_verify_msg(id, alg, transcript) = let sig = (if alg == 1025 then rsa_sign_pkcs1(id.rsa, "sha256", transcript) else pki_idsign(id, transcript)) in if sig == "" then "" else t2_msg(15, tl_u16(alg) + tl_vec16(sig))
+
+## P_SHA256 and P_SHA384: the vectors the working group published (mailarchive.ietf.org, "TLS 1.2 PRF test vectors")
+fn test_t2_prf_sha256() = t2_prf("sha256", lcs_unhex("9bbe436ba940f017b17652849a71db35"), "test label", lcs_unhex("a0ba9f936cda311827a6f796ffd5198c"), 100) == lcs_unhex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66")
+fn test_t2_prf_sha384() = t2_prf("sha384", lcs_unhex("b80b733d6ceefcdc71566ea48e5567df"), "test label", lcs_unhex("cd665cf6a8447dd6ff8b27555edb7465"), 148) == lcs_unhex("7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee691c8f3a26854308d5eaa3be85e0990703d73e56f")
+fn t2_t_round(suite) =
+    let k = t2_keys(suite, t2_rep("m", 48), t2_rep("c", 32), t2_rep("s", 32)) in
+    let a = t2_seal(suite, k.c, 23, "hello") in
+    let b = t2_seal(suite, a.k, 23, "again") in
+    let x = t2_open(suite, k.c, a.rec) in
+    let y = t2_open(suite, x.k, b.rec) in
+    let late = t2_open(suite, x.k, a.rec) in
+    let bad = t2_open(suite, k.c, slice(a.rec, 0, count(a.rec) - 1) + tl_byte(bit_xor(ord_at(a.rec, count(a.rec) - 1), 1))) in
+    let kind = t2_open(suite, k.c, tl_byte(22) + slice(a.rec, 1, count(a.rec))) in
+    let other = t2_open(suite, k.s, a.rec) in
+    count(k.c.key) == t2_keylen(suite) and x.ok == 1 and x.data == "hello" and x.ctype == 23 and y.ok == 1 and y.data == "again" and late.ok == 0 and bad.ok == 0 and kind.ok == 0 and other.ok == 0
+fn test_t2_records() = t2_t_round(49195) and t2_t_round(49200) and t2_t_round(52392)
+fn t2_t_hello(rnd, sid, suite, exts) = t2_msg(2, tl_u16(771) + rnd + tl_vec8(sid) + tl_u16(suite) + tl_byte(0) + (if exts == "" then "" else tl_vec16(exts)))
+fn test_t2_hello() =
+    let r = t2_rep("r", 32) in
+    let ems = tl_ext(23, "") in
+    let go = fn(m) => t2_hello(m, "mine") in
+    let good = go(t2_t_hello(r, "new", 49199, ems + tl_ext(16, tl_vec16(tl_vec8("h2"))))) in
+    let down = go(t2_t_hello(t2_rep("r", 24) + "DOWNGRD" + tl_byte(1), "", 49199, ems)) in
+    good.ok == 1 and good.suite == 49199 and good.alpn == "h2" and good.rnd == r and down.ok == 0
+        and (go(t2_t_hello(r, "", 49199, ""))).ok == 0 and (go(t2_t_hello(r, "", 49199, tl_ext(65281, tl_byte(0))))).ok == 0
+        and (go(t2_t_hello(r, "", 47, ems))).ok == 0 and (go(t2_t_hello(r, "mine", 49199, ems))).ok == 0
+        and (go(t2_t_hello(r, "", 49199, ems + tl_ext(65281, tl_byte(0))))).ok == 1 and (go(t2_t_hello(r, "", 49199, ems + tl_ext(65281, tl_vec8("x"))))).ok == 0
+        and t2_spoken(t2_t_hello(r, "", 49199, ems) + "more") and t2_spoken(t2_t_hello(r, "", 49199, "")) and not t2_spoken(t2_t_hello(r, "", 4865, tl_ext(43, tl_u16(772)))) and not t2_spoken("")

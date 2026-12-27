@@ -1,0 +1,553 @@
+## prob.src -- `std/prob`: programs with numbers that are not known, and what the data say about them.
+##
+##   fn coin(prior: Beta, flips: any) -> f64 / {prob} =
+##       let p = sample prior
+##       observe flips ~ Bernoulli(p)
+##       p
+##   let post = infer coin(Beta(1, 1), [1, 1, 0, 1]) with mcmc(steps: 10_000)
+##   print post.mean()
+##
+## `sample d` is a number from the distribution d. `observe x ~ d` says that x, one number or a list of them, came from d. `infer e with how` runs e many
+## times and answers what e gives, each value as often as the data make it likely:
+##   mcmc(steps, burn, chains, seed)   one number changed at a time, taken or refused by how well it explains the data (Metropolis and Hastings)
+##   importance(steps, seed)           runs that do not look at the data before the end, each with its weight
+##   exact()                           every way the program can go, when each `sample` has a list of values
+## The same seed gives the same numbers. Outside of an `infer`, `sample` is a draw and `observe` stops the program.
+##
+## A distribution is any type with the trait Dist: logp(x) (the logarithm of the density, or of the probability), draw(), and, when there is more to
+## say, spread() (how wide it is, for a number with a point; 0.0 for any other) and values() (all that it can be, for `exact`).
+
+trait Dist
+    fn logp(self, x: any) -> f64
+    fn draw(self) -> any
+    fn spread(self) -> f64
+    fn values(self) -> any
+
+const prb_cx = __lume_cell_new(0)
+const prb_rng = __lume_cell_new(88172645463325252)
+
+## --- numbers by chance: xorshift with a multiplication, 53 bits of each ------------------------------------------------------------------------------
+fn prb_next() -> int =
+    let a = __lume_cell_get(prb_rng) in
+    let b = bit_xor(a, bit_and(bit_shr(a, 12), 4503599627370495)) in
+    let c = bit_xor(b, bit_shl(b, 25)) in
+    let d = bit_xor(c, bit_and(bit_shr(c, 27), 137438953471)) in
+    let z = __lume_cell_set(prb_rng, d) in
+    d *% 2685821657736338717
+fn prb_seed(s: int) -> int =
+    let a = s +% 0x1E3779B97F4A7C15 in
+    let b = bit_xor(a, bit_and(bit_shr(a, 30), 17179869183)) *% 0x3F58476D1CE4E5B9 in
+    let c = bit_xor(b, bit_and(bit_shr(b, 27), 137438953471)) *% 0x14D049BB133111EB in
+    let d = bit_xor(c, bit_and(bit_shr(c, 31), 8589934591)) in
+    let z = __lume_cell_set(prb_rng, if d == 0 then 1 else d) in
+    0
+## between 0 and 1, neither of them
+fn prb_u() -> f64 = (f64(bit_and(bit_shr(prb_next(), 11), 9007199254740991)) + 0.5e0) / 9007199254740992.0e0
+fn prb_normal() -> f64 = f64_sqrt(0.0e0 - 2.0e0 * f64_log(prb_u())) * f64_cos(2.0e0 * prb_pi() * prb_u())
+fn prb_pi() -> f64 = f64_from_bits(4614256656552045848)
+## Marsaglia and Tsang; a shape under 1 through the one above it
+fn prb_gamma(k: f64) -> f64 =
+    if k < 1.0e0 then prb_gamma(k + 1.0e0) * f64_pow(prb_u(), 1.0e0 / k)
+    else let d = k - 1.0e0 / 3.0e0 in prb_gammad(d, 1.0e0 / f64_sqrt(9.0e0 * d))
+fn prb_gammad(d: f64, c: f64) -> f64 =
+    let x = prb_normal() in
+    let t = 1.0e0 + c * x in
+    let v = t * t * t in
+    if t <= 0.0e0 then prb_gammad(d, c)
+    else if f64_log(prb_u()) < x * x / 2.0e0 + d - d * v + d * f64_log(v) then d * v
+    else prb_gammad(d, c)
+fn prb_beta(a: f64, b: f64) -> f64 = let x = prb_gamma(a) in let y = prb_gamma(b) in x / (x + y)
+fn prb_poisson(r: f64) -> int =
+    if r > 30.0e0 then prb_poisson(r / 2.0e0) + prb_poisson(r / 2.0e0)
+    else prb_pois(f64_exp(0.0e0 - r), prb_u(), 0)
+fn prb_pois(l: f64, p: f64, k: int) -> int = if p <= l then k else prb_pois(l, p * prb_u(), k + 1)
+## how many of n, by halves through the number in the middle
+fn prb_binomial(n: int, p: f64) -> int =
+    if n <= 32 then prb_tries(n, p, 0)
+    else
+        let m = n / 2 + 1 in
+        let b = prb_beta(f64(m), f64(n + 1 - m)) in
+        if b >= p then prb_binomial(m - 1, p / b) else m + prb_binomial(n - m, (p - b) / (1.0e0 - b))
+fn prb_tries(n: int, p: f64, k: int) -> int = if n <= 0 then k else prb_tries(n - 1, p, if prb_u() < p then k + 1 else k)
+## the logarithm of the gamma function (Lanczos, seven terms after the first), for x > 0
+fn prb_lgamma(x: f64) -> f64 =
+    if x < 0.5e0 then f64_log(prb_pi() / f64_sin(prb_pi() * x)) - prb_lgamma(1.0e0 - x)
+    else
+        let y = x - 1.0e0 in
+        let t = y + 7.5e0 in
+        let s = prb_lanczos([676.5203681218851e0, -1259.1392167224028e0, 771.3234287776531e0, -176.6150291621406e0, 12.507343278686905e0, -0.13857109526572012e0, 9.984369578019572e-6, 1.5056327351493116e-7], y + 1.0e0, 0.9999999999998099e0) in
+        f64_log(2.0e0 * prb_pi()) / 2.0e0 + (y + 0.5e0) * f64_log(t) - t + f64_log(s)
+fn prb_lanczos(cs: any, y: f64, a: f64) -> f64 = match cs
+    Nil        => a
+    Cons(h, t) => prb_lanczos(t, y + 1.0e0, a + f64(h) / y)
+fn prb_lbeta(a: f64, b: f64) -> f64 = prb_lgamma(a) + prb_lgamma(b) - prb_lgamma(a + b)
+fn prb_lchoose(n: int, k: int) -> f64 = prb_lgamma(f64(n + 1)) - prb_lgamma(f64(k + 1)) - prb_lgamma(f64(n - k + 1))
+fn prb_never() -> f64 = f64_from_bits(0 - 4503599627370496)
+fn prb_abs(x: f64) -> f64 = if x < 0.0e0 then 0.0e0 - x else x
+fn prb_stop(s: str) -> any = ctfail("lume: prob: " + s + "\n")
+## a number as an f64, a bool as 1 or 0
+fn prb_f(x: any) -> f64 = let k = __lume_kind(x) in if k == 0 or k == 4 or k == 5 then f64(x) else prb_stop("a number is wanted, not " + str(x))
+## the whole number in x, or none: 0 - 1 stands for a number that is not whole or is under 0
+fn prb_w(x: any) -> int =
+    let k = __lume_kind(x) in
+    if k == 0 then (let n = x + 0 in if n < 0 then 0 - 1 else n)
+    else let v = prb_f(x) in if v < 0.0e0 or v > 4503599627370496.0e0 or f64_floor(v) != v then 0 - 1 else f64_int(v)
+fn prb_is(ok: bool, name: str, what: str) -> int = if ok then 0 else prb_stop(name + " needs " + what)
+fn prb_l2(x: f64) -> f64 = f64_log(x)
+
+## --- the distributions -----------------------------------------------------------------------------------------------------------------------------------
+## true with the probability p
+type Bernoulli = record
+    p: f64
+impl Dist for Bernoulli
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.p >= 0.0e0 and self.p <= 1.0e0, "Bernoulli(p)", "p from 0 to 1")
+        let k = prb_w(x)
+        if k == 1 then prb_l2(self.p) else if k == 0 then prb_l2(1.0e0 - self.p) else prb_never()
+    fn draw(self) -> any = prb_u() < self.p
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = [true, false]
+## how many of n, each with the probability p
+type Binomial = record
+    n: int
+    p: f64
+impl Dist for Binomial
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.n >= 0 and self.p >= 0.0e0 and self.p <= 1.0e0, "Binomial(n, p)", "n of 0 or more and p from 0 to 1")
+        let k = prb_w(x)
+        if k < 0 or k > self.n then prb_never() else prb_lchoose(self.n, k) + prb_times(k, self.p) + prb_times(self.n - k, 1.0e0 - self.p)
+    fn draw(self) -> any = prb_binomial(self.n, self.p)
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = prb_upto(self.n, Nil)
+fn prb_times(k: int, p: f64) -> f64 = if k == 0 then 0.0e0 else f64(k) * prb_l2(p)
+fn prb_upto(n: int, acc: any) -> any = if n < 0 then acc else prb_upto(n - 1, Cons(n, acc))
+## the place in a list of weights (they need not add up to 1)
+type Categorical = record
+    weights: any
+impl Dist for Categorical
+    fn logp(self, x: any) -> f64 =
+        let k = prb_w(x)
+        if k < 0 or k >= count(self.weights) then prb_never() else prb_l2(prb_f(self.weights[k]) / prb_total(self.weights, 0.0e0))
+    fn draw(self) -> any = prb_pick(self.weights, prb_u() * prb_total(self.weights, 0.0e0), 0)
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = prb_upto(count(self.weights) - 1, Nil)
+fn prb_total(xs: any, a: f64) -> f64 = match xs
+    Nil        => if a > 0.0e0 then a else prb_stop("Categorical(weights) needs a weight above 0")
+    Cons(h, t) => if prb_f(h) < 0.0e0 then prb_stop("Categorical(weights) needs weights of 0 or more") else prb_total(t, a + prb_f(h))
+fn prb_pick(xs: any, u: f64, i: int) -> int = match xs
+    Nil        => i - 1
+    Cons(h, t) => if u < prb_f(h) then i else prb_pick(t, u - prb_f(h), i + 1)
+## each whole number from lo to hi, both of them too
+type UniformInt = record
+    lo: int
+    hi: int
+impl Dist for UniformInt
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.lo <= self.hi, "UniformInt(lo, hi)", "lo not above hi")
+        let v = prb_f(x)
+        if f64_floor(v) != v or v < f64(self.lo) or v > f64(self.hi) then prb_never() else 0.0e0 - prb_l2(f64(self.hi - self.lo + 1))
+    fn draw(self) -> any = self.lo + f64_int(f64_floor(prb_u() * f64(self.hi - self.lo + 1)))
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = prb_upto(self.hi - self.lo, Nil).map(|i| i + self.lo)
+## how many in a time, when there are `rate` of them in it as a rule
+type Poisson = record
+    rate: f64
+impl Dist for Poisson
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.rate > 0.0e0, "Poisson(rate)", "a rate above 0")
+        let k = prb_w(x)
+        if k < 0 then prb_never() else f64(k) * prb_l2(self.rate) - self.rate - prb_lgamma(f64(k + 1))
+    fn draw(self) -> any = prb_poisson(self.rate)
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = Nil
+## how many failures before the first success
+type Geometric = record
+    p: f64
+impl Dist for Geometric
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.p > 0.0e0 and self.p <= 1.0e0, "Geometric(p)", "p above 0 and not above 1")
+        let k = prb_w(x)
+        if k < 0 then prb_never() else prb_times(k, 1.0e0 - self.p) + prb_l2(self.p)
+    fn draw(self) -> any = if self.p >= 1.0e0 then 0 else f64_int(f64_floor(prb_l2(prb_u()) / prb_l2(1.0e0 - self.p)))
+    fn spread(self) -> f64 = 0.0e0
+    fn values(self) -> any = Nil
+## a number from lo to hi
+type Uniform = record
+    lo: f64
+    hi: f64
+impl Dist for Uniform
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.lo < self.hi, "Uniform(lo, hi)", "lo under hi")
+        let v = prb_f(x)
+        if v < self.lo or v > self.hi then prb_never() else 0.0e0 - prb_l2(self.hi - self.lo)
+    fn draw(self) -> any = self.lo + (self.hi - self.lo) * prb_u()
+    fn spread(self) -> f64 = (self.hi - self.lo) / 2.0e0
+    fn values(self) -> any = Nil
+## the bell, by its middle and its standard deviation
+type Normal = record
+    mean: f64
+    sd: f64
+impl Dist for Normal
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.sd > 0.0e0, "Normal(mean, sd)", "sd above 0")
+        let v = (prb_f(x) - self.mean) / self.sd
+        0.0e0 - v * v / 2.0e0 - prb_l2(self.sd) - prb_l2(2.0e0 * prb_pi()) / 2.0e0
+    fn draw(self) -> any = self.mean + self.sd * prb_normal()
+    fn spread(self) -> f64 = self.sd
+    fn values(self) -> any = Nil
+## a number whose logarithm is a Normal(mean, sd)
+type LogNormal = record
+    mean: f64
+    sd: f64
+impl Dist for LogNormal
+    fn logp(self, x: any) -> f64 =
+        let v = prb_f(x)
+        if v <= 0.0e0 then prb_never() else Normal(self.mean, self.sd).logp(prb_l2(v)) - prb_l2(v)
+    fn draw(self) -> any = f64_exp(self.mean + self.sd * prb_normal())
+    fn spread(self) -> f64 = f64_exp(self.mean) * self.sd
+    fn values(self) -> any = Nil
+## the size of a Normal(0, sd)
+type HalfNormal = record
+    sd: f64
+impl Dist for HalfNormal
+    fn logp(self, x: any) -> f64 = if prb_f(x) < 0.0e0 then prb_never() else Normal(0.0e0, self.sd).logp(x) + prb_l2(2.0e0)
+    fn draw(self) -> any = prb_abs(self.sd * prb_normal())
+    fn spread(self) -> f64 = self.sd
+    fn values(self) -> any = Nil
+## Student's t: a bell with heavier ends, df degrees of freedom
+type StudentT = record
+    df: f64
+    mean: f64 = 0.0
+    sd: f64 = 1.0
+impl Dist for StudentT
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.df > 0.0e0 and self.sd > 0.0e0, "StudentT(df, mean, sd)", "df and sd above 0")
+        let v = (prb_f(x) - self.mean) / self.sd
+        let h = (self.df + 1.0e0) / 2.0e0
+        prb_lgamma(h) - prb_lgamma(self.df / 2.0e0) - prb_l2(self.df * prb_pi()) / 2.0e0 - prb_l2(self.sd) - h * prb_l2(1.0e0 + v * v / self.df)
+    fn draw(self) -> any = self.mean + self.sd * prb_normal() / f64_sqrt(2.0e0 * prb_gamma(self.df / 2.0e0) / self.df)
+    fn spread(self) -> f64 = self.sd
+    fn values(self) -> any = Nil
+## the time until something that comes `rate` times in a unit of it
+type Exponential = record
+    rate: f64
+impl Dist for Exponential
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.rate > 0.0e0, "Exponential(rate)", "a rate above 0")
+        let v = prb_f(x)
+        if v < 0.0e0 then prb_never() else prb_l2(self.rate) - self.rate * v
+    fn draw(self) -> any = 0.0e0 - prb_l2(prb_u()) / self.rate
+    fn spread(self) -> f64 = 1.0e0 / self.rate
+    fn values(self) -> any = Nil
+## by its shape and its rate: the mean is shape / rate
+type Gamma = record
+    shape: f64
+    rate: f64
+impl Dist for Gamma
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.shape > 0.0e0 and self.rate > 0.0e0, "Gamma(shape, rate)", "both above 0")
+        let v = prb_f(x)
+        if v <= 0.0e0 then prb_never() else self.shape * prb_l2(self.rate) - prb_lgamma(self.shape) + (self.shape - 1.0e0) * prb_l2(v) - self.rate * v
+    fn draw(self) -> any = prb_gamma(self.shape) / self.rate
+    fn spread(self) -> f64 = f64_sqrt(self.shape) / self.rate
+    fn values(self) -> any = Nil
+## a number from 0 to 1: what is known of a probability after a - 1 successes and b - 1 failures
+type Beta = record
+    a: f64
+    b: f64
+impl Dist for Beta
+    fn logp(self, x: any) -> f64 =
+        let z = prb_is(self.a > 0.0e0 and self.b > 0.0e0, "Beta(a, b)", "both above 0")
+        let v = prb_f(x)
+        if v <= 0.0e0 or v >= 1.0e0 then prb_never() else (self.a - 1.0e0) * prb_l2(v) + (self.b - 1.0e0) * prb_l2(1.0e0 - v) - prb_lbeta(self.a, self.b)
+    fn draw(self) -> any = prb_beta(self.a, self.b)
+    fn spread(self) -> f64 = let s = self.a + self.b in f64_sqrt(self.a * self.b / (s * s * (s + 1.0e0)))
+    fn values(self) -> any = Nil
+
+## --- a run -------------------------------------------------------------------------------------------------------------------------------------------------
+## What `sample` and `observe` read and write while an `infer` goes on, a row of places: 0 the numbers of the run before that are still to come, 1 the
+## numbers of this run, the last first, 2 how many, 3 the one that changes (0 - 1: none), 4 the logarithm of the density of everything, 5 the part of it
+## that was drawn for this run, 6 how it goes (0 draws, 1 a change of the run before, 2 every way), 7 the part of the run before that is not used any more.
+## A number of a run: {d, x, p, more}: its distribution, its value, the logarithm of its density, and the values still to try.
+fn prb_at(k: int) -> any = lidx(__lume_cell_get(prb_cx), k)
+fn prb_put(k: int, v: any) -> int = let z = __lume_arr_set(__lume_cell_get(prb_cx), k, v) in 0
+fn prb_rev(xs: any, acc: any) -> any = match xs
+    Nil        => acc
+    Cons(h, t) => prb_rev(t, Cons(h, acc))
+fn prb_add(a: f64, b: f64) -> f64 = if a == prb_never() or b == prb_never() then prb_never() else a + b
+fn prb_out() -> bool = __lume_kind(__lume_cell_get(prb_cx)) == 0
+fn prb_dist(d: any) -> int = if __lume_kind(d) == 3 then 0 else prb_stop("a distribution is wanted, not " + str(d))
+
+pub fn prob_draw(d: any) -> any / {prob, alloc} =
+    let y = prb_dist(d) in
+    if prb_out() then d.draw()
+    else
+        let i = prb_at(2) in
+        let z = prb_put(2, i + 1) in
+        let m = prb_at(6) in
+        if m == 2 then prb_way(d) else if m == 0 then prb_new(d, d.draw(), false, Nil) else prb_old(d, i)
+## a number of this run; `drawn` when it was made for this run and not taken from the one before
+fn prb_new(d: any, x: any, drawn: bool, more: any) -> any =
+    let p = d.logp(x) in
+    let a = prb_put(1, Cons({d: d, x: x, p: p, more: more}, prb_at(1))) in
+    let b = prb_put(4, prb_add(prb_at(4), p)) in
+    let c = (if drawn then prb_put(5, prb_add(prb_at(5), p)) else 0) in
+    if prb_at(4) == prb_never() then prb_gone() else x
+## A run that cannot be ends here: what comes after it would see numbers that no distribution gives
+fn prb_gone() -> any = let z = prb_put(8, 1) in ctfail("lume: prob: this run cannot be\n")
+## The number the run before had here, or the changed one. A number that cannot be under the distribution of this run is drawn again; when the new one
+## could have been under the old distribution there is no way back (that run would have kept it), and the change is refused.
+fn prb_old(d: any, i: int) -> any = match prb_at(0)
+    Nil        => prb_new(d, d.draw(), true, Nil)
+    Cons(h, t) =>
+        let z = prb_put(0, t) in
+        if i == prb_at(3) then prb_moved(d, h)
+        else if d.logp(h.x) != prb_never() then prb_new(d, h.x, false, Nil)
+        else
+            let y = prb_put(7, prb_at(7) + h.p) in
+            let x = d.draw() in
+            let w = (if h.d.logp(x) == prb_never() then 0 else prb_put(4, prb_never())) in
+            prb_new(d, x, true, Nil)
+## Three of four changes of a number with a point are a step from where it was, of any size from a hundredth of its spread to three times it, as likely
+## there as back; every other change is a draw that forgets it
+fn prb_moved(d: any, h: any) -> any =
+    let s = d.spread() in
+    if s > 0.0e0 and prb_u() < 0.75e0 then
+        prb_new(d, prb_f(h.x) + prb_normal() * s * f64_pow(10.0e0, 0.5e0 - 2.5e0 * prb_u()), false, Nil)
+    else
+        let y = prb_put(7, prb_at(7) + h.p) in
+        prb_new(d, d.draw(), true, Nil)
+## `exact`: the numbers of the plan first, then the first value of each new one
+fn prb_way(d: any) -> any = match prb_at(0)
+    Cons(h, t) => let z = prb_put(0, t) in prb_new(d, h.x, false, h.more)
+    Nil        => match d.values()
+        Cons(v, r) => prb_new(d, v, false, r)
+        Nil        => prb_stop("`exact()` tries every value, and " + str(d) + " has no end of them: use mcmc(..) or importance(..)")
+
+pub fn prob_observe(x: any, d: any) -> int / {prob, alloc} =
+    let y = prb_dist(d) in
+    if prb_out() then prb_stop("`observe` has a meaning inside of an `infer .. with ..` only")
+    else
+        let z = prb_put(4, prb_seen(x, d, prb_at(4))) in
+        if prb_at(4) == prb_never() then prb_gone() else 0
+fn prb_seen(x: any, d: any, p: f64) -> f64 =
+    if prb_alist(x) == false then prb_add(p, d.logp(x))
+    else match x
+        Nil        => p
+        Cons(h, t) => if p == prb_never() then p else prb_seen(t, d, prb_add(p, d.logp(h)))
+fn prb_alist(x: any) -> bool = match x
+    Nil        => true
+    Cons(h, t) => true
+    _          => false
+
+## --- the ways to infer ---------------------------------------------------------------------------------------------------------------------------------------
+type Mcmc = record
+    steps: int
+    burn: int
+    chains: int
+    seed: int
+type Importance = record
+    steps: int
+    seed: int
+type Exact = record
+    runs: int
+pub fn mcmc(steps: int = 10000, burn: int = -1, chains: int = 1, seed: int = 1) -> Mcmc =
+    let z = prb_is(steps > 0 and chains > 0, "mcmc(steps, burn, chains, seed)", "steps and chains above 0") in
+    Mcmc(steps, if burn < 0 then steps / 5 + 100 else burn, chains, seed)
+pub fn importance(steps: int = 10000, seed: int = 1) -> Importance =
+    let z = prb_is(steps > 0, "importance(steps, seed)", "steps above 0") in
+    Importance(steps, seed)
+## `runs` is the most ways it goes through before it stops
+pub fn exact(runs: int = 1000000) -> Exact = Exact(runs)
+## the numbers that `sample` gives outside of an `infer` begin again from here
+pub fn prob_seed(seed: int) -> int / {alloc} = prb_seed(seed)
+
+## What the data say of a value: the values, and how much each weighs (the weights add up to 1). `evidence` is the logarithm of how likely the data are
+## under the whole program, where the way to infer knows it, `accepted` the part of the changes that were taken, `chains` the runs side by side.
+type Posterior = record
+    values: any
+    weights: any
+    evidence: f64?
+    accepted: f64
+    chains: int
+
+pub fn prob_infer(f: any, how: any) -> Posterior / {prob, alloc} =
+    let cx = __lume_cell_get(prb_cx) in
+    let rng = __lume_cell_get(prb_rng) in
+    if (unsafe __lume_try_begin()) != 0 then
+        let m = __lume_try_msg() in
+        let a = __lume_cell_set(prb_cx, cx) in
+        let b = __lume_cell_set(prb_rng, rng) in
+        ctfail(m)
+    else
+        let z = __lume_cell_set(prb_cx, __lume_arr_new(9)) in
+        let r = (if __lume_isty(how, ",steps,burn,chains,seed,") == 1 then prb_mcmc(f, how) else if __lume_isty(how, ",steps,seed,") == 1 then prb_imp(f, how) else if __lume_isty(how, ",runs,") == 1 then prb_exact(f, how) else prb_stop("after `with` comes mcmc(..), importance(..) or exact(), not " + str(how))) in
+        let y = __lume_try_end() in
+        let a = __lume_cell_set(prb_cx, cx) in
+        let b = __lume_cell_set(prb_rng, rng) in
+        r
+## one run: the mode, the numbers it begins with, the one that changes
+fn prb_run(f: any, mode: int, plan: any, k: int) -> any =
+    let a = prb_put(0, plan) in
+    let b = prb_put(1, Nil) in
+    let c = prb_put(2, 0) in
+    let d = prb_put(3, k) in
+    let e = prb_put(4, 0.0e0) in
+    let g = prb_put(5, 0.0e0) in
+    let h = prb_put(6, mode) in
+    let i = prb_put(7, 0.0e0) in
+    let j = prb_put(8, 0) in
+    if (unsafe __lume_try_begin()) != 0 then
+        let m = __lume_try_msg() in
+        if prb_at(8) == 1 then 0 else ctfail(m)
+    else
+        let v = f() in
+        let o = __lume_try_end() in
+        v
+
+fn prb_mcmc(f: any, how: any) -> Posterior = prb_chains(f, how, 0, Nil, 0)
+fn prb_chains(f: any, how: any, c: int, vs: any, acc: int) -> Posterior =
+    if c >= how.chains then
+        let n = how.steps * how.chains in
+        Posterior(prb_rev(vs, Nil), prb_same(n, 1.0e0 / f64(n), Nil), None, f64(acc) / f64(n), how.chains)
+    else
+        let z = prb_seed(how.seed *% 1000003 +% c) in
+        let s = prb_start(f, 0) in
+        let w = prb_walk(f, how.burn, s, Nil, 0, false) in
+        let r = prb_walk(f, how.steps, w.s, vs, 0, true) in
+        prb_chains(f, how, c + 1, r.vs, acc + r.n)
+fn prb_same(n: int, w: f64, acc: any) -> any = if n <= 0 then acc else prb_same(n - 1, w, Cons(w, acc))
+fn prb_start(f: any, i: int) -> any =
+    if i >= 100000 then prb_stop("no run of the program agrees with the data: a value that was observed cannot be, or is too rare to begin from")
+    else
+        let v = prb_run(f, 0, Nil, 0 - 1) in
+        if prb_at(4) == prb_never() then prb_start(f, i + 1) else prb_state(v)
+fn prb_state(v: any) -> any = {xs: prb_rev(prb_at(1), Nil), n: prb_at(2), p: prb_at(4), v: v}
+fn prb_walk(f: any, n: int, s: any, vs: any, k: int, keep: bool) -> any =
+    if n <= 0 then {s: s, vs: vs, n: k}
+    else
+        let r = (if s.n == 0 then s else prb_step(f, s)) in
+        let moved = (if r.same then 0 else 1) in
+        prb_walk(f, n - 1, r.s, if keep then Cons(r.s.v, vs) else vs, k + moved, keep)
+fn prb_step(f: any, s: any) -> any =
+    let v = prb_run(f, 1, s.xs, prb_below(s.n)) in
+    let p = prb_at(4) in
+    if p == prb_never() then {s: s, same: true}
+    else
+        let gone = prb_rest(prb_at(0), prb_at(7)) in
+        let a = p - s.p + prb_l2(f64(s.n)) - prb_l2(f64(prb_at(2))) + gone - prb_at(5) in
+        if prb_l2(prb_u()) < a then {s: prb_state(v), same: false} else {s: s, same: true}
+fn prb_below(n: int) -> int = f64_int(f64_floor(prb_u() * f64(n)))
+fn prb_rest(xs: any, a: f64) -> f64 = match xs
+    Nil        => a
+    Cons(h, t) => prb_rest(t, a + h.p)
+
+## The weight of a run is how likely it makes the data: the density of everything without the part of the draws
+fn prb_imp(f: any, how: any) -> Posterior =
+    let z = prb_seed(how.seed) in
+    prb_weigh(prb_imps(f, how.steps, Nil), prb_l2(f64(how.steps)))
+fn prb_imps(f: any, n: int, acc: any) -> any =
+    if n <= 0 then acc
+    else
+        let v = prb_run(f, 0, Nil, 0 - 1) in
+        let p = prb_at(4) in
+        let w = (if p == prb_never() then p else p - prb_rest(prb_at(1), 0.0e0)) in
+        prb_imps(f, n - 1, Cons({v: v, w: w}, acc))
+## values with the logarithm of their weights, the last first; `less` is taken from the evidence
+fn prb_weigh(rs: any, less: f64) -> Posterior =
+    let top = prb_top(rs, prb_never()) in
+    if top == prb_never() then prb_stop("no run of the program agrees with the data")
+    else
+        let r = prb_parts(rs, top, 0.0e0, Nil, Nil) in
+        Posterior(r.vs, prb_over(r.ws, r.s, Nil), Some(top + prb_l2(r.s) - less), 1.0e0, 1)
+fn prb_top(rs: any, m: f64) -> f64 = match rs
+    Nil        => m
+    Cons(h, t) => prb_top(t, if h.w > m then h.w else m)
+fn prb_parts(rs: any, top: f64, s: f64, vs: any, ws: any) -> any = match rs
+    Nil        => {s: s, vs: vs, ws: prb_rev(ws, Nil)}
+    Cons(h, t) => if h.w == prb_never() then prb_parts(t, top, s, vs, ws) else let w = f64_exp(h.w - top) in prb_parts(t, top, s + w, Cons(h.v, vs), Cons(w, ws))
+fn prb_over(ws: any, s: f64, acc: any) -> any = match ws
+    Nil        => acc
+    Cons(h, t) => prb_over(t, s, Cons(h / s, acc))
+
+fn prb_exact(f: any, how: any) -> Posterior = prb_weigh(prb_ways(f, Nil, how.runs, Nil), 0.0e0)
+fn prb_ways(f: any, plan: any, left: int, acc: any) -> any =
+    if left <= 0 then prb_stop("`exact()` did not end: the program has more ways than `runs` allows")
+    else
+        let v = prb_run(f, 2, plan, 0 - 1) in
+        let p = prb_at(4) in
+        let a = (if p == prb_never() then acc else Cons({v: v, w: p}, acc)) in
+        match prb_turn(prb_at(1))
+            Nil => a
+            xs  => prb_ways(f, prb_rev(xs, Nil), left - 1, a)
+## the last number that has another value to try takes it, and those after it are forgotten
+fn prb_turn(xs: any) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => match h.more
+        Nil        => prb_turn(t)
+        Cons(v, r) => Cons({d: h.d, x: v, p: h.p, more: r}, t)
+
+## --- what one can ask of the answer ---------------------------------------------------------------------------------------------------------------------------
+fn prb_sum2(vs: any, ws: any, f: any, a: f64) -> f64 = match vs
+    Nil        => a
+    Cons(v, t) => match ws
+        Nil        => a
+        Cons(w, u) => prb_sum2(t, u, f, a + w * prb_f(f(v)))
+fn prb_pairs(vs: any, ws: any, acc: any) -> any = match vs
+    Nil        => acc
+    Cons(v, t) => match ws
+        Nil        => acc
+        Cons(w, u) => prb_pairs(t, u, Cons({v: v, w: w}, acc))
+fn prb_quant(ps: any, q: f64, a: f64) -> any = match ps
+    Nil        => prb_stop("there are no values")
+    Cons(h, t) => if a + h.w >= q or __lume_kind(t) == 0 or prb_alist(t) and count(t) == 0 then h.v else prb_quant(t, q, a + h.w)
+fn prb_merge(ps: any, acc: any) -> any = match ps
+    Nil        => acc
+    Cons(h, t) => match acc
+        Cons(g, r) => if g.value == h.v then prb_merge(t, Cons({value: g.value, p: g.p + h.w}, r)) else prb_merge(t, Cons({value: h.v, p: h.w}, acc))
+        Nil        => prb_merge(t, Cons({value: h.v, p: h.w}, Nil))
+fn prb_take(xs: any, n: int, acc: any) -> any = if n <= 0 then {a: prb_rev(acc, Nil), r: xs} else match xs
+    Nil        => {a: prb_rev(acc, Nil), r: Nil}
+    Cons(h, t) => prb_take(t, n - 1, Cons(h, acc))
+fn prb_avg(xs: any, n: int, a: f64) -> f64 = match xs
+    Nil        => a / f64(n)
+    Cons(h, t) => prb_avg(t, n, a + prb_f(h))
+fn prb_dev(xs: any, m: f64, a: f64) -> f64 = match xs
+    Nil        => a
+    Cons(h, t) => let d = prb_f(h) - m in prb_dev(t, m, a + d * d)
+## the mean and the variance inside of each half of each chain
+fn prb_halves(xs: any, n: int, acc: any) -> any =
+    let p = prb_take(xs, n, Nil) in
+    if count(p.a) < n then acc else let m = prb_avg(p.a, n, 0.0e0) in prb_halves(p.r, n, Cons({m: m, v: prb_dev(p.a, m, 0.0e0) / f64(n - 1)}, acc))
+
+impl Posterior
+    fn mean(self) -> f64 = prb_sum2(self.values, self.weights, |v| v, 0.0e0)
+    fn variance(self) -> f64 =
+        let m = self.mean()
+        prb_sum2(self.values, self.weights, |v| (prb_f(v) - m) * (prb_f(v) - m), 0.0e0)
+    fn sd(self) -> f64 = f64_sqrt(self.variance())
+    ## how likely it is that f holds: post.prob(|p| p > 0.5)
+    fn prob(self, f: any) -> f64 = prb_sum2(self.values, self.weights, f, 0.0e0)
+    ## the mean of a number worked out from each value
+    fn expect(self, f: any) -> f64 = prb_sum2(self.values, self.weights, f, 0.0e0)
+    ## the same runs seen through f: post.map(|m| m.slope)
+    fn map(self, f: any) -> Posterior = {self with values: self.values.map(f)}
+    ## the value with the part q of the weight under it
+    fn quantile(self, q: f64) -> any = prb_quant(prb_pairs(self.values, self.weights, Nil).sort_by(|r| r.v), q, 0.0e0)
+    fn median(self) -> any = self.quantile(0.5)
+    ## the middle part that holds so much of the weight, as (from, to)
+    fn interval(self, part: f64 = 0.95) -> any = (self.quantile((1.0e0 - part) / 2.0e0), self.quantile((1.0e0 + part) / 2.0e0))
+    ## each different value with its probability, the likeliest first
+    fn table(self) -> any = prb_merge(prb_pairs(self.values, self.weights, Nil).sort_by(|r| r.v), Nil).sort_by(|r| 0.0e0 - r.p)
+    fn mode(self) -> any = self.table()[0].value
+    ## near 1.0 when the two halves of every chain tell the same; above 1.05 the chains have not settled and want more steps
+    fn rhat(self) -> f64 =
+        let n = count(self.values) / self.chains / 2
+        if n < 2 then prb_stop("rhat() needs at least 4 steps in a chain") else prb_rhat(prb_halves(self.values, n, Nil), n)
+impl Show for Posterior
+    fn show(self) -> str = "Posterior(" + str(count(self.values)) + " values)"
+fn prb_rhat(hs: any, n: int) -> f64 =
+    let w = prb_avg(hs.map(|h| h.v), count(hs), 0.0e0) in
+    let m = prb_avg(hs.map(|h| h.m), count(hs), 0.0e0) in
+    let b = prb_dev(hs.map(|h| h.m), m, 0.0e0) / f64(count(hs) - 1) in
+    if w == 0.0e0 then (if b == 0.0e0 then 1.0e0 else f64_from_bits(9218868437227405312)) else f64_sqrt((f64(n - 1) / f64(n) * w + b) / w)

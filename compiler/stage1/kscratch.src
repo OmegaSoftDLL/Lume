@@ -1,0 +1,192 @@
+## kscratch.src: what the runtime of a kernel writes down for a moment belongs to who writes it (ledger 906, 907).
+##
+## A hosted program has one place where a number becomes a text (.Lrt_pbuf), one where a short text gets its bytes (__rt_sb0 ..), one table of the open
+## `try`, one state of the generators. In a kernel an interrupt, another thread or another processor comes in between. The text of a kernel is
+## changed here, before it is assembled:
+##   - these places are put side by side in one area. An interrupt and an exception keep them on the stack and give the handler empty ones (`.khold`, `.kback`,
+##     which 05_codegen.src writes in both), and a program of a user begins with empty ones (`.kzero`)
+##   - when the kernel may have threads or processors (it has __rt_kcpu), each thread has places of its own, above its stack. __krn_cur holds, for each
+##     processor (its task register is the index), where the ones of its thread are; __krn_ctx_on of rt/rt_krn.src writes it. `.Lrt_kscr_n` is how many
+##     bytes they are, 0 when all is one
+##   - the crypto_* routines keep up to 5 KiB: one runs at a time in the whole kernel, with the interrupts off (__krn_lock)
+##   ksc_go(asm)   the text with all this done; the text itself when it is not the one of a kernel
+use kprune
+
+type KscP = {name: str, size: int, at: int}
+fn ksc_small(n) = n == ".Lrt_pbuf" or n == "__rt_srt" or n == "__rt_try_n" or n == "__rt_try_msg" or kpr_begins(n, "__rt_sb") or kpr_begins(n, "__rt_co_") or kpr_begins(n, "__rt_cu")
+fn ksc_big(n) = kpr_begins(n, "__rt_try_") and ksc_small(n) == false
+## `    .lcomm NAME, SIZE`
+fn ksc_lcomm(s) = if kpr_begins(s, "    .lcomm ") == false then "" else slice(s, 11, kpr_name_end(s, count(s), 11))
+fn ksc_num(s, i, v) = if i >= count(s) or ord_at(s, i) < 48 or ord_at(s, i) > 57 then v else ksc_num(s, i + 1, v * 10 + ord_at(s, i) - 48)
+fn ksc_size(s) = let e = kpr_name_end(s, count(s), 11) in (ksc_num(s, kpr_blank(s, count(s), e + 1), 0) + 7) / 8 * 8
+fn ksc_find(xs, big, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => let n = ksc_lcomm(s) in
+        if n != "" and (if big then ksc_big(n) else ksc_small(n)) and ksc_look(acc.ps, n) < 0 then ksc_find(t, big, {ps: Cons({name: n, size: ksc_size(s), at: acc.n}, acc.ps), n: acc.n + ksc_size(s)})
+        else ksc_find(t, big, acc)
+fn ksc_look(ps, n) = match ps
+    Nil        => 0 - 1
+    Cons(p, t) => if p.name == n then p.at else ksc_look(t, n)
+fn ksc_has(xs, l) = match xs
+    Nil        => false
+    Cons(s, t) => s == l or ksc_has(t, l)
+fn ksc_ls(xs, acc) = match xs
+    Nil        => acc
+    Cons(s, t) => ksc_ls(t, Cons("    " + s, acc))
+
+## the 16 bits of a register of 64
+fn ksc_w(r) = if ord_at(r, 1) == 56 or ord_at(r, 1) == 57 or ord_at(r, 1) == 49 then r + "w" else slice(r, 1, count(r))
+## r = where the places of the thread are, + at. x is another register; the flags stay, and nothing comes between the reading of the processor's number and of its cell
+fn ksc_addr(r, at, load, acc) =
+    let x = (if r == "rcx" then "rax" else "rcx") in
+    ksc_ls(["pushfq", "cli", "pushq %" + x, "str %" + ksc_w(r), "movzwq %" + ksc_w(r) + ", %" + r, "leaq __krn_cur(%rip), %" + x, "movq (%" + x + ",%" + r + "), %" + r, "popq %" + x, "popfq", (if load then "movq " else "leaq ") + str(at) + "(%" + r + "), %" + r], acc)
+fn ksc_reg(s, i) = if i < count(s) and ord_at(s, i) == 37 then slice(s, i + 1, count(s)) else ""
+## a line that names one of the places: `leaq NAME(%rip), %R`, with `+n` or without, `movq NAME(%rip), %R` and `movq %R, NAME(%rip)`
+fn ksc_line(s, k, acc) =
+    let n = count(s) in
+    let lea = kpr_begins(s, "    leaq ") in
+    if lea == false and kpr_begins(s, "    movq ") == false then ksc_other(s, k, acc)
+    else let e = kpr_name_end(s, n, 9) in
+        let at_ = (if e == 9 then 0 - 1 else ksc_look(k.ps, slice(s, 9, e))) in
+        if at_ >= 0 then
+            (let plus = (if ord_at(s, e) == 43 then ksc_num(s, e + 1, 0) else 0) in
+             let c = ksc_after(s, n, e) in
+             let r = ksc_reg(s, c + 8) in
+             if slice(s, c, c + 8) != "(%rip), " or r == "" then ksc_bad(s)
+             else if k.thr == false then Cons((if lea then "    leaq " else "    movq ") + ksc_one(at_ + plus) + ", %" + r, acc)
+             else ksc_addr(r, at_ + plus, lea == false, acc))
+        else ksc_store(s, n, k, acc)
+## where all is one the place is a number of bytes into the one area
+fn ksc_one(at_) = "__krn_scr0+" + str(at_) + "(%rip)"
+fn ksc_after(s, n, i) = if i >= n or ord_at(s, i) == 40 then i else ksc_after(s, n, i + 1)
+fn ksc_store(s, n, k, acc) =
+    let c = kpr_name_end(s, n, 10) in
+    let r = (if n > 10 and ord_at(s, 9) == 37 then slice(s, 10, c) else "") in
+    let e = kpr_name_end(s, n, c + 2) in
+    let at_ = (if r == "" or c + 2 >= n or slice(s, c, c + 2) != ", " then 0 - 1 else ksc_look(k.ps, slice(s, c + 2, e))) in
+    if at_ < 0 then ksc_other(s, k, acc)
+    else if k.thr == false then Cons("    movq %" + r + ", " + ksc_one(at_), acc)
+    else let t = (if r == "rax" then "rdx" else "rax") in
+        ksc_ls(["movq %" + r + ", " + str(at_) + "(%" + t + ")", "popq %" + t], ksc_addr(t, 0, false, Cons("    pushq %" + t, acc)))
+## any other line stays, and one that names a place in a form this does not know stops the build: it would read the place of somebody else
+fn ksc_other(s, k, acc) = if kpr_begins(s, "    ") and ksc_names(s, count(s), 4, k) then ksc_bad(s) else Cons(s, acc)
+fn ksc_names(s, n, i, k) =
+    if i >= n then false
+    else let e = kpr_name_end(s, n, i) in
+        if e == i then (if ord_at(s, i) == 34 then false else ksc_names(s, n, i + 1, k))
+        else (e - i > 7 and ksc_look(k.ps, slice(s, i, e)) >= 0) or ksc_names(s, n, e, k)
+fn ksc_bad(s) = ctfail("lume: the runtime of this kernel uses a place of a thread in a form kscratch.src does not know: `" + s + "`\n")
+
+## rN = where the places are, inside an interrupt or an exception (the interrupts are off, every register was kept)
+fn ksc_base(k, r) = if k.thr then ["str %cx", "movzwq %cx, %rcx", "leaq __krn_cur(%rip), %" + r, "movq (%" + r + ",%rcx), %" + r] else ["leaq __krn_scr0(%rip), %" + r]
+fn ksc_more(k, r, l) = if k.t == k.s then [] else ["cmpq $0, " + str(k.tn - k.s) + "(%" + r + ")", "je " + l, "movq $" + str((k.t - k.s) / 8) + ", %rcx", "rep movsq"]
+fn ksc_lab(k, l, acc) = if k.t == k.s then acc else Cons(l + ":", acc)
+fn ksc_hold(k, i, acc) =
+    let l = ".Lksc_h" + str(i) in
+    let a = ksc_ls(["movq %rsp, %rdi", "movq $" + str(k.s / 8) + ", %rcx", "rep movsq"], ksc_ls(ksc_base(k, "rsi"), Cons("    subq $" + str(k.room) + ", %rsp", acc))) in
+    ksc_zero(k, ksc_lab(k, l, ksc_ls(ksc_more(k, "rsi", l), a)))
+fn ksc_zero(k, acc) = ksc_ls(["xorq %rax, %rax", "movq $" + str(k.s / 8) + ", %rcx", "rep stosq"], ksc_ls(ksc_base(k, "rdi"), acc))
+fn ksc_back(k, i, acc) =
+    let l = ".Lksc_b" + str(i) in
+    let a = ksc_ls(["movq %rsp, %rsi", "movq $" + str(k.s / 8) + ", %rcx", "rep movsq"], ksc_ls(ksc_base(k, "rdi"), acc)) in
+    Cons("    addq $" + str(k.room) + ", %rsp", ksc_lab(k, l, ksc_ls(ksc_more(k, "rdi", l), a)))
+fn ksc_start(k) = if k.thr == false then [] else ["leaq __krn_scr0(%rip), %rax", "movq %rax, __krn_cur(%rip)", "movq %rax, __krn_cur+40(%rip)", "movq $" + str(k.room) + ", %rax", "movq %rax, .Lrt_kscr_n(%rip)"]
+
+## `crypto_NAME:` becomes an entry that takes the lock, and what it was gets another name
+fn ksc_crypto(l) = kpr_begins(l, "crypto_")
+fn ksc_wrap(l, acc) = Cons("__krl_" + l + ":", ksc_ls(["pushfq", "cli", "call __krn_lock", "call __krl_" + l, "call __krn_unlock", "popfq", "ret"], Cons(l + ":", acc)))
+## the one who has the lock may take it again (crypto_p256_verify calls crypto_p256_mul). A `try` that takes a failure of such a routine lets it go
+fn ksc_locks() =
+    "    .lcomm __krn_lk, 24\n" +
+    "__krn_lock:\n" +
+    "    pushq %rax\n" +
+    "    pushq %rcx\n" +
+    "    pushq %rdx\n" +
+    "    str %cx\n" +
+    "    movzwq %cx, %rcx\n" +
+    "    incq %rcx\n" +
+    "    leaq __krn_lk(%rip), %rdx\n" +
+    "    cmpq (%rdx), %rcx\n" +
+    "    je .Lkl_mine\n" +
+    ".Lkl_try:\n" +
+    "    xorq %rax, %rax\n" +
+    "    lock cmpxchgq %rcx, (%rdx)\n" +
+    "    je .Lkl_first\n" +
+    "    pause\n" +
+    "    jmp .Lkl_try\n" +
+    ".Lkl_first:\n" +
+    "    movq 40(%rsp), %rax\n" +
+    "    movq %rax, 16(%rdx)\n" +
+    ".Lkl_mine:\n" +
+    "    incq 8(%rdx)\n" +
+    "    popq %rdx\n" +
+    "    popq %rcx\n" +
+    "    popq %rax\n" +
+    "    ret\n" +
+    "__krn_unlock:\n" +
+    "    pushq %rdx\n" +
+    "    leaq __krn_lk(%rip), %rdx\n" +
+    "    decq 8(%rdx)\n" +
+    "    jnz .Lkl_still\n" +
+    "    movq $0, (%rdx)\n" +
+    ".Lkl_still:\n" +
+    "    popq %rdx\n" +
+    "    ret\n" +
+    "__krn_let_go:\n" +
+    "    pushq %rcx\n" +
+    "    pushq %rdx\n" +
+    "    str %cx\n" +
+    "    movzwq %cx, %rcx\n" +
+    "    incq %rcx\n" +
+    "    leaq __krn_lk(%rip), %rdx\n" +
+    "    cmpq (%rdx), %rcx\n" +
+    "    jne .Lkl_not\n" +
+    "    movq 16(%rdx), %rcx\n" +
+    "    movq $0, 8(%rdx)\n" +
+    "    movq $0, (%rdx)\n" +
+    "    andq $512, %rcx\n" +
+    "    jz .Lkl_not\n" +
+    "    sti\n" +
+    ".Lkl_not:\n" +
+    "    popq %rdx\n" +
+    "    popq %rcx\n" +
+    "    ret"
+
+fn ksc_do(xs, k, i, acc) = match xs
+    Nil        => kpr_rev(acc)
+    Cons(s, t) =>
+        let n = ksc_lcomm(s) in
+        if n != "" then ksc_do(t, k, i, if ksc_small(n) or ksc_big(n) then acc else Cons(s, acc))
+        else if s == "    .khold" then ksc_do(t, k, i + 1, ksc_hold(k, i, acc))
+        else if s == "    .kback" then ksc_do(t, k, i + 1, ksc_back(k, i, acc))
+        else if s == "    .kzero" then ksc_do(t, k, i, ksc_zero(k, acc))
+        else if s == "    leaq __krn_stack_top(%rip), %rsp" then ksc_do(t, k, i, ksc_ls(ksc_start(k), Cons(s, acc)))
+        else let l = kpr_label(s) in
+            if l == "" then ksc_do(t, k, i, ksc_line(s, k, acc))
+            else if ksc_crypto(l) then ksc_do(t, k, i, ksc_wrap(l, acc))
+            else if l == "__rt_try_fail" and k.cr then ksc_do(t, k, i, Cons("    call __krn_let_go", Cons(s, acc)))
+            else ksc_do(t, k, i, Cons(s, acc))
+fn ksc_any_crypto(xs) = match xs
+    Nil        => false
+    Cons(s, t) => ksc_crypto(kpr_label(s)) or ksc_any_crypto(t)
+fn ksc_places(k) = ["    .lcomm __krn_scr0, " + str(k.room)]
+fn ksc_put_first(xs, more) = match more
+    Nil        => xs
+    Cons(s, t) => ksc_put_first(Cons(s, xs), t)
+pub fn ksc_go(asm: str) -> str =
+    if kpr_is(asm) == false or kpr_at(asm, "\n    .khold\n", 0, count(asm)) == false then asm
+    else
+        let xs = kpr_lines(asm, count(asm), 0, Nil) in
+        let a = ksc_find(xs, false, {ps: Nil, n: 0}) in
+        let b = ksc_find(xs, true, a) in
+        let tn = ksc_look(a.ps, "__rt_try_n") in
+        let k = {ps: b.ps, s: a.n, t: if tn < 0 then a.n else b.n, tn: tn, room: (b.n + 15) / 16 * 16, thr: ksc_has(xs, "__rt_kcpu:"), cr: ksc_any_crypto(xs)} in
+        let out = ksc_do(xs, k, 0, Nil) in
+        kpr_join(kpr_nls(ksc_put_first(out, kpr_rev(kpr_over(ksc_places(k), if k.cr then [ksc_locks()] else []))), Nil))
+
+fn test_kscratch_the_registers() = ksc_w("rax") == "ax" and ksc_w("r11") == "r11w" and ksc_w("rdi") == "di"
+fn ksc_t(thr) = "    .khold\n    .lcomm __rt_sb0, 8\n    .lcomm .Lrt_pbuf, 32\n_start:\n    leaq __krn_stack_top(%rip), %rsp\n    leaq .Lrt_pbuf+31(%rip), %rsi\n    movq __rt_sb0(%rip), %r11\n    movq %r11, __rt_sb0(%rip)\n    ret\n" + thr
+fn ksc_t_has(s, p) = kpr_at(s, p, 0, count(s))
+fn test_kscratch_one_place_when_nothing_else_runs() = let s = ksc_go("\n" + ksc_t("")) in ksc_t_has(s, "    .lcomm __krn_scr0, 48\n") and ksc_t_has(s, "    leaq __krn_scr0+39(%rip), %rsi\n") and ksc_t_has(s, "    movq __krn_scr0+0(%rip), %r11\n    movq %r11, __krn_scr0+0(%rip)\n") and ksc_t_has(s, ".khold") == false
+fn test_kscratch_threads_have_their_own() = let s = ksc_go("\n" + ksc_t("__rt_kcpu:\n    ret\n")) in ksc_t_has(s, "    leaq 39(%rsi), %rsi\n") and ksc_t_has(s, "    movq 0(%r11), %r11\n") and ksc_t_has(s, "    movq %r11, 0(%rax)\n    popq %rax\n") and ksc_t_has(s, "__rt_sb0(%rip)") == false
+fn test_kscratch_a_program_is_not_touched() = ksc_go("a:\n    ret\n") == "a:\n    ret\n"

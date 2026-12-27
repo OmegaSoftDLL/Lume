@@ -1,0 +1,136 @@
+# tests/runtime/gc_heap_work.src -- a heap with everything the collector has to tell apart, for gc_verify_ok.src and
+# tests/harness/gc_mutation_gate.src: every size class with and without pointers inside, objects of several chunks held by a pointer into
+# their middle, a list that is one long chain, a row of more objects than a small mark stack holds, values that only an arena, only a
+# constant of the program or only a closure holds, words that point just past the last slot of a chunk. The number it answers is the same whatever the collector does.
+use std/arena
+
+type Tree = enum Leaf | Node(Tree, int, Tree)
+fn hw_tree(d: int, k: int) -> Tree = if d == 0 then Leaf else Node(hw_tree(d - 1, k * 2), k, hw_tree(d - 1, k * 2 + 1))
+fn hw_total(t: Tree) -> int = match t
+    Leaf          => 0
+    Node(l, k, r) => hw_total(l) + k + hw_total(r)
+fn hw_mix(a: int, b: int) -> int = (a * 31 + b) % 1000003
+
+fn hw_chain(n, acc) = if n == 0 then acc else hw_chain(n - 1, Cons({k: n, s: "item number " + str(n)}, acc))
+fn hw_csum(xs, a) = match xs
+    Nil        => a
+    Cons(h, t) => hw_csum(t, hw_mix(a, h.k + count(h.s)))
+
+## texts of every size: 9 bytes more than their length each
+fn hw_text(n: int) -> str = hw_text2(n, "abcdefghijklmnop")
+fn hw_text2(n: int, s: str) -> str = if count(s) >= n then slice(s, 0, n) else hw_text2(n, s + s)
+fn hw_ints(n: int, acc: [int]) -> [int] = if n == 0 then acc else hw_ints(n - 1, Cons(n, acc))
+## arrays of every size, each element an object of its own
+## (an array of the runtime, as the columns of std/data are)
+fn hw_row(xs: [int], k: int) -> any
+    var r: any = 0
+    unsafe
+        r = __lume_arr_new(count(xs))
+    hw_fill(r, xs, k, 0)
+fn hw_fill(r: any, xs: [int], k: int, i: int) -> any = match xs
+    Nil        => r
+    Cons(x, t) => let z = hw_set(r, i, {v: x * k}) in hw_fill(r, t, k, i + 1)
+fn hw_set(r: any, i: int, v: any) -> int
+    unsafe
+        __lume_arr_set(r, i, v)
+    0
+fn hw_rsum(r: any, i: int, a: int) -> int = if i >= count(r) then a else hw_rsum(r, i + 1, hw_mix(a, r[i].v))
+fn hw_sizes() -> [int] = [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32480]
+fn hw_classes(i: int, held, a: int) -> int =
+    if i >= count(hw_sizes()) then
+        hw_held(held, a)
+    else
+        let z = hw_sizes()[i] in
+        let t = hw_text(z - 9) in
+        let n = (if z < 32 then 1 else (z - 16) / 8) in
+        let r = hw_row(hw_ints(n, Nil), i + 1) in
+        let dead = hw_text(z - 10) in
+        hw_classes(i + 1, Cons({t: t, r: r}, held), hw_mix(a, count(dead)))
+fn hw_held(xs, a: int) -> int = match xs
+    Nil        => a
+    Cons(h, t) => hw_held(t, hw_mix(hw_rsum(h.r, 0, a), count(h.t) + ord_at(h.t, count(h.t) - 1)))
+
+## large buffers that come and go while one is held
+fn hw_bufs(n: int, a: int) -> int =
+    if n == 0 then
+        a
+    else
+        let b = buf_new(60000 + n * 9770) in
+        let z = buf_set(b, n * 3100, n % 251) in
+        hw_bufs(n - 1, hw_mix(a, buf_get(b, n * 3100) + buf_get(b, 1)))
+
+## what only an arena holds, by a pointer into its middle: the last bytes of a buffer of three chunks. The pointers are numbers the
+## program made (`unsafe`): a buffer handed to the system is held in this way
+fn hw_put(at: int, v: int) -> int
+    unsafe
+        let z = mmio_volatile_write64(at, v)
+    0
+fn hw_get(at: int) -> int
+    var r = 0
+    unsafe
+        r = mmio_volatile_read8(at)
+    r
+fn hw_get64(at: int) -> int
+    var r = 0
+    unsafe
+        r = mmio_volatile_read64(at)
+    r
+fn hw_far(at: int) -> int
+    var r = 0
+    let b = buf_new(170000)
+    let z = buf_set(b, 0, 77)
+    unsafe
+        r = buf_addr(b)
+    hw_put(at, r + 150000)
+## the word just past the last slot of the chunk a small buffer is in, and the last byte of the last slot
+fn hw_edge(at: int) -> int
+    var r = 0
+    let b = buf_new(200)
+    unsafe
+        r = buf_addr(b)
+    let ch = r - r % 65536
+    let past = ch + hw_get64(ch + 24) + hw_get64(ch) * hw_get64(ch + 8)
+    let p = hw_put(at, past)
+    hw_put(at + 8, past - 1)
+## a buffer that nearly fills its two chunks: the place it begins at makes it need a third
+fn hw_full(n: int) -> int =
+    let b = buf_new(n) in
+    let z = buf_set(b, n - 1, 99) in
+    let g = gc_collect() in
+    buf_get(b, n - 1) + buf_get(b, 0)
+fn hw_arena(k: int, a: int) -> int =
+    let ar = arena_new(65536) in
+    let at = (unsafe arena_alloc(ar, 64)) in
+    let f = hw_far(at) in
+    let e = hw_edge(at + 16) in
+    let c = hw_csum(hw_chain(300, Nil), 0) in
+    let g = gc_collect() in
+    let d = hw_bufs(6, 0) in
+    let r = hw_get(hw_get64(at) - 150000) in
+    let u = arena_destroy(own ar) in
+    hw_mix(hw_mix(a, r + c), d + hw_full(131040))
+
+fn hw_adder(xs) = fn(n: int) => n + hw_csum(xs, 0)
+fn hw_rounds(n: int, live, f, a: int) -> int =
+    if n == 0 then
+        hw_mix(a, hw_csum(live, 0) + f(1))
+    else
+        let t = hw_tree(7, n) in
+        let c = hw_chain(120, Nil) in
+        hw_rounds(n - 1, live, f, hw_mix(hw_mix(a, hw_total(t)), hw_csum(c, 0)))
+
+## a value that only a constant of the program holds: a word of its own memory, no stack
+const hw_kept = cell(0)
+fn hw_keep(k: int) -> int = let z = hw_kept.set(hw_chain(k, Nil)) in k
+
+fn hw_work() -> int =
+    let k = hw_keep(40) in
+    let live = hw_chain(4000, Nil) in
+    let wide = hw_row(hw_ints(9000, Nil), 7) in
+    let f = hw_adder(hw_chain(50, Nil)) in
+    let a = hw_classes(0, Nil, 1) in
+    let b = hw_arena(1, a) in
+    let c = hw_rounds(60, live, f, b) in
+    let g = gc_collect() in
+    let d = hw_classes(0, Nil, c) in
+    hw_mix(hw_rsum(wide, 0, d), hw_bufs(20, 5) + hw_csum(live, 0) + hw_csum(hw_kept.get(), 0))

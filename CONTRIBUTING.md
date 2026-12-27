@@ -65,13 +65,15 @@ bug reports, and [LumeLabs design proposals (`LUMELABS.md`)](LUMELABS.md) are we
 
 ## Where things live
 
+How the compiler is built, pass by pass, and what to run after each kind of change: [`docs/60-compiler-architecture.md`](docs/60-compiler-architecture.md).
+
 - `bootstrap/lume0/` — the frozen C seed and its conformance suite.
 - `compiler/stage1/lume/NN_*.src` — the self-hosted compiler modules; edit these, never the
   generated `compiler/stage1/lumec.src`.
 - `compiler/stage1/` — the self-hosted CLI, standard library, target backends, and tooling.
 - `examples/` — executable examples and application capstones.
 - `tests/conformance/` — normative, stage-tagged conformance cases.
-- `docs/`, `grammar/`, and `formal/` — documentation, grammar, and mechanised formalism.
+- `docs/` and `grammar/` — documentation and grammar.
 
 See `docs/PROJECT_STATE.md` §9 for reserved keywords, interpolation escaping, AST shapes,
 conformance-test naming, and strict-compiler pitfalls.

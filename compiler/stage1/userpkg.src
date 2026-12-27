@@ -1,0 +1,641 @@
+## userpkg.src -- the installation of a person who writes programs in Lume, and how it is put on a machine (`use std/userpkg`).
+## The commands are `lume package user` and `lume self update --from <package>`; the installer has `--user`.
+##
+## A package holds the tools (build/bin and the launcher in bin), the gate commands among them with the texts they read, the library (the modules of compiler/stage1 a program may `use`, with
+## every module they use themselves), stdlib, the examples, the documents of a user and DELIVERY.txt. It holds no source of the
+## compiler, no test, no seed and no maintenance script. MANIFEST.sha256 names every file with its SHA-256 (what `lume self verify`
+## reads) and VERSION.sha256 is the same list (what `lume channel` reads). The same tree gives the same package: nothing of this
+## machine and no time is written.
+##
+##   up_plan(from)                         -> {err, files, mods, via, left}     what goes in; files: [{src, rel, x}]
+##   up_make(from, out, delivery, level)   -> {err, n, sha, mods, via}          out: a new folder, or a file .tgz / .tar.gz
+##   up_verify(dir)                        -> {err, n}                          every file is the one of the list, and no other file is there
+##   up_unpack(tgz, dir)                   -> {err, n}                          a .tgz into a new folder (plain files only, no path outside)
+##   up_install(pkg, prefix)               -> {err, n, sha, previous, delivery} a new tree beside the old one, checked, then put in place
+##
+## Putting in place: the files of the old version are MOVED to <prefix>/previous (a tool that runs keeps running: its image only gets
+## another name), the new files are moved in, and the result is checked against the list again; when anything fails the old files
+## come back. `versions`, `previous` of before, caches and every file that is not of a version are not touched.
+use hostio
+use fs_sha256_file
+use deflate
+use text
+use inuse
+use ocimage
+use sysinfo
+
+## --- small things ---
+fn up_in(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or up_in(t, x)
+fn up_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => up_rev(t, Cons(h, acc))
+fn up_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => up_len(t, n + 1)
+fn up_cat(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, up_cat(t, ys))
+fn up_at(s, i, w) = i >= 0 and i + count(w) <= count(s) and slice(s, i, i + count(w)) == w
+fn up_starts(s, p) = up_at(s, 0, p)
+fn up_ends(s, e) = up_at(s, count(s) - count(e), e)
+fn up_stem(n) = if up_ends(n, ".exe") then slice(n, 0, count(n) - 4) else n
+fn up_has(s, c, i) = if i >= count(s) then false else ord_at(s, i) == c or up_has(s, c, i + 1)
+fn up_parent(p) = slice(p, 0, hio_slash_before(p, count(p) - 1))
+fn up_isfile(p) = fs_path_exists(p) == 1 and not hio_is_dir(p)
+fn up_empty(p) = fs_read_byte(p, 0) < 0
+fn up_alnum(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122
+## a folder as the functions of files want it: `/` only, `/c/..` for `C:\..`, no `/` at the end
+fn up_path(p) = hio_trim_end(hio_posix(p))
+fn up_bad(e) = {err: e, n: 0}
+
+## --- what goes in ---
+## the tools of an installation, the gate commands with them (`lume tv-gate`, `lume soak`, ..: ledger 636); what `up_drop` names is made for who
+## maintains Lume and stays out
+fn up_gate_names() = ["cert_source_gate", "concurrency_gate", "crypto_tls_gate", "dwarf_cache_gate", "lcaas_scale_gate", "multi_arch_gate", "native_driver_gate", "prover_fuzz_gate", "realtime_gate", "safetensors_gate", "smt_cert_gate", "soak_battle_gate", "synergy_gate", "tv_gate", "tv_rt_gate"]
+## the tools whose text, as it was compiled, a gate reads (smt_cert_gate, synergy_gate): it goes in as build/bin/NAME.bundled.src
+fn up_bundles() = ["lsafety_envelope", "lsmt", "ltv", "smt_cert_gate"]
+fn up_tool_names() = up_cat(up_gate_names(), up_plain_names())
+fn up_plain_names() = ["la64", "larm64", "lasm", "lc", "lcaas", "lcert", "lchameleon", "lcli", "lconcurrency", "lcrypto_tls", "ldiscover", "ldoc", "leconomy", "levidence", "levolve", "lfmt", "linteractive", "lkir", "llab", "lmanual", "lmcdc", "lmesh", "lmod", "lneural_cartridge", "los", "lproof_cache", "lprotect", "lqualify", "lquery", "lregistry", "lriscv", "lsafety_envelope", "lsentience", "lsha", "lsmt", "lstack", "lstd", "ltarget", "ltest", "ltv", "ltv_multiarch", "ltv_rt", "lume_driver", "lumec", "lwasm", "lx509"]
+fn up_drop() = ["amalgamate", "docs_ci", "llm_gen_eval", "lume_make", "native_installer"]
+## the parts of the compiler that are modules of compiler/stage1 and no library
+fn up_internal() = ["lumec", "runtime_core", "runtime_lume", "builtins_table", "gen_runtime", "name_flow", "own_flow"]
+## the documents of a user in a checkout (an installed tree has only these already)
+fn up_docs() = ["LUME_MANUAL_EN.md", "LUME_MANUAL_PT_BR.md", "LUME_REFERENCE_EN.md", "LUME_REFERENCE_PT_BR.md", "STABILITY.md", "what-may-break.md"]
+## a checkout of the repository has the tests beside the compiler; an installed tree has not
+fn up_checkout(f) = hio_is_dir(f + "/tests") and fs_path_exists(f + "/compiler/stage1/lume/07_driver.src") == 1
+## the tools of the tree are programs of Windows
+fn up_wintree(f) = fs_path_exists(f + "/build/bin/lume_driver.exe") == 1 and (fs_path_exists(f + "/build/bin/lume_driver") == 0 or os_platform() == "windows")
+fn up_test_name(m) = up_ends(m, "_ok") or up_ends(m, "_gate") or up_ends(m, "_probe") or up_ends(m, "_demo") or up_ends(m, "_sample") or up_ends(m, "_smoke") or up_ends(m, "_bad") or up_ends(m, "_test")
+fn up_scratch_pre() = ["e1_", "f4_", "sh_", "esc_", "mod_", "sample", "fmt_sample", "strtest", "modtest", "toplevel_", "nfib", "caas_demo", "track_", "doc_sample", "lumedesk"]
+fn up_any_pre(m, ps) = match ps
+    Nil        => false
+    Cons(h, t) => up_starts(m, h) or up_any_pre(m, t)
+fn up_scratch(m) = up_any_pre(m, up_scratch_pre()) or up_starts(m, "phase") and count(m) > 5 and ord_at(m, 5) >= 48 and ord_at(m, 5) <= 57
+fn up_exists_x(p) = fs_path_exists(p) == 1 or fs_path_exists(p + ".exe") == 1
+## the source of a tool is no library: a module that needs it brings it (up_close)
+fn up_tool_src(f, co, m) = up_in(up_tool_names(), m) or up_in(up_drop(), m) or up_exists_x(f + "/bin/" + m) or not co and up_exists_x(f + "/build/bin/" + m)
+fn up_first(f, co, names, keep, left) = match names
+    Nil        => {keep: keep, left: left}
+    Cons(h, t) =>
+        if not up_ends(h, ".src") or not up_isfile(f + "/compiler/stage1/" + h) then up_first(f, co, t, keep, left)
+        else
+            let m = slice(h, 0, count(h) - 4) in
+            if up_test_name(m) or up_scratch(m) or up_in(up_internal(), m) or up_tool_src(f, co, m) then up_first(f, co, t, keep, Cons(m, left)) else up_first(f, co, t, Cons(m, keep), left)
+## the modules a text asks for: the lines `use NAME` and `use std/NAME`
+fn up_ws_end(s, i) = if i < count(s) and (ord_at(s, i) == 32 or ord_at(s, i) == 9) then up_ws_end(s, i + 1) else i
+fn up_id_end(s, i) = if i < count(s) and (up_alnum(ord_at(s, i)) or ord_at(s, i) == 95) then up_id_end(s, i + 1) else i
+fn up_uses(s, i, acc) =
+    if i >= count(s) then acc
+    else
+        let a = (if up_at(s, i, "use") then up_ws_end(s, i + 3) else i) in
+        let b = (if a > i + 3 and up_at(s, a, "std/") then a + 4 else a) in
+        let e = (if a > i + 3 then up_id_end(s, b) else b) in
+        let acc2 = (if e > b then Cons(slice(s, b, e), acc) else acc) in
+        let nl = str_find(s, "\n", i) in
+        if nl < 0 then acc2 else up_uses(s, nl + 1, acc2)
+fn up_close(dir, queue, keep, via) = match queue
+    Nil        => {keep: keep, via: via}
+    Cons(m, t) => let r = up_close_add(dir, up_uses(fs_read_file(dir + "/" + m + ".src"), 0, Nil), m, t, keep, via) in up_close(dir, r.q, r.keep, r.via)
+fn up_close_add(dir, us, m, q, keep, via) = match us
+    Nil        => {q: q, keep: keep, via: via}
+    Cons(u, t) => if not up_in(keep, u) and up_isfile(dir + "/" + u + ".src") then up_close_add(dir, t, m, Cons(u, q), Cons(u, keep), Cons(u + "<" + m, via)) else up_close_add(dir, t, m, q, keep, via)
+fn up_without(xs, ys, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => up_without(t, ys, if up_in(ys, h) then acc else Cons(h, acc))
+fn up_file(src, rel, x) = {src: src, rel: rel, x: x}
+fn up_mod_files(f, ms, acc) = match ms
+    Nil        => acc
+    Cons(h, t) => up_mod_files(f, t, Cons(up_file(f + "/compiler/stage1/" + h + ".src", "compiler/stage1/" + h + ".src", 0), acc))
+## a tool goes in when the installed tree has it in bin too; in a checkout, when it is one of the tools of an installation, of the system of the tree
+fn up_tool_ok(f, co, win, h) =
+    let b = up_stem(h) in
+    let p = f + "/build/bin/" + h in
+    not up_has(b, 46, 0) and not up_starts(b, "run_") and not up_in(up_drop(), b) and up_isfile(p) and not up_empty(p)
+        and (if co then up_in(up_tool_names(), b) and up_ends(h, ".exe") == win else fs_path_exists(f + "/bin/" + h) == 1)
+fn up_tool_files(f, co, win, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) => up_tool_files(f, co, win, t, if up_tool_ok(f, co, win, h) then Cons(up_file(f + "/build/bin/" + h, "build/bin/" + h, 1), acc) else acc)
+## where a build leaves the text of a tool: beside it (`lume build -o NAME`, `NAME.exe`, or a first name of the build scripts), or in the folder
+## `bundles` beside the tools. The newest one is the one of the tool.
+fn up_bundle_src(bin, t) =
+    let ns = [t, t + ".exe", t + ".n.exe", t + ".stage", "../bundles/" + t] in up_newest(bin, ns, "", 0)
+fn up_newest(bin, ns, best, mt) = match ns
+    Nil        => best
+    Cons(h, t) =>
+        let p = bin + "/" + h + ".bundled.src" in
+        let m = (if fs_path_exists(p) == 1 then fs_mtime_ns(p) else 0) in
+        if m > mt then up_newest(bin, t, p, m) else up_newest(bin, t, best, mt)
+## with the gates in the tree, the texts they read: one that is not there is an error, or its gate would fail on the machine of the user
+fn up_bundle_files(f, names, acc) = match names
+    Nil        => {err: "", files: acc}
+    Cons(h, t) => let p = up_bundle_src(f + "/build/bin", h) in if p == "" then {err: f + "/build/bin has the gates and no " + h + ".bundled.src: build " + h + " with `lume build SOURCE -o build/bin/" + h + "`", files: Nil} else up_bundle_files(f, t, Cons(up_file(p, "build/bin/" + h + ".bundled.src", 0), acc))
+## --- the texts of the repository that `lume cli-parity` compares, in one file beside its tool ---
+## The gate reads the manuals, the README, the sources of the tools and the examples of the diagnostics, and asks whether every path a document
+## names is in the repository. An installation has few of them: build/bin/native_driver_gate.tree.tgz holds the texts, and PATHS.txt in it is the
+## list of the files of the repository, so that the gate says the same there as in a checkout.
+fn up_parity_name() = "native_driver_gate.tree.tgz"
+fn up_parity_tops() = ["bootstrap", "compiler", "docs", "editors", "evolve", "examples", "formal", "grammar", "scripts", "skills", "stdlib", "tests"]
+fn up_parity_texts() = ["lume", "README.md", "CHANGELOG.md", "scripts/lume_legacy.sh", "docs/PROJECT_STATE.md", "docs/LUME_MANUAL_EN.md", "docs/LUME_MANUAL_PT_BR.md", "skills/lume/SKILL.md", "examples/intent/verified_specs.intent", "examples/safety_envelope/critical_kernels.src", "tests/conformance/stage1/semantic_mesh/negotiate.mesh", "compiler/stage1/capsule.src", "compiler/stage1/channel.src", "compiler/stage1/lume/03_comptime.src", "compiler/stage1/lume/06_typecheck.src", "compiler/stage1/lume/06b_phase3.src", "compiler/stage1/lume/07_driver.src"]
+fn up_parity_tools(root, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) =>
+        let cli = (if up_starts(h, "native_") then "tests/cli/" + slice(h, 7, count(h)) else "compiler/stage1/" + h) in
+        let p = up_pick_rel(root, ["compiler/stage1/" + h + ".src", "tests/harness/" + h + ".src", "scripts/" + h + ".src", cli + ".src"]) in
+        up_parity_tools(root, t, if p == "" then acc else Cons(p, acc))
+fn up_pick_rel(root, ps) = match ps
+    Nil        => ""
+    Cons(h, t) => if up_isfile(root + "/" + h) then h else up_pick_rel(root, t)
+fn up_tree_rels(fs, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => up_tree_rels(t, Cons(h.rel, acc))
+fn up_parity_paths(root, tops, acc) = match tops
+    Nil        => acc
+    Cons(h, t) => up_parity_paths(root, t, up_tree_rels(up_tree(root, h, Nil), acc))
+fn up_uniq(xs, last, acc) = match xs
+    Nil        => up_rev(acc, Nil)
+    Cons(h, t) => up_uniq(t, h, if h == last then acc else Cons(h, acc))
+fn up_parity_go(root, o, rels, b) = match rels
+    Nil        => if up_flush(o, strb_add(b, oci_zeros(1024)), 6) == 1 then "" else "cannot write " + o
+    Cons(h, t) =>
+        if not up_isfile(root + "/" + h) then "the repository has no " + h + ", which lume cli-parity reads"
+        else
+            let b2 = oci_tarb(Cons(oci_file(h, 420, fs_read_file(root + "/" + h)), Nil), b) in
+            if strb_len(b2) < UP_PIECE then up_parity_go(root, o, t, b2) else if up_flush(o, b2, 6) != 1 then "cannot write " + o else up_parity_go(root, o, t, strb_new())
+fn up_parity_make(root, o) =
+    let paths = "\n" + str_join(hio_sort(up_parity_paths(root, up_parity_tops(), Nil)), "\n") + "\n" in
+    let rels = up_uniq(hio_sort(up_cat(up_parity_texts(), up_cat(up_parity_tools(root, up_tool_names(), Nil), up_tree_rels(up_tree(root, "examples/diagnostics", Nil), Nil)))), "", Nil) in
+    if fs_write_sync(o, "") != 1 then "cannot write " + o else up_parity_go(root, o, rels, oci_tarb(Cons(oci_file("PATHS.txt", 420, paths), Nil), strb_new()))
+## puts it into `to` when the gate is there: made from a checkout, copied from an installation. {err, rel}, rel "" when there is no gate
+fn up_parity_put(from, to) =
+    let rel = "build/bin/" + up_parity_name() in
+    if not up_exists_x(to + "/build/bin/native_driver_gate") then {err: "", rel: ""}
+    else if up_checkout(from) then {err: up_parity_make(from, to + "/" + rel), rel: rel}
+    else if from == to and up_isfile(to + "/" + rel) then {err: "", rel: rel}
+    else if up_isfile(from + "/" + rel) and fs_copy(from + "/" + rel, to + "/" + rel) == 1 then {err: "", rel: rel}
+    else {err: from + " is no checkout of the repository and has no " + rel + ", which lume cli-parity reads", rel: ""}
+fn up_pick(ps) = match ps
+    Nil        => ""
+    Cons(h, t) => if up_isfile(h) then h else up_pick(t)
+fn up_launcher(f, win) = if win then up_pick([f + "/bin/lume.exe", f + "/build/bin/lume.exe", f + "/build/bin/lume_driver.exe"]) else up_pick([f + "/lume", f + "/bin/lume"])
+fn up_tree(f, rel, acc) = if hio_is_dir(f + "/" + rel) then up_tree_each(f, rel, hio_entries(f + "/" + rel), acc) else if fs_path_exists(f + "/" + rel) == 1 then Cons(up_file(f + "/" + rel, rel, 0), acc) else acc
+fn up_tree_each(f, rel, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) => up_tree_each(f, rel, t, up_tree(f, rel + "/" + h, acc))
+fn up_doc_files(f, co, acc) = if co then up_named(f, "docs", up_docs(), acc) else up_tree(f, "docs", acc)
+fn up_named(f, dir, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) => up_named(f, dir, t, if up_isfile(f + "/" + dir + "/" + h) then Cons(up_file(f + "/" + dir + "/" + h, dir + "/" + h, 0), acc) else acc)
+fn up_plan_bad(e) = {err: e, files: Nil, mods: Nil, via: Nil, left: Nil}
+fn up_plan(from) =
+    let f = up_path(from) in
+    let dir = f + "/compiler/stage1" in
+    if not hio_is_dir(dir) or not hio_is_dir(f + "/build/bin") then up_plan_bad(from + " is no tree of Lume: it has no compiler/stage1 and build/bin")
+    else
+        let co = up_checkout(f) in
+        let win = up_wintree(f) in
+        let first = up_first(f, co, hio_sort(hio_entries(dir)), Nil, Nil) in
+        let c = up_close(dir, first.keep, first.keep, Nil) in
+        let mods = hio_sort(c.keep) in
+        let la = up_launcher(f, win) in
+        let tools0 = up_tool_files(f, co, win, hio_entries(f + "/build/bin"), Nil) in
+        let bun = (if up_has_tool(tools0, "smt_cert_gate") or up_has_tool(tools0, "synergy_gate") then up_bundle_files(f, up_bundles(), tools0) else {err: "", files: tools0}) in
+        let tools = bun.files in
+        if bun.err != "" then up_plan_bad(bun.err)
+        else if la == "" then up_plan_bad(from + " has no launcher (bin/lume, bin/lume.exe)")
+        else if not up_has_tool(tools, "lumec") or not up_has_tool(tools, "lasm") or not up_has_tool(tools, "lume_driver") then up_plan_bad(from + "/build/bin has no lumec, lasm and lume_driver of one system: build the tools first")
+        else
+            let a = up_mod_files(f, mods, tools) in
+            let b = Cons(up_file(la, if win then "bin/lume.exe" else "bin/lume", 1), a) in
+            let d = up_doc_files(f, co, up_tree(f, "examples", up_tree(f, "formal", up_tree(f, "skills", up_tree(f, "stdlib", b))))) in
+            {err: "", files: d, mods: mods, via: hio_sort(c.via), left: hio_sort(up_without(first.left, c.keep, Nil))}
+fn up_has_tool(fs, name) = match fs
+    Nil        => false
+    Cons(h, t) => up_stem(h.rel) == "build/bin/" + name or up_has_tool(t, name)
+
+## --- the list ---
+fn up_line(sha, rel) = sha + "  " + rel
+fn up_text(lines) = str_join(hio_sort(lines), "\n") + "\n"
+## the relative name of a line of the list, "" when the line is not one
+fn up_hex(s, i) = if i >= 64 then true else let c = ord_at(s, i) in (c >= 48 and c <= 57 or c >= 97 and c <= 102) and up_hex(s, i + 1)
+fn up_chomp(s) = if count(s) > 0 and (ord_at(s, count(s) - 1) == 13 or ord_at(s, count(s) - 1) == 10) then up_chomp(slice(s, 0, count(s) - 1)) else s
+fn up_line_rel(l) = if count(l) < 67 or not up_hex(l, 0) or ord_at(l, 64) != 32 or ord_at(l, 65) != 32 and ord_at(l, 65) != 42 then "" else slice(l, 66, count(l))
+## a name that stays inside the folder: no `..`, no `:` or `\`, nothing empty, not from the root
+fn up_safe(rel) = count(rel) > 0 and count(rel) < 240 and ord_at(rel, 0) != 47 and ord_at(rel, count(rel) - 1) != 47 and up_safe_go(rel, 0, 0)
+fn up_safe_go(s, a, i) =
+    if i >= count(s) then up_seg_ok(slice(s, a, i))
+    else let c = ord_at(s, i) in
+        if c < 32 or c == 58 or c == 92 then false
+        else if c == 47 then up_seg_ok(slice(s, a, i)) and up_safe_go(s, i + 1, i + 1)
+        else up_safe_go(s, a, i + 1)
+fn up_seg_ok(g) = g != "" and g != "." and g != ".."
+fn up_lists(n) = n == "MANIFEST.sha256" or n == "VERSION.sha256"
+
+## --- making it ---
+fn up_copy(to, fs, acc) = match fs
+    Nil        => {err: "", lines: acc}
+    Cons(h, t) =>
+        let d = to + "/" + h.rel in
+        if not up_safe(h.rel) then {err: "the name " + h.rel + " cannot go in a package", lines: Nil}
+        else if hio_mkdir_p(up_parent(d)) != 1 or fs_copy(h.src, d) != 1 then {err: "cannot write " + d, lines: Nil}
+        else
+            let x = (if h.x == 1 then fs_make_executable(d) else 1) in
+            let a = fs_sha256_file(h.src) in
+            if a == "" or a != fs_sha256_file(d) then {err: "the copy of " + h.rel + " is not the same as the file", lines: Nil} else up_copy(to, t, Cons(up_line(a, h.rel), acc))
+fn up_is_tgz(p) = up_ends(p, ".tgz") or up_ends(p, ".tar.gz")
+fn up_delivery(f, given) = if given != "" then given else up_chomp(fs_read_file(f + "/DELIVERY.txt"))
+fn up_made_bad(e) = {err: e, n: 0, sha: "", mods: Nil, via: Nil}
+fn up_make(from, out, delivery, level) =
+    let o = up_path(out) in
+    if o == "" then up_made_bad("no output named")
+    else if fs_path_exists(o) == 1 then up_made_bad(out + " exists already: a package is written to a new name")
+    else if up_is_tgz(o) then
+        let tree = o + ".tree-" + str(os_getpid()) in
+        let m = up_make_dir(from, tree, delivery) in
+        let r = (if m.err != "" then m else let z = up_tar(tree, o, level) in if z.err != "" then up_made_bad(z.err) else m) in
+        let c = hio_remove_tree(tree) in
+        let c2 = (if r.err != "" and fs_path_exists(o) == 1 then fs_remove(o) else 1) in
+        r
+    else up_make_dir(from, o, delivery)
+fn up_make_dir(from, o, delivery) =
+    let f = up_path(from) in
+    let p = up_plan(from) in
+    let dl = up_delivery(f, delivery) in
+    if p.err != "" then up_made_bad(p.err)
+    else if dl == "" then up_made_bad(from + " has no DELIVERY.txt: name the delivery with --delivery <text>")
+    else if up_has(dl, 10, 0) or up_has(dl, 13, 0) then up_made_bad("the delivery is one line")
+    else if hio_mkdir_p(o) != 1 then up_made_bad("cannot make the folder " + o)
+    else
+        let c = up_copy(o, p.files, Nil) in
+        if c.err != "" then (let z = hio_remove_tree(o) in up_made_bad(c.err))
+        else if fs_write_sync(o + "/DELIVERY.txt", dl + "\n") != 1 then (let z = hio_remove_tree(o) in up_made_bad("cannot write DELIVERY.txt"))
+        else
+            let pt = up_parity_put(f, o) in
+            let plines = (if pt.rel == "" then c.lines else Cons(up_line(fs_sha256_file(o + "/" + pt.rel), pt.rel), c.lines)) in
+            let text = up_text(Cons(up_line(fs_sha256_file(o + "/DELIVERY.txt"), "DELIVERY.txt"), plines)) in
+            if pt.err != "" then (let z = hio_remove_tree(o) in up_made_bad(pt.err))
+            else if fs_write_sync(o + "/MANIFEST.sha256", text) != 1 or fs_write_sync(o + "/VERSION.sha256", text) != 1 then (let z = hio_remove_tree(o) in up_made_bad("cannot write the lists"))
+            else
+                let v = up_verify(o) in
+                if v.err != "" then (let z = hio_remove_tree(o) in up_made_bad("the package made is not whole: " + v.err))
+                else {err: "", n: v.n, sha: fs_sha256_file(o + "/MANIFEST.sha256"), mods: p.mods, via: p.via}
+
+## --- checking it ---
+fn up_names(lines, acc) = match lines
+    Nil        => {err: "", names: acc}
+    Cons(h, t) =>
+        let l = up_chomp(h) in
+        if l == "" then up_names(t, acc)
+        else let rel = up_line_rel(l) in
+            if rel == "" or not up_safe(rel) or up_lists(rel) then {err: "a line of the list is not `<sha256>  <name>`: " + slice(l, 0, if count(l) < 120 then count(l) else 120), names: Nil} else up_names(t, Cons({sha: slice(l, 0, 64), rel: rel}, acc))
+fn up_check(dir, es, n) = match es
+    Nil        => {err: "", n: n}
+    Cons(h, t) =>
+        let p = dir + "/" + h.rel in
+        if not up_isfile(p) then up_bad(h.rel + " (missing)") else if fs_sha256_file(p) != h.sha then up_bad(h.rel + " (sha256 mismatch)") else up_check(dir, t, n + 1)
+fn up_rels(es, acc) = match es
+    Nil        => acc
+    Cons(h, t) => up_rels(t, Cons(h.rel, acc))
+fn up_walk(dir, rel, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) =>
+        let r = (if rel == "" then h else rel + "/" + h) in
+        up_walk(dir, rel, t, if hio_is_dir(dir + "/" + r) then up_walk(dir, r, hio_entries(dir + "/" + r), acc) else Cons(r, acc))
+fn up_extra(have, want) = match have
+    Nil        => ""
+    Cons(h, t) => if up_lists(h) or up_in(want, h) then up_extra(t, want) else h
+fn up_entries(dir) = let s = fs_read_file(dir + "/MANIFEST.sha256") in up_names(hio_lines(s, 0, count(s)), Nil)
+## the list holds: only what `lume self verify` asks
+fn up_verify_list(dir) =
+    let d = up_path(dir) in
+    if fs_path_exists(d + "/MANIFEST.sha256") != 1 then up_bad("MANIFEST.sha256 not found")
+    else let e = up_entries(d) in
+        if e.err != "" then up_bad(e.err) else if e.names == Nil then up_bad("MANIFEST.sha256 names no file") else up_check(d, e.names, 0)
+## a package: the list holds, VERSION.sha256 is the same list, no other file is there, and the launcher, the compiler and the delivery are
+fn up_verify(dir) =
+    let d = up_path(dir) in
+    let v = up_verify_list(d) in
+    if v.err != "" then v
+    else
+        let want = up_rels((up_entries(d)).names, Nil) in
+        let x = up_extra(up_walk(d, "", hio_entries(d), Nil), want) in
+        if fs_read_file(d + "/VERSION.sha256") != fs_read_file(d + "/MANIFEST.sha256") then up_bad("VERSION.sha256 is not the list of MANIFEST.sha256")
+        else if x != "" then up_bad(x + " is in the package and not in its list")
+        else if not up_in(want, "DELIVERY.txt") then up_bad("the package has no DELIVERY.txt")
+        else if not up_in(want, "bin/lume") and not up_in(want, "bin/lume.exe") then up_bad("the package has no launcher")
+        else if not up_in(want, "build/bin/lumec") and not up_in(want, "build/bin/lumec.exe") then up_bad("the package has no compiler")
+        else v
+
+## --- a package in one file: tar (ustar) in gzip, written in pieces so that no tool is held twice in memory ---
+const UP_PIECE: int = 4194304
+## the most one piece of a package may open to (a tool is some tens of MiB)
+const UP_MOST: int = 2147483648
+fn up_flush(o, b, level) =
+    if strb_len(b) == 0 then 1
+    else let g = gzip_level(b.buf, strb_len(b), level) in fs_append_sync(o, buf_to_str(g.buf, 0, g.n))
+fn up_tar_go(tree, o, rels, b, level) = match rels
+    Nil        => if up_flush(o, strb_add(b, oci_zeros(1024)), level) == 1 then "" else "cannot write " + o
+    Cons(h, t) =>
+        let x = up_starts(h, "bin/") or up_starts(h, "build/bin/") in
+        let f = oci_file(h, if x then 493 else 420, fs_read_file(tree + "/" + h)) in
+        if (oci_cut(h)).name == "" then "the name " + h + " is too long for a package in one file"
+        else
+            let b2 = oci_tarb(Cons(f, Nil), b) in
+            if strb_len(b2) < UP_PIECE then up_tar_go(tree, o, t, b2, level)
+            else if up_flush(o, b2, level) != 1 then "cannot write " + o
+            else up_tar_go(tree, o, t, strb_new(), level)
+fn up_tar(tree, o, level) =
+    let e = up_entries(tree) in
+    if e.err != "" then up_bad(e.err)
+    else if fs_write_sync(o, "") != 1 then up_bad("cannot write " + o)
+    else
+        let r = up_tar_go(tree, o, up_cat(hio_sort(up_rels(e.names, Nil)), ["MANIFEST.sha256", "VERSION.sha256"]), strb_new(), if level < 1 then 1 else if level > 9 then 9 else level) in
+        if r != "" then up_bad(r) else {err: "", n: up_len(e.names, 0) + 2}
+
+## reading: the state of the tar between two pieces. mode 0 a header is next, 1 the bytes of a file, 2 bytes to pass over,
+## 3 the bytes of a long name (GNU `L`) or of the fields of the next file (pax `x`)
+fn up_ts(mode, carry, path, left, pad, kind, long, n, done, err) = {mode: mode, carry: carry, path: path, left: left, pad: pad, kind: kind, long: long, n: n, done: done, err: err}
+fn up_ts_err(st, e) = up_ts(0, "", "", 0, 0, "", "", st.n, 1, e)
+fn up_zero(s, i, e) = if i >= e then true else ord_at(s, i) == 0 and up_zero(s, i + 1, e)
+fn up_hsum(s, i, e, acc) = if i >= e then acc else up_hsum(s, i + 1, e, acc + (if i >= 148 and i < 156 then 32 else ord_at(s, i)))
+fn up_min(a, b) = if a < b then a else b
+## `path=` of a pax record: "<length> path=<value>\n"
+fn up_pax_path(s) = let k = str_find(s, " path=", 0) in if k < 0 then "" else let e = str_find(s, "\n", k) in slice(s, k + 6, if e < 0 then count(s) else e)
+fn up_cz(s) = slice(s, 0, oci_cstr(s, 0, count(s)))
+fn up_tar_head(dir, st, h) =
+    let size = oci_unoct(h, 124, 135, 0) in
+    let pad = (512 - size % 512) % 512 in
+    let kind = slice(h, 156, 157) in
+    let pre = slice(h, 345, oci_cstr(h, 345, 500)) in
+    let name = (if st.long != "" then st.long else (if pre == "" then "" else pre + "/") + slice(h, 0, oci_cstr(h, 0, 100))) in
+    if oci_unoct(h, up_ws_end(h, 148), 156, 0) != up_hsum(h, 0, 512, 0) then up_ts_err(st, "the package is damaged: a header of the tar does not add up")
+    else if kind == "L" or kind == "x" then up_ts(3, "", "", size, pad, kind, "", st.n, 0, "")
+    else if kind == "g" then up_ts(2, "", "", size + pad, 0, "", "", st.n, 0, "")
+    else if kind == "5" then (if up_safe(hio_trim_end(name)) and hio_mkdir_p(dir + "/" + hio_trim_end(name)) == 1 then up_ts(2, "", "", size + pad, 0, "", "", st.n, 0, "") else up_ts_err(st, "the package names the folder " + name + ", which cannot be made"))
+    else if kind != "0" and ord_at(kind, 0) != 0 then up_ts_err(st, "the package holds " + name + ", which is no plain file")
+    else if not up_safe(name) then up_ts_err(st, "the package names " + name + ", which is no name inside the folder")
+    else if fs_path_exists(dir + "/" + name) == 1 then up_ts_err(st, "the package names " + name + " twice")
+    else if hio_mkdir_p(up_parent(dir + "/" + name)) != 1 or fs_write_sync(dir + "/" + name, "") != 1 then up_ts_err(st, "cannot write " + dir + "/" + name)
+    else up_ts(1, "", name, size, pad, "", "", st.n, 0, "")
+fn up_x(dir, name) = if os_platform() != "windows" and (up_starts(name, "bin/") or up_starts(name, "build/bin/")) then fs_make_executable(dir + "/" + name) else 1
+fn up_tar_feed(dir, st, s, i) =
+    let n = count(s) in
+    if st.done == 1 then st
+    else if st.mode == 0 then
+        (if n - i < 512 then up_ts(0, slice(s, i, n), "", 0, 0, "", st.long, st.n, 0, "")
+        else if up_zero(s, i, i + 512) then up_ts(0, "", "", 0, 0, "", "", st.n, 1, "")
+        else up_tar_feed(dir, up_tar_head(dir, st, slice(s, i, i + 512)), s, i + 512))
+    else if st.mode == 1 then
+        (let k = up_min(st.left, n - i) in
+        let w = (if k == 0 then 1 else fs_append_sync(dir + "/" + st.path, slice(s, i, i + k))) in
+        if w != 1 then up_ts_err(st, "cannot write " + dir + "/" + st.path)
+        else if st.left - k > 0 then up_ts(1, "", st.path, st.left - k, st.pad, "", "", st.n, 0, "")
+        else let x = up_x(dir, st.path) in up_tar_feed(dir, up_ts(2, "", "", st.pad, 0, "", "", st.n + 1, 0, ""), s, i + k))
+    else if st.mode == 2 then
+        (let k = up_min(st.left, n - i) in
+        if st.left - k > 0 then up_ts(2, "", "", st.left - k, 0, "", st.long, st.n, 0, "") else up_tar_feed(dir, up_ts(0, "", "", 0, 0, "", st.long, st.n, 0, ""), s, i + k))
+    else
+        (let k = up_min(st.left, n - i) in
+        let got = st.carry + slice(s, i, i + k) in
+        if st.left - k > 0 then up_ts(3, got, "", st.left - k, st.pad, st.kind, "", st.n, 0, "")
+        else
+            let name = (if st.kind == "L" then up_cz(got) else up_pax_path(got)) in
+            up_tar_feed(dir, up_ts(2, "", "", st.pad, 0, "", name, st.n, 0, ""), s, i + k))
+fn up_gz_go(dir, b, off, n, st) =
+    if st.err != "" then st
+    else if n - off < 18 or st.done == 1 then st
+    else
+        let seg = (if off == 0 then b else buf_slice(b, off, n - off)) in
+        let r = gunzip_max(seg, n - off, UP_MOST) in
+        if r.ok == 0 then (if up_bzero(b, off, n) then st else up_ts_err(st, "the package is damaged: " + r.err))
+        else
+            let data = buf_to_str(r.buf, 0, r.n) in
+            let s = (if st.mode == 0 then st.carry + data else data) in
+            up_gz_go(dir, b, off + r.next + 8, n, up_tar_feed(dir, st, s, 0))
+fn up_bzero(b, i, n) = if i >= n then true else buf_get(b, i) == 0 and up_bzero(b, i + 1, n)
+fn up_unpack(tgz, dir) =
+    let d = up_path(dir) in
+    let t = up_path(tgz) in
+    if not up_isfile(t) then up_bad("cannot read " + tgz)
+    else if fs_path_exists(d) == 1 then up_bad(dir + " exists already")
+    else if hio_mkdir_p(d) != 1 then up_bad("cannot make the folder " + dir)
+    else
+        let b = buf_from_str(fs_read_file(t)) in
+        let st = up_gz_go(d, b, 0, buf_len(b), up_ts(0, "", "", 0, 0, "", "", 0, 0, "")) in
+        if st.err != "" then up_bad(st.err)
+        else if st.done != 1 or st.n == 0 then up_bad("the package is cut short: " + tgz)
+        else {err: "", n: st.n}
+
+## --- putting it on a machine ---
+## the system the tools of a tree were made for, by the first bytes of its compiler
+fn up_system(dir) =
+    let p = (if fs_path_exists(dir + "/build/bin/lumec.exe") == 1 then dir + "/build/bin/lumec.exe" else dir + "/build/bin/lumec") in
+    let a = fs_read_byte(p, 0) in
+    let b = fs_read_byte(p, 1) in
+    if a == 77 and b == 90 then "windows" else if a == 127 and b == 69 then "linux" else if a == 207 and b == 250 then "macos" else "unknown"
+## what belongs to a version in an installation: these names of its first level, the tools of bin and build/bin, and the two lists
+fn up_top() = ["bin", "compiler", "stdlib", "skills", "scripts", "bootstrap", "docs", "examples", "formal", "evolve", "lume", "lume.exe", "VERSION", "DELIVERY.txt", "MANIFEST.sha256", "VERSION.sha256"]
+fn up_tool_file(n) = str_find(n, ".old-", 0) < 0 and (up_ends(n, ".exe") or not up_has(n, 46, 0) or n == up_parity_name() or up_ends(n, ".bundled.src") and up_in(up_bundles(), slice(n, 0, count(n) - 12)))
+fn up_old_walk(dir, rel, names, tools, acc) = match names
+    Nil        => acc
+    Cons(h, t) =>
+        let r = (if rel == "" then h else rel + "/" + h) in
+        let d = hio_is_dir(dir + "/" + r) in
+        up_old_walk(dir, rel, t, tools, if d and tools then acc else if d then up_old_walk(dir, r, hio_entries(dir + "/" + r), r == "bin", acc) else if tools and not up_tool_file(h) then acc else Cons(r, acc))
+fn up_old_top(dir, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) => up_old_top(dir, t, if fs_path_exists(dir + "/" + h) != 1 then acc else if hio_is_dir(dir + "/" + h) then up_old_walk(dir, h, hio_entries(dir + "/" + h), h == "bin", acc) else Cons(h, acc))
+fn up_old_files(dir) = up_old_top(dir, up_top(), if hio_is_dir(dir + "/build/bin") then up_old_walk(dir, "build/bin", hio_entries(dir + "/build/bin"), true, Nil) else Nil)
+## a file gets another place: the name only, so a program that runs from it goes on; a copy when the name cannot move
+fn up_gone(p) = if fs_path_exists(p) == 0 then 1 else let z = fs_remove(p) in if fs_path_exists(p) == 0 then 1 else let r = fs_rename(p, p + ".old-" + str(os_getpid())) in if fs_path_exists(p) == 0 then 1 else 0
+fn up_move(a, b) =
+    if hio_mkdir_p(up_parent(b)) != 1 or up_gone(b) != 1 then 0
+    else if fs_rename(a, b) == 1 and fs_path_exists(b) == 1 then 1
+    else if fs_copy(a, b) == 1 then (let z = up_gone(a) in 1)
+    else 0
+## moves the files named from one folder to the other; answers the ones that moved, and the first that did not
+fn up_move_all(a, b, rels, done) = match rels
+    Nil        => {bad: "", done: done}
+    Cons(h, t) => if up_move(a + "/" + h, b + "/" + h) == 1 then up_move_all(a, b, t, Cons(h, done)) else {bad: h, done: done}
+fn up_drop_all(dir, rels) = match rels
+    Nil        => 1
+    Cons(h, t) => let z = up_gone(dir + "/" + h) in up_drop_all(dir, t)
+## folders that an old version had and the new one has not: the empty ones go, deepest first (a folder with anything in it stays)
+fn up_prune(dir, rel) =
+    if not hio_is_dir(dir + "/" + rel) then 0
+    else let z = up_prune_each(dir, rel, hio_entries(dir + "/" + rel)) in fs_rmdir(dir + "/" + rel)
+fn up_prune_each(dir, rel, names) = match names
+    Nil        => 0
+    Cons(h, t) => let z = up_prune(dir, rel + "/" + h) in up_prune_each(dir, rel, t)
+fn up_prune_top(dir, names) = match names
+    Nil        => 0
+    Cons(h, t) => let z = (if h == "bin" then 0 else up_prune(dir, h)) in up_prune_top(dir, t)
+fn up_wait_s() = let e = os_getenv("LUME_INSTALL_WAIT") in if e == "" then 600 else if e == "no" then 0 - 1 else up_num(e, 0, 0)
+fn up_num(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in if c < 48 or c > 57 or acc > 100000 then 600 else up_num(s, i + 1, acc * 10 + c - 48)
+## "" when nothing runs from the folder and it is marked; else who does
+fn up_hold(prefix) =
+    if os_getenv("LUME_INSTALL_HELD") != "" then ""
+    else let s = up_wait_s() in
+        if s < 0 then (let w = fs_write_sync(iu_mark(prefix), str(os_getpid()) + "\n") in "")
+        else let h = iu_hold(prefix, s) in if h.ok == 1 then "" else h.list
+fn up_free(prefix) = if os_getenv("LUME_INSTALL_HELD") != "" then 1 else iu_free(prefix)
+fn up_inst_bad(e) = {err: e, n: 0, sha: "", previous: "", delivery: ""}
+fn up_inst_ok(prefix, n, previous) = {err: "", n: n, sha: fs_sha256_file(prefix + "/MANIFEST.sha256"), previous: previous, delivery: up_chomp(fs_read_file(prefix + "/DELIVERY.txt"))}
+fn up_install(pkg, prefix) =
+    let p = up_path(prefix) in
+    let k = up_path(pkg) in
+    let stage = p + ".new-" + str(os_getpid()) in
+    if p == "" then up_inst_bad("no folder named for the installation")
+    else if fs_path_exists(k) != 1 then up_inst_bad("cannot read the package " + pkg)
+    else if fs_path_exists(stage) == 1 then up_inst_bad(stage + " exists already")
+    else if fs_path_exists(p) == 1 and not hio_is_dir(p) then up_inst_bad(prefix + " is a file")
+    else if hio_is_dir(p) and (up_checkout(p) or fs_path_exists(p + "/.git") == 1) then up_inst_bad(prefix + " is a checkout of the repository, not an installation: nothing was changed")
+    else if hio_is_dir(p) and hio_entries(p) != Nil and not hio_is_dir(p + "/build/bin") then up_inst_bad(prefix + " is a folder with other things in it, not an installation of Lume")
+    else if hio_mkdir_p(up_parent(p)) != 1 then up_inst_bad("cannot make the folder above " + prefix)
+    else
+        let u = (if hio_is_dir(k) then (if hio_copy_tree(k, stage) == 1 then {err: "", n: 1} else up_bad("cannot copy the package to " + stage)) else up_unpack(k, stage)) in
+        let v = (if u.err != "" then u else up_verify(stage)) in
+        let sys = (if v.err != "" then "" else up_system(stage)) in
+        if v.err != "" then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: " + v.err))
+        else if sys != os_platform() then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: the tools of the package are of " + sys + ", this system is " + os_platform()))
+        else if fs_path_exists(p) != 1 or hio_entries(p) == Nil then
+            (let z = (if fs_path_exists(p) == 1 then fs_rmdir(p) else 1) in
+            if fs_rename_noreplace(stage, p) == 1 then up_inst_ok(p, v.n, "") else (let y = hio_remove_tree(stage) in up_inst_bad("nothing was changed: cannot give the new tree the name " + prefix)))
+        else
+            let busy = up_hold(p) in
+            if busy != "" then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: " + prefix + " is in use by " + busy))
+            else let r = up_swap(p, stage, v.n) in let f = up_free(p) in let z = hio_remove_tree(stage) in r
+fn up_swap(p, stage, n) =
+    let prev = p + "/previous" in
+    let news = up_cat(hio_sort(up_rels((up_entries(stage)).names, Nil)), ["VERSION.sha256", "MANIFEST.sha256"]) in
+    let olds = up_old_files(p) in
+    let c = (if hio_remove_tree(prev) == 1 then 1 else up_gone(prev)) in
+    if c != 1 or fs_path_exists(prev) == 1 then up_inst_bad("nothing was changed: cannot clear " + prev)
+    else
+        let a = up_move_all(p, prev, olds, Nil) in
+        if a.bad != "" then (let back = up_move_all(prev, p, a.done, Nil) in up_inst_bad("nothing was changed: cannot move " + a.bad + " aside"))
+        else
+            let b = up_move_all(stage, p, news, Nil) in
+            let v = (if b.bad != "" then up_bad("cannot write " + b.bad) else up_verify_list(p)) in
+            if v.err != "" then
+                (let y = up_drop_all(p, b.done) in
+                let back = up_move_all(prev, p, a.done, Nil) in
+                up_inst_bad((if back.bad == "" then "the old version was put back: " else "the old version is in " + prev + " and could not be put back whole: ") + v.err))
+            else let z = up_prune_top(p, up_top()) in up_inst_ok(p, v.n, prev)
+
+## --- tests (the whole package is tried by scripts/userpkg_selftest.src) ---
+fn up_t_dir(name) = fs_current_dir() + "/up_" + name + "_" + str(os_getpid())
+fn up_t_put(p, s) = hio_mkdir_p(up_parent(p)) == 1 and fs_write_sync(p, s) == 1
+fn up_t_tree(d, exe) =
+    up_t_put(d + "/compiler/stage1/alpha.src", "use std/beta\nuse lgamma\nfn a() = 1\n") and up_t_put(d + "/compiler/stage1/beta.src", "fn b() = 2\n")
+        and up_t_put(d + "/compiler/stage1/lgamma.src", "fn g() = 3\n") and up_t_put(d + "/compiler/stage1/ldelta.src", "fn d() = 4\n") and up_t_put(d + "/compiler/stage1/alpha_ok.src", "fn test_a() = true\n")
+        and up_t_put(d + "/compiler/stage1/lumec.src", "fn c() = 5\n") and up_t_put(d + "/compiler/stage1/lume/07_driver.x", "x") and up_t_put(d + "/build/bin/lumec" + exe, "MZ compiler")
+        and up_t_put(d + "/build/bin/lasm" + exe, "MZ assembler") and up_t_put(d + "/build/bin/lume_driver" + exe, "MZ driver") and up_t_put(d + "/build/bin/lgamma" + exe, "MZ gamma") and up_t_put(d + "/build/bin/ldelta" + exe, "MZ delta")
+        and up_t_put(d + "/build/bin/native_installer" + exe, "MZ inst") and up_t_put(d + "/build/bin/lumec" + exe + ".s", "asm") and up_t_put(d + "/bin/lume" + exe, "MZ driver") and up_t_put(d + "/bin/lumec" + exe, "MZ compiler")
+        and up_t_put(d + "/bin/lasm" + exe, "MZ assembler") and up_t_put(d + "/bin/lume_driver" + exe, "MZ driver") and up_t_put(d + "/bin/lgamma" + exe, "MZ gamma") and up_t_put(d + "/bin/ldelta" + exe, "MZ delta") and up_t_put(d + "/bin/native_installer" + exe, "MZ inst")
+        and up_t_put(d + "/stdlib/std.lume", "std") and up_t_put(d + "/examples/apps/saas/main.src", "print 1\n") and up_t_put(d + "/docs/what-may-break.md", "## x\n") and up_t_put(d + "/DELIVERY.txt", "abc123\n")
+fn up_t_rels(fs, acc) = match fs
+    Nil        => hio_sort(acc)
+    Cons(h, t) => up_t_rels(t, Cons(h.rel, acc))
+## the library is the modules that are no tool, no test and no part of the compiler, and what they use: lgamma comes by alpha, ldelta stays out
+fn test_up_plan_takes_the_library_and_its_closure() =
+    let d = up_t_dir("plan") in
+    let m = up_t_tree(d, "") in
+    let p = up_plan(d) in
+    let z = hio_remove_tree(d) in
+    m and p.err == "" and p.mods == ["alpha", "beta", "lgamma"] and p.via == ["lgamma<alpha"] and p.left == ["alpha_ok", "ldelta", "lumec"]
+        and up_t_rels(p.files, Nil) == ["bin/lume", "build/bin/lasm", "build/bin/ldelta", "build/bin/lgamma", "build/bin/lume_driver", "build/bin/lumec", "compiler/stage1/alpha.src", "compiler/stage1/beta.src", "compiler/stage1/lgamma.src", "docs/what-may-break.md", "examples/apps/saas/main.src", "stdlib/std.lume"]
+## the gate commands work from a package (ledger 636): a gate that reads the text of a tool never goes in without it, and the gate of the command
+## line never without the texts of the repository; a package made from an installation carries on what the installation has
+fn test_up_the_gates_go_in_with_what_they_read() =
+    let d = up_t_dir("gates") in
+    let m = up_t_tree(d, "") and up_t_put(d + "/build/bin/smt_cert_gate", "MZ g") and up_t_put(d + "/bin/smt_cert_gate", "MZ g") and up_t_put(d + "/build/bin/native_driver_gate", "MZ n") and up_t_put(d + "/bin/native_driver_gate", "MZ n") in
+    let p1 = up_plan(d) in
+    let t = up_t_put(d + "/build/bin/lsafety_envelope.exe.bundled.src", "e") and up_t_put(d + "/build/bundles/ltv.bundled.src", "v") and up_t_put(d + "/build/bin/lsmt.bundled.src", "s") and up_t_put(d + "/build/bin/smt_cert_gate.n.exe.bundled.src", "c") in
+    let m1 = up_make(d, d + "-p1", "", 1) in
+    let u = up_t_put(d + "/build/bin/" + up_parity_name(), "texts") in
+    let m2 = up_make(d, d + "-p2", "", 1) in
+    let got = fs_read_file(d + "-p2/build/bin/ltv.bundled.src") + fs_read_file(d + "-p2/build/bin/smt_cert_gate.bundled.src") + fs_read_file(d + "-p2/build/bin/" + up_parity_name()) in
+    let v = up_verify(d + "-p2") in
+    let z = hio_remove_tree(d) + hio_remove_tree(d + "-p2") + hio_remove_tree(d + "-p1") in
+    m and str_find(p1.err, "lsafety_envelope.bundled.src", 0) > 0 and t and str_find(m1.err, up_parity_name(), 0) > 0 and u and m2.err == "" and got == "vctexts" and v.err == ""
+fn test_up_a_checkout_gives_the_texts_of_the_command_line_gate() =
+    let d = up_t_dir("par") in
+    let m = up_t_texts(d, up_parity_texts()) and up_t_put(d + "/tests/cli/driver_gate.src", "gate") and up_t_put(d + "/build/bin/native_driver_gate", "MZ n") and up_t_put(d + "/examples/diagnostics/a.bad", "bad") and up_t_put(d + "/docs/one.md", "1") in
+    let r = up_parity_put(d, d) in
+    let u = up_unpack(d + "/" + r.rel, d + "-t") in
+    let l = fs_read_file(d + "-t/PATHS.txt") in
+    let ok = m and r.err == "" and u.err == "" and fs_read_file(d + "-t/README.md") == "README.md" and fs_read_file(d + "-t/tests/cli/driver_gate.src") == "gate" and fs_read_file(d + "-t/examples/diagnostics/a.bad") == "bad" and str_find(l, "\ndocs/one.md\n", 0) >= 0 and fs_path_exists(d + "-t/docs/one.md") == 0 in
+    let z = hio_remove_tree(d) + hio_remove_tree(d + "-t") in ok
+fn up_t_texts(d, xs) = match xs
+    Nil        => true
+    Cons(h, t) => up_t_put(d + "/" + h, h) and up_t_texts(d, t)
+fn test_up_uses_reads_only_use_lines() = up_uses("use a\nuse std/b_2 as x\n  use c\nuser d\nuse\tstd/e (f)\nlet s = \"use g\"\nuse lume/h", 0, Nil) == ["lume", "e", "b_2", "a"]
+fn test_up_names_stay_inside() = up_safe("bin/lume") and up_safe("a/b.c/d") and not up_safe("../x") and not up_safe("a/../x") and not up_safe("/etc/x") and not up_safe("c:/x") and not up_safe("a\\b") and not up_safe("a//b") and not up_safe("a/") and not up_safe("")
+fn up_t_made(d) = fs_read_file(d + "/MANIFEST.sha256")
+## a folder and a file give the same package; the list is what self verify reads; a changed byte, a lost file and a file too many are all seen
+fn test_up_make_verify_and_one_file() =
+    let d = up_t_dir("mk") in
+    let m = up_t_tree(d + "/from", "") in
+    let a = up_make(d + "/from", d + "/pkg", "", 1) in
+    let b = up_make(d + "/from", d + "/pkg.tgz", "", 1) in
+    let u = up_unpack(d + "/pkg.tgz", d + "/back") in
+    let v = up_verify(d + "/back") in
+    let same = up_t_made(d + "/pkg") == up_t_made(d + "/back") and fs_read_file(d + "/back/VERSION.sha256") == up_t_made(d + "/pkg") in
+    let line = str_find(up_t_made(d + "/pkg"), lc_sha256("abc123\n") + "  DELIVERY.txt\n", 0) >= 0 in
+    let w1 = fs_write_sync(d + "/back/stdlib/std.lume", "stD") in
+    let v1 = up_verify(d + "/back") in
+    let w2 = fs_write_sync(d + "/back/stdlib/std.lume", "std") in
+    let w3 = fs_write_sync(d + "/back/stdlib/more.lume", "x") in
+    let v2 = up_verify(d + "/back") in
+    let r3 = fs_remove(d + "/back/stdlib/more.lume") in
+    let r4 = fs_remove(d + "/back/compiler/stage1/beta.src") in
+    let v3 = up_verify(d + "/back") in
+    let again = up_make(d + "/from", d + "/pkg", "", 1) in
+    let z = hio_remove_tree(d) in
+    m and a.err == "" and a.n == 13 and b.err == "" and b.sha == a.sha and u.err == "" and u.n == 15 and v.err == "" and v.n == 13 and same and line
+        and v1.err == "stdlib/std.lume (sha256 mismatch)" and v2.err == "stdlib/more.lume is in the package and not in its list" and v3.err == "compiler/stage1/beta.src (missing)" and again.err != ""
+## a package that names a file outside its folder, or cut short, puts nothing in place
+fn test_up_unpack_refuses_names_outside() =
+    let d = up_t_dir("out") in
+    let m = hio_mkdir_p(d) in
+    let t = oci_tar([oci_file("ok.txt", 420, "a"), oci_file("../evil.txt", 420, "b")]) in
+    let w = fs_write_sync(d + "/bad.tgz", gzip_str(t)) in
+    let u = up_unpack(d + "/bad.tgz", d + "/x") in
+    let t2 = oci_tar([oci_file("ok.txt", 420, "a")]) in
+    let w2 = fs_write_sync(d + "/cut.tgz", gzip_str(slice(t2, 0, 700))) in
+    let u2 = up_unpack(d + "/cut.tgz", d + "/y") in
+    let evil = fs_path_exists(d + "/evil.txt") in
+    let z = hio_remove_tree(d) in
+    m == 1 and w == 1 and u.err != "" and evil == 0 and u2.err != ""
+fn up_t_sys() = if os_platform() == "windows" then "MZ" else if os_platform() == "macos" then chr(207) + chr(250) else chr(127) + "E"
+fn up_t_tree_sys(d, mark) = up_t_tree(d, "") and fs_write_sync(d + "/build/bin/lumec", up_t_sys() + mark) == 1 and fs_write_sync(d + "/bin/lumec", up_t_sys() + mark) == 1 and fs_write_sync(d + "/DELIVERY.txt", mark + "\n") == 1
+## a new place gets the tree; an installation gets the new version, keeps the old one whole in previous and keeps what is not of a version;
+## a package of another system and a package with a changed file change nothing, and a checkout of the repository is never taken for an installation
+fn test_up_install_puts_in_place_and_keeps_the_old() =
+    let d = up_t_dir("in") in
+    let m = up_t_tree_sys(d + "/v1", "one") and up_t_tree_sys(d + "/v2", "two") and up_t_put(d + "/v1/compiler/stage1/old_only.src", "fn o() = 1\n") in
+    let a = up_make(d + "/v1", d + "/p1", "", 1) in
+    let b = up_make(d + "/v2", d + "/p2.tgz", "", 1) in
+    let i1 = up_install(d + "/p1", d + "/inst") in
+    let w = up_t_put(d + "/inst/versions/keep/x.txt", "mine") and up_t_put(d + "/inst/notes.txt", "mine") in
+    let i2 = up_install(d + "/p2.tgz", d + "/inst") in
+    let now = up_verify_list(d + "/inst") in
+    let old = up_verify_list(d + "/inst/previous") in
+    let kept = fs_read_file(d + "/inst/versions/keep/x.txt") == "mine" and fs_read_file(d + "/inst/notes.txt") == "mine" in
+    let gone = fs_path_exists(d + "/inst/compiler/stage1/old_only.src") == 0 and fs_path_exists(d + "/inst/previous/compiler/stage1/old_only.src") == 1 in
+    let w2 = fs_write_sync(d + "/p1/stdlib/std.lume", "changed") in
+    let i3 = up_install(d + "/p1", d + "/inst") in
+    let still = up_verify_list(d + "/inst") in
+    let w3 = fs_write_sync(d + "/v2/build/bin/lumec", "??other") == 1 and fs_write_sync(d + "/v2/bin/lumec", "??other") == 1 in
+    let c = up_make(d + "/v2", d + "/p3", "", 1) in
+    let i4 = up_install(d + "/p3", d + "/inst") in
+    let co = up_t_tree_sys(d + "/co", "co") and up_t_put(d + "/co/tests/a.src", "x") and up_t_put(d + "/co/compiler/stage1/lume/07_driver.src", "x") in
+    let i5 = up_install(d + "/p2.tgz", d + "/co") in
+    let whole = fs_path_exists(d + "/co/compiler/stage1/lumec.src") == 1 and fs_path_exists(d + "/co/previous") == 0 in
+    let left = fs_path_exists(d + "/inst.new-" + str(os_getpid())) in
+    let mark = fs_path_exists(d + "/inst/INSTALLING") in
+    let z = hio_remove_tree(d) in
+    m and w and w3 and a.err == "" and b.err == "" and c.err == "" and i1.err == "" and i1.delivery == "one" and i1.previous == "" and i2.err == "" and i2.delivery == "two" and i2.sha == b.sha and now.err == "" and old.err == "" and old.n == a.n
+        and kept and gone and i3.err != "" and still.err == "" and i4.err != "" and co and i5.err != "" and whole and left == 0 and mark == 0

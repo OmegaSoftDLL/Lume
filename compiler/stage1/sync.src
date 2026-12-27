@@ -1,0 +1,137 @@
+# sync: values that several tasks change.
+# @agent: `use std/sync`. `mutex(v)`: one task at a time (`m.with(f)`, `m.update(f)`, `using g = m.lock()` with `g.get()` and `g.set(v)`). `rwlock(v)`: many that read or one that writes
+#   (`l.read()`, `l.write()`). `atomic(n)`: a whole number that the processes of `par for` change too (`add`, `sub`, `swap`, `cas`, `load`, `store`). Types: `mutex[T]`, `rwlock[T]`, `atomic[int]`.
+#   `shared_words(n)` and `shared_box(bytes, v)`: numbers, and a value of any kind, that several processes change (sharedmem.src).
+## A task that waits for a lock lets the others run. The tasks of a `scope` are in one process; the bodies of `par for` are processes: they share an `atomic`, `shared_words` and a `shared_box`, not a `mutex`.
+use sharedmem
+
+pub type Mutex[T] = {token: any, place: any}
+## a lock that is held: a resource. A guard that is bound and never given back is [O0004]; `using g = m.lock()`, `drop(g)` and a failure that leaves its block give it back
+pub resource type Guard[T] = {place: any, back: any}
+pub resource type ReadGuard[T] = {place: any, owner: any, open: any}
+pub type Rwlock[T] = {token: any, door: any, readers: any, place: any}
+pub type Atomic[T] = {words: any}
+
+fn sy_token() -> any
+    let c = chan[int](capacity: 1)
+    c.send(1)
+    c
+
+## a value that one task at a time has
+pub fn mutex[T](value: T) -> Mutex[T] / {alloc} = Mutex(token: sy_token(), place: cell(value))
+
+fn sy_put(place: any, v: any) -> any
+    place.set(v)
+    v
+
+## what a guard keeps of its lock is no resource of the lock: the guard only names it (what a function answers has no owner among its parameters)
+fn sy_of(x: any) -> any = x
+
+impl Mutex
+    fn lock(self) -> Guard
+        let t = self.token.recv()
+        Guard(place: sy_of(self.place), back: cell(Some(sy_of(self.token))))
+    fn with(self, f: any) -> any
+        let t = self.token.recv()
+        sm_held(|z| f(self.place.get()), |z| self.token.send(1))
+    fn update(self, f: any) -> any
+        let t = self.token.recv()
+        sm_held(|z| sy_put(self.place, f(self.place.get())), |z| self.token.send(1))
+    fn load(self) -> any = self.with(|v| v)
+    fn store(self, value: any) -> any = self.update(|old| value)
+
+## a guard that gave the lock back is no way to the value any more
+fn sy_over()
+    ctfail("sync: this guard was closed: the lock was given back, and the value may belong to another task\n")
+
+impl Guard
+    fn get(self) -> any
+        if self.back.get() == None
+            sy_over()
+        self.place.get()
+    fn set(self, value: any) -> any
+        if self.back.get() == None
+            sy_over()
+        self.place.set(value)
+        value
+    ## gives the lock back; a second time does nothing
+    fn close(self) -> int
+        match self.back.get()
+            Some(c) =>
+                self.back.set(None)
+                c.send(1)
+                1
+            None => 0
+
+## the lock goes back when the guard goes: at the end of its `using`, at `drop(g)`, and when a failure leaves the block that holds it
+impl Drop for Guard
+    fn drop(self)
+        self.close()
+
+## a value that many tasks read at a time, or one changes
+pub fn rwlock[T](value: T) -> Rwlock[T] / {alloc} = Rwlock(token: sy_token(), door: sy_token(), readers: cell(0), place: cell(value))
+
+impl Rwlock
+    ## the first that reads takes the value away from who writes, the last gives it back
+    fn read(self) -> ReadGuard
+        let d = self.door.recv()
+        defer self.door.send(1)
+        if self.readers.get() == 0
+            let t = self.token.recv()
+        self.readers.set(self.readers.get() + 1)
+        ReadGuard(place: sy_of(self.place), owner: sy_of(self), open: cell(true))
+    fn write(self) -> Guard
+        let d = self.door.recv()
+        defer self.door.send(1)
+        let t = self.token.recv()
+        Guard(place: sy_of(self.place), back: cell(Some(sy_of(self.token))))
+    fn load(self) -> any
+        using g = self.read()
+        g.get()
+    fn update(self, f: any) -> any
+        using g = self.write()
+        g.set(f(g.get()))
+
+impl ReadGuard
+    fn get(self) -> any
+        if not self.open.get()
+            sy_over()
+        self.place.get()
+    fn close(self) -> int
+        if not self.open.get()
+            return 0
+        self.open.set(false)
+        let n = self.owner.readers.get() - 1
+        self.owner.readers.set(n)
+        if n == 0
+            self.owner.token.send(1)
+        1
+
+impl Drop for ReadGuard
+    fn drop(self)
+        self.close()
+
+## a whole number that the processes of the program share: each operation is one instruction of the processor, and nobody holds a lock (sharedmem.src)
+pub fn atomic(n: int) -> Atomic[int] / {io}
+    let w = __lume_sh_new(1, 0)
+    __lume_sh_store(w, 0, n)
+    Atomic(words: w)
+
+impl Atomic
+    fn load(self) -> int = __lume_sh_load(self.words, 0)
+    ## the value after n is added
+    fn add(self, n: int) -> int = __lume_sh_add(self.words, 0, n) + n
+    fn sub(self, n: int) -> int = __lume_sh_add(self.words, 0, 0 - n) - n
+    fn store(self, n: int) -> int = __lume_sh_store(self.words, 0, n)
+    ## puts n and gives what was there
+    fn swap(self, n: int) -> int = __lume_sh_swap(self.words, 0, n)
+    ## puts n if the value is still `old`
+    fn cas(self, old: int, n: int) -> bool = __lume_sh_cas(self.words, 0, old, n) == old
+    ## f is asked again with the new value when another process changed it in the meantime
+    fn update(self, f: any) -> int
+        while true
+            let old = __lume_sh_load(self.words, 0)
+            let v = f(old)
+            if __lume_sh_cas(self.words, 0, old, v) == old
+                return v
+        0

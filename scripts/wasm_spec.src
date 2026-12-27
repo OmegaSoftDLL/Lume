@@ -1,0 +1,677 @@
+## wasm_spec.src -- the official tests of WebAssembly (github.com/WebAssembly/spec, test/core, the tag wg-2.0) against std/wasmrun. Nothing foreign: the reader of
+## the text format that turns their modules into bytes is below.
+##   lume run scripts/wasm_spec.src FILE.wast ..      one line for each file: passed, failed, left out; exit 1 when something failed
+##   LUME_SPEC_SHOW=1: also, for each module that must be refused, the message of the test and the one of std/wasmrun, to read beside each other
+## What it leaves out, counted: modules given as text that must not be read as text (`assert_malformed (module quote ..)`): std/wasmrun reads bytes only.
+use std/wasmrun
+use std/text
+
+type Sx = enum At(s: str, p: int) | St(s: str, p: int) | Ls(xs: any, p: int)
+
+## --- the text: words, strings, lists -------------------------------------------------------------------------------------------------------
+fn ws_ws(s, i) =
+    if i >= count(s) then
+        i
+    else
+        let c = ord_at(s, i) in
+        if c == 32 or c == 10 or c == 9 or c == 13 then
+            ws_ws(s, i + 1)
+        else if c == 59 and i + 1 < count(s) and ord_at(s, i + 1) == 59 then
+            ws_ws(s, ws_eol(s, i))
+        else if c == 40 and i + 1 < count(s) and ord_at(s, i + 1) == 59 then
+            ws_ws(s, ws_com(s, i + 2, 1))
+        else
+            i
+fn ws_eol(s, i) = if i >= count(s) or ord_at(s, i) == 10 then i else ws_eol(s, i + 1)
+fn ws_com(s, i, d) = if d == 0 or i + 1 >= count(s) then i else let a = ord_at(s, i) in let b = ord_at(s, i + 1) in if a == 59 and b == 41 then ws_com(s, i + 2, d - 1) else if a == 40 and b == 59 then ws_com(s, i + 2, d + 1) else ws_com(s, i + 1, d)
+fn ws_word(s, i) = if i >= count(s) then i else let c = ord_at(s, i) in if c <= 32 or c == 40 or c == 41 or c == 34 or c == 59 then i else ws_word(s, i + 1)
+fn ws_strend(s, i) = if ord_at(s, i) == 34 then i else if ord_at(s, i) == 92 then ws_strend(s, i + 2) else ws_strend(s, i + 1)
+fn ws_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+fn ws_unesc(s, i, e, acc) =
+    if i >= e then
+        str_join(ws_rev(acc, Nil), "")
+    else if ord_at(s, i) != 92 then
+        let j = ws_plain(s, i, e) in
+        ws_unesc(s, j, e, Cons(slice(s, i, j), acc))
+    else
+        let c = ord_at(s, i + 1) in
+        if c == 110 then
+            ws_unesc(s, i + 2, e, Cons(chr(10), acc))
+        else if c == 116 then
+            ws_unesc(s, i + 2, e, Cons(chr(9), acc))
+        else if c == 114 then
+            ws_unesc(s, i + 2, e, Cons(chr(13), acc))
+        else if c == 117 then
+            let j = ws_brace(s, i + 3) in
+            ws_unesc(s, j + 1, e, Cons(utf8_chr1(ws_hexv(s, i + 3, j, 0)), acc))
+        else if ws_hex(c) >= 0 then
+            ws_unesc(s, i + 3, e, Cons(chr(ws_hex(c) * 16 + ws_hex(ord_at(s, i + 2))), acc))
+        else
+            ws_unesc(s, i + 2, e, Cons(chr(c), acc))
+fn utf8_chr1(n) = if n == 0 then chr(0) else utf8_chr(n)
+fn ws_brace(s, i) = if ord_at(s, i) == 125 then i else ws_brace(s, i + 1)
+fn ws_hexv(s, i, e, v) = if i >= e then v else if ws_hex(ord_at(s, i)) < 0 then ws_hexv(s, i + 1, e, v) else ws_hexv(s, i + 1, e, v * 16 + ws_hex(ord_at(s, i)))
+fn ws_plain(s, i, e) = if i >= e or ord_at(s, i) == 92 then i else ws_plain(s, i + 1, e)
+fn ws_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ws_rev(t, Cons(h, acc))
+fn ws_app(xs, ys) = ws_rev(ws_rev(xs, Nil), ys)
+fn ws_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => ws_len(t, n + 1)
+fn ws_drop(xs, k) = if k <= 0 then xs else match xs
+    Nil        => Nil
+    Cons(h, t) => ws_drop(t, k - 1)
+fn ws_nth(xs, k) = match xs
+    Nil        => ctfail("spec: no item {k}\n")
+    Cons(h, t) => if k == 0 then h else ws_nth(t, k - 1)
+## the forms from i to a closing parenthesis: {xs, i}
+fn ws_forms(s, i, acc) =
+    let p = ws_ws(s, i) in
+    if p >= count(s) then
+        {xs: ws_rev(acc, Nil), i: p}
+    else
+        let c = ord_at(s, p) in
+        if c == 41 then
+            {xs: ws_rev(acc, Nil), i: p + 1}
+        else if c == 40 then
+            let r = ws_forms(s, p + 1, Nil) in
+            ws_forms(s, r.i, Cons(Ls(r.xs, p), acc))
+        else if c == 34 then
+            let e = ws_strend(s, p + 1) in
+            ws_forms(s, e + 1, Cons(St(ws_unesc(s, p + 1, e, Nil), p), acc))
+        else
+            let e = ws_word(s, p) in
+            if e == p then ctfail("spec: a character that is not text at {p}\n") else ws_forms(s, e, Cons(At(slice(s, p, e), p), acc))
+
+fn ws_atom(x) = match x
+    At(s, p) => s
+    _        => ""
+fn ws_text(x) = match x
+    St(s, p) => s
+    _        => ctfail("spec: a string is needed\n")
+fn ws_list(x) = match x
+    Ls(xs, p) => xs
+    _         => Nil
+fn ws_isls(x) = match x
+    Ls(xs, p) => true
+    _         => false
+fn ws_isst(x) = match x
+    St(s, p) => true
+    _        => false
+fn ws_pos(x) = match x
+    At(s, p)  => p
+    St(s, p)  => p
+    Ls(xs, p) => p
+## the first word of a list
+fn ws_head(x) = match ws_list(x)
+    Nil        => ""
+    Cons(h, t) => ws_atom(h)
+fn ws_tail(x) = ws_drop(ws_list(x), 1)
+fn ws_isid(xs) = match xs
+    Nil        => false
+    Cons(h, t) => let a = ws_atom(h) in count(a) > 1 and ord_at(a, 0) == 36
+fn ws_id(xs) = if ws_isid(xs) then ws_atom(ws_nth(xs, 0)) else ""
+fn ws_noid(xs) = if ws_isid(xs) then ws_drop(xs, 1) else xs
+fn ws_isat(xs) = match xs
+    Nil        => false
+    Cons(h, t) => ws_atom(h) != ""
+fn ws_nxt(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => ws_head(h)
+
+## --- numbers ----------------------------------------------------------------------------------------------------------------------------------
+fn ws_clean(s, i, acc) = if i >= count(s) then acc else ws_clean(s, i + 1, if ord_at(s, i) == 95 then acc else acc + at(s, i))
+fn ws_neg(s) = count(s) > 0 and ord_at(s, 0) == 45
+fn ws_unsign(s) = if count(s) > 0 and (ord_at(s, 0) == 45 or ord_at(s, 0) == 43) then slice(s, 1, count(s)) else s
+fn ws_ishex(s) = count(s) > 2 and ord_at(s, 0) == 48 and (ord_at(s, 1) == 120 or ord_at(s, 1) == 88)
+## the 64 bits of a whole number
+fn ws_int(s0) = let s = ws_clean(ws_unsign(s0), 0, "") in let v = (if ws_ishex(s) then ws_ihex(s, 2, 0) else ws_idec(s, 0, 0)) in if ws_neg(s0) then ws_wneg(v) else v
+fn ws_wneg(v) = if v == 0 or v == bit_shl(1, 63) then v else 0 - v
+fn ws_ihex(s, i, v) = if i >= count(s) then v else ws_ihex(s, i + 1, bit_or(bit_shl(v, 4), ws_hex(ord_at(s, i))))
+fn ws_idec(s, i, v) = if i >= count(s) then v else ws_idec(s, i + 1, ws_wadd(ws_wadd(bit_shl(v, 3), bit_shl(v, 1)), ord_at(s, i) - 48))
+## the sum of two words, what does not fit dropped
+fn ws_wadd(a, b) = let lo = bit_and(a, 4294967295) + bit_and(b, 4294967295) in let hi = bit_and(bit_shr(a, 32), 4294967295) + bit_and(bit_shr(b, 32), 4294967295) + lo / 4294967296 in bit_or(bit_shl(hi, 32), bit_and(lo, 4294967295))
+fn ws_leb(v) = if v < 128 then chr(v) else chr(v % 128 + 128) + ws_leb(v / 128)
+fn ws_sleb(v) = let b = bit_and(v, 127) in let r = bit_shr(v, 7) in if r == 0 and b < 64 or r == 0 - 1 and b >= 64 then chr(b) else chr(b + 128) + ws_sleb(r)
+fn ws_sx32(v) = bit_shr(bit_shl(v, 32), 32)
+fn ws_le(v, n) = if n == 0 then "" else chr(bit_and(v, 255)) + ws_le(bit_shr(v, 8), n - 1)
+
+## --- floating point, rounded once from the exact number: natural numbers as lists of 24 bits, the low ones first --------------------------------------
+fn bg_mul(xs, m, c) = match xs
+    Nil        => if c == 0 then Nil else Cons(c % 16777216, bg_mul(Nil, 0, c / 16777216))
+    Cons(h, t) => let v = h * m + c in Cons(v % 16777216, bg_mul(t, m, v / 16777216))
+fn bg_zero(xs) = match xs
+    Nil        => true
+    Cons(h, t) => h == 0 and bg_zero(t)
+fn bg_bits(xs, k, n) = match xs
+    Nil        => n
+    Cons(h, t) => bg_bits(t, k + 24, if h == 0 then n else k + bg_len(h, 0))
+fn bg_len(h, n) = if h == 0 then n else bg_len(h / 2, n + 1)
+fn bg_shl(xs, k) = if k >= 24 then Cons(0, bg_shl(xs, k - 24)) else bg_mul(xs, bit_shl(1, k), 0)
+## -1, 0, 1
+fn bg_cmp(a, b) = match a
+    Nil        => if bg_zero(b) then 0 else 0 - 1
+    Cons(h, t) => match b
+        Nil        => if bg_zero(a) then 0 else 1
+        Cons(g, r) => let k = bg_cmp(t, r) in if k != 0 then k else if h < g then 0 - 1 else if h > g then 1 else 0
+fn bg_sub(a, b, br) = match a
+    Nil        => Nil
+    Cons(h, t) => match b
+        Nil        => let v = h - br in if v < 0 then Cons(v + 16777216, bg_sub(t, Nil, 1)) else Cons(v, bg_sub(t, Nil, 0))
+        Cons(g, r) => let v = h - g - br in if v < 0 then Cons(v + 16777216, bg_sub(t, r, 1)) else Cons(v, bg_sub(t, r, 0))
+fn bg_p10(xs, n) = if n <= 0 then xs else if n >= 7 then bg_p10(bg_mul(xs, 10000000, 0), n - 7) else bg_p10(bg_mul(xs, 10, 0), n - 1)
+## a / b, less than 2^k: {q, r}
+fn bg_div(a, b, k, q) = if k < 0 then {q: q, r: a} else let d = bg_shl(b, k) in if bg_cmp(a, d) >= 0 then bg_div(bg_sub(a, d, 0), b, k - 1, q + bit_shl(1, k)) else bg_div(a, b, k - 1, q)
+## a / b * 2^e as a number of p bits (24 or 53), the bits of the format
+fn bg_round(a, b, e, p) =
+    if bg_zero(a) then
+        0
+    else
+        let kmin = if p == 24 then 0 - 149 else 0 - 1074 in
+        let k0 = bg_bits(a, 0, 0) - bg_bits(b, 0, 0) - p + e in
+        let k = if k0 < kmin then kmin else k0 in
+        let s = e - k in
+        let n = if s > 0 then bg_shl(a, s) else a in
+        let d = if s < 0 then bg_shl(b, 0 - s) else b in
+        let r = bg_div(n, d, p + 1, 0) in
+        if r.q >= bit_shl(1, p) then
+            bg_round2(a, b, e, p, k + 1, kmin)
+        else
+            bg_pack(r, d, k, kmin, p)
+fn bg_round2(a, b, e, p, k, kmin) =
+    let s = e - k in
+    let n = if s > 0 then bg_shl(a, s) else a in
+    let d = if s < 0 then bg_shl(b, 0 - s) else b in
+    bg_pack(bg_div(n, d, p + 1, 0), d, k, kmin, p)
+fn bg_pack(r, d, k, kmin, p) =
+    let c = bg_cmp(bg_shl(r.r, 1), d) in
+    let q = if c > 0 or c == 0 and r.q % 2 == 1 then r.q + 1 else r.q in
+    let top = bit_shl(1, p - 1) in
+    let v = if q < top then q else (k - kmin + 1) * top + (q - top) in
+    let inf = if p == 24 then 2139095040 else 9218868437227405312 in
+    if k > 1100 or v > inf then inf else v
+fn ws_find(s, i, c, d) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == c or ord_at(s, i) == d then i else ws_find(s, i + 1, c, d)
+fn ws_digits(s, i, base, xs) = if i >= count(s) then xs else if ord_at(s, i) == 46 then ws_digits(s, i + 1, base, xs) else ws_digits(s, i + 1, base, bg_mul(xs, base, ws_hex(ord_at(s, i))))
+## the bits of a float of p bits (24: f32, 53: f64)
+fn ws_float(s0, p) =
+    let s = ws_clean(ws_unsign(s0), 0, "") in
+    let inf = if p == 24 then 2139095040 else 9218868437227405312 in
+    let quiet = if p == 24 then 4194304 else 2251799813685248 in
+    let v = (if s == "inf" then inf else if s == "nan" or s == "nan:canonical" or s == "nan:arithmetic" then inf + quiet else if count(s) > 4 and slice(s, 0, 4) == "nan:" then inf + ws_ihex(s, 6, 0) else if ws_ishex(s) then ws_fhex(slice(s, 2, count(s)), p) else ws_fdec(s, p)) in
+    if ws_neg(s0) then bit_or(v, if p == 24 then 2147483648 else bit_shl(1, 63)) else v
+fn ws_frac(m) = let d = ws_find(m, 0, 46, 46) in if d < 0 then 0 else count(m) - d - 1
+fn ws_exp(s) = if ws_neg(s) then 0 - ws_idec(ws_unsign(s), 0, 0) else ws_idec(ws_unsign(s), 0, 0)
+fn ws_fhex(s, p) =
+    let e = ws_find(s, 0, 112, 80) in
+    let m = if e < 0 then s else slice(s, 0, e) in
+    let x = if e < 0 then 0 else ws_exp(slice(s, e + 1, count(s))) in
+    bg_round(ws_digits(m, 0, 16, Nil), Cons(1, Nil), x - 4 * ws_frac(m), p)
+fn ws_fdec(s, p) =
+    let e = ws_find(s, 0, 101, 69) in
+    let m = if e < 0 then s else slice(s, 0, e) in
+    let x = (if e < 0 then 0 else ws_exp(slice(s, e + 1, count(s)))) - ws_frac(m) in
+    let n = ws_digits(m, 0, 10, Nil) in
+    if bg_zero(n) then 0 else if x > 400 then bg_round(bg_shl(Cons(1, Nil), 2000), Cons(1, Nil), 0, p) else if x < 0 - 1200 then 0 else if x >= 0 then bg_round(bg_p10(n, x), Cons(1, Nil), 0, p) else bg_round(n, bg_p10(Cons(1, Nil), 0 - x), 0, p)
+
+## --- the names of the instructions ------------------------------------------------------------------------------------------------------------------
+fn ws_nums() = "i32.eqz i32.eq i32.ne i32.lt_s i32.lt_u i32.gt_s i32.gt_u i32.le_s i32.le_u i32.ge_s i32.ge_u i64.eqz i64.eq i64.ne i64.lt_s i64.lt_u i64.gt_s i64.gt_u i64.le_s i64.le_u i64.ge_s i64.ge_u f32.eq f32.ne f32.lt f32.gt f32.le f32.ge f64.eq f64.ne f64.lt f64.gt f64.le f64.ge i32.clz i32.ctz i32.popcnt i32.add i32.sub i32.mul i32.div_s i32.div_u i32.rem_s i32.rem_u i32.and i32.or i32.xor i32.shl i32.shr_s i32.shr_u i32.rotl i32.rotr i64.clz i64.ctz i64.popcnt i64.add i64.sub i64.mul i64.div_s i64.div_u i64.rem_s i64.rem_u i64.and i64.or i64.xor i64.shl i64.shr_s i64.shr_u i64.rotl i64.rotr f32.abs f32.neg f32.ceil f32.floor f32.trunc f32.nearest f32.sqrt f32.add f32.sub f32.mul f32.div f32.min f32.max f32.copysign f64.abs f64.neg f64.ceil f64.floor f64.trunc f64.nearest f64.sqrt f64.add f64.sub f64.mul f64.div f64.min f64.max f64.copysign i32.wrap_i64 i32.trunc_f32_s i32.trunc_f32_u i32.trunc_f64_s i32.trunc_f64_u i64.extend_i32_s i64.extend_i32_u i64.trunc_f32_s i64.trunc_f32_u i64.trunc_f64_s i64.trunc_f64_u f32.convert_i32_s f32.convert_i32_u f32.convert_i64_s f32.convert_i64_u f32.demote_f64 f64.convert_i32_s f64.convert_i32_u f64.convert_i64_s f64.convert_i64_u f64.promote_f32 i32.reinterpret_f32 i64.reinterpret_f64 f32.reinterpret_i32 f64.reinterpret_i64 i32.extend8_s i32.extend16_s i64.extend8_s i64.extend16_s i64.extend32_s"
+fn ws_mems() = "i32.load i64.load f32.load f64.load i32.load8_s i32.load8_u i32.load16_s i32.load16_u i64.load8_s i64.load8_u i64.load16_s i64.load16_u i64.load32_s i64.load32_u i32.store i64.store f32.store f64.store i32.store8 i32.store16 i64.store8 i64.store16 i64.store32"
+fn ws_sats() = "i32.trunc_sat_f32_s i32.trunc_sat_f32_u i32.trunc_sat_f64_s i32.trunc_sat_f64_u i64.trunc_sat_f32_s i64.trunc_sat_f32_u i64.trunc_sat_f64_s i64.trunc_sat_f64_u"
+fn ws_plains() = "unreachable:0 nop:1 return:15 drop:26 ref.is_null:209"
+fn ws_opmap() = ws_names(ws_plains().split(" "), 0, 0, ws_names(ws_sats().split(" "), 0, 2, ws_names(ws_mems().split(" "), 40, 1, ws_names(ws_nums().split(" "), 69, 0, map_new()))))
+## k: 0 nothing after it, 1 a place in memory, 2 after the byte fc
+fn ws_names(xs, n, k, m) = match xs
+    Nil        => m
+    Cons(h, t) => let c = ws_find(h, 0, 58, 58) in if c < 0 then ws_names(t, n + 1, k, map_put(m, h, {k: k, n: n})) else ws_names(t, n, k, map_put(m, slice(h, 0, c), {k: 0, n: ws_idec(slice(h, c + 1, count(h)), 0, 0)}))
+fn ws_vt(s) = if s == "i32" then chr(127) else if s == "i64" then chr(126) else if s == "f32" then chr(125) else if s == "f64" then chr(124) else if s == "funcref" or s == "func" then chr(112) else if s == "externref" or s == "extern" then chr(111) else if s == "v128" then chr(123) else ctfail("spec: the type {s}\n")
+
+## --- a module as text to bytes -------------------------------------------------------------------------------------------------------------------------
+## w: ops, the names (maps in cells) of types, functions, tables, memories, globals, elements, data; types: [{sig, n}] in ty; the sections in cells of lists
+fn wt_new(ops) = {ops: ops, tn: cell(map_new()), fnm: cell(map_new()), tb: cell(map_new()), mm: cell(map_new()), gl: cell(map_new()), el: cell(map_new()), da: cell(map_new()), ty: cell(Nil), nty: cell(0), nf: cell(0), nt: cell(0), nm: cell(0), ng: cell(0), ne: cell(0), nd: cell(0), im: cell(Nil), fs: cell(Nil), ts: cell(Nil), ms: cell(Nil), gs: cell(Nil), xs: cell(Nil), st: cell(Nil), es: cell(Nil), cs: cell(Nil), ds: cell(Nil), usedata: cell(false)}
+fn wt_add(c, v) = c.set(Cons(v, c.get()))
+fn wt_name(c, n, id) = let z = if id == "" then c.get() else c.set(map_put(c.get(), id, n)) in n
+fn wt_next(c) = let n = c.get() in let z = c.set(n + 1) in n
+fn wt_ix(c, s) = if count(s) > 0 and ord_at(s, 0) == 36 then (if map_has(c.get(), s) == 1 then map_get(c.get(), s) else ctfail("spec: unknown name {s}\n")) else ws_int(s)
+fn wt_vec(xs) = let r = ws_rev(xs, Nil) in ws_leb(ws_len(r, 0)) + str_join(r, "")
+fn wt_sec(id, body) = chr(id) + ws_leb(count(body)) + body
+fn wt_secv(id, c) = if c.get() == Nil then "" else wt_sec(id, wt_vec(c.get()))
+## (param $x i32) (param i32 i64) .. (result ..): {ps, rs (texts of type bytes), names [{id, i}], rest}
+fn wt_sigf(xs, ps, rs, names) = match xs
+    Nil        => {ps: ps, rs: rs, names: names, rest: Nil}
+    Cons(h, t) => if ws_head(h) == "param" then (let a = ws_tail(h) in if ws_isid(a) then wt_sigf(t, ps + ws_vt(ws_atom(ws_nth(a, 1))), rs, Cons({id: ws_id(a), i: count(ps)}, names)) else wt_sigf(t, ps + wt_vts(a, ""), rs, names)) else if ws_head(h) == "result" then wt_sigf(t, ps, rs + wt_vts(ws_tail(h), ""), names) else {ps: ps, rs: rs, names: names, rest: xs}
+fn wt_vts(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wt_vts(t, acc + ws_vt(ws_atom(h)))
+fn wt_sigb(ps, rs) = chr(96) + ws_leb(count(ps)) + ps + ws_leb(count(rs)) + rs
+fn wt_addty(w, ps, rs) = let z = wt_add(w.ty, {ps: ps, rs: rs}) in wt_next(w.nty)
+fn wt_findty(ts, i, ps, rs, best) = match ts
+    Nil        => best
+    Cons(h, t) => wt_findty(t, i - 1, ps, rs, if h.ps == ps and h.rs == rs then i else best)
+## (type $t)? (param ..)* (result ..)*: {ix, names, np, rest}
+fn wt_use(w, xs) =
+    if ws_nxt(xs) == "type" then
+        let i = wt_ix(w.tn, ws_atom(ws_nth(ws_tail(ws_nth(xs, 0)), 0))) in
+        let r = wt_sigf(ws_drop(xs, 1), "", "", Nil) in
+        let n = w.nty.get() in
+        let np = if i < n and i >= 0 then count((ws_nth(w.ty.get(), n - 1 - i)).ps) else 0 in
+        {ix: i, names: r.names, np: np, rest: r.rest, ps: r.ps, rs: r.rs}
+    else
+        let r = wt_sigf(xs, "", "", Nil) in
+        let k = wt_findty(w.ty.get(), w.nty.get() - 1, r.ps, r.rs, 0 - 1) in
+        {ix: if k >= 0 then k else wt_addty(w, r.ps, r.rs), names: r.names, np: count(r.ps), rest: r.rest, ps: r.ps, rs: r.rs}
+## (export "a") .. (import "m" "n")? in front of a field: {ex, im, rest}
+fn wt_inl(xs, ex) = if ws_nxt(xs) == "export" then wt_inl(ws_drop(xs, 1), Cons(ws_text(ws_nth(ws_tail(ws_nth(xs, 0)), 0)), ex)) else if ws_nxt(xs) == "import" then (let a = ws_tail(ws_nth(xs, 0)) in {ex: ex, im: [wt_str(ws_text(ws_nth(a, 0))) + wt_str(ws_text(ws_nth(a, 1)))], rest: ws_drop(xs, 1)}) else {ex: ex, im: Nil, rest: xs}
+fn wt_str(s) = ws_leb(count(s)) + s
+fn wt_exps(w, ex, k, i) = match ex
+    Nil        => 0
+    Cons(h, t) => let a = wt_exps(w, t, k, i) in let z = wt_add(w.xs, wt_str(h) + chr(k) + ws_leb(i)) in 0
+## the first pass gives each field its number and name
+fn wt_pass1(w, fs) = match fs
+    Nil        => 0
+    Cons(f, t) =>
+        let k = ws_head(f) in
+        let a = ws_tail(f) in
+        let id = ws_id(a) in
+        let z = (if k == "type" then (let d = ws_nth(ws_noid(a), 0) in let r = wt_sigf(ws_tail(d), "", "", Nil) in wt_name(w.tn, wt_addty(w, r.ps, r.rs), id)) else if k == "import" then (let d = ws_nth(a, 2) in wt_number(w, ws_head(d), ws_id(ws_tail(d)))) else wt_number(w, k, id)) in
+        wt_pass1(w, t)
+fn wt_number(w, k, id) = if k == "func" then wt_name(w.fnm, wt_next(w.nf), id) else if k == "table" then wt_name(w.tb, wt_next(w.nt), id) else if k == "memory" then wt_name(w.mm, wt_next(w.nm), id) else if k == "global" then wt_name(w.gl, wt_next(w.ng), id) else if k == "elem" then wt_name(w.el, wt_next(w.ne), id) else if k == "data" then wt_name(w.da, wt_next(w.nd), id) else 0
+fn wt_lims(xs) = let a = ws_int(ws_atom(ws_nth(xs, 0))) in if ws_isat(ws_drop(xs, 1)) and ord_at(ws_atom(ws_nth(xs, 1)), 0) < 58 then {b: chr(1) + ws_leb(a) + ws_leb(ws_int(ws_atom(ws_nth(xs, 1)))), rest: ws_drop(xs, 2)} else {b: chr(0) + ws_leb(a), rest: ws_drop(xs, 1)}
+fn wt_gty(x) = if ws_head(x) == "mut" then ws_vt(ws_atom(ws_nth(ws_tail(x), 0))) + chr(1) else ws_vt(ws_atom(x)) + chr(0)
+fn wt_tty(xs) = let l = wt_lims(xs) in ws_vt(ws_atom(ws_nth(l.rest, 0))) + l.b
+fn wt_pass2(w, fs, c) = match fs
+    Nil        => 0
+    Cons(f, t) =>
+        let k = ws_head(f) in
+        let a = if k == "start" then ws_tail(f) else ws_noid(ws_tail(f)) in
+        let n = wt_field(w, k, a, c) in
+        wt_pass2(w, t, n)
+## c: the numbers of the next function, table, memory, global, segment
+fn wt_field(w, k, a, c) =
+    if k == "func" then
+        let z = wt_func(w, a, c.f) in
+        {c with f: c.f + 1}
+    else if k == "import" then
+        let n = wt_str(ws_text(ws_nth(a, 0))) + wt_str(ws_text(ws_nth(a, 1))) in
+        let d = ws_nth(a, 2) in
+        let b = ws_noid(ws_tail(d)) in
+        let q = ws_head(d) in
+        let z = wt_add(w.im, n + wt_impd(w, q, b)) in
+        if q == "func" then {c with f: c.f + 1} else if q == "table" then {c with t: c.t + 1} else if q == "memory" then {c with m: c.m + 1} else {c with g: c.g + 1}
+    else if k == "table" then
+        let r = wt_inl(a, Nil) in
+        let z = wt_exps(w, r.ex, 1, c.t) in
+        let y = (if r.im != Nil then wt_add(w.im, ws_nth(r.im, 0) + chr(1) + wt_tty(r.rest)) else if ws_isat(r.rest) and ord_at(ws_atom(ws_nth(r.rest, 0)), 0) >= 58 then wt_tabel(w, r.rest, c.t) else wt_add(w.ts, wt_tty(r.rest))) in
+        {c with t: c.t + 1}
+    else if k == "memory" then
+        let r = wt_inl(a, Nil) in
+        let z = wt_exps(w, r.ex, 2, c.m) in
+        let y = (if r.im != Nil then wt_add(w.im, ws_nth(r.im, 0) + chr(2) + (wt_lims(r.rest)).b) else if ws_nxt(r.rest) == "data" then wt_memda(w, wt_strs(ws_tail(ws_nth(r.rest, 0)), Nil), c.m) else wt_add(w.ms, (wt_lims(r.rest)).b)) in
+        {c with m: c.m + 1}
+    else if k == "global" then
+        let r = wt_inl(a, Nil) in
+        let z = wt_exps(w, r.ex, 3, c.g) in
+        let g = wt_gty(ws_nth(r.rest, 0)) in
+        let y = (if r.im != Nil then wt_add(w.im, ws_nth(r.im, 0) + chr(3) + g) else wt_add(w.gs, g + wt_expr(w, ws_drop(r.rest, 1)))) in
+        {c with g: c.g + 1}
+    else if k == "export" then
+        let d = ws_nth(a, 1) in
+        let q = ws_head(d) in
+        let s = ws_atom(ws_nth(ws_tail(d), 0)) in
+        let z = wt_add(w.xs, wt_str(ws_text(ws_nth(a, 0))) + (if q == "func" then chr(0) + ws_leb(wt_ix(w.fnm, s)) else if q == "table" then chr(1) + ws_leb(wt_ix(w.tb, s)) else if q == "memory" then chr(2) + ws_leb(wt_ix(w.mm, s)) else chr(3) + ws_leb(wt_ix(w.gl, s)))) in
+        c
+    else if k == "start" then
+        let z = wt_add(w.st, ws_leb(wt_ix(w.fnm, ws_atom(ws_nth(a, 0))))) in
+        c
+    else if k == "elem" then
+        let z = wt_elem(w, a) in
+        c
+    else if k == "data" then
+        let z = wt_data(w, a) in
+        c
+    else if k == "type" then
+        c
+    else
+        ctfail("spec: the field {k}\n")
+fn wt_impd(w, q, b) = if q == "func" then chr(0) + ws_leb((wt_use(w, b)).ix) else if q == "table" then chr(1) + wt_tty(b) else if q == "memory" then chr(2) + (wt_lims(b)).b else if q == "global" then chr(3) + wt_gty(ws_nth(b, 0)) else ctfail("spec: an import of {q}\n")
+fn wt_strs(xs, acc) = match xs
+    Nil        => str_join(ws_rev(acc, Nil), "")
+    Cons(h, t) => wt_strs(t, Cons(ws_text(h), acc))
+fn wt_memda(w, s, m) = let p = (count(s) + 65535) / 65536 in let z = wt_add(w.ms, chr(1) + ws_leb(p) + ws_leb(p)) in let y = wt_next(w.nd) in wt_add(w.ds, chr(0) + chr(65) + chr(0) + chr(11) + wt_str(s))
+## (table reftype (elem ..))
+fn wt_tabel(w, xs, i) =
+    let ty = ws_vt(ws_atom(ws_nth(xs, 0))) in
+    let es = ws_tail(ws_nth(xs, 1)) in
+    let n = ws_len(es, 0) in
+    let z = wt_add(w.ts, ty + chr(1) + ws_leb(n) + ws_leb(n)) in
+    let y = wt_next(w.ne) in
+    let off = chr(65) + chr(0) + chr(11) in
+    if es != Nil and ws_isat(es) then wt_add(w.es, chr(2) + ws_leb(i) + off + chr(0) + wt_fixs(w, es)) else wt_add(w.es, chr(6) + ws_leb(i) + off + ty + wt_exprs(w, es))
+fn wt_fixs(w, es) = ws_leb(ws_len(es, 0)) + wt_fixg(w, es, "")
+fn wt_fixg(w, es, acc) = match es
+    Nil        => acc
+    Cons(h, t) => wt_fixg(w, t, acc + ws_leb(wt_ix(w.fnm, ws_atom(h))))
+fn wt_exprs(w, es) = ws_leb(ws_len(es, 0)) + wt_exprg(w, es, "")
+fn wt_exprg(w, es, acc) = match es
+    Nil        => acc
+    Cons(h, t) => wt_exprg(w, t, acc + (if ws_head(h) == "item" then wt_expr(w, ws_tail(h)) else wt_expr(w, Cons(h, Nil))))
+## a constant expression
+fn wt_expr(w, xs) = let o = strb_new() in let r = wt_code(w, wt_ctx0(), xs, o) in strb_text(r) + chr(11)
+fn wt_off(w, x) = if ws_head(x) == "offset" then wt_expr(w, ws_tail(x)) else wt_expr(w, Cons(x, Nil))
+fn wt_elem(w, a) =
+    if ws_isat(a) and ws_atom(ws_nth(a, 0)) == "declare" then
+        wt_eltail(w, ws_drop(a, 1), 3, "")
+    else if ws_nxt(a) == "table" then
+        wt_eltail(w, ws_drop(a, 2), 2, ws_leb(wt_ix(w.tb, ws_atom(ws_nth(ws_tail(ws_nth(a, 0)), 0)))) + wt_off(w, ws_nth(a, 1)))
+    else if ws_isat(a) and a != Nil and (ord_at(ws_atom(ws_nth(a, 0)), 0) == 36 or ord_at(ws_atom(ws_nth(a, 0)), 0) < 58) then
+        wt_eltail(w, ws_drop(a, 2), 2, ws_leb(wt_ix(w.tb, ws_atom(ws_nth(a, 0)))) + wt_off(w, ws_nth(a, 1)))
+    else if a != Nil and ws_isls(ws_nth(a, 0)) then
+        wt_eltail(w, ws_drop(a, 1), 0, wt_off(w, ws_nth(a, 0)))
+    else
+        wt_eltail(w, a, 1, "")
+fn wt_eltail(w, a, f, off) =
+    let k = if ws_isat(a) then ws_atom(ws_nth(a, 0)) else "" in
+    if k == "funcref" or k == "externref" then
+        let e = wt_exprs(w, ws_drop(a, 1)) in
+        (if f == 0 then (if k == "funcref" then wt_add(w.es, chr(4) + off + e) else wt_add(w.es, chr(6) + chr(0) + off + ws_vt(k) + e)) else wt_add(w.es, chr(f + 4) + off + ws_vt(k) + e))
+    else
+        let e = wt_fixs(w, if k == "func" then ws_drop(a, 1) else a) in
+        wt_add(w.es, chr(f) + off + (if f == 0 then "" else chr(0)) + e)
+fn wt_data(w, a) =
+    if ws_nxt(a) == "memory" then
+        let i = wt_ix(w.mm, ws_atom(ws_nth(ws_tail(ws_nth(a, 0)), 0))) in
+        wt_add(w.ds, (if i == 0 then chr(0) else chr(2) + ws_leb(i)) + wt_off(w, ws_nth(a, 1)) + wt_str(wt_strs(ws_drop(a, 2), Nil)))
+    else if ws_isat(a) then
+        let i = wt_ix(w.mm, ws_atom(ws_nth(a, 0))) in
+        wt_add(w.ds, (if i == 0 then chr(0) else chr(2) + ws_leb(i)) + wt_off(w, ws_nth(a, 1)) + wt_str(wt_strs(ws_drop(a, 2), Nil)))
+    else if a != Nil and ws_isls(ws_nth(a, 0)) then
+        wt_add(w.ds, chr(0) + wt_off(w, ws_nth(a, 0)) + wt_str(wt_strs(ws_drop(a, 1), Nil)))
+    else
+        wt_add(w.ds, chr(1) + wt_str(wt_strs(a, Nil)))
+fn wt_func(w, a, i) =
+    let r = wt_inl(a, Nil) in
+    let z = wt_exps(w, r.ex, 0, i) in
+    let u = wt_use(w, r.rest) in
+    if r.im != Nil then
+        wt_add(w.im, ws_nth(r.im, 0) + chr(0) + ws_leb(u.ix))
+    else
+        let y = wt_add(w.fs, ws_leb(u.ix)) in
+        let l = wt_locals(u.rest, "", wt_lnames(u.names, map_new()), u.np) in
+        let o = wt_code(w, {l: l.names, lb: Nil}, l.rest, strb_new()) in
+        let b = wt_lvec(l.tys) + strb_text(o) + chr(11) in
+        wt_add(w.cs, wt_str(b))
+fn wt_lnames(ns, m) = match ns
+    Nil        => m
+    Cons(h, t) => wt_lnames(t, map_put(m, h.id, h.i))
+fn wt_lvec(ts) = ws_leb(count(ts)) + wt_lvecg(ts, 0, "")
+fn wt_lvecg(ts, i, acc) = if i >= count(ts) then acc else wt_lvecg(ts, i + 1, acc + chr(1) + at(ts, i))
+fn wt_locals(xs, tys, names, np) =
+    if ws_nxt(xs) != "local" then
+        {tys: tys, names: names, rest: xs}
+    else
+        let a = ws_tail(ws_nth(xs, 0)) in
+        if ws_isid(a) then wt_locals(ws_drop(xs, 1), tys + ws_vt(ws_atom(ws_nth(a, 1))), map_put(names, ws_id(a), np + count(tys)), np) else wt_locals(ws_drop(xs, 1), tys + wt_vts(a, ""), names, np)
+
+## --- code: x = {l: names of locals, lb: names of the open blocks} --------------------------------------------------------------------------------------------
+fn wt_ctx0() = {l: map_new(), lb: Nil}
+fn wt_code(w, x, xs, o) = match xs
+    Nil        => o
+    Cons(h, t) => if ws_isls(h) then wt_code(w, x, t, wt_fold(w, x, h, o)) else wt_plain(w, x, ws_atom(h), t, o)
+fn wt_lab(lb, s) = if ord_at(s, 0) == 36 then wt_labf(lb, s, 0) else ws_int(s)
+fn wt_labf(lb, s, n) = match lb
+    Nil        => ctfail("spec: unknown label {s}\n")
+    Cons(h, t) => if h == s then n else wt_labf(t, s, n + 1)
+fn wt_btype(w, xs) =
+    if ws_nxt(xs) != "type" and ws_nxt(xs) != "param" and ws_nxt(xs) != "result" then
+        {b: chr(64), rest: xs}
+    else
+        let r = wt_sigf(xs, "", "", Nil) in
+        if ws_nxt(xs) != "type" and r.ps == "" and count(r.rs) == 1 then {b: r.rs, rest: r.rest} else let u = wt_use(w, xs) in {b: ws_sleb(u.ix), rest: u.rest}
+fn wt_opb(k) = if k == "block" then chr(2) else if k == "loop" then chr(3) else chr(4)
+fn wt_isblk(k) = k == "block" or k == "loop" or k == "if"
+fn wt_fold(w, x, h, o) =
+    let k = ws_head(h) in
+    let a = ws_tail(h) in
+    if wt_isblk(k) then
+        let id = ws_id(a) in
+        let b = wt_btype(w, ws_noid(a)) in
+        let y = {x with lb: Cons(id, x.lb)} in
+        if k == "if" then
+            let c = wt_conds(w, x, b.rest, o) in
+            let o2 = strb_add(c.o, chr(4) + b.b) in
+            let o3 = wt_code(w, y, ws_tail(ws_nth(c.rest, 0)), o2) in
+            let e = ws_drop(c.rest, 1) in
+            let o4 = (if e == Nil then o3 else wt_code(w, y, ws_tail(ws_nth(e, 0)), strb_add(o3, chr(5)))) in
+            strb_add(o4, chr(11))
+        else
+            strb_add(wt_code(w, y, b.rest, strb_add(o, wt_opb(k) + b.b)), chr(11))
+    else
+        let i = wt_imm(w, x, k, a) in
+        strb_add(wt_code(w, x, i.rest, o), i.b)
+fn wt_conds(w, x, xs, o) = if ws_nxt(xs) == "then" then {o: o, rest: xs} else wt_conds(w, x, ws_drop(xs, 1), wt_fold(w, x, ws_nth(xs, 0), o))
+fn wt_plain(w, x, k, t, o) =
+    if wt_isblk(k) then
+        let id = ws_id(t) in
+        let b = wt_btype(w, ws_noid(t)) in
+        wt_code(w, {x with lb: Cons(id, x.lb)}, b.rest, strb_add(o, wt_opb(k) + b.b))
+    else if k == "end" then
+        wt_code(w, {x with lb: ws_drop(x.lb, 1)}, ws_noid(t), strb_add(o, chr(11)))
+    else if k == "else" then
+        wt_code(w, x, ws_noid(t), strb_add(o, chr(5)))
+    else
+        let i = wt_imm(w, x, k, t) in
+        wt_code(w, x, i.rest, strb_add(o, i.b))
+fn wt_isix(xs) = ws_isat(xs) and (let c = ord_at(ws_atom(ws_nth(xs, 0)), 0) in c == 36 or c >= 48 and c <= 57)
+fn wt_labels(lb, xs, acc) = if wt_isix(xs) then wt_labels(lb, ws_drop(xs, 1), Cons(ws_leb(wt_lab(lb, ws_atom(ws_nth(xs, 0)))), acc)) else {ls: acc, rest: xs}
+fn wt_memarg(xs, off, al) = if ws_isat(xs) and str_starts(ws_atom(ws_nth(xs, 0)), "offset=") then wt_memarg(ws_drop(xs, 1), ws_int(slice(ws_atom(ws_nth(xs, 0)), 7, 99)), al) else if ws_isat(xs) and str_starts(ws_atom(ws_nth(xs, 0)), "align=") then wt_memarg(ws_drop(xs, 1), off, ws_int(slice(ws_atom(ws_nth(xs, 0)), 6, 99))) else {off: off, al: al, rest: xs}
+fn str_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn wt_log(n, k) = if n <= 1 then k else wt_log(n / 2, k + 1)
+fn wt_natural(n) = ord_at("23230011001122232301012", n - 40) - 48
+fn wt_opt(c, xs) = if wt_isix(xs) then {i: wt_ix(c, ws_atom(ws_nth(xs, 0))), rest: ws_drop(xs, 1)} else {i: 0, rest: xs}
+## the instruction k with what follows it in the text: {b, rest}
+fn wt_imm(w, x, k, t) =
+    if map_has(w.ops, k) == 1 then
+        let e = map_get(w.ops, k) in
+        if e.k == 1 then
+            let m = wt_memarg(t, 0, 0) in
+            {b: chr(e.n) + ws_leb(if m.al == 0 then wt_natural(e.n) else wt_log(m.al, 0)) + ws_leb(m.off), rest: m.rest}
+        else
+            {b: (if e.k == 2 then chr(252) else "") + chr(e.n), rest: t}
+    else
+        let r1 = ws_drop(t, 1) in
+        let a = if ws_isat(t) then ws_atom(ws_nth(t, 0)) else "" in
+        if k == "local.get" then
+            {b: chr(32) + ws_leb(wt_loc(x, a)), rest: r1}
+        else if k == "local.set" then
+            {b: chr(33) + ws_leb(wt_loc(x, a)), rest: r1}
+        else if k == "local.tee" then
+            {b: chr(34) + ws_leb(wt_loc(x, a)), rest: r1}
+        else if k == "i32.const" then
+            {b: chr(65) + ws_sleb(ws_sx32(ws_int(a))), rest: r1}
+        else if k == "i64.const" then
+            {b: chr(66) + ws_sleb(ws_int(a)), rest: r1}
+        else if k == "f32.const" then
+            {b: chr(67) + ws_le(ws_float(a, 24), 4), rest: r1}
+        else if k == "f64.const" then
+            {b: chr(68) + ws_le(ws_float(a, 53), 8), rest: r1}
+        else if k == "call" then
+            {b: chr(16) + ws_leb(wt_ix(w.fnm, a)), rest: r1}
+        else if k == "br" then
+            {b: chr(12) + ws_leb(wt_lab(x.lb, a)), rest: r1}
+        else if k == "br_if" then
+            {b: chr(13) + ws_leb(wt_lab(x.lb, a)), rest: r1}
+        else if k == "global.get" then
+            {b: chr(35) + ws_leb(wt_ix(w.gl, a)), rest: r1}
+        else if k == "global.set" then
+            {b: chr(36) + ws_leb(wt_ix(w.gl, a)), rest: r1}
+        else if k == "br_table" then
+            let l = wt_labels(x.lb, t, Nil) in
+            {b: chr(14) + wt_vec(ws_drop(l.ls, 1)) + ws_nth(l.ls, 0), rest: l.rest}
+        else if k == "call_indirect" then
+            let q = wt_opt(w.tb, t) in
+            let u = wt_use(w, q.rest) in
+            {b: chr(17) + ws_leb(u.ix) + ws_leb(q.i), rest: u.rest}
+        else if k == "select" then
+            (if ws_nxt(t) == "result" then (let r = wt_sigf(t, "", "", Nil) in {b: chr(28) + ws_leb(count(r.rs)) + r.rs, rest: r.rest}) else {b: chr(27), rest: t})
+        else if k == "memory.size" then
+            {b: chr(63) + chr(0), rest: (wt_opt(w.mm, t)).rest}
+        else if k == "memory.grow" then
+            {b: chr(64) + chr(0), rest: (wt_opt(w.mm, t)).rest}
+        else if k == "memory.fill" then
+            {b: chr(252) + chr(11) + chr(0), rest: t}
+        else if k == "memory.copy" then
+            {b: chr(252) + chr(10) + chr(0) + chr(0), rest: t}
+        else if k == "memory.init" then
+            let z = w.usedata.set(true) in
+            {b: chr(252) + chr(8) + ws_leb(wt_ix(w.da, a)) + chr(0), rest: r1}
+        else if k == "data.drop" then
+            let z = w.usedata.set(true) in
+            {b: chr(252) + chr(9) + ws_leb(wt_ix(w.da, a)), rest: r1}
+        else if k == "elem.drop" then
+            {b: chr(252) + chr(13) + ws_leb(wt_ix(w.el, a)), rest: r1}
+        else if k == "table.init" then
+            (if wt_isix(r1) then {b: chr(252) + chr(12) + ws_leb(wt_ix(w.el, ws_atom(ws_nth(r1, 0)))) + ws_leb(wt_ix(w.tb, a)), rest: ws_drop(r1, 1)} else {b: chr(252) + chr(12) + ws_leb(wt_ix(w.el, a)) + chr(0), rest: r1})
+        else if k == "table.copy" then
+            (if wt_isix(t) then {b: chr(252) + chr(14) + ws_leb(wt_ix(w.tb, a)) + ws_leb(wt_ix(w.tb, ws_atom(ws_nth(r1, 0)))), rest: ws_drop(r1, 1)} else {b: chr(252) + chr(14) + chr(0) + chr(0), rest: t})
+        else if k == "table.get" or k == "table.set" then
+            let q = wt_opt(w.tb, t) in
+            {b: chr(if k == "table.get" then 37 else 38) + ws_leb(q.i), rest: q.rest}
+        else if k == "table.grow" or k == "table.size" or k == "table.fill" then
+            let q = wt_opt(w.tb, t) in
+            {b: chr(252) + chr(if k == "table.grow" then 15 else if k == "table.size" then 16 else 17) + ws_leb(q.i), rest: q.rest}
+        else if k == "ref.null" then
+            {b: chr(208) + ws_vt(a), rest: r1}
+        else if k == "ref.func" then
+            {b: chr(210) + ws_leb(wt_ix(w.fnm, a)), rest: r1}
+        else
+            ctfail("spec: the instruction '{k}'\n")
+fn wt_loc(x, s) = if ord_at(s, 0) == 36 then (if map_has(x.l, s) == 1 then map_get(x.l, s) else ctfail("spec: unknown local {s}\n")) else ws_int(s)
+fn wt_types(ts, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => wt_types(t, Cons(wt_sigb(h.ps, h.rs), acc))
+fn wt_module(ops, fs) =
+    let w = wt_new(ops) in
+    let a = wt_pass1(w, fs) in
+    let b = wt_pass2(w, fs, {f: 0, t: 0, m: 0, g: 0}) in
+    let ts = wt_types(w.ty.get(), Nil) in
+    let ty = if ts == Nil then "" else wt_sec(1, ws_leb(ws_len(ts, 0)) + str_join(ts, "")) in
+    chr(0) + "asm" + chr(1) + chr(0) + chr(0) + chr(0) + ty + wt_secv(2, w.im) + wt_secv(3, w.fs) + wt_secv(4, w.ts) + wt_secv(5, w.ms) + wt_secv(6, w.gs) + wt_secv(7, w.xs) + (if w.st.get() == Nil then "" else wt_sec(8, ws_nth(w.st.get(), 0))) + wt_secv(9, w.es) + (if w.usedata.get() then wt_sec(12, ws_leb(ws_len(w.ds.get(), 0))) else "") + wt_secv(10, w.cs) + wt_secv(11, w.ds)
+
+## --- the scripts -----------------------------------------------------------------------------------------------------------------------------------------------
+fn sp_print(sig) = wasm_fn_bits(sig, fn(m, a) => Nil)
+fn sp_env(st) = {gi: wasm_global(st, I32(666), false), gl: wasm_global(st, I64(666), false), gf: wasm_global(st, F32(f64("666.6")), false), gd: wasm_global(st, F64(f64("666.6")), false), t: wasm_table(st, "r", 10, 20), m: wasm_memory(st, 1, 2)}
+fn sp_base(st) = let e = sp_env(st) in [wasm_import("spectest", "print", sp_print(":")), wasm_import("spectest", "print_i32", sp_print("i:")), wasm_import("spectest", "print_i64", sp_print("I:")), wasm_import("spectest", "print_f32", sp_print("f:")), wasm_import("spectest", "print_f64", sp_print("F:")), wasm_import("spectest", "print_i32_f32", sp_print("if:")), wasm_import("spectest", "print_f64_f64", sp_print("FF:")), wasm_import("spectest", "global_i32", e.gi), wasm_import("spectest", "global_i64", e.gl), wasm_import("spectest", "global_f32", e.gf), wasm_import("spectest", "global_f64", e.gd), wasm_import("spectest", "table", e.t), wasm_import("spectest", "memory", e.m)]
+fn sp_new(ops, name, src) =
+    let st = wasm_store({wasm_limits() with pages: 200000, table: 20000000, ms: 0}) in
+    {ops: ops, name: name, src: src, show: os_getenv("LUME_SPEC_SHOW") == "1", st: st, imports: cell(sp_base(st)), last: cell(Nil), byid: cell(map_new()), ok: cell(0), bad: cell(0), out: cell(0)}
+fn sp_line(s, i, e, n) = if i >= e then n else sp_line(s, i + 1, e, if ord_at(s, i) == 10 then n + 1 else n)
+fn sp_bad(t, x, why) = let a = t.bad.set(t.bad.get() + 1) in let b = if t.bad.get() <= 12 then emit(t.name + ":" + str(sp_line(t.src, 0, ws_pos(x), 1)) + ": " + why + "\n") else 0 in 0
+fn sp_ok(t) = let a = t.ok.set(t.ok.get() + 1) in 0
+fn sp_skip(t) = let a = t.out.set(t.out.get() + 1) in 0
+## the bytes of (module ..), without its name
+fn sp_bytes(t, x) =
+    let a = ws_noid(ws_tail(x)) in
+    let k = if ws_isat(a) then ws_atom(ws_nth(a, 0)) else "" in
+    if k == "binary" then wt_strs(ws_drop(a, 1), Nil) else if k == "quote" then wt_module(t.ops, (let fs = (ws_forms(wt_strs(ws_drop(a, 1), Nil), 0, Nil)).xs in if ws_nxt(fs) == "module" then ws_noid(ws_tail(ws_nth(fs, 0))) else fs)) else wt_module(t.ops, a)
+fn sp_quoted(x) = let a = ws_noid(ws_tail(x)) in ws_isat(a) and ws_atom(ws_nth(a, 0)) == "quote"
+fn sp_load(t, x) = wasm_load(buf_from_str(sp_bytes(t, x)))
+fn sp_inst(t, x) = let m = sp_load(t, x) in if m.ok == 0 then {ok: 0, kind: "load", err: "refused at {m.at}: " + m.err, inst: Nil} else let p = wasm_new_in(t.st, m.mod, t.imports.get()) in {ok: p.ok, kind: p.kind, err: p.err, inst: p.inst}
+fn sp_who(t, a) = if ws_isid(a) then map_get(t.byid.get(), ws_id(a)) else t.last.get()
+## the exports of an instance as imports of the module `name`
+fn sp_reg(i, name, es, acc) = match es
+    Nil        => acc
+    Cons(e, t) => sp_reg(i, name, t, Cons(wasm_import(name, e.name, wasm_export(i, e.name)), acc))
+fn sp_bits(x) = let k = ws_head(x) in let a = ws_atom(ws_nth(ws_tail(x), 0)) in if k == "i32.const" then ws_sx32(ws_int(a)) else if k == "i64.const" then ws_int(a) else if k == "f32.const" then ws_float(a, 24) else if k == "f64.const" then ws_float(a, 53) else if k == "ref.null" then 0 else if k == "ref.extern" or k == "ref.host" then ws_int(a) + 1 else ctfail("spec: the value {k}\n")
+fn sp_args(xs, acc) = match xs
+    Nil        => ws_rev(acc, Nil)
+    Cons(h, t) => sp_args(t, Cons(sp_bits(h), acc))
+fn sp_act(t, x) =
+    let k = ws_head(x) in
+    let a = ws_tail(x) in
+    let i = sp_who(t, a) in
+    let b = ws_noid(a) in
+    if i == Nil then
+        {ok: 0, kind: "none", err: "there is no instance", bits: Nil}
+    else if k == "invoke" then
+        let r = wasm_call_bits(i, ws_text(ws_nth(b, 0)), sp_args(ws_drop(b, 1), Nil)) in
+        {ok: r.ok, kind: r.kind, err: r.err, bits: r.bits}
+    else
+        let r = wasm_global_bits(i, ws_text(ws_nth(b, 0))) in
+        {ok: if r == Nil then 0 else 1, kind: "", err: "", bits: r}
+fn sp_same(e, b) =
+    let k = ws_head(e) in
+    let a = if ws_tail(e) == Nil then "" else ws_atom(ws_nth(ws_tail(e), 0)) in
+    if k == "f32.const" and a == "nan:canonical" then
+        bit_and(b, 2147483647) == 2143289344
+    else if k == "f32.const" and a == "nan:arithmetic" then
+        bit_and(b, 2143289344) == 2143289344
+    else if k == "f64.const" and a == "nan:canonical" then
+        bit_and(b, 9223372036854775807) == 9221120237041090560
+    else if k == "f64.const" and a == "nan:arithmetic" then
+        bit_and(b, 9221120237041090560) == 9221120237041090560
+    else if k == "ref.func" or k == "ref.extern" and a == "" then
+        b != 0
+    else
+        sp_bits(e) == b
+fn sp_all(es, bs) = match es
+    Nil        => bs == Nil
+    Cons(e, t) => match bs
+        Nil        => false
+        Cons(b, r) => sp_same(e, b) and sp_all(t, r)
+fn sp_cmd(t, x) =
+    let k = ws_head(x) in
+    let a = ws_tail(x) in
+    if k == "module" then
+        let r = sp_inst(t, x) in
+        let z = t.last.set(r.inst) in
+        let y = if ws_isid(a) then t.byid.set(map_put(t.byid.get(), ws_id(a), r.inst)) else 0 in
+        if r.ok == 1 then sp_ok(t) else sp_bad(t, x, "a good module: " + r.err)
+    else if k == "register" then
+        let i = sp_who(t, ws_drop(a, 1)) in
+        let z = t.imports.set(sp_reg(i, ws_text(ws_nth(a, 0)), wasm_exports(i.m), t.imports.get())) in
+        0
+    else if k == "invoke" or k == "get" then
+        let r = sp_act(t, x) in
+        if r.ok == 1 then sp_ok(t) else sp_bad(t, x, r.kind + " " + r.err)
+    else if k == "assert_return" then
+        let r = sp_act(t, ws_nth(a, 0)) in
+        if r.ok == 0 then sp_bad(t, x, r.kind + ": " + r.err) else if sp_all(ws_drop(a, 1), r.bits) then sp_ok(t) else sp_bad(t, x, "gave " + str(r.bits))
+    else if k == "assert_trap" or k == "assert_exhaustion" or k == "assert_unlinkable" or k == "assert_uninstantiable" then
+        let what = ws_nth(a, 0) in
+        let want = ws_text(ws_nth(a, 1)) in
+        let kind = if k == "assert_unlinkable" then "link" else "trap" in
+        let r = (if ws_head(what) == "module" then (let q = sp_inst(t, what) in {ok: q.ok, kind: q.kind, err: q.err}) else let q = sp_act(t, what) in {ok: q.ok, kind: q.kind, err: q.err}) in
+        if r.ok == 1 then sp_bad(t, x, "it is to fail: " + want) else if r.kind != kind or not (str_starts(r.err, want) or str_starts(want, r.err)) then sp_bad(t, x, "failed with " + r.kind + ": " + r.err + ", not with: " + want) else sp_ok(t)
+    else if k == "assert_invalid" or k == "assert_malformed" then
+        let m = ws_nth(a, 0) in
+        if sp_quoted(m) and k == "assert_malformed" then
+            sp_skip(t)
+        else
+            let r = sp_load(t, m) in
+            let y = if t.show then emit("refused: " + ws_text(ws_nth(a, 1)) + " | " + r.err + "\n") else 0 in
+            if r.ok == 1 then sp_bad(t, x, k + ": it was taken, not refused: " + ws_text(ws_nth(a, 1))) else sp_ok(t)
+    else
+        sp_bad(t, x, "the command " + k)
+fn sp_cmds(t, xs) = match xs
+    Nil        => 0
+    Cons(h, r) =>
+        let v = sp_try(fn(u) => sp_cmd(t, h)) in
+        let z = if v == "" then 0 else sp_bad(t, h, "stopped: " + v) in
+        sp_cmds(t, r)
+fn sp_try(f) = if (unsafe __lume_try_begin()) == 0 then (let v = f(0) in let z = __lume_try_end() in "") else __lume_try_msg()
+fn sp_base_(p, i) = if i < 0 or ord_at(p, i) == 47 then slice(p, i + 1, count(p)) else sp_base_(p, i - 1)
+## a file may be one module, without its parentheses
+fn sp_whole(xs) = let k = ws_nxt(xs) in if k == "func" or k == "memory" or k == "type" or k == "table" or k == "global" or k == "import" or k == "export" or k == "data" or k == "elem" then [Ls(Cons(At("module", 0), xs), 0)] else xs
+fn sp_files(ops, i, n, bad) =
+    if i >= n then
+        bad
+    else
+        let p = os_arg_at(i) in
+        let s = fs_read_file(p) in
+        let t = sp_new(ops, sp_base_(p, count(p) - 1), s) in
+        let z = if s == "" then sp_bad(t, At("", 0), "cannot be read") else sp_cmds(t, sp_whole((ws_forms(s, 0, Nil)).xs)) in
+        let y = emit(t.name + ": " + str(t.ok.get()) + " passed, " + str(t.bad.get()) + " failed, " + str(t.out.get()) + " left out\n") in
+        let x = flush() in
+        sp_files(ops, i + 1, n, bad + t.bad.get())
+let sp_result = sp_files(ws_opmap(), 1, os_arg_count(), 0)
+let sp_exit = if sp_result > 0 then os_exit(1) else 0

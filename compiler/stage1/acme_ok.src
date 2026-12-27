@@ -1,0 +1,233 @@
+## acme_ok.src -- std/acme running: an authority in Node that checks each message with its own crypto, proves the names itself (over TLS, HTTP or a
+## record) and signs the requests with OpenSSL; `httpd` gets its certificate, shows it, and has another before the first ends.
+## Needs Node and OpenSSL 3.4 or later (LUME_TEST_OPENSSL names another one); without them these tests pass and say nothing.
+use acme
+use httpd
+use http
+use json
+use text
+use tls
+use tlspki
+use netctl
+use hostio
+use lchameleon
+use testing
+
+fn ao_js() = """// an authority of ACME that believes nothing: node ca.js PORT OPENSSL DIR TLSPORT HTTPPORT
+const http = require('http'), tls = require('tls'), c = require('crypto'), fs = require('fs'), cp = require('child_process');
+const [port, ossl, dir, tlsp, httpp] = process.argv.slice(1), me = 'http://127.0.0.1:' + port, f = (n) => dir + '/' + n;
+const run = (...a) => cp.spawnSync(ossl, a, {{ encoding: 'utf8' });
+fs.writeFileSync(f('ca.cnf'), '[req]' + String.fromCharCode(10) + 'distinguished_name=d' + String.fromCharCode(10) + '[d]' + String.fromCharCode(10));
+let z = run('req', '-x509', '-config', f('ca.cnf'), '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=Lume test authority', '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', f('ca.key'), '-out', f('ca.tmp'), '-days', '2');
+if (z.status !== 0) {{ console.error(z.stderr); process.exit(1); } fs.renameSync(f('ca.tmp'), f('ca.pem'));
+let mode = 'ok', n = 0, refused = 0, aris = 0; const replaced = [];
+// the certificate a name of RFC 9773 says, by what Node reads in each
+const find = (id) => {{ const [k, s, more] = id.split('.').map((y) => Buffer.from(y, 'base64url').toString('hex')); if (more !== undefined || !k || !s) return -1;
+  return certs.findIndex((pem) => {{ const x = new c.X509Certificate(pem); return BigInt('0x' + x.serialNumber) === BigInt('0x' + s) && x.raw.toString('hex').includes('02' + (s.length / 2).toString(16).padStart(2, '0') + s) && new RegExp('0603551d2304..30..80' + (k.length / 2).toString(16).padStart(2, '0') + k).test(x.raw.toString('hex')); }); };
+const nonces = new Set(), accounts = [], orders = [], authz = [], certs = [], seen = [];
+const b64 = (s) => {{ if (!/^[A-Za-z0-9_-]*$/.test(s)) throw ['malformed', 'not base64url']; return Buffer.from(s, 'base64url'); };
+const nonce = () => {{ const x = c.randomBytes(12).toString('base64url'); nonces.add(x); return x; };
+const thumb = (j) => c.createHash('sha256').update(JSON.stringify({{ crv: j.crv, kty: j.kty, x: j.x, y: j.y })).digest('base64url');
+const no = (s, t, d, more) => {{ const e = {{ status: s, t, d, more }; return e; };
+const stamp = (t) => new Date(t).toISOString().replace(/[-:T]/g, '').slice(0, 14) + 'Z';
+const readjws = (q, body, url) => {{
+  if (q.headers['content-type'] !== 'application/jose+json') throw no(415, 'malformed', 'content type');
+  if (!q.headers['user-agent']) throw no(400, 'malformed', 'no user agent');
+  const j = JSON.parse(body); if (Object.keys(j).sort().join() !== 'payload,protected,signature') throw no(400, 'malformed', 'members');
+  const h = JSON.parse(b64(j.protected)); if (h.alg !== 'ES256') throw no(400, 'badSignatureAlgorithm', h.alg);
+  if (h.url !== url) throw no(401, 'unauthorized', 'url');
+  if (!nonces.delete(h.nonce)) throw no(400, 'badNonce', 'the nonce is not of this server');
+  if (mode === 'badnonce' && refused++ % 2 === 0) throw no(400, 'badNonce', 'too old');
+  if (('jwk' in h) === ('kid' in h)) throw no(400, 'malformed', 'jwk or kid');
+  const acc = h.jwk ? {{ jwk: h.jwk } : accounts.find((a) => a.url === h.kid); if (!acc) throw no(400, 'accountDoesNotExist', 'no account');
+  if (!c.verify('sha256', Buffer.from(j.protected + '.' + j.payload), {{ key: c.createPublicKey({{ key: acc.jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, b64(j.signature))) throw no(400, 'malformed', 'the signature');
+  const p = b64(j.payload).toString(); return {{ h, acc, text: p, v: p === '' ? null : JSON.parse(p) }; };
+const eab = (x, url) => {{ if (mode !== 'eab') return; if (!x.v.externalAccountBinding) throw no(403, 'externalAccountRequired', 'an account of ours is needed');
+  const e = x.v.externalAccountBinding, h = JSON.parse(b64(e.protected)); if (h.alg !== 'HS256' || h.url !== url || h.kid !== 'acc-7' || 'nonce' in h || thumb(JSON.parse(b64(e.payload))) !== thumb(x.acc.jwk)) throw no(400, 'malformed', 'the binding');
+  if (c.createHmac('sha256', 'the key of acc-7').update(e.protected + '.' + e.payload).digest('base64url') !== e.signature) throw no(401, 'unauthorized', 'the key of the binding'); };
+const proofs = {{
+  'tls-alpn-01': (a, proof, done) => {{ const s = tls.connect({{ host: '127.0.0.1', port: +tlsp, servername: a.name, ALPNProtocols: ['acme-tls/1'], rejectUnauthorized: false, minVersion: 'TLSv1.2' });
+    s.setTimeout(5000, () => s.destroy(new Error('timeout'))); let end = false; const over = (e) => {{ if (!end) {{ end = true; s.destroy(); done(e); } };
+    s.on('error', (e) => over('connection: ' + e.message)); s.on('secureConnect', () => {{ const x = s.getPeerX509Certificate(), want = '06082b0601050507011f0101ff04220420' + c.createHash('sha256').update(proof).digest('hex');
+      over(s.alpnProtocol !== 'acme-tls/1' ? 'protocol ' + s.alpnProtocol : x.subjectAltName !== 'DNS:' + a.name ? 'names ' + x.subjectAltName : !x.verify(x.publicKey) ? 'not signed by itself' : !x.raw.toString('hex').includes(want) ? 'the digest' : ''); }); },
+  'http-01': (a, proof, done) => http.get({{ host: '127.0.0.1', port: +httpp, path: '/.well-known/acme-challenge/' + a.token, headers: {{ host: a.name }, agent: false }, (r) => {{ let d = ''; r.on('data', (x) => d += x); r.on('end', () => done(r.statusCode === 200 && d === proof ? '' : 'the answer ' + r.statusCode + ' ' + d)); }).on('error', (e) => done('connection: ' + e.message)),
+  'dns-01': (a, proof, done) => {{ let d = ''; try {{ d = fs.readFileSync(f('dns-_acme-challenge.' + a.name), 'utf8'); } catch (e) {{ } done(d === c.createHash('sha256').update(proof).digest('base64url') ? '' : 'the record ' + d); } };
+const show = (a) => ({{ status: a.status, identifier: {{ type: 'dns', value: mode === 'alien' ? 'bank.example' : a.name }, ...(a.wild ? {{ wildcard: true } : {{}), challenges: mode === 'nokind' ? [{{ type: 'x-01', url: me + '/c/0', token: 'a' }] : Object.keys(proofs).map((k) => ({{ type: k, url: me + '/chal/' + a.i + '/' + k, status: a.status, token: mode === 'badtoken' ? '../../x' : a.token, ...(a.error && a.kind === k ? {{ error: a.error } : {{}) })) });
+const state = (o) => {{ if (o.status === 'pending') {{ const s = o.authz.map((i) => authz[i].status); if (s.every((x) => x === 'valid')) o.status = 'ready'; else if (s.includes('invalid')) o.status = 'invalid'; }
+  return {{ status: o.status, identifiers: o.ids, authorizations: o.authz.map((i) => me + '/authz/' + i), finalize: me + '/finalize/' + o.i, ...(o.error ? {{ error: o.error } : {{}), ...(o.cert !== undefined ? {{ certificate: me + '/cert/' + o.cert } : {{}) }; };
+const sign = (o, csr) => {{ fs.writeFileSync(f('csr.der'), csr); const t = run('req', '-inform', 'DER', '-in', f('csr.der'), '-config', f('ca.cnf'), '-verify', '-noout', '-text');
+  if (t.status !== 0 || !/verify OK/.test(t.stderr + t.stdout)) return 'the request: ' + t.stderr;
+  const names = (/DNS:.*/.exec(t.stdout) || [''])[0].split(', ').map((x) => x.slice(4)).sort().join(), want = o.ids.map((x) => x.value).sort().join();
+  if (names !== want) return 'the names of the request: ' + names; if (seen.includes(t.stdout)) return 'a key that was used before'; seen.push(t.stdout);
+  const src = mode === 'foreign' ? 'other.csr' : 'csr.der', now = Date.now(), life = mode === 'short' ? [now - 3000, now + 9000] : mode === 'old' ? [now - 9e6, now - 5e6] : [now - 60000, now + 9e7];
+  if (mode === 'foreign') run('req', '-new', '-config', f('ca.cnf'), '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', f('o.key'), '-outform', 'DER', '-subj', '/CN=x', '-addext', 'subjectAltName=DNS:' + o.ids[0].value, '-out', f('other.csr'));
+  const s = run('x509', '-req', '-inform', 'DER', '-in', f(src), '-CA', f('ca.pem'), '-CAkey', f('ca.key'), '-copy_extensions', mode === 'fewer' ? 'none' : 'copyall', '-set_serial', String(100 + certs.length), '-not_before', stamp(life[0]), '-not_after', stamp(life[1]));
+  if (s.status !== 0) return 'x509: ' + s.stderr; o.cert = certs.push(s.stdout + fs.readFileSync(f('ca.pem'), 'utf8')) - 1; return ''; };
+http.createServer((q, r) => {{ let body = ''; q.on('data', (d) => body += d); q.on('end', () => {{
+  const u = new URL(q.url, me), p = u.pathname.split('/').slice(1), json = (s, v, hs) => {{ r.writeHead(s, {{ 'content-type': 'application/json', 'replay-nonce': nonce(), ...hs }); r.end(JSON.stringify(v)); };
+  try {{
+    if (p[0] === 'mode') {{ mode = u.searchParams.get('m') || mode; return json(200, {{ accounts: accounts.length, orders: orders.length, certs: certs.length, asked: n, aris, replaced: replaced.length }); }
+    n++;
+    if (p[0] === 'dir') return json(200, mode === 'notacme' ? {{ hello: 1 } : {{ newNonce: me + '/nonce', newAccount: me + '/account', newOrder: me + '/order', ...(mode.startsWith('ari') ? {{ renewalInfo: me + '/ari' } : {{}), meta: {{ termsOfService: me + '/terms' } });
+    if (p[0] === 'nonce') {{ if (q.method !== 'HEAD') throw no(405, 'malformed', 'HEAD'); r.writeHead(200, {{ 'replay-nonce': nonce(), 'cache-control': 'no-store' }); return r.end(); }
+    if (p[0] === 'ari') {{ if (q.method !== 'GET' || p.length !== 2) throw no(405, 'malformed', 'GET'); const i = find(p[1]); if (i < 0) throw no(404, 'malformed', 'no such certificate'); aris++;
+      const t = Date.now(), w = mode === 'arinow' ? [t - 9e6, t - 8e6] : mode === 'arilate' ? [t + 9e10, t + 9.1e10] : mode === 'aribad' ? [t + 9e6, t + 8e6] : [t + 3e6, t + 4e6];
+      return json(200, {{ suggestedWindow: {{ start: new Date(w[0]).toISOString(), end: new Date(w[1]).toISOString() }, explanationURL: 'https://authority.example/why' }, {{ 'retry-after': '7200' }); }
+    if (q.method !== 'POST') throw no(405, 'malformed', 'POST only');
+    if (mode === 'limit') return json(429, {{ type: 'urn:ietf:params:acme:error:rateLimited', detail: 'too many' }, {{ 'retry-after': '7200' });
+    const x = readjws(q, body, me + q.url), get = () => {{ if (x.text !== '') throw no(400, 'malformed', 'a GET has no payload'); };
+    if (p[0] === 'account') {{ if (!x.h.jwk || x.v.termsOfServiceAgreed !== true) throw no(400, 'malformed', 'the account'); eab(x, me + q.url);
+      let a = accounts.find((y) => thumb(y.jwk) === thumb(x.h.jwk)), s = a ? 200 : 201; if (!a) accounts.push(a = {{ jwk: x.h.jwk, contact: x.v.contact, url: me + '/acc/' + accounts.length }); return json(s, {{ status: 'valid', contact: a.contact }, {{ location: a.url }); }
+    if (!x.h.kid) throw no(400, 'malformed', 'kid');
+    if (p[0] === 'order') {{ if (mode === 'deny') throw no(400, 'rejectedIdentifier', 'policy', {{ subproblems: [{{ type: 'x', detail: 'this one is not', identifier: {{ type: 'dns', value: x.v.identifiers[0].value } }] });
+      if (x.v.replaces !== undefined) {{ const i = find(x.v.replaces); if (i < 0) throw no(400, 'malformed', 'replaces nothing of ours'); if (mode === 'arigone') throw no(409, 'alreadyReplaced', 'by another'); replaced.push(i); }
+      const o = {{ i: orders.length, acc: x.acc, status: 'pending', ids: x.v.identifiers, authz: [] }; for (const d of o.ids) {{ const w = d.value.startsWith('*.'); o.authz.push(authz.push({{ i: authz.length, acc: x.acc, name: w ? d.value.slice(2) : d.value, wild: w, status: 'pending', token: c.randomBytes(16).toString('base64url') }) - 1); }
+      orders.push(o); return json(201, state(o), {{ location: me + '/o/' + o.i }); }
+    if (p[0] === 'authz') {{ get(); const a = authz[+p[1]]; if (a.acc !== x.acc) throw no(403, 'unauthorized', 'of another'); return json(200, show(a), a.status === 'processing' ? {{ 'retry-after': '1' } : {{}); }
+    if (p[0] === 'chal') {{ const a = authz[+p[1]]; if (x.text !== '{{}') throw no(400, 'malformed', 'the challenge wants {{}'); a.kind = p[2]; a.status = 'pending';
+      proofs[p[2]](a, a.token + '.' + thumb(x.acc.jwk), (e) => {{ if (mode === 'unproven') e = 'told to'; a.status = e ? 'invalid' : 'valid'; if (e) a.error = {{ type: 'urn:ietf:params:acme:error:unauthorized', detail: e }; }); return json(200, {{ type: p[2], url: me + q.url, status: 'processing', token: a.token }); }
+    if (p[0] === 'o') {{ get(); const o = orders[+p[1]]; if (o.status === 'processing' && ++o.polls > 1) {{ const e = sign(o, o.csr); o.status = e ? 'invalid' : 'valid'; if (e) o.error = {{ type: 'urn:ietf:params:acme:error:badCSR', detail: e }; } return json(200, state(o)); }
+    if (p[0] === 'finalize') {{ const o = orders[+p[1]]; state(o); if (o.status !== 'ready') throw no(403, 'orderNotReady', o.status); o.csr = b64(x.v.csr); o.status = 'processing'; o.polls = 0; return json(200, state(o), {{ location: me + '/o/' + o.i }); }
+    if (p[0] === 'cert') {{ get(); r.writeHead(200, {{ 'content-type': 'application/pem-certificate-chain', 'replay-nonce': nonce() }); return r.end(certs[+p[1]]); }
+    throw no(404, 'malformed', 'no such thing');
+  } catch (e) {{ json(e.status || 500, {{ type: 'urn:ietf:params:acme:error:' + (e.t || 'serverInternal'), detail: e.d || String(e), ...(e.more || {{}) }); } }); }).listen(+port, '127.0.0.1');"""
+
+## Node starts it too, so on Windows its name is written the way of Windows
+fn ao_ossl() = let e = os_getenv("LUME_TEST_OPENSSL") in let f = (if e != "" then e else hio_which("openssl")) in if os_platform() == "windows" then cham_win_path(f) else f
+fn ao_node() = chameleon_runtime("node")
+fn ao_can() =
+    let f = "acme_ok_" + str(os_getpid()) + ".out" in
+    let o = ao_ossl() in
+    if o == "" or ao_node() == "" then
+        false
+    else
+        let r = os_run_capture_timeout(o, ["x509", "-help"], f, f, 20000) in
+        let s = fs_read_file(f) in
+        let z = fs_remove(f) in
+        str_contains(s, "-not_after") == 1
+fn ao_port() = let l = net_tcp_listen_addr("127.0.0.1", 0) in let p = net_local_port(l) in let z = net_close(l) in p
+fn ao_see(name, got, want) = if got == want then true else let z = os_fd_write(2, name + ": got " + slice(got, 0, if count(got) < 500 then count(got) else 500) + "\n  want " + want + "\n") in false
+fn ao_get(p, path) = ht_go("GET", "http://127.0.0.1:" + str(p) + path, Nil, "", http_policy(5000, 0, "any"), 5)
+fn ao_mode(s, m) = (json_parse((ao_get(s.ca, "/mode?m=" + m)).body)).value
+fn ao_n(s, what) = json_int(json_get(ao_mode(s, ""), what))
+## n: how many times 50 ms. A port nobody listens on takes 2 s to say so on Windows, so the time counts and not the tries
+fn ao_up(p, path, n) = ao_upto(p, path, os_monotonic_ns() / 1000000 + n * 50)
+fn ao_upto(p, path, end) = if (ao_get(p, path)).ok == 1 then true else if os_monotonic_ns() / 1000000 > end then false else let z = os_sleep_ms(50) in ao_upto(p, path, end)
+fn ao_child(run) = let pid = (unsafe os_fork()) in if pid == 0 then (let r = run(0) in os_exit(r)) else pid
+fn ao_end(pid) = let k = os_kill(pid, 9) in os_waitpid(pid)
+## runs test({ca, tls, http, dir}) with the authority up; each test has a directory of its own
+fn ao_run(name, test) =
+    if not ao_can() then
+        skip_test("no Node or no OpenSSL that can do this")
+    else
+        let s = {ca: ao_port(), tls: ao_port(), http: ao_port(), dir: "acme_ok_" + str(os_getpid()) + "_" + name} in
+        let m = fs_mkdir_private(s.dir) in
+        let a = os_spawn_capture(ao_node(), ["-e", ao_js(), str(s.ca), ao_ossl(), s.dir, str(s.tls), str(s.http)], s.dir + "/ca.out", s.dir + "/ca.err") in
+        let r = ao_see("the authority", if ao_up(s.ca, "/mode", 400) then "up" else "", "up") and test(s) in
+        let e = ao_end(a) + hio_remove_tree(s.dir) in
+        r
+fn ao_opts(s, names) = {acme_options(names, "ops@shop.example", s.dir + "/acme") with url: "http://127.0.0.1:" + str(s.ca) + "/dir", ms: 8000}
+
+## --- the server that has its certificate by itself --------------------------------------------------------------------------------------
+fn ao_tls(s, host) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", s.tls, 2000) in
+    let t = tls_upgrade_roots(fd, host, 4000, "http/1.1", fs_read_file(s.dir + "/ca.pem")) in
+    let w = (if t.ok == 1 then tls_send(t.conn, "GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n") else {ok: 0, err: t.err}) in
+    let r = (if w.ok == 1 then ao_take(t.conn, "", 4000) else "[" + w.err + "]") in
+    let i = str_find(r, "\r\n\r\n", 0) in
+    if i < 0 then r else slice(r, i + 4, count(r))
+fn ao_take(c, acc, ms) = let r = tls_recv(c, 65536, ms) in if r.ok != 1 or r.closed == 1 then acc else ao_take(c, acc + r.data, ms)
+fn ao_wait(s, host, end) = let r = ao_tls(s, host) in if r == "it is me" or os_unix_time() > end then r else let z = os_sleep_ms(200) in ao_wait(s, host, end)
+fn ao_files(s) = str(fs_path_exists(s.dir + "/acme/alpn-shop.example.pem")) + str(fs_path_exists(s.dir + "/acme/shop.example.pem.wait")) + str(fs_is_private(s.dir + "/acme/shop.example.pem")) + str(fs_is_private(s.dir + "/acme/account.pem"))
+## the certificates of this authority last seconds: the next renewal may be under way, with its own files
+fn ao_settled(s, end) = let f = ao_files(s) in if f == "0011" or os_unix_time() > end then f else let z = os_sleep_ms(50) in ao_settled(s, end)
+fn ao_until(s, n, end) = if ao_n(s, "certs") >= n then true else if os_unix_time() > end then false else let z = os_sleep_ms(200) in ao_until(s, n, end)
+fn ao_server(s) =
+    let a = acme_with(ao_opts(s, ["shop.example", "www.shop.example"])) in
+    let o = {httpd_options("127.0.0.1", s.tls) with workers: 2, log: 0, drain: 1000, acme: [a]} in
+    let r = httpd_run(o, httpd_app([httpd_route("GET", "/", fn(q) => httpd_text(200, "it is me"))], Nil)) in
+    if r == "stopped" then 7 else 1
+fn ao_whole(s) =
+    let z = ao_mode(s, "short") in
+    let p = ao_child(fn(u) => ao_server(s)) in
+    let now = os_unix_time() in
+    let a = ao_wait(s, "shop.example", now + 120) in
+    let first = fs_read_file(s.dir + "/acme/shop.example.pem") in
+    let end = (x509_parse((pki_pem_certs(first))[0])).na in
+    let two = ao_until(s, 2, now + 200) in
+    let past = ao_past(end) in
+    let b = ao_wait(s, "www.shop.example", os_unix_time() + 40) in
+    let f = ao_settled(s, os_unix_time() + 40) in
+    let t = os_kill(p, 15) in
+    let w = os_waitpid(p) in
+    ao_see("the first certificate", a, "it is me") and ao_see("a second one", if two then "yes" else "no", "yes") and ao_see("after the end of the first", b, "it is me") and ao_see("the files", f, "0011") and ao_see("one account", str(ao_n(s, "accounts")), "1")
+fn ao_past(t) = if os_unix_time() > t then 0 else let z = os_sleep_ms(200) in ao_past(t)
+fn test_httpd_gets_and_renews_its_certificate() = ao_run("a", fn(s) => ao_whole(s))
+
+## --- one look, by HTTP and by the DNS ---------------------------------------------------------------------------------------------------
+fn ao_web(s, a) = httpd_run({httpd_options("127.0.0.1", s.http) with workers: 1, log: 0}, httpd_app([httpd_route("GET", "/.well-known/acme-challenge/<t:str>", fn(q) => let x = acme_http(a, httpd_param(q, "t")) in httpd_text(if x == "" then 404 else 200, x))], Nil))
+fn ao_http(s) =
+    let a = acme_with({ao_opts(s, ["shop.example"]) with kind: "http-01"}) in
+    let p = ao_child(fn(u) => let r = ao_web(s, a) in 0) in
+    let up = ao_up(s.http, "/", 100) in
+    let m = ao_mode(s, "badnonce") in
+    let one = acme_renew(a) in
+    let n = ao_n(s, "asked") in
+    let two = acme_renew(a) in
+    let z = ao_end(p) in
+    ao_see("http-01", one.err + " " + str(one.made), " 1") and ao_see("not yet", two.err + " " + str(two.made) + " " + str(ao_n(s, "asked") - n), " 0 0") and ao_see("when", if two.next > os_unix_time() + 50000 and two.next < os_unix_time() + 70000 then "in time" else str(two.next - os_unix_time()), "in time")
+fn test_by_http_and_with_nonces_refused() = ao_run("b", fn(s) => ao_http(s))
+fn ao_dns(s) =
+    let a = acme_with({ao_opts(s, ["*.shop.example", "shop.example"]) with kind: "dns-01", eab_kid: "acc-7", eab_key: "dGhlIGtleSBvZiBhY2MtNw", dns: [fn(n, v, add) => let z = (if add then fs_write_sync(s.dir + "/dns-" + n, v) else fs_remove(s.dir + "/dns-" + n)) in ""]}) in
+    let m = ao_mode(s, "eab") in
+    let r = acme_renew(a) in
+    let c = x509_parse((pki_pem_certs(fs_read_file(a.file)))[0]) in
+    ao_see("dns-01", r.err + " " + str(r.made), " 1") and ao_see("names", if c.dns == ["*.shop.example", "shop.example"] then "all" else str_join(c.dns, " "), "all") and ao_see("no record left", str(fs_path_exists(s.dir + "/dns-_acme-challenge.shop.example")), "0")
+fn test_by_dns_with_an_account_of_the_authority() = ao_run("c", fn(s) => ao_dns(s))
+
+## --- the authority says when (RFC 9773) ----------------------------------------------------------------------------------------------------
+fn ao_renewed(s, a, m) = let z = ao_mode(s, m) in let w = fs_remove(a.file + ".renew") in let r = acme_renew(a) in r.err + " " + str(r.made)
+fn ao_near(t, lo, hi) = let d = t - os_unix_time() in if d >= lo and d <= hi then "in time" else str(d)
+fn ao_ari(s) =
+    let a = acme_with({ao_opts(s, ["shop.example"]) with kind: "dns-01", dns: [fn(n, v, add) => let z = (if add then fs_write_sync(s.dir + "/dns-" + n, v) else fs_remove(s.dir + "/dns-" + n)) in ""]}) in
+    let m = ao_mode(s, "ari") in
+    let one = acme_renew(a) in
+    let n = ao_n(s, "asked") in
+    let two = acme_renew(a) in
+    let quiet = ao_n(s, "asked") - n in
+    let now = ao_renewed(s, a, "arinow") in
+    let gone = ao_renewed(s, a, "arinow") in
+    let q = ao_n(s, "replaced") in
+    let y = ao_mode(s, "arigone") in
+    let w = fs_write_private(a.file + ".renew", ac_certid(ac_leaf(a.file)) + " 1000000000 " + str(os_unix_time() + 600) + "\n") in
+    let alone = acme_renew(a) in
+    let bad = ao_renewed(s, a, "aribad") in
+    let late = ao_renewed(s, a, "arilate") in
+    let last = ac_told(a.file, ac_certid(ac_leaf(a.file))) in
+    ao_see("the first", one.err + " " + str(one.made) + " " + ao_near(one.next, 2990, 4001), " 1 in time") and ao_see("not asked again before it says", two.err + " " + str(two.made) + " " + str(quiet) + " " + ao_near(two.next, 2980, 4001), " 0 0 in time") and
+        ao_see("a window that is over", now + gone, " 1 1") and ao_see("the orders say what they replace", str(q), "2") and ao_see("replaced already", alone.err + " " + str(alone.made) + " " + str(ao_n(s, "replaced")), " 1 2") and
+        ao_see("a window that ends before it begins", bad, " 0") and ao_see("a window after the end", late + " " + str(ao_n(s, "certs")), " 0 4") and ao_see("the late window is kept", if last.at > os_unix_time() + 80000000 then "yes" else str(last.at), "yes")
+fn test_the_authority_says_when() = ao_run("e", fn(s) => ao_ari(s))
+
+## --- what goes wrong is said, and the authority is left alone for a time -----------------------------------------------------------------
+fn ao_fail(s, m, change, want) =
+    let o = {ao_opts(s, ["shop.example"]) with kind: "dns-01", dns: [fn(n, v, add) => let z = (if add then fs_write_sync(s.dir + "/dns-" + n, v) else fs_remove(s.dir + "/dns-" + n)) in ""]} in
+    let a = acme_with(change(o)) in
+    let z = ao_mode(s, m) in
+    let r = acme_renew(a) in
+    let n = ao_n(s, "asked") in
+    let again = acme_renew(a) in
+    let quiet = ao_n(s, "asked") - n in
+    let w = fs_remove(a.file + ".wait") in
+    ao_see(m, r.err + " " + str(r.made), want + " 0") and ao_see(m + ", again", again.err + " " + str(again.made) + " " + str(quiet) + " " + str(fs_path_exists(a.file)), " 0 0 0") and
+        ao_see(m + ", when", if r.next >= os_unix_time() + (if m == "limit" then 7100 else 40) then "later" else str(r.next - os_unix_time()), "later")
+fn ao_same(o) = o
+fn ao_fails(s) =
+    ao_fail(s, "deny", ao_same, "the order: rejectedIdentifier: policy; shop.example: this one is not") and ao_fail(s, "unproven", ao_same, "shop.example: unauthorized: told to") and ao_fail(s, "foreign", ao_same, "the certificate: the key is not that of the certificate") and
+    ao_fail(s, "fewer", ao_same, "the certificate has not every name") and ao_fail(s, "old", ao_same, "the certificate is not of this time: is the clock right?") and ao_fail(s, "limit", ao_same, "the account: rateLimited: too many") and
+    ao_fail(s, "alien", ao_same, "the authority asks for the proof of a name that was not asked for: bank.example") and ao_fail(s, "nokind", ao_same, "shop.example: the authority does not take dns-01") and ao_fail(s, "badtoken", ao_same, "shop.example: the authority does not take dns-01") and
+    ao_fail(s, "notacme", ao_same, "http://127.0.0.1:" + str(s.ca) + "/dir is not the directory of an ACME authority") and ao_fail(s, "eab", ao_same, "the account: externalAccountRequired: an account of ours is needed") and
+    ao_fail(s, "eab", fn(o) => {o with eab_kid: "acc-7", eab_key: "b3RoZXI"}, "the account: unauthorized: the key of the binding") and ao_fail(s, "ok", fn(o) => {o with dns: [fn(n, v, add) => "the zone is closed"]}, "shop.example: the zone is closed") and
+    ao_fail(s, "ok", fn(o) => {o with url: "http://example.invalid/dir"}, "the directory: the policy admits https only: http://example.invalid")
+fn test_what_goes_wrong() = ao_run("d", fn(s) => ao_fails(s))
+fn test_httpd_says_what_is_wrong() = ao_see("a name", httpd_run({httpd_options("127.0.0.1", 0) with acme: [acme(["shop"], "", "x")]}, httpd_app(Nil, Nil)), "acme: not a name a certificate can have: shop")

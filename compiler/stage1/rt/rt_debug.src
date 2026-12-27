@@ -1,16 +1,18 @@
 ## rt_debug.src -- the run-time half of `lume debug` (Lume --raw). A program built for debugging calls
 ##   __rt_dbg_start()            once, before the top level runs (commands until the first resume),
 ##   __rt_dbg_enter(row, fp)     after the prologue of each function (its parameters are in their frame slots),
+##   __rt_dbg_line(place, fp)    where a statement begins on another line than the one before it,
 ##   __rt_dbg_leave(row, fp, v)  before its epilogue, v the result.
 ## row is the function's row of __lume_dbgtab (n, end of the user code, then rows of 7 words in address order:
 ## start, name, file (0 when unknown), line, variables, 0, 0); variables is 0 or {n, number of parameters, then n
 ## pairs {name, frame offset}}. Commands come from the file named by __lume_dbgcmd ("-": standard input), one per line
-## or separated by ';'; everything the debugger writes goes to standard error. __dbg_state (1024 bytes, zero):
+## or separated by ';'; everything the debugger writes goes to standard error. __dbg_state (4096 bytes, zero):
 ##   0 mode (0 run, 1 step, 2 next, 3 finish)   8 frame of next/finish   16 command fd + 2 (0 not open, 1 none)
 ##   24 selected frame   32 selected row   40 breakpoints   48 end of commands seen   56 selected frame number
 ##   64 command line (256 bytes)   320 breakpoint rows (64 words)   832 stopped row   840 stopped frame
 ##   848 one byte for writes   856 eight bytes for a short string   992 output fd + 1 (0: standard error)
-##   1000 follow mode   1008 a timespec (16 bytes)
+##   1000 follow mode   1008 a timespec (16 bytes)   1024 the line now   1032 the frame it is in (0: not known)
+##   1040 line of the selected frame   1048 how many values may still be written   1056 places met   1064, 1072 rtd_asked   1080 reads refused one after the other   1536 to 3584: what is read of a source
 ## A command path that starts with `+` is followed: at its end the debugger waits for more lines (2 ms naps) instead of
 ## letting the program run to its end, so another process can append commands while the program waits (lume debug
 ## --dap). `mark` writes `debug: mark`, the end of the answer to the commands before it; `output FILE` sends everything
@@ -18,16 +20,19 @@
 ## process does with the file meanwhile).
 ## Every routine here is rw_keepall (values in frame slots): str and flush are runtime assembly that may change
 ## %rbx and %r12-%r15.
-fn rtd_s() = sym_addr("__dbg_state")
-fn rtd_len(p, n) = if load8(p + n) == 0 then n else rtd_len(p, n + 1)
-fn rtd_ofd() = let f = load64(rtd_s() + 992) in if f == 0 then 2 else f - 1
-fn rtd_puts(p) = sys_call(1, rtd_ofd(), p, rtd_len(p, 0), 0, 0)
-fn rtd_ch(c) = let b = rtd_s() + 848 in let s = store8(b, c) in sys_call(1, rtd_ofd(), b, 1, 0, 0)
-fn rtd_unum(n) = if n >= 10 then let z = rtd_unum(n / 10) in rtd_ch(48 + n % 10) else rtd_ch(48 + n)
-fn rtd_num(n) = if n < 0 then let m = rtd_ch(45) in rtd_unum(0 - n) else rtd_unum(n)
+fn __rtd_s() = sym_addr("__dbg_state")
+fn __rtd_len(p, n) = if load8(p + n) == 0 then n else __rtd_len(p, n + 1)
+fn __rtd_ofd() = let f = load64(__rtd_s() + 992) in if f == 0 then 2 else f - 1
+fn __rtd_puts(p) = sys_call(1, __rtd_ofd(), p, __rtd_len(p, 0), 0, 0)
+fn __rtd_cname(p) = sys_call(1, __rtd_ofd(), p, __rl_cnlen(p, 0), 0, 0)
+fn __rtd_ch(c) = let b = __rtd_s() + 848 in let s = store8(b, c) in sys_call(1, __rtd_ofd(), b, 1, 0, 0)
+fn __rtd_unum(n) = if n >= 10 then let z = __rtd_unum(n / 10) in __rtd_ch(48 + n % 10) else __rtd_ch(48 + n)
+fn __rtd_num(n) = if n < 0 then let m = __rtd_ch(45) in __rtd_unum(0 - n) else __rtd_unum(n)
 
-## a value as `str` writes it; a string between quotes; a slot never written as (not set)
-fn rtd_isstr(v) =
+## A value as the source writes it: a list is [a, b], a text is between quotes with its control bytes written out, a record is
+## {k: v}, a constructor is Name(a, b), a buffer is its length and first bytes. What is long is cut: 32 things of one
+## list, 200 bytes of one text, 400 values in all, ten levels. What the runtime alone knows (decimals, f64) is written by `str`.
+fn __rtd_isstr(v) =
     if bit_and(v, 7) == 2 then
         1
     else if bit_and(v, 7) != 0 or v == 0 then
@@ -36,80 +41,291 @@ fn rtd_isstr(v) =
         1
     else
         0
-fn rtd_sw(s) = let n = rt_slen(s) in let p = rt_sptr(s, rtd_s() + 856) in sys_call(1, rtd_ofd(), p, n, 0, 0)
-fn rtd_val2(v, q) =
-    let a = if q == 1 then rtd_ch(34) else 0 in
-    let s = str(v) in
-    let w = rtd_sw(s) in
-    if q == 1 then
-        rtd_ch(34)
+fn __rtd_out(p, n) = sys_call(1, __rtd_ofd(), p, n, 0, 0)
+fn __rtd_sw(s) = let n = __rl_slen(s) in let p = __rl_sptr(s, __rtd_s() + 856) in __rtd_out(p, n)
+fn __rtd_hex(d) = __rtd_ch(if d < 10 then 48 + d else 87 + d)
+fn __rtd_esc(c) =
+    let a = __rtd_ch(92) in
+    if c == 10 then
+        __rtd_ch(110)
+    else if c == 13 then
+        __rtd_ch(114)
+    else if c == 9 then
+        __rtd_ch(116)
+    else if c == 34 or c == 92 then
+        __rtd_ch(c)
+    else
+        let x = __rtd_ch(120) in
+        let h = __rtd_hex(c / 16) in
+        __rtd_hex(c % 16)
+## bytes i to n of p: those that need nothing go out together (from b)
+fn __rtd_txt(p, b, i, n) =
+    if i >= n then
+        (if i > b then __rtd_out(p + b, i - b) else 0)
+    else
+        let c = load8(p + i) in
+        if c >= 32 and c != 34 and c != 92 and c != 127 then
+            __rtd_txt(p, b, i + 1, n)
+        else
+            let w = if i > b then __rtd_out(p + b, i - b) else 0 in
+            let e = __rtd_esc(c) in
+            __rtd_txt(p, i + 1, i + 1, n)
+fn __rtd_more(n, what) = let a = __rtd_puts(".. (") in let b = __rtd_num(n) in __rtd_puts(what)
+fn __rtd_str(v) =
+    let n = __rl_slen(v) in
+    let p = __rl_sptr(v, __rtd_s() + 856) in
+    let a = __rtd_ch(34) in
+    let t = __rtd_txt(p, 0, 0, if n > 200 then 200 else n) in
+    let z = __rtd_ch(34) in
+    if n > 200 then
+        let m = __rtd_ch(32) in __rtd_more(n - 200, " more bytes)")
     else
         0
-fn rtd_val(v) = if v == 0 then rtd_puts("(not set)") else rtd_val2(v, rtd_isstr(v))
+## what a word is: 0 not set, 1 an int, 2 a text, 3 a record, 4 a constructor without fields, 5 one with fields, 6 a list kept
+## in one piece, 7 Cons, 8 Nil, 9 a cell that holds a value, 10 a buffer, 11 anything else, 12 a function
+fn __rtd_kind(v) =
+    if v == 0 then
+        0
+    else if bit_and(v, 1) == 1 then
+        1
+    else if __rtd_isstr(v) == 1 then
+        2
+    else if bit_and(v, 7) != 0 then
+        11
+    else if bit_and(load64(v), 1) == 0 then
+        __rtd_kindd(v, load64(v))
+    else
+        let k = load8(v) in
+        if k == 3 then
+            1
+        else if k == 5 then
+            6
+        else if k < 9 or k == 9 then
+            9
+        else if k == 15 then
+            10
+        else
+            11
+fn __rtd_kindd(v, d) =
+    if __lume_isdec(v) == 3 then
+        11
+    else if load8(d + 8) == 4 then
+        (if bit_shr(load64(d + 8), 8) > 0 and streq(load64(d + 16), "__fn_id") == 1 then 12 else 3)
+    else
+        let n = bit_shr(load64(d + 8), 8) in
+        if n == 0 then
+            (if streq(d + 16, "Nil") == 1 then 8 else 4)
+        else if n == 2 and streq(d + 16, "Cons") == 1 then
+            7
+        else
+            5
+fn __rtd_nf(v) = bit_shr(load64(load64(v) + 8), 8)
+fn __rtd_left() = load64(__rtd_s() + 1048)
+fn __rtd_took() = let n = __rtd_left() - 1 in let z = store64(__rtd_s() + 1048, n) in n
+fn __rtd_val(v) = let a = store64(__rtd_s() + 1048, 400) in __rtd_show(v, 0)
+fn __rtd_show(v, d) =
+    let k = __rtd_kind(v) in
+    if k == 0 then
+        __rtd_puts("(not set)")
+    else if k == 1 then
+        __rtd_sw(str(v))
+    else if k == 2 then
+        __rtd_str(v)
+    else if k == 4 then
+        __rtd_cname(load64(v) + 16)
+    else if k == 8 then
+        __rtd_puts("[]")
+    else if k == 9 then
+        __rtd_show(load64(v + 24), d)
+    else if k == 10 then
+        __rtd_buf(v)
+    else if k == 11 then
+        __rtd_sw(str(v))
+    else if k == 12 then
+        __rtd_puts("<function>")
+    else if __rtd_took() <= 0 or d >= 10 then
+        __rtd_puts("..")
+    else
+        __rtd_show2(v, d, k)
+fn __rtd_show2(v, d, k) =
+    if k == 3 then
+        let a = __rtd_ch(123) in
+        let b = __rtd_recf(v, d, 0, __rtd_nf(v)) in
+        __rtd_ch(125)
+    else if k == 5 then
+        let n = __rtd_cname(load64(v) + 16) in
+        let a = __rtd_ch(40) in
+        let b = __rtd_flds(v + 8, d, 0, __rtd_nf(v)) in
+        __rtd_ch(41)
+    else if k == 6 then
+        let a = __rtd_ch(91) in
+        let b = __rtd_flds(load64(v + 8), d, 0, bit_shr(load64(v), 8)) in
+        __rtd_ch(93)
+    else
+        let a = __rtd_ch(91) in
+        let b = __rtd_cons(v, d, 0) in
+        __rtd_ch(93)
+fn __rtd_sep(i) = if i > 0 then __rtd_puts(", ") else 0
+fn __rtd_recf(v, d, i, n) =
+    if i >= n then
+        0
+    else
+        let c = __rtd_sep(i) in
+        let k = __rtd_puts(load64(load64(v) + 16 + i * 8)) in
+        let e = __rtd_puts(": ") in
+        let s = __rtd_show(load64(v + 8 + i * 8), d + 1) in
+        __rtd_recf(v, d, i + 1, n)
+fn __rtd_flds(p, d, i, n) =
+    if i >= n then
+        0
+    else if i >= 32 or __rtd_took() <= 0 then
+        let c = __rtd_sep(i) in __rtd_more(n - i, " more)")
+    else
+        let c = __rtd_sep(i) in
+        let s = __rtd_show(load64(p + i * 8), d + 1) in
+        __rtd_flds(p, d, i + 1, n)
+## a list made of Cons cells; its end may be a list kept in one piece, or a value that is no list
+fn __rtd_cons(v, d, i) =
+    let k = __rtd_kind(v) in
+    if k == 8 then
+        0
+    else if k == 6 then
+        (if bit_shr(load64(v), 8) == 0 then 0 else let c = __rtd_sep(i) in __rtd_flds(load64(v + 8), d, 0, bit_shr(load64(v), 8)))
+    else if k != 7 then
+        let c = __rtd_puts(" | ") in __rtd_show(v, d + 1)
+    else if i >= 32 or __rtd_took() <= 0 then
+        let c = __rtd_sep(i) in __rtd_more(__rtd_lenl(v, 0), " more)")
+    else
+        let c = __rtd_sep(i) in
+        let s = __rtd_show(load64(v + 8), d + 1) in
+        __rtd_cons(load64(v + 16), d, i + 1)
+fn __rtd_lenl(v, n) =
+    let k = __rtd_kind(v) in
+    if k == 7 then
+        __rtd_lenl(load64(v + 16), n + 1)
+    else if k == 6 then
+        n + bit_shr(load64(v), 8)
+    else
+        n
+fn __rtd_buf(v) =
+    let n = bit_shr(load64(v), 8) in
+    let a = __rtd_puts("<buffer of ") in
+    let b = __rtd_num(n) in
+    let c = __rtd_puts(" bytes:") in
+    let d = __rtd_bufb(v + 8, 0, if n > 16 then 16 else n) in
+    let e = if n > 16 then __rtd_puts(" ..") else 0 in
+    __rtd_ch(62)
+fn __rtd_bufb(p, i, n) =
+    if i >= n then
+        0
+    else
+        let a = __rtd_ch(32) in
+        let h = __rtd_hex(load8(p + i) / 16) in
+        let l = __rtd_hex(load8(p + i) % 16) in
+        __rtd_bufb(p, i + 1, n)
 
 ## NAME (FILE:LINE)
-fn rtd_where(e) =
-    let a = rtd_puts(load64(e + 8)) in
+fn __rtd_where(e) = __rtd_whereln(e, load64(e + 24))
+fn __rtd_whereln(e, ln) =
+    let a = __rtd_puts(load64(e + 8)) in
+    if ln <= 0 then
+        0
+    else
+        let b = __rtd_puts(" (") in
+        let c = __rtd_fln(e, ln) in
+        __rtd_ch(41)
+## FILE:LINE
+fn __rtd_fln(e, ln) =
     let f = load64(e + 16) in
-    if load64(e + 24) <= 0 then
-        0
+    let c = if f != 0 then let x = __rtd_puts(f) in __rtd_ch(58) else __rtd_puts("line ") in
+    __rtd_num(ln)
+## A place is {row of its function, line}: where a statement begins another line (__lume_dbgpl: how many, then the places)
+fn __rtd_npl() = load64(sym_addr("__lume_dbgpl"))
+fn __rtd_pl(i) = sym_addr("__lume_dbgpl") + 8 + i * 16
+fn __rtd_ispl(p) = if p >= __rtd_pl(0) and p < __rtd_pl(__rtd_npl()) then 1 else 0
+fn __rtd_rowof(p) = if __rtd_ispl(p) == 1 then load64(p) else p
+fn __rtd_lineof(p) = if __rtd_ispl(p) == 1 then load64(p + 8) else load64(p + 24)
+## the line the code before return address ra is in (rt_trace.src), dflt when it is not known
+fn __rtd_raline(ra, dflt) =
+    let tab = load64(sym_addr("__rt_fntab")) in
+    if tab == 0 then
+        dflt
     else
-        let b = rtd_puts(" (") in
-        let c = if f != 0 then let x = rtd_puts(f) in rtd_ch(58) else rtd_puts("line ") in
-        let d = rtd_num(load64(e + 24)) in
-        rtd_ch(41)
-fn rtd_nloc(e) = if load64(e + 32) == 0 then 0 else load64(load64(e + 32))
-fn rtd_loc(e, i) = load64(e + 32) + 16 + i * 16
-## "  name = value" per local from i to n
-fn rtd_vars(e, fp, i, n) =
+        let e = __rtt_lookup(tab, ra) in
+        if e == 0 then
+            dflt
+        else
+            let l = __rtt_linen(tab, e, ra) in
+            if l > 0 then l else dflt
+## the line of the stopped frame: that of the last place met in it
+fn __rtd_topline(e, fp) = if fp != 0 and load64(__rtd_s() + 1032) == fp then load64(__rtd_s() + 1024) else load64(e + 24)
+fn __rtd_nloc(e) = if load64(e + 32) == 0 then 0 else load64(load64(e + 32))
+fn __rtd_loc(e, i) = load64(e + 32) + 16 + i * 16
+## "  name = value" per local from i to n that has a value
+fn __rtd_vars(e, fp, i, n) =
     if i >= n then
         0
     else
-        let l = rtd_loc(e, i) in
-        let a = rtd_puts("  ") in
-        let b = rtd_puts(load64(l)) in
-        let c = rtd_puts(" = ") in
-        let d = rtd_val(load64(fp + load64(l + 8))) in
-        let z = rtd_ch(10) in
-        rtd_vars(e, fp, i + 1, n)
+        let l = __rtd_loc(e, i) in
+        let v = load64(fp + load64(l + 8)) in
+        let a = if v == 0 then 0 else __rtd_line1(load64(l), v) in
+        __rtd_vars(e, fp, i + 1, n)
+fn __rtd_line1(nm, v) =
+    let a = __rtd_puts("  ") in
+    let b = __rtd_puts(nm) in
+    let c = __rtd_puts(" = ") in
+    let d = __rtd_val(v) in
+    __rtd_ch(10)
+## "  not set yet: a, b": those whose line did not run, k written so far
+fn __rtd_unset(e, fp, i, n, k) =
+    if i >= n then
+        (if k > 0 then __rtd_ch(10) else 0)
+    else
+        let l = __rtd_loc(e, i) in
+        if load64(fp + load64(l + 8)) != 0 then
+            __rtd_unset(e, fp, i + 1, n, k)
+        else
+            let a = __rtd_puts(if k == 0 then "  not set yet: " else ", ") in
+            let b = __rtd_puts(load64(l)) in
+            __rtd_unset(e, fp, i + 1, n, k + 1)
 ## "name=value, ..." for the parameters (the call stack)
-fn rtd_alist(e, fp, i, n) =
+fn __rtd_alist(e, fp, i, n) =
     if i >= n then
         0
     else
-        let l = rtd_loc(e, i) in
-        let s = if i > 0 then rtd_puts(", ") else 0 in
-        let b = rtd_puts(load64(l)) in
-        let c = rtd_ch(61) in
-        let d = rtd_val(load64(fp + load64(l + 8))) in
-        rtd_alist(e, fp, i + 1, n)
-fn rtd_np(e) = if load64(e + 32) == 0 then 0 else load64(load64(e + 32) + 8)
+        let l = __rtd_loc(e, i) in
+        let s = if i > 0 then __rtd_puts(", ") else 0 in
+        let b = __rtd_puts(load64(l)) in
+        let c = __rtd_ch(61) in
+        let d = __rtd_val(load64(fp + load64(l + 8))) in
+        __rtd_alist(e, fp, i + 1, n)
+fn __rtd_np(e) = if load64(e + 32) == 0 then 0 else load64(load64(e + 32) + 8)
 
 ## frames: the row of a return address, the next frame checked before it is read (aligned, above, below the top)
-fn rtd_tab() = sym_addr("__lume_dbgtab")
-fn rtd_find(tab, ra, i, n, best) =
+fn __rtd_dtab() = sym_addr("__lume_dbgtab")
+fn __rtd_find(tab, ra, i, n, best) =
     if i >= n then
         best
     else
         let e = tab + 16 + i * 56 in
         if load64(e) <= ra then
-            rtd_find(tab, ra, i + 1, n, e)
+            __rtd_find(tab, ra, i + 1, n, e)
         else
             best
-fn rtd_lookup(ra) =
-    let tab = rtd_tab() in
+fn __rtd_lookup(ra) =
+    let tab = __rtd_dtab() in
     let n = load64(tab) in
     if n <= 0 or ra >= load64(tab + 8) then
         0
     else
-        rtd_find(tab, ra, 0, n, 0)
-fn rtd_ok(fp, prev) =
+        __rtd_find(tab, ra, 0, n, 0)
+fn __rtd_ok(fp, prev) =
     let top = load64(sym_addr("__gc_stack_top")) in
     if fp == 0 or bit_and(fp, 7) != 0 or fp <= prev or fp >= top then
         0
     else
         1
-fn rtd_user(e) =
+fn __rtd_user(e) =
     if e == 0 then
         0
     else
@@ -119,64 +335,63 @@ fn rtd_user(e) =
         else
             1
 ## the call stack from (e, fp) outwards: one line per function of the program, `*` on the selected frame
-fn rtd_fline(e, fp, k) =
-    let a = rtd_puts(if fp == load64(rtd_s() + 24) then "* #" else "  #") in
-    let b = rtd_num(k) in
-    let c = rtd_ch(32) in
-    let d = rtd_puts(load64(e + 8)) in
-    let f = rtd_ch(40) in
-    let g = rtd_alist(e, fp, 0, rtd_np(e)) in
-    let h = rtd_ch(41) in
-    let i = if load64(e + 24) > 0 then rtd_fat(e) else 0 in
-    rtd_ch(10)
-fn rtd_fat(e) =
-    let a = rtd_puts(" at ") in
-    let f = load64(e + 16) in
-    let b = if f != 0 then let x = rtd_puts(f) in rtd_ch(58) else rtd_puts("line ") in
-    rtd_num(load64(e + 24))
-fn rtd_bt(e, fp, k, d) =
+fn __rtd_fline(e, fp, k, ln) =
+    let a = __rtd_puts(if fp == load64(__rtd_s() + 24) then "* #" else "  #") in
+    let b = __rtd_num(k) in
+    let c = __rtd_ch(32) in
+    let d = __rtd_puts(load64(e + 8)) in
+    let f = __rtd_ch(40) in
+    let g = __rtd_alist(e, fp, 0, __rtd_np(e)) in
+    let h = __rtd_ch(41) in
+    let i = if ln > 0 then let j = __rtd_puts(" at ") in __rtd_fln(e, ln) else 0 in
+    __rtd_ch(10)
+## ln: the line frame fp is in
+fn __rtd_bt(e, fp, k, d, ln) =
     if d >= 256 then
         k
     else
-        let p = if rtd_user(e) == 1 then rtd_fline(e, fp, k) else 0 in
-        let k2 = if rtd_user(e) == 1 then k + 1 else k in
+        let p = if __rtd_user(e) == 1 then __rtd_fline(e, fp, k, ln) else 0 in
+        let k2 = if __rtd_user(e) == 1 then k + 1 else k in
         let nfp = load64(fp) in
-        if rtd_ok(nfp, fp) == 0 then
-            rtd_btend(k2)
+        if __rtd_ok(nfp, fp) == 0 then
+            __rtd_btend(k2)
         else
-            rtd_bt(rtd_lookup(load64(fp + 8)), nfp, k2, d + 1)
-fn rtd_btend(k) = let a = rtd_puts("  #") in let b = rtd_num(k) in let c = rtd_puts(" (top level)\n") in k
+            let e2 = __rtd_lookup(load64(fp + 8)) in
+            __rtd_bt(e2, nfp, k2, d + 1, if e2 == 0 then 0 else __rtd_raline(load64(fp + 8), load64(e2 + 24)))
+fn __rtd_btend(k) = let a = __rtd_puts("  #") in let b = __rtd_num(k) in let c = __rtd_puts(" (top level)\n") in k
 ## select the k-th function frame (0 = the stopped one): 1 when it exists
-fn rtd_sel(e, fp, k, want, d) =
+fn __rtd_sel(e, fp, k, want, d, ln) =
     if d >= 256 then
         0
-    else if rtd_user(e) == 1 and k == want then
-        rtd_setsel(e, fp, k)
+    else if __rtd_user(e) == 1 and k == want then
+        __rtd_setsel(e, fp, k, ln)
     else
-        let k2 = if rtd_user(e) == 1 then k + 1 else k in
+        let k2 = if __rtd_user(e) == 1 then k + 1 else k in
         let nfp = load64(fp) in
-        if rtd_ok(nfp, fp) == 0 then
+        if __rtd_ok(nfp, fp) == 0 then
             0
         else
-            rtd_sel(rtd_lookup(load64(fp + 8)), nfp, k2, want, d + 1)
-fn rtd_setsel(e, fp, k) =
-    let a = store64(rtd_s() + 24, fp) in
-    let b = store64(rtd_s() + 32, e) in
-    let c = store64(rtd_s() + 56, k) in
+            let e2 = __rtd_lookup(load64(fp + 8)) in
+            __rtd_sel(e2, nfp, k2, want, d + 1, if e2 == 0 then 0 else __rtd_raline(load64(fp + 8), load64(e2 + 24)))
+fn __rtd_setsel(e, fp, k, ln) =
+    let z = store64(__rtd_s() + 1040, ln) in
+    let a = store64(__rtd_s() + 24, fp) in
+    let b = store64(__rtd_s() + 32, e) in
+    let c = store64(__rtd_s() + 56, k) in
     1
-fn rtd_depth(e, fp, k, d) =
+fn __rtd_depth(e, fp, k, d) =
     if d >= 256 then
         k
     else
-        let k2 = if rtd_user(e) == 1 then k + 1 else k in
+        let k2 = if __rtd_user(e) == 1 then k + 1 else k in
         let nfp = load64(fp) in
-        if rtd_ok(nfp, fp) == 0 then
+        if __rtd_ok(nfp, fp) == 0 then
             k2
         else
-            rtd_depth(rtd_lookup(load64(fp + 8)), nfp, k2, d + 1)
+            __rtd_depth(__rtd_lookup(load64(fp + 8)), nfp, k2, d + 1)
 
 ## words of a command line
-fn rtd_isw(p, l) =
+fn __rtd_isw(p, l) =
     let c = load8(l) in
     if c == 0 then
         let d = load8(p) in
@@ -187,14 +402,14 @@ fn rtd_isw(p, l) =
     else if load8(p) != c then
         0
     else
-        rtd_isw(p + 1, l + 1)
-fn rtd_sks(p) = if load8(p) == 32 then rtd_sks(p + 1) else p
-fn rtd_skw(p) = let c = load8(p) in if c == 0 or c == 32 then rtd_sks(p) else rtd_skw(p + 1)
-fn rtd_atoi(p, acc) = let c = load8(p) in if c >= 48 and c <= 57 then rtd_atoi(p + 1, acc * 10 + c - 48) else acc
-fn rtd_pfx(a, b) = if load8(b) == 0 then a else if load8(a) != load8(b) then 0 else rtd_pfx(a + 1, b + 1)
+        __rtd_isw(p + 1, l + 1)
+fn __rtd_sks(p) = if load8(p) == 32 then __rtd_sks(p + 1) else p
+fn __rtd_skw(p) = let c = load8(p) in if c == 0 or c == 32 then __rtd_sks(p) else __rtd_skw(p + 1)
+fn __rtd_atoi(p, acc) = let c = load8(p) in if c >= 48 and c <= 57 then __rtd_atoi(p + 1, acc * 10 + c - 48) else acc
+fn __rtd_pfx(a, b) = if load8(b) == 0 then a else if load8(a) != load8(b) then 0 else __rtd_pfx(a + 1, b + 1)
 ## a function's label is its name, or NAME__module for a name two modules define
-fn rtd_nmeq(lab, arg) =
-    let r = rtd_pfx(lab, arg) in
+fn __rtd_nmeq(lab, arg) =
+    let r = __rtd_pfx(lab, arg) in
     if r == 0 then
         0
     else if load8(r) == 0 then
@@ -203,11 +418,11 @@ fn rtd_nmeq(lab, arg) =
         1
     else
         0
-fn rtd_lastc(p, best) = let c = load8(p) in if c == 0 then best else rtd_lastc(p + 1, if c == 58 then p else best)
+fn __rtd_lastc(p, best) = let c = load8(p) in if c == 0 then best else __rtd_lastc(p + 1, if c == 58 then p else best)
 ## f ends with s at a path boundary
-fn rtd_ends(f, s) =
-    let lf = rtd_len(f, 0) in
-    let ls = rtd_len(s, 0) in
+fn __rtd_ends(f, s) =
+    let lf = __rtd_len(f, 0) in
+    let ls = __rtd_len(s, 0) in
     if ls == 0 or ls > lf then
         0
     else if streq(f + lf - ls, s) == 0 then
@@ -222,357 +437,584 @@ fn rtd_ends(f, s) =
             0
 
 ## breakpoints
-fn rtd_nbp() = load64(rtd_s() + 40)
-fn rtd_isbp2(e, i, n) = if i >= n then 0 else if load64(rtd_s() + 320 + i * 8) == e then 1 else rtd_isbp2(e, i + 1, n)
-fn rtd_isbp(e) = rtd_isbp2(e, 0, rtd_nbp())
-fn rtd_addbp(e) =
-    let n = rtd_nbp() in
-    if rtd_isbp(e) == 1 then
-        rtd_bpmsg(e)
+fn __rtd_nbp() = load64(__rtd_s() + 40)
+fn __rtd_isbp2(e, i, n) = if i >= n then 0 else if load64(__rtd_s() + 320 + i * 8) == e then 1 else __rtd_isbp2(e, i + 1, n)
+fn __rtd_isbp(e) = __rtd_isbp2(e, 0, __rtd_nbp())
+fn __rtd_addbp(e) =
+    let n = __rtd_nbp() in
+    if __rtd_isbp(e) == 1 then
+        __rtd_bpmsg(e)
     else if n >= 64 then
-        rtd_puts("debug: at most 64 breakpoints\n")
+        __rtd_puts("debug: at most 64 breakpoints\n")
     else
-        let a = store64(rtd_s() + 320 + n * 8, e) in
-        let b = store64(rtd_s() + 40, n + 1) in
-        rtd_bpmsg(e)
-fn rtd_bpmsg(e) = let a = rtd_puts("debug: breakpoint at ") in let b = rtd_where(e) in rtd_ch(10)
+        let a = store64(__rtd_s() + 320 + n * 8, e) in
+        let b = store64(__rtd_s() + 40, n + 1) in
+        __rtd_bpmsg(e)
+fn __rtd_bpmsg(e) = let a = __rtd_puts("debug: breakpoint at ") in let b = __rtd_whereln(__rtd_rowof(e), __rtd_lineof(e)) in __rtd_ch(10)
 ## by name: every function whose label is NAME (or NAME__module); the number found
-fn rtd_bpname(arg, i, n, found) =
+fn __rtd_bpname(arg, i, n, found) =
     if i >= n then
         found
     else
-        let e = rtd_tab() + 16 + i * 56 in
-        if rtd_user(e) == 1 and rtd_nmeq(load64(e + 8), arg) == 1 then
-            let a = rtd_addbp(e) in
-            rtd_bpname(arg, i + 1, n, found + 1)
+        let e = __rtd_dtab() + 16 + i * 56 in
+        if __rtd_user(e) == 1 and __rtd_nmeq(load64(e + 8), arg) == 1 then
+            let a = __rtd_addbp(e) in
+            __rtd_bpname(arg, i + 1, n, found + 1)
         else
-            rtd_bpname(arg, i + 1, n, found)
+            __rtd_bpname(arg, i + 1, n, found)
 ## by FILE:LINE: the function of that file declared last at or before the line
-fn rtd_bpline(file, line, i, n, best) =
+fn __rtd_bpline(file, line, i, n, best) =
     if i >= n then
         best
     else
-        let e = rtd_tab() + 16 + i * 56 in
+        let e = __rtd_dtab() + 16 + i * 56 in
         let f = load64(e + 16) in
-        if rtd_user(e) == 1 and f != 0 and load64(e + 24) <= line and rtd_ends(f, file) == 1 and (best == 0 or load64(e + 24) > load64(best + 24)) then
-            rtd_bpline(file, line, i + 1, n, e)
+        if __rtd_user(e) == 1 and f != 0 and load64(e + 24) <= line and __rtd_ends(f, file) == 1 and (best == 0 or load64(e + 24) > load64(best + 24)) then
+            __rtd_bpline(file, line, i + 1, n, e)
         else
-            rtd_bpline(file, line, i + 1, n, best)
-fn rtd_break(arg) =
-    if load8(arg) == 0 then
-        rtd_puts("debug: break needs a function name or FILE:LINE\n")
+            __rtd_bpline(file, line, i + 1, n, best)
+## Inside of function e the line asked for, or the place that holds it (the last line before it where a statement begins), or 0:
+## the start of the function
+fn __rtd_bpin(e, line, i, n, best) =
+    if i >= n then
+        best
     else
-        let c = rtd_lastc(arg, 0) in
+        let p = __rtd_pl(i) in
+        if load64(p) == e and load64(p + 8) <= line and load64(p + 8) > best then
+            __rtd_bpin(e, line, i + 1, n, load64(p + 8))
+        else
+            __rtd_bpin(e, line, i + 1, n, best)
+fn __rtd_break(arg) =
+    if load8(arg) == 0 then
+        __rtd_puts("debug: break needs a function name or FILE:LINE\n")
+    else
+        let c = __rtd_lastc(arg, 0) in
         if c != 0 then
-            rtd_break2(arg, c)
-        else if rtd_bpname(arg, 0, load64(rtd_tab()), 0) == 0 then
-            rtd_nofn(arg)
+            __rtd_break2(arg, c, 1)
+        else if __rtd_bpname(arg, 0, load64(__rtd_dtab()), 0) == 0 then
+            __rtd_nofn(arg)
         else
             0
-fn rtd_break2(arg, c) =
+## add (1) or take away (0) the breakpoint at FILE:LINE
+fn __rtd_break2(arg, c, add) =
     let z = store8(c, 0) in
-    let e = rtd_bpline(arg, rtd_atoi(c + 1, 0), 0, load64(rtd_tab()), 0) in
+    let line = __rtd_atoi(c + 1, 0) in
+    let e = __rtd_bpline(arg, line, 0, load64(__rtd_dtab()), 0) in
     let r = store8(c, 58) in
     if e == 0 then
-        rtd_nofn(arg)
+        __rtd_nofn(arg)
     else
-        rtd_addbp(e)
-fn rtd_nofn(arg) =
-    let a = rtd_puts("debug: no function of the program matches '") in
-    let b = rtd_puts(arg) in
-    rtd_puts("'\n")
-fn rtd_delname(arg, i, n) =
+        let l = if line <= load64(e + 24) then 0 else __rtd_bpin(e, line, 0, __rtd_npl(), 0) in
+        if add == 1 then
+            (if l == 0 then __rtd_addbp(e) else __rtd_addpl(e, l, 0, __rtd_npl()))
+        else
+            __rtd_delpl(e, if l == 0 then load64(e + 24) else l, 0, __rtd_nbp())
+## every place of the line (an arm and what follows it may be in the same one); said once
+fn __rtd_addpl(e, line, i, n) =
     if i >= n then
         0
     else
-        let p = rtd_s() + 320 + i * 8 in
-        let e = load64(p) in
-        let z = if e != 0 and rtd_nmeq(load64(e + 8), arg) == 1 then store64(p, 0) else 0 in
-        rtd_delname(arg, i + 1, n)
-fn rtd_delete(arg) =
-    if load8(arg) == 0 then
-        let a = store64(rtd_s() + 40, 0) in
-        rtd_puts("debug: no breakpoints\n")
+        let p = __rtd_pl(i) in
+        if load64(p) != e or load64(p + 8) != line then
+            __rtd_addpl(e, line, i + 1, n)
+        else
+            let a = __rtd_addbp(p) in
+            __rtd_addpl2(e, line, i + 1, n)
+fn __rtd_addpl2(e, line, i, n) =
+    if i >= n or __rtd_nbp() >= 64 then
+        0
     else
-        let a = rtd_delname(arg, 0, rtd_nbp()) in
-        rtd_puts("debug: deleted\n")
+        let p = __rtd_pl(i) in
+        let a = if load64(p) == e and load64(p + 8) == line and __rtd_isbp(p) == 0 then __rtd_bpput(p) else 0 in
+        __rtd_addpl2(e, line, i + 1, n)
+fn __rtd_bpput(p) =
+    let n = __rtd_nbp() in
+    let a = store64(__rtd_s() + 320 + n * 8, p) in
+    store64(__rtd_s() + 40, n + 1)
+fn __rtd_delpl(e, line, i, n) =
+    if i >= n then
+        __rtd_puts("debug: deleted\n")
+    else
+        let p = __rtd_s() + 320 + i * 8 in
+        let q = load64(p) in
+        let z = if q != 0 and __rtd_rowof(q) == e and __rtd_lineof(q) == line then store64(p, 0) else 0 in
+        __rtd_delpl(e, line, i + 1, n)
+fn __rtd_nofn(arg) =
+    let a = __rtd_puts("debug: no function of the program matches '") in
+    let b = __rtd_puts(arg) in
+    __rtd_puts("'\n")
+fn __rtd_delname(arg, i, n) =
+    if i >= n then
+        0
+    else
+        let p = __rtd_s() + 320 + i * 8 in
+        let e = load64(p) in
+        let z = if e != 0 and __rtd_nmeq(load64(__rtd_rowof(e) + 8), arg) == 1 then store64(p, 0) else 0 in
+        __rtd_delname(arg, i + 1, n)
+fn __rtd_delete(arg) =
+    if load8(arg) == 0 then
+        let a = store64(__rtd_s() + 40, 0) in
+        __rtd_puts("debug: no breakpoints\n")
+    else if __rtd_lastc(arg, 0) != 0 then
+        __rtd_break2(arg, __rtd_lastc(arg, 0), 0)
+    else
+        let a = __rtd_delname(arg, 0, __rtd_nbp()) in
+        __rtd_puts("debug: deleted\n")
 
-## variables of the selected frame
-fn rtd_findvar(e, fp, arg, i, n, found) =
+## variables of the selected frame. `print NAME`, and what is inside of it: NAME.field, NAME[n] (a list, or the n-th field of a
+## constructor, from 0), one after the other; kids 1: one line for each thing inside of the value
+fn __rtd_findvar(e, fp, arg, i, n, found, kids) =
     if i >= n then
         found
     else
-        let l = rtd_loc(e, i) in
-        if streq(load64(l), arg) == 1 or rtd_fld(load64(l), arg) == 1 then
-            let a = rtd_puts("  ") in
-            let b = rtd_puts(load64(l)) in
-            let c = rtd_puts(" = ") in
-            let d = rtd_val(load64(fp + load64(l + 8))) in
-            let z = rtd_ch(10) in
-            rtd_findvar(e, fp, arg, i + 1, n, found + 1)
+        let l = __rtd_loc(e, i) in
+        let v = load64(fp + load64(l + 8)) in
+        let t = __rtd_pfx(arg, load64(l)) in
+        let z = if t != 0 and (load8(t) == 0 or ((load8(t) == 46 or load8(t) == 91) and v != 0)) then __rtd_at(arg, t, v, kids) else if kids == 0 and __rtd_fld(load64(l), arg) == 1 then __rtd_line1(load64(l), v) else 0 - 1 in
+        __rtd_findvar(e, fp, arg, i + 1, n, if z < 0 then found else found + 1, kids)
+fn __rtd_isfend(c) = if c == 0 or c == 46 or c == 91 then 1 else 0
+fn __rtd_fend(t) = if __rtd_isfend(load8(t)) == 1 then t else __rtd_fend(t + 1)
+## the value at path t inside of v; -1 when it is not there
+fn __rtd_at(arg, t, v, kids) =
+    let k = __rtd_kind(v) in
+    if k == 9 then
+        __rtd_at(arg, t, load64(v + 24), kids)
+    else if load8(t) == 0 then
+        __rtd_atend(arg, v, k, kids)
+    else if load8(t) == 46 then
+        (if k == 3 then __rtd_atfld(arg, t + 1, v, kids, 0) else 0 - 1)
+    else
+        let x = __rtd_item(v, k, __rtd_atoi(t + 1, 0)) in
+        let q = __rtd_fclose(t + 1) in
+        if x == 0 or q == 0 then
+            0 - 1
         else
-            rtd_findvar(e, fp, arg, i + 1, n, found)
-## a record kept as separate fields is listed as NAME.field: `print NAME` shows them all
-fn rtd_fld(nm, arg) = let r = rtd_pfx(nm, arg) in if r == 0 then 0 else if load8(r) == 46 then 1 else 0
-fn rtd_print(arg) =
-    let e = load64(rtd_s() + 32) in
-    if e == 0 then
-        rtd_nostop()
-    else if load8(arg) == 0 then
-        rtd_puts("debug: print needs a variable name\n")
-    else if rtd_findvar(e, load64(rtd_s() + 24), arg, 0, rtd_nloc(e), 0) == 0 then
-        let a = rtd_puts("debug: no variable '") in
-        let b = rtd_puts(arg) in
-        rtd_puts("' in this function\n")
+            __rtd_at(arg, q, x, kids)
+fn __rtd_fclose(t) = let c = load8(t) in if c == 93 then t + 1 else if c < 48 or c > 57 then 0 else __rtd_fclose(t + 1)
+fn __rtd_atend(arg, v, k, kids) = if kids == 1 then __rtd_kids(v, k) else let a = __rtd_line1(arg, v) in 0
+fn __rtd_atfld(arg, t, v, kids, i) =
+    if i >= __rtd_nf(v) then
+        0 - 1
+    else
+        let q = __rtd_pfx(t, load64(load64(v) + 16 + i * 8)) in
+        if q != 0 and __rtd_isfend(if q == 0 then 1 else load8(q)) == 1 then
+            __rtd_at(arg, q, load64(v + 8 + i * 8), kids)
+        else
+            __rtd_atfld(arg, t, v, kids, i + 1)
+## the n-th thing in a list or a constructor, 0 when there is none
+fn __rtd_item(v, k, n) =
+    if k == 7 then
+        (if n == 0 then load64(v + 8) else let t = load64(v + 16) in __rtd_item(t, __rtd_kind(t), n - 1))
+    else if k == 6 then
+        (if n < bit_shr(load64(v), 8) then load64(load64(v + 8) + n * 8) else 0)
+    else if k == 5 then
+        (if n < __rtd_nf(v) then load64(v + 8 + n * 8) else 0)
     else
         0
-fn rtd_locals(only_args) =
-    let e = load64(rtd_s() + 32) in
-    if e == 0 then
-        rtd_nostop()
+fn __rtd_kids(v, k) =
+    if k == 3 then
+        __rtd_krec(v, 0, __rtd_nf(v))
+    else if k == 5 or k == 6 or k == 7 then
+        __rtd_klist(v, k, 0)
     else
-        let n = if only_args == 1 then rtd_np(e) else rtd_nloc(e) in
+        0
+fn __rtd_krec(v, i, n) =
+    if i >= n then
+        0
+    else
+        let a = __rtd_line1(load64(load64(v) + 16 + i * 8), load64(v + 8 + i * 8)) in
+        __rtd_krec(v, i + 1, n)
+## 200 of a list: the number that is left is written after them
+fn __rtd_klist(v, k, i) =
+    if k == 7 then
+        (if i >= 200 then __rtd_kmore(__rtd_lenl(v, 0)) else let a = __rtd_kitem(i, load64(v + 8)) in let t = load64(v + 16) in __rtd_klist(t, __rtd_kind(t), i + 1))
+    else if k == 6 then
+        __rtd_kflds(load64(v + 8), 0, bit_shr(load64(v), 8), i)
+    else if k == 5 then
+        __rtd_kflds(v + 8, 0, __rtd_nf(v), i)
+    else
+        0
+fn __rtd_kflds(p, j, n, i) =
+    if j >= n then
+        0
+    else if i >= 200 then
+        __rtd_kmore(n - j)
+    else
+        let a = __rtd_kitem(i, load64(p + j * 8)) in
+        __rtd_kflds(p, j + 1, n, i + 1)
+fn __rtd_kitem(i, v) =
+    let a = __rtd_puts("  [") in
+    let b = __rtd_num(i) in
+    let c = __rtd_puts("] = ") in
+    let d = __rtd_val(v) in
+    __rtd_ch(10)
+fn __rtd_kmore(n) = let a = __rtd_puts("  .. = ") in let b = __rtd_num(n) in __rtd_puts(" more\n")
+## a record kept as separate fields is listed as NAME.field: `print NAME` shows them all
+fn __rtd_fld(nm, arg) = let r = __rtd_pfx(nm, arg) in if r == 0 then 0 else if load8(r) == 46 then 1 else 0
+fn __rtd_print(arg, kids) =
+    let e = load64(__rtd_s() + 32) in
+    if e == 0 then
+        __rtd_nostop()
+    else if load8(arg) == 0 then
+        __rtd_puts("debug: print needs a variable name\n")
+    else if __rtd_findvar(e, load64(__rtd_s() + 24), arg, 0, __rtd_nloc(e), 0, kids) == 0 then
+        let a = __rtd_puts("debug: nothing here is called '") in
+        let b = __rtd_puts(arg) in
+        __rtd_puts("'\n")
+    else
+        0
+fn __rtd_locals(only_args) =
+    let e = load64(__rtd_s() + 32) in
+    if e == 0 then
+        __rtd_nostop()
+    else
+        let n = if only_args == 1 then __rtd_np(e) else __rtd_nloc(e) in
         if n == 0 then
-            rtd_puts("  (none)\n")
+            __rtd_puts("  (none)\n")
         else
-            rtd_vars(e, load64(rtd_s() + 24), 0, n)
-fn rtd_nostop() = rtd_puts("debug: no function is running yet (step or set a breakpoint, then continue)\n")
-fn rtd_frame(k) =
-    let e = load64(rtd_s() + 832) in
+            let a = __rtd_vars(e, load64(__rtd_s() + 24), 0, n) in
+            __rtd_unset(e, load64(__rtd_s() + 24), 0, n, 0)
+fn __rtd_nostop() = __rtd_puts("debug: no function is running yet (step or set a breakpoint, then continue)\n")
+fn __rtd_frame(k) =
+    let e = load64(__rtd_s() + 832) in
     if e == 0 then
-        rtd_nostop()
+        __rtd_nostop()
     else if k < 0 then
-        rtd_puts("debug: no such frame\n")
-    else if rtd_sel(e, load64(rtd_s() + 840), 0, k, 0) == 0 then
-        rtd_puts("debug: no such frame\n")
+        __rtd_puts("debug: no such frame\n")
+    else if __rtd_sel(e, load64(__rtd_s() + 840), 0, k, 0, __rtd_topline(e, load64(__rtd_s() + 840))) == 0 then
+        __rtd_puts("debug: no such frame\n")
     else
-        let a = rtd_puts("debug: frame ") in
-        let b = rtd_num(k) in
-        let c = rtd_ch(32) in
-        let d = rtd_where(load64(rtd_s() + 32)) in
-        rtd_ch(10)
-fn rtd_where_cmd(x) =
-    let e = load64(rtd_s() + 832) in
+        let a = __rtd_puts("debug: frame ") in
+        let b = __rtd_num(k) in
+        let c = __rtd_ch(32) in
+        let d = __rtd_whereln(load64(__rtd_s() + 32), load64(__rtd_s() + 1040)) in
+        __rtd_ch(10)
+fn __rtd_where_cmd(x) =
+    let e = load64(__rtd_s() + 832) in
     if e == 0 then
-        rtd_nostop()
+        __rtd_nostop()
     else
-        rtd_bt(e, load64(rtd_s() + 840), 0, 0)
+        __rtd_bt(e, load64(__rtd_s() + 840), 0, 0, __rtd_topline(e, load64(__rtd_s() + 840)))
 
-fn rtd_help(x) = rtd_puts("debug commands (one per line, or separated by ';'):\n  break NAME | break FILE:LINE   stop when that function starts (b)\n  delete [NAME]                  remove one or every breakpoint (d)\n  continue                       run to the next breakpoint (c, run)\n  step                           stop at the next function start or return (s)\n  next                           the same, but not inside the functions this one calls (n)\n  finish                         run until this function returns (f)\n  bt                             the call stack with each function's arguments (where)\n  args | locals                  the parameters / every variable of the selected frame (a, l)\n  print NAME                     one variable of the selected frame (p)\n  frame N | up | down            select another frame of the call stack\n  quit                           stop the program (q)\n  mark                           write `debug: mark` (ends an answer, for a program driving the debugger)\n  output FILE                    write everything from now on to FILE, appending\n")
+fn __rtd_help(x) = __rtd_puts("debug commands (one per line, or separated by ';'):\n  break NAME | break FILE:LINE   stop when that function starts, or at that line (b)\n  delete [NAME | FILE:LINE]      remove one or every breakpoint (d)\n  continue                       run to the next breakpoint (c, run)\n  step                           stop at the next line, function start or return (s)\n  next                           the same, but not inside the functions this one calls (n)\n  finish                         run until this function returns (f)\n  bt                             the call stack with each function's arguments (where)\n  args | locals                  the parameters / every variable of the selected frame (a, l)\n  print NAME                     one variable of the selected frame (p); what is in it: NAME.field, NAME[0]\n  inside NAME                    one line for each thing in it\n  list                           the source around the line of the selected frame\n  frame N | up | down            select another frame of the call stack\n  quit                           stop the program (q)\n  mark                           write `debug: mark` (ends an answer, for a program driving the debugger)\n  output FILE                    write everything from now on to FILE, appending\n")
 
 ## one command; 1 when it resumes the program
-fn rtd_mode(m, fp) = let a = store64(rtd_s(), m) in let b = store64(rtd_s() + 8, fp) in 1
-fn rtd_cmd(b) =
-    if rtd_isw(b, "c") == 1 or rtd_isw(b, "continue") == 1 or rtd_isw(b, "run") == 1 or rtd_isw(b, "r") == 1 then
-        rtd_mode(0, 0)
-    else if rtd_isw(b, "s") == 1 or rtd_isw(b, "step") == 1 then
-        rtd_mode(1, 0)
-    else if rtd_isw(b, "n") == 1 or rtd_isw(b, "next") == 1 then
-        rtd_next(2)
-    else if rtd_isw(b, "f") == 1 or rtd_isw(b, "finish") == 1 then
-        rtd_next(3)
+fn __rtd_mode(m, fp) = let a = store64(__rtd_s(), m) in let b = store64(__rtd_s() + 8, fp) in 1
+fn __rtd_cmd(b) =
+    if __rtd_isw(b, "c") == 1 or __rtd_isw(b, "continue") == 1 or __rtd_isw(b, "run") == 1 or __rtd_isw(b, "r") == 1 then
+        __rtd_mode(0, 0)
+    else if __rtd_isw(b, "s") == 1 or __rtd_isw(b, "step") == 1 then
+        __rtd_mode(1, 0)
+    else if __rtd_isw(b, "n") == 1 or __rtd_isw(b, "next") == 1 then
+        __rtd_next(2)
+    else if __rtd_isw(b, "f") == 1 or __rtd_isw(b, "finish") == 1 then
+        __rtd_next(3)
     else
-        rtd_cmd2(b)
-fn rtd_next(m) =
-    let fp = load64(rtd_s() + 840) in
+        __rtd_cmd2(b)
+fn __rtd_next(m) =
+    let fp = load64(__rtd_s() + 840) in
     if fp == 0 then
-        rtd_mode(if m == 2 then 1 else 0, 0)
+        __rtd_mode(if m == 2 then 1 else 0, 0)
     else
-        rtd_mode(m, fp)
-fn rtd_cmd2(b) =
-    let a = rtd_skw(b) in
-    if rtd_isw(b, "b") == 1 or rtd_isw(b, "break") == 1 then
-        rtd_z(rtd_break(a))
-    else if rtd_isw(b, "d") == 1 or rtd_isw(b, "delete") == 1 then
-        rtd_z(rtd_delete(a))
-    else if rtd_isw(b, "bt") == 1 or rtd_isw(b, "where") == 1 or rtd_isw(b, "backtrace") == 1 then
-        rtd_z(rtd_where_cmd(0))
-    else if rtd_isw(b, "l") == 1 or rtd_isw(b, "locals") == 1 then
-        rtd_z(rtd_locals(0))
-    else if rtd_isw(b, "a") == 1 or rtd_isw(b, "args") == 1 then
-        rtd_z(rtd_locals(1))
+        __rtd_mode(m, fp)
+fn __rtd_cmd2(b) =
+    let a = __rtd_skw(b) in
+    if __rtd_isw(b, "b") == 1 or __rtd_isw(b, "break") == 1 then
+        __rtd_z(__rtd_break(a))
+    else if __rtd_isw(b, "d") == 1 or __rtd_isw(b, "delete") == 1 then
+        __rtd_z(__rtd_delete(a))
+    else if __rtd_isw(b, "bt") == 1 or __rtd_isw(b, "where") == 1 or __rtd_isw(b, "backtrace") == 1 then
+        __rtd_z(__rtd_where_cmd(0))
+    else if __rtd_isw(b, "l") == 1 or __rtd_isw(b, "locals") == 1 then
+        __rtd_z(__rtd_locals(0))
+    else if __rtd_isw(b, "a") == 1 or __rtd_isw(b, "args") == 1 then
+        __rtd_z(__rtd_locals(1))
     else
-        rtd_cmd3(b, a)
-fn rtd_cmd3(b, a) =
-    if rtd_isw(b, "p") == 1 or rtd_isw(b, "print") == 1 then
-        rtd_z(rtd_print(a))
-    else if rtd_isw(b, "frame") == 1 then
-        rtd_z(rtd_frame(rtd_atoi(a, 0)))
-    else if rtd_isw(b, "up") == 1 then
-        rtd_z(rtd_frame(load64(rtd_s() + 56) + 1))
-    else if rtd_isw(b, "down") == 1 then
-        rtd_z(rtd_frame(load64(rtd_s() + 56) - 1))
-    else if rtd_isw(b, "h") == 1 or rtd_isw(b, "help") == 1 then
-        rtd_z(rtd_help(0))
-    else if rtd_isw(b, "q") == 1 or rtd_isw(b, "quit") == 1 then
-        rtd_quit(0)
-    else if rtd_isw(b, "output") == 1 then
-        rtd_z(rtd_output(a))
-    else if rtd_isw(b, "mark") == 1 then
-        rtd_z(rtd_puts("debug: mark\n"))
+        __rtd_cmd3(b, a)
+fn __rtd_cmd3(b, a) =
+    if __rtd_isw(b, "p") == 1 or __rtd_isw(b, "print") == 1 then
+        __rtd_z(__rtd_print(a, 0))
+    else if __rtd_isw(b, "inside") == 1 then
+        __rtd_z(__rtd_print(a, 1))
+    else if __rtd_isw(b, "list") == 1 then
+        __rtd_z(__rtd_list(0))
+    else if __rtd_isw(b, "frame") == 1 then
+        __rtd_z(__rtd_frame(__rtd_atoi(a, 0)))
+    else if __rtd_isw(b, "up") == 1 then
+        __rtd_z(__rtd_frame(load64(__rtd_s() + 56) + 1))
+    else if __rtd_isw(b, "down") == 1 then
+        __rtd_z(__rtd_frame(load64(__rtd_s() + 56) - 1))
+    else if __rtd_isw(b, "h") == 1 or __rtd_isw(b, "help") == 1 then
+        __rtd_z(__rtd_help(0))
+    else if __rtd_isw(b, "q") == 1 or __rtd_isw(b, "quit") == 1 then
+        __rtd_quit(0)
+    else if __rtd_isw(b, "output") == 1 then
+        __rtd_z(__rtd_output(a))
+    else if __rtd_isw(b, "here") == 1 then
+        __rtd_z(__rtd_here(0))
+    else if __rtd_isw(b, "go") == 1 then
+        __rtd_go(0)
+    else if __rtd_isw(b, "mark") == 1 then
+        __rtd_z(__rtd_puts("debug: mark\n"))
     else
-        rtd_z(rtd_unknown(b))
-## output FILE: open it for appending (flags 1089: write, create, append; mode 0644) and write there from now on
-fn rtd_output(a) =
+        __rtd_z(__rtd_unknown(b))
+## output FILE: open it for appending (flags 656449: write, create, append, nofollow, cloexec; mode 0600) and close any prior output fd
+fn __rtd_output(a) =
     if load8(a) == 0 then
-        rtd_puts("debug: output needs a file name\n")
+        __rtd_puts("debug: output needs a file name\n")
     else
-        let fd = sys_call(2, a, 1089, 420, 0, 0) in
+        let fd = sys_call(2, a, 656449, 384, 0, 0) in
         if fd < 0 then
-            let x = rtd_puts("debug: cannot open ") in
-            let y = rtd_puts(a) in
-            rtd_ch(10)
+            let x = __rtd_puts("debug: cannot open ") in
+            let y = __rtd_puts(a) in
+            __rtd_ch(10)
         else
-            let w = store64(rtd_s() + 992, fd + 1) in
-            let x = rtd_puts("debug: output to ") in
-            let y = rtd_puts(a) in
-            rtd_ch(10)
-fn rtd_z(x) = 0
-fn rtd_unknown(b) =
-    let a = rtd_puts("debug: unknown command '") in
-    let c = rtd_puts(b) in
-    rtd_puts("' (help lists the commands)\n")
-fn rtd_quit(x) = let f = flush() in let a = rtd_puts("debug: quit\n") in sys_call(60, 0, 0, 0, 0, 0)
+            let prev = load64(__rtd_s() + 992) in
+            let cl = (if prev > 1 then sys_call(3, prev - 1, 0, 0, 0, 0) else 0) in
+            let w = store64(__rtd_s() + 992, fd + 1) in
+            let x = __rtd_puts("debug: output to ") in
+            let y = __rtd_puts(a) in
+            __rtd_ch(10)
+fn __rtd_z(x) = 0
+fn __rtd_unknown(b) =
+    let a = __rtd_puts("debug: unknown command '") in
+    let c = __rtd_puts(b) in
+    __rtd_puts("' (help lists the commands)\n")
+fn __rtd_quit(x) = let f = flush() in let a = __rtd_puts("debug: quit\n") in sys_call(231, 0, 0, 0, 0, 0)
 
-## reading commands: one byte at a time up to a newline or ';' (a carriage return is dropped, leading blanks too)
-fn rtd_open(p) = if load8(p) == 43 then let f = store64(rtd_s() + 1000, 1) in rtd_open2(p + 1) else rtd_open2(p)
-fn rtd_open2(p) =
+## reading commands: one byte at a time up to a newline or ';' (a carriage return is dropped, leading blanks too). A followed file that
+## another process is writing may refuse a read for a moment (a disk of Windows under WSL does): that is not its end, 1000 refusals one after the other are
+fn __rtd_open(p) = if load8(p) == 43 then let f = store64(__rtd_s() + 1000, 1) in __rtd_open2(p + 1) else __rtd_open2(p)
+fn __rtd_open2(p) =
     let fd = if load8(p) == 45 and load8(p + 1) == 0 then 0 else sys_call(2, p, 0, 0, 0, 0) in
-    let s = store64(rtd_s() + 16, if fd < 0 then 1 else fd + 2) in
+    let s = store64(__rtd_s() + 16, if fd < 0 then 1 else fd + 2) in
     if fd < 0 then
         0 - 1
     else
         fd
-fn rtd_fd() = let f = load64(rtd_s() + 16) in if f != 0 then f - 2 else rtd_open(sym_addr("__lume_dbgcmd"))
-fn rtd_rl(fd, b, n) =
+fn __rtd_fd() = let f = load64(__rtd_s() + 16) in if f != 0 then f - 2 else __rtd_open(sym_addr("__lume_dbgcmd"))
+fn __rtd_rl(fd, b, n) =
     if n >= 250 then
         n
     else
         let r = sys_call(0, fd, b + n, 1, 0, 0) in
-        if r == 0 and load64(rtd_s() + 1000) == 1 then
-            let z = rtd_nap(0) in
-            rtd_rl(fd, b, n)
+        if r <= 0 and load64(__rtd_s() + 1000) == 1 and load64(__rtd_s() + 1080) < 1000 then
+            let e = store64(__rtd_s() + 1080, if r == 0 then 0 else load64(__rtd_s() + 1080) + 1) in
+            let z = __rtd_nap(0) in
+            __rtd_rl(fd, b, n)
         else if r <= 0 then
             (if n == 0 then 0 - 1 else n)
         else
-            let c = load8(b + n) in
+            let c = let y = store64(__rtd_s() + 1080, 0) in load8(b + n) in
             if c == 10 or c == 59 then
                 n
             else if c == 13 then
-                rtd_rl(fd, b, n)
+                __rtd_rl(fd, b, n)
             else if (c == 32 or c == 9) and n == 0 then
-                rtd_rl(fd, b, 0)
+                __rtd_rl(fd, b, 0)
             else
-                rtd_rl(fd, b, n + 1)
+                __rtd_rl(fd, b, n + 1)
 ## 2 ms (nanosleep), while a followed command file has no new line
-fn rtd_nap(x) =
-    let t = rtd_s() + 1008 in
+fn __rtd_nap(x) =
+    let t = __rtd_s() + 1008 in
     let a = store64(t, 0) in
     let b = store64(t + 8, 2000000) in
     sys_call(35, t, 0, 0, 0, 0)
-fn rtd_trim(b, n) = if n > 0 and (load8(b + n - 1) == 32 or load8(b + n - 1) == 9) then rtd_trim(b, n - 1) else n
-fn rtd_readline(x) =
-    let fd = rtd_fd() in
+fn __rtd_trim(b, n) = if n > 0 and (load8(b + n - 1) == 32 or load8(b + n - 1) == 9) then __rtd_trim(b, n - 1) else n
+fn __rtd_readline(x) =
+    let fd = __rtd_fd() in
     if fd < 0 then
         0 - 1
     else
-        let p = if fd == 0 then rtd_puts("(lume debug) ") else 0 in
-        rtd_rlend(fd, rtd_rl(fd, rtd_s() + 64, 0))
-fn rtd_rlend(fd, n) =
+        let p = if fd == 0 then __rtd_puts("(lume debug) ") else 0 in
+        __rtd_rlend(fd, __rtd_rl(fd, __rtd_s() + 64, 0))
+fn __rtd_rlend(fd, n) =
     if n < 0 then
         n
     else
-        let b = rtd_s() + 64 in
-        let m = rtd_trim(b, n) in
+        let b = __rtd_s() + 64 in
+        let m = __rtd_trim(b, n) in
         let z = store8(b + m, 0) in
-        let e = if fd != 0 and m > 0 then let a = rtd_puts("(lume debug) ") in let c = rtd_puts(b) in rtd_ch(10) else 0 in
+        let e = if fd != 0 and m > 0 then let a = __rtd_puts("(lume debug) ") in let c = __rtd_puts(b) in __rtd_ch(10) else 0 in
         m
 ## no more commands: the program runs to its end without stopping again
-fn rtd_eof(x) =
-    let a = store64(rtd_s() + 16, 1) in
-    let b = store64(rtd_s() + 40, 0) in
-    let c = rtd_mode(0, 0) in
-    if load64(rtd_s() + 48) == 1 then
+fn __rtd_eof(x) =
+    let a = store64(__rtd_s() + 16, 1) in
+    let b = store64(__rtd_s() + 40, 0) in
+    let c = __rtd_mode(0, 0) in
+    if load64(__rtd_s() + 48) == 1 then
         0
     else
-        let d = store64(rtd_s() + 48, 1) in
-        rtd_puts("debug: no more commands; the program runs to its end\n")
-fn rtd_loop(x) =
-    let n = rtd_readline(0) in
+        let d = store64(__rtd_s() + 48, 1) in
+        __rtd_puts("debug: no more commands; the program runs to its end\n")
+fn __rtd_loop(x) =
+    let n = __rtd_readline(0) in
     if n < 0 then
-        rtd_eof(0)
+        __rtd_eof(0)
     else if n == 0 then
-        rtd_loop(0)
-    else if rtd_cmd(rtd_s() + 64) == 1 then
+        __rtd_loop(0)
+    else if __rtd_cmd(__rtd_s() + 64) == 1 then
         0
     else
-        rtd_loop(0)
+        __rtd_loop(0)
 
 ## stopping
-fn rtd_want(e, fp, kind) =
-    let m = load64(rtd_s()) in
+## a function the compiler made (a closure, its dispatcher) is gone through without stopping
+fn __rtd_want(p, fp, kind) = if load64(__rtd_s()) != 1 and __rtd_asked() == 0 and load64(__rtd_s()) == 0 and __rtd_nbp() == 0 then 0 else if __rtd_user(__rtd_rowof(p)) == 0 then 0 else __rtd_want3(p, fp, kind)
+## With a followed command file the program looks, at one place in 64, whether there is a new command, and takes it at the next
+## place: `here` makes of that a stop (a pause), `go` lets it go on as it was (after new breakpoints). State 1064: 1 there is a
+## command, 2 it is being taken; 1072 the mode before
+fn __rtd_asked() =
+    let n = load64(__rtd_s() + 1056) + 1 in
+    let a = store64(__rtd_s() + 1056, n) in
+    if bit_and(n, 63) != 0 or load64(__rtd_s() + 1000) != 1 or load64(__rtd_s() + 16) < 2 then
+        0
+    else
+        let fd = load64(__rtd_s() + 16) - 2 in
+        if sys_call(0, fd, __rtd_s() + 848, 1, 0, 0) != 1 then
+            0
+        else
+            let b = sys_call(8, fd, 0 - 1, 1, 0, 0) in
+            let c = store64(__rtd_s() + 1072, load64(__rtd_s())) in
+            let d = store64(__rtd_s() + 1064, 1) in
+            let e = store64(__rtd_s(), 1) in
+            1
+fn __rtd_want3(p, fp, kind) =
+    if load64(__rtd_s() + 1064) != 1 then
+        let z = store64(__rtd_s() + 1064, 0) in __rtd_want2(p, fp, kind)
+    else
+        let m = store64(__rtd_s(), load64(__rtd_s() + 1072)) in
+        let s = store64(__rtd_s() + 1064, if __rtd_want2(p, fp, kind) == 1 then 0 else 2) in
+        1
+fn __rtd_here(x) =
+    if load64(__rtd_s() + 1064) != 2 then
+        0
+    else
+        let z = store64(__rtd_s() + 1064, 0) in
+        __rtd_head(load64(__rtd_s() + 832), load64(__rtd_s() + 840), 3, 0)
+fn __rtd_go(x) = if load64(__rtd_s() + 1064) != 2 then 0 else let z = store64(__rtd_s() + 1064, 0) in 1
+fn __rtd_want2(p, fp, kind) =
+    let m = load64(__rtd_s()) in
     if m == 1 then
         1
-    else if kind == 1 and rtd_isbp(e) == 1 then
+    else if kind == 1 and __rtd_isbp(p) == 1 then
         1
     else if m == 2 then
-        (if fp >= load64(rtd_s() + 8) then 1 else 0)
+        (if fp >= load64(__rtd_s() + 8) then 1 else 0)
     else if m == 3 then
-        (if fp > load64(rtd_s() + 8) then 1 else if kind == 2 and fp == load64(rtd_s() + 8) then 1 else 0)
+        (if fp > load64(__rtd_s() + 8) then 1 else if kind == 2 and fp == load64(__rtd_s() + 8) then 1 else 0)
     else
         0
-fn rtd_head(e, fp, kind, v) =
-    let a = rtd_puts(if kind == 1 then "debug: stopped at the start of " else "debug: stopped at the return of ") in
-    let b = rtd_where(e) in
-    let c = rtd_puts(", depth ") in
-    let d = rtd_num(rtd_depth(e, fp, 0, 0)) in
-    let f = rtd_ch(10) in
+fn __rtd_head(e, fp, kind, v) =
+    let ln = if kind == 2 then load64(e + 24) else __rtd_topline(e, fp) in
+    let a = __rtd_puts(if kind == 1 then "debug: stopped at the start of " else if kind == 2 then "debug: stopped at the return of " else "debug: stopped in ") in
+    let b = __rtd_whereln(e, ln) in
+    let c = __rtd_puts(", depth ") in
+    let d = __rtd_num(__rtd_depth(e, fp, 0, 0)) in
+    let f = __rtd_ch(10) in
     if kind == 1 then
-        rtd_vars(e, fp, 0, rtd_np(e))
+        __rtd_vars(e, fp, 0, __rtd_np(e))
+    else if kind == 3 then
+        __rtd_srclines(load64(e + 16), ln, ln)
     else
-        let g = rtd_puts("  result = ") in
-        let h = rtd_val(v) in
-        rtd_ch(10)
-fn rtd_stop(e, fp, kind, v) =
-    let a = store64(rtd_s() + 832, e) in
-    let b = store64(rtd_s() + 840, fp) in
-    let c = rtd_setsel(e, fp, 0) in
+        let g = __rtd_puts("  result = ") in
+        let h = __rtd_val(v) in
+        __rtd_ch(10)
+## lines a to b of a source, "  NUMBER | TEXT"; nothing when the file cannot be read. 2048 bytes at a time from state + 1536
+fn __rtd_srclines(f, a, b) =
+    if f == 0 or a <= 0 then
+        0
+    else
+        let fd = sys_call(2, f, 0, 0, 0, 0) in
+        if fd < 0 then
+            0
+        else
+            let r = __rtd_srcgo(fd, a, b, 1, 1) in
+            sys_call(3, fd, 0, 0, 0, 0)
+## ln: the line now, bol 1: at its start
+fn __rtd_srcgo(fd, a, b, ln, bol) =
+    let p = __rtd_s() + 1536 in
+    let n = sys_call(0, fd, p, 2048, 0, 0) in
+    if n <= 0 then
+        (if bol == 0 and ln >= a and ln <= b then __rtd_ch(10) else 0)
+    else
+        let r = __rtd_srcbuf(p, 0, n, a, b, ln, bol) in
+        if r > b * 2 + 1 then
+            0
+        else
+            __rtd_srcgo(fd, a, b, r / 2, r % 2)
+## answers the line * 2 + bol
+fn __rtd_srcbuf(p, i, n, a, b, ln, bol) =
+    if i >= n or ln > b then
+        ln * 2 + bol
+    else
+        let e = __rtd_nlat(p, i, n) in
+        let w = if ln < a then 0 else let h = if bol == 1 then __rtd_srcnum(ln) else 0 in __rtd_out(p + i, (if e < n then e + 1 else n) - i) in
+        if e < n then
+            __rtd_srcbuf(p, e + 1, n, a, b, ln + 1, 1)
+        else
+            ln * 2
+fn __rtd_srcnum(ln) =
+    let m = if ln == load64(__rtd_s() + 1040) then __rtd_puts("> ") else __rtd_puts("  ") in
+    let s = if ln < 10 then __rtd_puts("   ") else if ln < 100 then __rtd_puts("  ") else if ln < 1000 then __rtd_ch(32) else 0 in
+    let d = __rtd_num(ln) in
+    __rtd_puts(" | ")
+fn __rtd_nlat(p, i, n) = if i >= n then n else if load8(p + i) == 10 then i else __rtd_nlat(p, i + 1, n)
+## the source around the line of the selected frame
+fn __rtd_list(x) =
+    let e = load64(__rtd_s() + 32) in
+    if e == 0 then
+        __rtd_nostop()
+    else
+        let l = load64(__rtd_s() + 1040) in
+        __rtd_srclines(load64(e + 16), if l > 5 then l - 5 else 1, l + 5)
+fn __rtd_stop(e, fp, kind, v) =
+    let a = store64(__rtd_s() + 832, e) in
+    let b = store64(__rtd_s() + 840, fp) in
+    let c = __rtd_setsel(e, fp, 0, if kind == 2 then load64(e + 24) else __rtd_topline(e, fp)) in
     let f = flush() in
-    let h = rtd_head(e, fp, kind, v) in
-    rtd_loop(0)
-fn __rt_dbg_enter(e, fp) = if rtd_want(e, fp, 1) == 1 then rtd_stop(e, fp, 1, 0) else 0
-fn __rt_dbg_leave(e, fp, v) = if rtd_want(e, fp, 2) == 1 then rtd_stop(e, fp, 2, v) else 0
+    let h = if load64(__rtd_s() + 1064) == 2 then __rtd_puts("debug: asked\n") else __rtd_head(e, fp, kind, v) in
+    __rtd_loop(0)
+## the line the innermost frame is in: state 1024 the line, 1032 its frame (0: another function ran since)
+fn __rtd_now(ln, fp) = let a = store64(__rtd_s() + 1024, ln) in store64(__rtd_s() + 1032, fp)
+## a statement begins at place p = {row, line}
+fn __rt_dbg_line(p, fp) = let a = __rtd_now(load64(p + 8), fp) in if __rtd_want(p, fp, 1) == 1 then __rtd_stop(load64(p), fp, 3, 0) else 0
+fn __rt_dbg_enter(e, fp) = let a = __rtd_now(load64(e + 24), fp) in if __rtd_want(e, fp, 1) == 1 then __rtd_stop(e, fp, 1, 0) else 0
+fn __rt_dbg_leave(e, fp, v) = let s = if __rtd_want(e, fp, 2) == 1 then __rtd_stop(e, fp, 2, v) else 0 in __rtd_now(0, 0)
 fn __rt_dbg_start() =
-    let h = rtd_puts("debug: ready; the program has not started (help lists the commands)\n") in
-    rtd_loop(0)
+    let h = __rtd_puts("debug: ready; the program has not started (help lists the commands)\n") in
+    __rtd_loop(0)
 ## a run-time error (called by rt_trace after the message, before the call stack): the innermost function of the
 ## program is the first word between the stack pointer and the frame that is a return address into its code; the
 ## debugger stops there while commands remain, then the call stack is printed and the program stops (exit 3)
-fn rtd_inner(sp, fp, k) =
+fn __rtd_inner(sp, fp, k) =
     if k >= 512 or sp + k * 8 >= fp then
         0
     else
-        let e = rtd_lookup(load64(sp + k * 8)) in
-        if rtd_user(e) == 1 then
-            e
+        let e = __rtd_lookup(load64(sp + k * 8)) in
+        if __rtd_user(e) == 1 then
+            load64(sp + k * 8)
         else
-            rtd_inner(sp, fp, k + 1)
-fn rtd_trap2(fp, e) =
-    if e == 0 then
+            __rtd_inner(sp, fp, k + 1)
+fn __rtd_trap2(fp, ra) =
+    if ra == 0 then
         0
     else
-        let a = store64(rtd_s() + 832, e) in
-        let b = store64(rtd_s() + 840, fp) in
-        let c = rtd_setsel(e, fp, 0) in
+        let e = __rtd_lookup(ra) in
+        let n0 = if load64(__rtd_s() + 1032) == fp then 0 else __rtd_now(__rtd_raline(ra, load64(e + 24)), fp) in
+        let a = store64(__rtd_s() + 832, e) in
+        let b = store64(__rtd_s() + 840, fp) in
+        let c = __rtd_setsel(e, fp, 0, __rtd_topline(e, fp)) in
         let f = flush() in
-        let h = rtd_puts("debug: stopped on the error above, in ") in
-        let w = rtd_where(e) in
-        let d = rtd_puts(", depth ") in
-        let n = rtd_num(rtd_depth(e, fp, 0, 0)) in
-        let z = rtd_ch(10) in
-        rtd_loop(0)
+        let h = __rtd_puts("debug: stopped on the error above, in ") in
+        let w = __rtd_whereln(e, __rtd_topline(e, fp)) in
+        let d = __rtd_puts(", depth ") in
+        let n = __rtd_num(__rtd_depth(e, fp, 0, 0)) in
+        let z = __rtd_ch(10) in
+        let s = __rtd_srclines(load64(e + 16), __rtd_topline(e, fp), __rtd_topline(e, fp)) in
+        __rtd_loop(0)
 fn __rt_dbg_trap(fp, sp) =
-    if load64(rtd_tab()) <= 0 or load64(rtd_s() + 16) == 1 or sp <= 0 or bit_and(sp, 7) != 0 or sp >= fp then
+    if load64(__rtd_dtab()) <= 0 or load64(__rtd_s() + 16) == 1 or sp <= 0 or bit_and(sp, 7) != 0 or sp >= fp then
         0
     else
-        rtd_trap2(fp, rtd_inner(sp, fp, 0))
+        __rtd_trap2(fp, __rtd_inner(sp, fp, 0))

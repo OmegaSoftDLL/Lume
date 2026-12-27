@@ -1,0 +1,672 @@
+## uidraw_wcom.src -- what Windows calls in a program that draws its own windows: the memory both sides see, the events a window keeps, and the COM
+## objects written in Lume (a target and a source of drag and drop, a data object, the providers of UI Automation). Used by uidraw_win.src;
+## a program uses `std/uidraw`.
+##
+## Windows may keep an address of what is here for as long as it likes, so nothing of it is in the memory of the collector: every block is of the
+## system (CoTaskMemAlloc) and counted. A window has one block; the window holds it once and every COM object that names the window holds it once
+## more, so an object somebody else still holds after the window is gone answers "not available" and touches nothing that was given back.
+## Everything runs on the thread of the windows: OLE and UI Automation (UseComThreading) reach the objects through its messages.
+##
+## Module block M (one for each back end; it lives as long as the process): the addresses of the Windows functions the window procedure needs (words
+## 0 to 63), the method tables of the interfaces (words 64 to 95), the ids of the interfaces (from byte 1024, 16 bytes each).
+## Window block B: see uw_b_new. Object block: magic, count, M, B, kind, two values, how many interfaces, then for each {table, object, interface}.
+use winsys
+
+fn uw_magic() = 1280656975
+fn uw_lo32(v) = bit_and(v, 4294967295)
+
+## --- memory of the system -------------------------------------------------------------------------------------------------
+unsafe fn uw_r64(a) = mmio_volatile_read64(a)
+unsafe fn uw_r32(a) = mmio_volatile_read32(a)
+unsafe fn uw_r16(a) = mmio_volatile_read16(a)
+unsafe fn uw_w64(a, v) = mmio_volatile_write64(a, v)
+unsafe fn uw_w32(a, v) = mmio_volatile_write32(a, bit_and(v, 4294967295))
+unsafe fn uw_w16(a, v) = mmio_volatile_write16(a, bit_and(v, 65535))
+## n bytes of a buffer to an address, and back
+unsafe fn uw_out(a, b, n) = let ba = buf_addr(b) in if n <= 0 or n > buf_len(b) then 0 else ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(a, ba, n))
+unsafe fn uw_in(a, n) = let b = buf_new(if n < 8 then 8 else n) in let ba = buf_addr(b) in let z = (if n > 0 then ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(ba, a, n)) else 0) in b
+## zeroed memory that Windows may hold; 0 when there is none
+fn uw_alloc(n) = let p = (unsafe ws_callq("ole32.dll", "CoTaskMemAlloc", ws_l1(n))) in if p <= 0 then 0 else let z = (unsafe ws_callq("kernel32.dll", "RtlZeroMemory", ws_l2(p, n))) in p
+unsafe fn uw_free(p) = if p == 0 then 0 else ws_callq("ole32.dll", "CoTaskMemFree", ws_l1(p))
+unsafe fn uw_callp(fp, xs) = if fp <= 0 then 0 else let n = ws_len(xs, 0) in let a = ws_args(buf_new(8 * n + 8), xs, 0) in let aa = buf_addr(a) in sys_call(1011, fp, aa, n, 0, 0)
+
+## --- text ------------------------------------------------------------------------------------------------------------------
+## UTF-8 to UTF-16LE with a zero at the end. A byte that is not UTF-8 is one U+FFFD, so the units and the bytes can always be counted against each
+## other (uw_units_to_byte, uw_byte_to_units). Answers the code point and how many bytes it took.
+fn uw_cont(s, i, n) = if i >= n then 0 - 1 else let c = ord_at(s, i) in if c >= 128 and c < 192 then c - 128 else 0 - 1
+fn uw_cp(s, i, n) =
+    let c = ord_at(s, i) in
+    if c < 128 then {cp: c, n: 1}
+    else if c < 194 or c > 244 then {cp: 65533, n: 1}
+    else
+        let c1 = uw_cont(s, i + 1, n) in
+        if c1 < 0 then {cp: 65533, n: 1}
+        else if c < 224 then {cp: (c - 192) * 64 + c1, n: 2}
+        else
+            let c2 = uw_cont(s, i + 2, n) in
+            if c2 < 0 then {cp: 65533, n: 1}
+            else if c < 240 then (let v = ((c - 224) * 64 + c1) * 64 + c2 in if v < 2048 or (v >= 55296 and v < 57344) then {cp: 65533, n: 1} else {cp: v, n: 3})
+            else
+                let c3 = uw_cont(s, i + 3, n) in
+                let v = (((c - 240) * 64 + c1) * 64 + c2) * 64 + c3 in
+                if c3 < 0 or v < 65536 or v > 1114111 then {cp: 65533, n: 1} else {cp: v, n: 4}
+fn uw_unit(b, o, u) = buf_set(buf_set(b, o, bit_and(u, 255)), o + 1, bit_shr(u, 8))
+fn uw_wide_go(s, i, n, b, o) =
+    if i >= n then o
+    else
+        let c = ord_at(s, i) in
+        if c < 128 then (let z = buf_set(b, o, c) in uw_wide_go(s, i + 1, n, b, o + 2))
+        else
+            let r = uw_cp(s, i, n) in
+            if r.cp < 65536 then (let z = uw_unit(b, o, r.cp) in uw_wide_go(s, i + r.n, n, b, o + 2))
+            else
+                let v = r.cp - 65536 in
+                let z = uw_unit(uw_unit(b, o, 55296 + v / 1024), o + 2, 56320 + v % 1024) in
+                uw_wide_go(s, i + r.n, n, b, o + 4)
+## {b, n}: the units in a buffer, and how many without the zero
+fn uw_wide(s) = let n = count(s) in let b = buf_new(2 * n + 8) in let o = uw_wide_go(s, 0, n, b, 0) in {b: b, n: o / 2}
+fn uw_units_to_byte(s, u) = uw_u2b(s, 0, count(s), u)
+fn uw_u2b(s, i, n, u) = if u <= 0 or i >= n then i else let r = uw_cp(s, i, n) in if r.cp >= 65536 and u == 1 then i else uw_u2b(s, i + r.n, n, if r.cp >= 65536 then u - 2 else u - 1)
+fn uw_byte_to_units(s, o) = uw_b2u(s, 0, count(s), o, 0)
+fn uw_b2u(s, i, n, o, u) = if i >= n or i >= o then u else let r = uw_cp(s, i, n) in if i + r.n > o then u else uw_b2u(s, i + r.n, n, o, if r.cp >= 65536 then u + 2 else u + 1)
+## n units of a buffer as UTF-8; half of a pair that is alone is U+FFFD
+fn uw_utf8_go(b, i, n, acc, line) =
+    if i >= n then acc + line
+    else if count(line) > 256 then uw_utf8_go(b, i, n, acc + line, "")
+    else
+        let u = buf_get(b, 2 * i) + 256 * buf_get(b, 2 * i + 1) in
+        if u == 0 then uw_utf8_go(b, i + 1, n, acc, line + chr(0))
+        else if u < 128 then uw_utf8_go(b, i + 1, n, acc, line + chr(u))
+        else if u >= 55296 and u < 56320 and i + 1 < n then
+            let l = buf_get(b, 2 * i + 2) + 256 * buf_get(b, 2 * i + 3) in
+            if l >= 56320 and l < 57344 then uw_utf8_go(b, i + 2, n, acc, line + utf8_chr(65536 + (u - 55296) * 1024 + l - 56320)) else uw_utf8_go(b, i + 1, n, acc, line + utf8_chr(65533))
+        else uw_utf8_go(b, i + 1, n, acc, line + utf8_chr(if u >= 55296 and u < 57344 then 65533 else u))
+fn uw_utf8(b, n) = uw_utf8_go(b, 0, n, "", "")
+## the units at an address up to the zero, at most lim of them
+unsafe fn uw_wlen(a, i, lim) = if i >= lim or uw_r16(a + 2 * i) == 0 then i else uw_wlen(a, i + 1, lim)
+unsafe fn uw_wtext_at(a, lim) = if a == 0 then "" else let n = uw_wlen(a, 0, lim) in uw_utf8(uw_in(a, 2 * n), n)
+unsafe fn uw_bstr(s) = let w = uw_wide(s) in let wa = buf_addr(w.b) in ws_callq("oleaut32.dll", "SysAllocStringLen", ws_l2(wa, w.n))
+unsafe fn uw_bstr_take(p) = if p == 0 then "" else let n = ws_call("oleaut32.dll", "SysStringLen", ws_l1(p)) in let t = uw_utf8(uw_in(p, 2 * n), n) in let z = ws_callq("oleaut32.dll", "SysFreeString", ws_l1(p)) in t
+
+## --- ids -------------------------------------------------------------------------------------------------------------------
+fn uw_hv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0
+fn uw_hex2(s, i) = uw_hv(ord_at(s, i)) * 16 + uw_hv(ord_at(s, i + 1))
+fn uw_guid_go(s, i, k, b) =
+    if i + 1 >= count(s) or k >= 16 then b
+    else if at(s, i) == "-" then uw_guid_go(s, i + 1, k, b)
+    else uw_guid_go(s, i + 2, k + 1, buf_set(b, (if k < 4 then 3 - k else if k < 6 then 9 - k else if k < 8 then 13 - k else k), uw_hex2(s, i)))
+fn uw_guid(s) = uw_guid_go(s, 0, 0, buf_new(16))
+## the interfaces that are written here, in this order
+fn uw_ifaces() = [
+    {g: "00000122-0000-0000-c000-000000000046", m: ["qi", "addref", "release", "dt_enter", "dt_over", "dt_leave", "dt_drop"]},
+    {g: "00000121-0000-0000-c000-000000000046", m: ["qi", "addref", "release", "ds_go", "ds_feedback"]},
+    {g: "0000010e-0000-0000-c000-000000000046", m: ["qi", "addref", "release", "do_get", "do_here", "do_query", "do_canon", "do_set", "do_enum", "do_advise", "do_unadvise", "do_enumadv"]},
+    {g: "d6dd68d1-86fd-4332-8666-9abedea2d24c", m: ["qi", "addref", "release", "ps_options", "ps_pattern", "ps_property", "ps_host"]},
+    {g: "f7063da8-8359-439c-9297-bbc5299a7d87", m: ["qi", "addref", "release", "pf_navigate", "pf_runtime", "pf_rect", "pf_roots", "pf_focus", "pf_root"]},
+    {g: "620ce2a5-ab8f-40a9-86cb-de3c75599b58", m: ["qi", "addref", "release", "pr_point", "pr_focus"]},
+    {g: "54fcb24b-e18e-47a2-b4d3-eccbe77599a2", m: ["qi", "addref", "release", "pi_invoke"]},
+    {g: "c7935180-6fb3-4201-b174-7df73adbf64a", m: ["qi", "addref", "release", "pv_set", "pv_get", "pv_readonly"]},
+    {g: "56d00bd0-c4f4-433c-a836-1a52a57e0892", m: ["qi", "addref", "release", "pt_toggle", "pt_state"]},
+    {g: "d847d3a5-cab0-4a98-8c32-ecb45c59ad24", m: ["qi", "addref", "release", "pe_expand", "pe_collapse", "pe_state"]},
+    {g: "2acad808-b2d4-452d-a407-91ff1ad167b2", m: ["qi", "addref", "release", "pn_select", "pn_add", "pn_remove", "pn_is", "pn_container"]},
+    {g: "2360c714-4bf1-4b26-ba65-9b21316127eb", m: ["qi", "addref", "release", "pl_into"]},
+    {g: "ef8a8135-5cc6-45fe-8825-c5a0724eb819", m: ["qi", "addref", "release", "tr_snap", "tr_matrix", "tr_scale", "tr_glyphs", "tr_under", "tr_strike", "tr_inline"]}]
+## the address of one of the exported functions of this program; 0 when it was built without them
+fn uw_self(name) = let me = (unsafe ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0))) in let nm = buf_from_str(name + chr(0)) in let na = buf_addr(nm) in (unsafe ws_callq("kernel32.dll", "GetProcAddress", ws_l2(me, na)))
+unsafe fn uw_table_go(p, names, i) = match names
+    Nil        => p
+    Cons(h, t) => let f = uw_self("lume_uw_" + h) in if f == 0 then 0 else let z = uw_w64(p + 8 * i, f) in uw_table_go(p, t, i + 1)
+unsafe fn uw_tables(m, xs, k) = match xs
+    Nil        => 1
+    Cons(h, t) =>
+        let p = uw_alloc(8 * ws_len(h.m, 0)) in
+        if p == 0 then 0
+        else if uw_table_go(p, h.m, 0) == 0 then 0
+        else let z = uw_w64(m + 512 + 8 * k, p) in let g = uw_out(m + 1024 + 16 * k, uw_guid(h.g), 16) in uw_tables(m, t, k + 1)
+fn uw_fns() = [
+    ["user32.dll", "DefWindowProcW"], ["user32.dll", "SetCapture"], ["user32.dll", "ReleaseCapture"], ["user32.dll", "TrackMouseEvent"], ["user32.dll", "GetMessageTime"],
+    ["user32.dll", "GetDoubleClickTime"], ["user32.dll", "SetCursor"], ["user32.dll", "ScreenToClient"], ["user32.dll", "GetKeyboardState"], ["user32.dll", "ClientToScreen"],
+    ["user32.dll", "MapVirtualKeyW"], ["user32.dll", "BeginPaint"], ["user32.dll", "EndPaint"], ["user32.dll", "SystemParametersInfoW"], ["user32.dll", "SetWindowPos"]]
+unsafe fn uw_fns_go(m, xs, k) = match xs
+    Nil        => 1
+    Cons(h, t) => let f = ws_fn(h[0], h[1]) in if f <= 0 then 0 else let z = uw_w64(m + 8 * k, f) in uw_fns_go(m, t, k + 1)
+## the module block, or 0 when the program does not export its functions (it was not built as an executable by this toolchain)
+fn uw_module() =
+    let m = uw_alloc(2048) in
+    if m == 0 then 0
+    else
+        let iu = (unsafe uw_out(m + 1024 + 16 * 31, uw_guid("00000000-0000-0000-c000-000000000046"), 16)) in
+        if (unsafe uw_fns_go(m, uw_fns(), 0)) == 1 and (unsafe uw_tables(m, uw_ifaces(), 0)) == 1 then m else 0
+unsafe fn uw_mf(m, k) = uw_r64(m + 8 * k)
+
+## --- the block of a window --------------------------------------------------------------------------------------------------
+## bytes: 0 magic, 8 count, 16 head, 24 tail, 32 / 40 client size in pixels, 48 dpi, 56 cursor, 64 the pointer is inside, 72 buttons held, 80 first half
+## of a pair of WM_CHAR, 88 last button, 96 its time, 104 / 112 its place, 120 clicks, 128 / 136 / 144 caret of the input method (pixels), 152 tree for UI
+## Automation, 160 / 168 smallest size (pixels), 176 0 normal 1 minimized 2 maximized, 184 M, 192 the window, 200 what is being dropped (1 files, 2 text),
+## 208 a client of UI Automation asked, 216 frame in memory for the fallback (a DC), 224 / 232 its size, 240 the theme last told, 248 composing,
+## 256 the drop target, 264 follows the theme of the system in its title. From 512: 1024 events of 64 bytes {kind, x, y, a, b, mods, text, its bytes}.
+fn uw_ring() = 1024
+fn uw_b_new(m) = let b = uw_alloc(512 + 64 * uw_ring()) in if b == 0 then 0 else let z = (unsafe uw_w64(b, uw_magic())) in let r = (unsafe uw_w64(b + 8, 1)) in let mm = (unsafe uw_w64(b + 184, m)) in b
+unsafe fn uw_b_hold(b) = if b == 0 then 0 else let z = uw_w64(b + 8, uw_r64(b + 8) + 1) in b
+unsafe fn uw_b_drop(b) =
+    if b == 0 then 0
+    else
+        let n = uw_r64(b + 8) - 1 in
+        let z = uw_w64(b + 8, n) in
+        if n > 0 then n else let e = uw_drain(b, Nil) in let t = uw_free(uw_r64(b + 152)) in let g = uw_w64(b, 0) in let f = uw_free(b) in 0
+fn uw_kinds() = ["", "move", "down", "up", "wheel", "leave", "key", "keyup", "char", "ime", "imeend", "resize", "dpi", "focus", "blur", "close", "dropover", "dropleave", "drop", "timer", "wake", "theme", "state", "paint", "cancel", "a11y"]
+## an event for the program. A move replaces the move before it; when the program does not read, moves are lost first and then the newest events
+unsafe fn uw_push(b, kind, x, y, a, bb, mods, text) =
+    let head = uw_r64(b + 16) in
+    let used = head - uw_r64(b + 24) in
+    let last = b + 512 + 64 * ((head + uw_ring() - 1) % uw_ring()) in
+    if kind == 1 and used > 0 and uw_r64(last) == 1 then uw_put(last, 1, x, y, a, bb, mods, text)
+    else if used >= uw_ring() or (kind == 1 and used > uw_ring() - 64) then 0
+    else let z = uw_put(b + 512 + 64 * (head % uw_ring()), kind, x, y, a, bb, mods, text) in uw_w64(b + 16, head + 1)
+unsafe fn uw_put(e, kind, x, y, a, bb, mods, text) =
+    let n = count(text) in
+    let p = (if n == 0 then 0 else uw_alloc(n)) in
+    let c = (if p == 0 then 0 else uw_out(p, buf_from_str(text), n)) in
+    let z0 = uw_w64(e, kind) in
+    let z1 = uw_w64(e + 8, x) in
+    let z2 = uw_w64(e + 16, y) in
+    let z3 = uw_w64(e + 24, a) in
+    let z4 = uw_w64(e + 32, bb) in
+    let z5 = uw_w64(e + 40, mods) in
+    let z6 = uw_w64(e + 48, p) in
+    uw_w64(e + 56, if p == 0 then 0 else n)
+unsafe fn uw_take(e, names) =
+    let p = uw_r64(e + 48) in
+    let n = uw_r64(e + 56) in
+    let t = (if p == 0 then "" else buf_to_str(uw_in(p, n), 0, n)) in
+    let f = uw_free(p) in
+    let z = uw_w64(e + 48, 0) in
+    {k: names[uw_r64(e)], x: uw_r64(e + 8), y: uw_r64(e + 16), a: uw_r64(e + 24), b: uw_r64(e + 32), mods: uw_r64(e + 40), t: t}
+unsafe fn uw_drain_go(b, i, tail, names, acc) = if i < tail then acc else uw_drain_go(b, i - 1, tail, names, Cons(uw_take(b + 512 + 64 * (i % uw_ring()), names), acc))
+## the events in the order they came, in front of acc
+unsafe fn uw_drain(b, acc) =
+    let head = uw_r64(b + 16) in
+    let tail = uw_r64(b + 24) in
+    if head == tail then acc else let r = uw_drain_go(b, head - 1, tail, uw_kinds(), acc) in let z = uw_w64(b + 24, head) in r
+## pixels to 1/64 of a logical pixel, and back (rounded)
+fn uw_fdiv(a, d) = if a >= 0 then a / d else 0 - (d - 1 - a) / d
+fn uw_to64(px, dpi) = uw_fdiv(px * 6144 + dpi / 2, dpi)
+fn uw_topx(v, dpi) = uw_fdiv(v * dpi + 3072, 6144)
+
+## --- objects ----------------------------------------------------------------------------------------------------------------
+## kind: 1 drop target, 2 drop source, 3 data, 4 element of UI Automation, 5 who writes down the glyphs of a text
+unsafe fn uw_subs(m, p, xs, i) = match xs
+    Nil        => i
+    Cons(h, t) => let s = p + 64 + 24 * i in let a = uw_w64(s, uw_r64(m + 512 + 8 * h)) in let b = uw_w64(s + 8, p) in let c = uw_w64(s + 16, h) in uw_subs(m, p, t, i + 1)
+## a new object with one holder; its address is that of its first interface. b (the window) is held by it; 0 = of no window
+unsafe fn uw_object(m, b, kind, v1, v2, xs) =
+    let p = uw_alloc(64 + 24 * ws_len(xs, 0)) in
+    if p == 0 then 0
+    else
+        let z0 = uw_w64(p, uw_magic()) in
+        let z1 = uw_w64(p + 8, 1) in
+        let z2 = uw_w64(p + 16, m) in
+        let z3 = uw_w64(p + 24, uw_b_hold(b)) in
+        let z4 = uw_w64(p + 32, kind) in
+        let z5 = uw_w64(p + 40, v1) in
+        let z6 = uw_w64(p + 48, v2) in
+        let z7 = uw_w64(p + 56, uw_subs(m, p, xs, 0)) in
+        p + 64
+unsafe fn uw_find(p, i, n, k) = if i >= n then 0 else if uw_r64(p + 64 + 24 * i + 16) == k then p + 64 + 24 * i else uw_find(p, i + 1, n, k)
+unsafe fn uw_iface_of(m, riid, k) = if k >= 32 then 0 - 1 else if (k == 31 or k < 13) and uw_r64(riid) == uw_r64(m + 1024 + 16 * k) and uw_r64(riid + 8) == uw_r64(m + 1032 + 16 * k) then k else uw_iface_of(m, riid, k + 1)
+unsafe fn uw_qi(this, riid, out) =
+    let p = uw_r64(this + 8) in
+    let k = uw_iface_of(uw_r64(p + 16), riid, 0) in
+    let s = (if k == 31 then p + 64 else if k < 0 then 0 else uw_find(p, 0, uw_r64(p + 56), k)) in
+    let z = uw_w64(out, s) in
+    if s == 0 then 2147500034 else let r = uw_w64(p + 8, uw_r64(p + 8) + 1) in 0
+unsafe fn uw_release(this) =
+    let p = uw_r64(this + 8) in
+    let n = uw_r64(p + 8) - 1 in
+    let z = uw_w64(p + 8, n) in
+    if n > 0 then n
+    else
+        let d = (if uw_r64(p + 32) == 3 then (let d1 = uw_free(uw_r64(p + 40)) in uw_free(uw_r64(p + 48))) else 0) in
+        let b = uw_b_drop(uw_r64(p + 24)) in
+        let g = uw_w64(p, 0) in
+        let f = uw_free(p) in
+        0
+pub extern "c" fn lume_uw_qi(this: int, riid: int, out: int) -> int / {io, sys} = if out == 0 then 2147500035 else (unsafe uw_qi(this, riid, out))
+pub extern "c" fn lume_uw_addref(this: int) -> int / {io, sys} = (unsafe uw_w64(uw_r64(this + 8) + 8, uw_r64(uw_r64(this + 8) + 8) + 1))
+pub extern "c" fn lume_uw_release(this: int) -> int / {io, sys} = (unsafe uw_release(this))
+unsafe fn uw_o1(this) = uw_r64(uw_r64(this + 8) + 40)
+unsafe fn uw_ob(this) = uw_r64(uw_r64(this + 8) + 24)
+## a window that is gone: its block has no window any more
+unsafe fn uw_gone(b) = b == 0 or uw_r64(b + 192) == 0
+
+## --- what is dropped ---------------------------------------------------------------------------------------------------------
+## FORMATETC (32 bytes): format 0, aspect 16 (1 content), index 20 (-1), medium 24 (1 HGLOBAL)
+fn uw_fmts(b, o, cf) = ws_put32(ws_put32(ws_put32(ws_put16(b, o, cf), o + 16, 1), o + 20, 4294967295), o + 24, 1)
+unsafe fn uw_has(d, cf) = let f = uw_fmts(buf_new(32), 0, cf) in let fa = buf_addr(f) in ws_vcall(d, 5, ws_l1(fa)) == 0
+## the bytes a data object has for a format; an empty buffer when it has none. STGMEDIUM (24): medium 0, handle 8
+unsafe fn uw_data(d, cf) =
+    let f = uw_fmts(buf_new(32), 0, cf) in
+    let s = buf_new(24) in
+    let fa = buf_addr(f) in
+    let sa = buf_addr(s) in
+    if ws_vcall(d, 3, ws_l2(fa, sa)) != 0 then buf_new(0)
+    else
+        let h = buf_get_u64le(s, 8) in
+        let n = (if ws_u32(s, 0) != 1 or h == 0 then 0 else ws_callq("kernel32.dll", "GlobalSize", ws_l1(h))) in
+        let p = (if n <= 0 or n > 268435456 then 0 else ws_callq("kernel32.dll", "GlobalLock", ws_l1(h))) in
+        let b = (if p == 0 then buf_new(0) else let c = uw_in(p, n) in let u = ws_call("kernel32.dll", "GlobalUnlock", ws_l1(h)) in c) in
+        let r = ws_callq("ole32.dll", "ReleaseStgMedium", ws_l1(sa)) in
+        b
+fn uw_units_end(b, i) = if 2 * i + 1 >= buf_len(b) then i else if buf_get(b, 2 * i) + buf_get(b, 2 * i + 1) == 0 then i else uw_units_end(b, i + 1)
+fn uw_buf_wtext(b) = uw_utf8(b, uw_units_end(b, 0))
+## DROPFILES: where the names begin 0, wide 16; names one after the other, each with its zero, one more zero at the end
+fn uw_names(b, i, acc) =
+    let e = uw_units_end(b, i) in
+    if e == i then ws_rev(acc, Nil) else uw_names(b, e + 1, Cons(uw_utf8(buf_slice(b, 2 * i, 2 * (e - i)), e - i), acc))
+fn uw_names8(b, i, e, acc) = if e >= buf_len(b) then ws_rev(acc, Nil) else if buf_get(b, e) != 0 then uw_names8(b, i, e + 1, acc) else if e == i then ws_rev(acc, Nil) else uw_names8(b, e + 1, e + 1, Cons(buf_to_str(b, i, e - i), acc))
+fn uw_files_of(b) =
+    if buf_len(b) < 22 then Nil
+    else
+        let o = ws_u32(b, 0) in
+        if o < 20 or o >= buf_len(b) then Nil
+        else if ws_u32(b, 16) != 0 then (if o % 2 != 0 then Nil else uw_names(b, o / 2, Nil))
+        else uw_names8(b, o, o, Nil)
+fn uw_lines(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => uw_lines(t, if acc == "" then h else acc + chr(10) + h)
+unsafe fn uw_dt_kind(d) = if d == 0 then 0 else if uw_has(d, 15) then 1 else if uw_has(d, 13) then 2 else 0
+fn uw_s32v(v) = let u = bit_and(v, 4294967295) in if u >= 2147483648 then u - 4294967296 else u
+## a place of the screen in the window, in pixels
+unsafe fn uw_client(b, x, y) =
+    let p = ws_put32(ws_put32(buf_new(8), 0, x), 4, y) in
+    let pa = buf_addr(p) in
+    let c = uw_callp(uw_mf(uw_r64(b + 184), 7), ws_l2(uw_r64(b + 192), pa)) in
+    {x: ws_s32(p, 0), y: ws_s32(p, 4)}
+## a POINTL comes in one word, in pixels of the screen; the event has the place in the window
+unsafe fn uw_dt_tell(b, kind, pt, a, t) =
+    let c = uw_client(b, uw_s32v(pt), uw_s32v(bit_shr(pt, 32))) in
+    let dpi = uw_r64(b + 48) in
+    uw_push(b, kind, uw_to64(c.x, dpi), uw_to64(c.y, dpi), a, 0, 0, t)
+fn uw_dt_name(k) = if k == 1 then "files" else if k == 2 then "text" else ""
+## what the drop does: a copy when the source allows it (1), else a move (2), else a link (4)
+unsafe fn uw_dt_effect(out, k) = let a = uw_r32(out) in uw_w32(out, if k == 0 then 0 else if bit_and(a, 1) != 0 then 1 else if bit_and(a, 2) != 0 then 2 else bit_and(a, 4))
+unsafe fn uw_dt_enter(this, d, pt, out) =
+    let b = uw_ob(this) in
+    if uw_gone(b) then 2147549183
+    else
+        let k = uw_dt_kind(d) in
+        let z = uw_w64(b + 200, k) in
+        let e = uw_dt_effect(out, k) in
+        let t = uw_dt_tell(b, 16, pt, k, uw_dt_name(k)) in
+        0
+unsafe fn uw_dt_over(this, pt, out) =
+    let b = uw_ob(this) in
+    if uw_gone(b) then 2147549183
+    else let k = uw_r64(b + 200) in let e = uw_dt_effect(out, k) in let t = uw_dt_tell(b, 16, pt, k, uw_dt_name(k)) in 0
+unsafe fn uw_dt_leave(this) = let b = uw_ob(this) in if uw_gone(b) then 0 else let z = uw_w64(b + 200, 0) in let t = uw_push(b, 17, 0, 0, 0, 0, 0, "") in 0
+unsafe fn uw_dt_drop(this, d, pt, out) =
+    let b = uw_ob(this) in
+    if uw_gone(b) then 2147549183
+    else
+        let k = uw_dt_kind(d) in
+        let t = (if k == 1 then uw_lines(uw_files_of(uw_data(d, 15)), "") else if k == 2 then uw_buf_wtext(uw_data(d, 13)) else "") in
+        let e = uw_dt_effect(out, k) in
+        let z = uw_w64(b + 200, 0) in
+        let s = (if k == 0 then uw_push(b, 17, 0, 0, 0, 0, 0, "") else uw_dt_tell(b, 18, pt, k, t)) in
+        0
+pub extern "c" fn lume_uw_dt_enter(this: int, d: int, keys: int, pt: int, out: int) -> int / {io, sys} = (unsafe uw_dt_enter(this, d, pt, out))
+pub extern "c" fn lume_uw_dt_over(this: int, keys: int, pt: int, out: int) -> int / {io, sys} = (unsafe uw_dt_over(this, pt, out))
+pub extern "c" fn lume_uw_dt_leave(this: int) -> int / {io, sys} = (unsafe uw_dt_leave(this))
+pub extern "c" fn lume_uw_dt_drop(this: int, d: int, keys: int, pt: int, out: int) -> int / {io, sys} = (unsafe uw_dt_drop(this, d, pt, out))
+unsafe fn uw_drop_target(b) = uw_object(uw_r64(b + 184), b, 1, 0, 0, [0])
+
+## --- what is dragged out ------------------------------------------------------------------------------------------------------
+## DRAGDROP_S_DROP 0x40100, S_CANCEL 0x40101, S_USEDEFAULTCURSORS 0x40102: the drag goes on while a button is held
+pub extern "c" fn lume_uw_ds_go(this: int, esc: int, keys: int) -> int = if bit_and(esc, 4294967295) != 0 then 262401 else if bit_and(keys, 19) == 0 then 262400 else 0
+pub extern "c" fn lume_uw_ds_feedback(this: int, effect: int) -> int = 262402
+unsafe fn uw_drop_source(m) = uw_object(m, 0, 2, 0, 0, [1])
+## the data object: value 1 is a block {bytes, the data} of CF_UNICODETEXT, value 2 one of CF_HDROP; 0 = it has none
+unsafe fn uw_blob(b, n) = let p = uw_alloc(n + 8) in if p == 0 then 0 else let z = uw_w64(p, n) in let c = uw_out(p + 8, b, n) in p
+unsafe fn uw_data_object(m, text, files) =
+    let w = uw_wide(text) in
+    let f = (if ws_len(files, 0) == 0 then 0 else let fb = ws_dropfiles_blob(files) in uw_blob(fb, buf_len(fb))) in
+    uw_object(m, 0, 3, if count(text) == 0 then 0 else uw_blob(w.b, 2 * w.n + 2), f, [2])
+unsafe fn uw_do_blob(this, f) =
+    let p = uw_r64(this + 8) in
+    let cf = uw_r16(f) in
+    if bit_and(uw_r32(f + 24), 1) == 0 or uw_r32(f + 16) != 1 then 0 else if cf == 13 then uw_r64(p + 40) else if cf == 15 then uw_r64(p + 48) else 0
+unsafe fn uw_do_get(this, f, s) =
+    let q = uw_do_blob(this, f) in
+    if q == 0 then 2147745892
+    else
+        let n = uw_r64(q) in
+        let h = ws_callq("kernel32.dll", "GlobalAlloc", ws_l2(2, n)) in
+        if h == 0 then 2147942414
+        else
+            let g = ws_callq("kernel32.dll", "GlobalLock", ws_l1(h)) in
+            let c = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(g, q + 8, n)) in
+            let u = ws_call("kernel32.dll", "GlobalUnlock", ws_l1(h)) in
+            let z0 = uw_w64(s, 1) in
+            let z1 = uw_w64(s + 8, h) in
+            let z2 = uw_w64(s + 16, 0) in
+            0
+pub extern "c" fn lume_uw_do_get(this: int, f: int, s: int) -> int / {io, sys} = if f == 0 or s == 0 then 2147942487 else (unsafe uw_do_get(this, f, s))
+pub extern "c" fn lume_uw_do_here(this: int, f: int, s: int) -> int = 2147745892
+pub extern "c" fn lume_uw_do_query(this: int, f: int) -> int / {io, sys} = if f == 0 then 2147942487 else if (unsafe uw_do_blob(this, f)) == 0 then 2147745892 else 0
+## DATA_S_SAMEFORMATETC, with no device in the answer
+pub extern "c" fn lume_uw_do_canon(this: int, f: int, g: int) -> int / {io, sys} = if g == 0 then 2147942487 else let z = (unsafe uw_w64(g + 8, 0)) in 262448
+pub extern "c" fn lume_uw_do_set(this: int, f: int, s: int, take: int) -> int = 2147500033
+unsafe fn uw_do_enum(this, dir, out) =
+    let p = uw_r64(this + 8) in
+    let t = uw_r64(p + 40) != 0 in
+    let f = uw_r64(p + 48) != 0 in
+    let b = buf_new(64) in
+    let b1 = (if t then uw_fmts(b, 0, 13) else b) in
+    let b2 = (if f then uw_fmts(b1, if t then 32 else 0, 15) else b1) in
+    let ba = buf_addr(b2) in
+    if dir != 1 then (let z = uw_w64(out, 0) in 2147500033) else ws_call("shell32.dll", "SHCreateStdEnumFmtEtc", ws_l3((if t then 1 else 0) + (if f then 1 else 0), ba, out))
+pub extern "c" fn lume_uw_do_enum(this: int, dir: int, out: int) -> int / {io, sys} = if out == 0 then 2147942487 else (unsafe uw_do_enum(this, bit_and(dir, 4294967295), out))
+pub extern "c" fn lume_uw_do_advise(this: int, f: int, flags: int, sink: int, out: int) -> int = 2147745795
+pub extern "c" fn lume_uw_do_unadvise(this: int, c: int) -> int = 2147745795
+pub extern "c" fn lume_uw_do_enumadv(this: int, out: int) -> int / {io, sys} = let z = (unsafe uw_w64(out, 0)) in 2147745795
+
+## --- the glyphs of a text -------------------------------------------------------------------------------------------------------
+## IDWriteTextRenderer: DirectWrite is asked once to draw a layout with this object, which keeps the runs of glyphs, and Direct2D is given those runs at each picture: a
+## third of the time of laying the text out again. The context is one word of the system, the first run of a list; a run is a block {next, x, y (1/64), mode} and from 32
+## the DWRITE_GLYPH_RUN (48 bytes: font 0, size 8, count 12, glyphs 16, advances 24, offsets 32, sideways 40, level 44) with its arrays after it. It holds its font.
+pub extern "c" fn lume_uw_tr_snap(this: int, ctx: int, out: int) -> int / {io, sys} = let z = (unsafe uw_w32(out, 1)) in 0
+unsafe fn uw_tr_matrix(out) = let a = uw_w32(out, 1065353216) in let b = uw_w32(out + 4, 0) in let c = uw_w32(out + 8, 0) in let d = uw_w32(out + 12, 1065353216) in let e = uw_w64(out + 16, 0) in 0
+pub extern "c" fn lume_uw_tr_matrix(this: int, ctx: int, out: int) -> int / {io, sys} = (unsafe uw_tr_matrix(out))
+pub extern "c" fn lume_uw_tr_scale(this: int, ctx: int, out: int) -> int / {io, sys} = let z = (unsafe uw_w32(out, 1065353216)) in 0
+unsafe fn uw_copy(to, from, n) = if from == 0 or n <= 0 then 0 else ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(to, from, n))
+unsafe fn uw_tr_glyphs(ctx, x, y, mode, run) =
+    let n = uw_r32(run + 12) in
+    if n == 0 then 0
+    else if n > 1048576 then 2147942487
+    else
+        let gl = uw_r64(run + 16) in
+        let ad = uw_r64(run + 24) in
+        let of = uw_r64(run + 32) in
+        let na = (4 * n + 7) / 8 * 8 in
+        let ng = (2 * n + 7) / 8 * 8 in
+        let p = uw_alloc(80 + na + 8 * n + ng) in
+        if p == 0 then 2147942414
+        else
+            let c0 = uw_copy(p + 32, run, 48) in
+            let c1 = uw_copy(p + 80, ad, 4 * n) in
+            let c2 = uw_copy(p + 80 + na, of, 8 * n) in
+            let c3 = uw_copy(p + 80 + na + 8 * n, gl, 2 * n) in
+            let z1 = uw_w64(p + 48, p + 80 + na + 8 * n) in
+            let z2 = uw_w64(p + 56, if ad == 0 then 0 else p + 80) in
+            let z3 = uw_w64(p + 64, if of == 0 then 0 else p + 80 + na) in
+            let h = ws_vcall(uw_r64(run), 1, Nil) in
+            let z4 = uw_w64(p + 8, x) in
+            let z5 = uw_w64(p + 16, y) in
+            let z6 = uw_w64(p + 24, mode) in
+            let z7 = uw_w64(p, uw_r64(ctx)) in
+            let z8 = uw_w64(ctx, p) in
+            0
+## the caller passes two arguments more (the text of the run, the effect of the program), which are not looked at
+pub extern "c" fn lume_uw_tr_glyphs(this: int, ctx: int, x: f32, y: f32, mode: int, run: int) -> int / {io, sys} = (unsafe uw_tr_glyphs(ctx, f64_int(x * 64.0 + 0.5), f64_int(y * 64.0 + 0.5), bit_and(mode, 4294967295), run))
+## no text here has a line under it or through it, or an object inside
+pub extern "c" fn lume_uw_tr_under(this: int, ctx: int, x: f32, y: f32, line: int, effect: int) -> int = 0
+pub extern "c" fn lume_uw_tr_strike(this: int, ctx: int, x: f32, y: f32, line: int, effect: int) -> int = 0
+pub extern "c" fn lume_uw_tr_inline(this: int, ctx: int, x: f32, y: f32, thing: int, sideways: int) -> int = 2147500033
+unsafe fn uw_runs_free(p) = if p == 0 then 0 else let next = uw_r64(p) in let r = ws_vcall(uw_r64(p + 32), 2, Nil) in let f = uw_free(p) in uw_runs_free(next)
+
+## --- the tree of UI Automation --------------------------------------------------------------------------------------------------
+## One block of the system: 0 nodes, 8 places of the table of ids (a power of two), 16 where the nodes begin, 24 the node that has the focus (index + 1), 32 sum
+## of the ids; from 64 the table (index + 1), the nodes (96 bytes: id, parent index + 1, control type, name, value (addresses, zero-ended), x, y, w, h, flags,
+## role), and the texts.
+fn uw_roles() = ["button", "check", "radio", "edit", "text", "list", "listitem", "tree", "treeitem", "tab", "tabitem", "menu", "menuitem", "slider", "progress", "group", "image", "link", "scroll", "document", "combo", "table", "header", "dialog", "separator"]
+fn uw_types() = [50000, 50002, 50013, 50004, 50020, 50008, 50007, 50023, 50024, 50018, 50019, 50009, 50011, 50015, 50012, 50026, 50006, 50005, 50014, 50030, 50003, 50036, 50034, 50032, 50038]
+fn uw_role_go(xs, r, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h == r then i else uw_role_go(t, r, i + 1)
+fn uw_role(r) = uw_role_go(uw_roles(), r, 0)
+fn uw_pow2(n, k) = if k >= n then k else uw_pow2(n, 2 * k)
+fn uw_tree_size(xs, n, bytes) = match xs
+    Nil        => {n: n, bytes: bytes}
+    Cons(h, t) => uw_tree_size(t, n + 1, bytes + 2 * count(h.name) + 2 * count(h.value) + 24)
+fn uw_slot(id, cap) = bit_and(bit_and(id, 4294967295) * 40503 + bit_shr(id, 16), cap - 1)
+unsafe fn uw_ix_go(t, cap, i, id) = let k = uw_r64(t + 64 + 8 * i) in if k == 0 then 0 else if uw_r64(uw_r64(t + 16) + 96 * (k - 1)) == id then k else uw_ix_go(t, cap, bit_and(i + 1, cap - 1), id)
+## the index + 1 of a node, 0 when there is none
+unsafe fn uw_ix(t, id) = if t == 0 or id <= 0 then 0 else let cap = uw_r64(t + 8) in uw_ix_go(t, cap, uw_slot(id, cap), id)
+unsafe fn uw_free_slot(t, cap, i) = if uw_r64(t + 64 + 8 * i) == 0 then i else uw_free_slot(t, cap, bit_and(i + 1, cap - 1))
+unsafe fn uw_text_to(a, s) = let w = uw_wide(s) in let z = uw_out(a, w.b, 2 * w.n + 2) in a + 2 * w.n + 2
+unsafe fn uw_nodes(t, xs, i, o) = match xs
+    Nil        => i
+    Cons(h, rest) =>
+        let cap = uw_r64(t + 8) in
+        if h.id <= 0 or uw_ix(t, h.id) != 0 then uw_nodes(t, rest, i, o)
+        else
+            let e = uw_r64(t + 16) + 96 * i in
+            let role = uw_role(h.role) in
+            let o2 = uw_text_to(o, h.name) in
+            let o3 = uw_text_to(o2, if bit_and(h.flags, 256) != 0 then "" else h.value) in
+            let z0 = uw_w64(e, h.id) in
+            let z1 = uw_w64(e + 8, uw_ix(t, h.parent)) in
+            let z2 = uw_w64(e + 16, if role < 0 then 50025 else (uw_types())[role]) in
+            let z3 = uw_w64(e + 24, o) in
+            let z4 = uw_w64(e + 32, o2) in
+            let z5 = uw_w64(e + 40, h.x) in
+            let z6 = uw_w64(e + 48, h.y) in
+            let z7 = uw_w64(e + 56, h.w) in
+            let z8 = uw_w64(e + 64, h.h) in
+            let z9 = uw_w64(e + 72, h.flags) in
+            let za = uw_w64(e + 80, role) in
+            let zb = uw_w64(t + 64 + 8 * uw_free_slot(t, cap, uw_slot(h.id, cap)), i + 1) in
+            let zc = (if bit_and(h.flags, 2) != 0 then uw_w64(t + 24, i + 1) else 0) in
+            let zd = uw_w64(t + 32, uw_lo32(uw_r64(t + 32) * 31 + uw_lo32(h.id))) in
+            uw_nodes(t, rest, i + 1, o3)
+## a new tree from the list; 0 when there is no memory. A node whose id is not over 0 or was seen before is left out; one with a parent that is not there is
+## put under the window
+fn uw_tree(xs) =
+    let s = uw_tree_size(xs, 0, 0) in
+    let cap = uw_pow2(2 * s.n + 2, 8) in
+    let at0 = 64 + 8 * cap in
+    let t = uw_alloc(at0 + 96 * s.n + s.bytes) in
+    if t == 0 then 0
+    else
+        let z0 = (unsafe uw_w64(t + 8, cap)) in
+        let z1 = (unsafe uw_w64(t + 16, t + at0)) in
+        let n = (unsafe uw_nodes(t, xs, 0, t + at0 + 96 * s.n)) in
+        let z2 = (unsafe uw_w64(t, n)) in
+        t
+unsafe fn uw_node(t, k) = uw_r64(t + 16) + 96 * (k - 1)
+unsafe fn uw_nkids(t, i, n, step, parent) = if i < 1 or i > n then 0 else if uw_r64(uw_node(t, i) + 8) == parent then i else uw_nkids(t, i + step, n, step, parent)
+## the node at a place of the window: the last in the list that has it, for what comes later is drawn over
+unsafe fn uw_hit_node(t, i, x, y) =
+    if i < 1 then 0
+    else
+        let e = uw_node(t, i) in
+        let nx = uw_r64(e + 40) in
+        let ny = uw_r64(e + 48) in
+        if x >= nx and y >= ny and x < nx + uw_r64(e + 56) and y < ny + uw_r64(e + 64) and bit_and(uw_r64(e + 72), 512) == 0 then i else uw_hit_node(t, i - 1, x, y)
+
+## --- the providers ---------------------------------------------------------------------------------------------------------------
+## value 1 of an element is the id of its node, 0 = the window itself. The answer of a node that is not in the tree any more: UIA_E_ELEMENTNOTAVAILABLE
+fn uw_na() = 2147746305
+unsafe fn uw_element(b, id) = uw_object(uw_r64(b + 184), b, 4, id, 0, if id == 0 then [3, 4, 5] else [3, 4, 6, 7, 8, 9, 10, 11])
+## {b, t, e, id}: the window, the tree and the node of an element; e = 0 when the node is gone (or for the window itself)
+unsafe fn uw_pe(this) =
+    let b = uw_ob(this) in
+    let id = uw_o1(this) in
+    if uw_gone(b) then {b: 0, t: 0, e: 0, id: id}
+    else let t = uw_r64(b + 152) in let k = uw_ix(t, id) in {b: b, t: t, e: if k == 0 then 0 else uw_node(t, k), id: id}
+fn uw_dead(q) = q.b == 0 or (q.id != 0 and q.e == 0)
+## the interface of a new element for an index of the tree; who called holds it
+unsafe fn uw_give(b, t, k, iface, out) =
+    let s = uw_element(b, if k == 0 then 0 else uw_r64(uw_node(t, k))) in
+    if s == 0 then (let z = uw_w64(out, 0) in 2147942414) else let p = uw_r64(s + 8) in let z = uw_w64(out, uw_find(p, 0, uw_r64(p + 56), iface)) in 0
+## ServerSideProvider | UseComThreading: UI Automation calls on the thread of the window
+pub extern "c" fn lume_uw_ps_options(this: int, out: int) -> int / {io, sys} = let z = (unsafe uw_w32(out, 33)) in 0
+fn uw_can(role, flags, pat) =
+    if pat == 10000 then role == 0 or role == 12 or role == 17 or role == 10
+    else if pat == 10002 then role == 3 or role == 13 or role == 14 or role == 19 or role == 20
+    else if pat == 10015 then role == 1
+    else if pat == 10005 then bit_and(flags, 48) != 0
+    else if pat == 10010 then role == 2 or role == 6 or role == 8 or role == 10
+    else pat == 10017 and (role == 6 or role == 8 or role == 10 or role == 12)
+fn uw_pat_iface(pat) = if pat == 10000 then 6 else if pat == 10002 then 7 else if pat == 10015 then 8 else if pat == 10005 then 9 else if pat == 10010 then 10 else if pat == 10017 then 11 else 0 - 1
+unsafe fn uw_ps_pattern(this, pat, out) =
+    let q = uw_pe(this) in
+    let z = uw_w64(out, 0) in
+    if uw_dead(q) then uw_na()
+    else if q.id == 0 then 0
+    else if uw_can(uw_r64(q.e + 80), uw_r64(q.e + 72), pat) == false then 0
+    else
+        let p = uw_r64(this + 8) in
+        let s = uw_find(p, 0, uw_r64(p + 56), uw_pat_iface(pat)) in
+        if s == 0 then 0 else let r = uw_w64(p + 8, uw_r64(p + 8) + 1) in let w = uw_w64(out, s) in 0
+pub extern "c" fn lume_uw_ps_pattern(this: int, pat: int, out: int) -> int / {io, sys} = (unsafe uw_ps_pattern(this, bit_and(pat, 4294967295), out))
+## VARIANT: type 0 (3 number, 8 text, 11 yes or no), value 8
+unsafe fn uw_vbool(out, on) = let z = uw_w16(out, 11) in let v = uw_w16(out + 8, if on then 65535 else 0) in 0
+unsafe fn uw_vint(out, n) = let z = uw_w16(out, 3) in let v = uw_w32(out + 8, n) in 0
+unsafe fn uw_vtext(out, s) = let z = uw_w16(out, 8) in let v = uw_w64(out + 8, uw_bstr(s)) in 0
+unsafe fn uw_ps_property(this, id, out) =
+    let q = uw_pe(this) in
+    let z0 = uw_w64(out, 0) in
+    let z1 = uw_w64(out + 8, 0) in
+    if uw_dead(q) then uw_na()
+    else if id == 30024 then uw_vtext(out, "Lume")
+    else if q.id == 0 then (if id == 30003 then uw_vint(out, 50032) else if id == 30009 then uw_vbool(out, true) else 0)
+    else
+        let fl = uw_r64(q.e + 72) in
+        if id == 30003 then uw_vint(out, uw_r64(q.e + 16))
+        else if id == 30005 then uw_vtext(out, uw_wtext_at(uw_r64(q.e + 24), 65536))
+        else if id == 30011 then uw_vtext(out, str(q.id))
+        else if id == 30008 then uw_vbool(out, bit_and(fl, 2) != 0)
+        else if id == 30009 then uw_vbool(out, bit_and(fl, 1) != 0)
+        else if id == 30010 then uw_vbool(out, bit_and(fl, 4) == 0)
+        else if id == 30019 then uw_vbool(out, bit_and(fl, 256) != 0)
+        else if id == 30022 then uw_vbool(out, bit_and(fl, 512) != 0)
+        else if id == 30016 or id == 30017 then uw_vbool(out, true)
+        else 0
+pub extern "c" fn lume_uw_ps_property(this: int, id: int, out: int) -> int / {io, sys} = (unsafe uw_ps_property(this, bit_and(id, 4294967295), out))
+unsafe fn uw_ps_host(this, out) = let z = uw_w64(out, 0) in let b = uw_ob(this) in if uw_gone(b) then uw_na() else if uw_o1(this) != 0 then 0 else ws_call("uiautomationcore.dll", "UiaHostProviderFromHwnd", ws_l2(uw_r64(b + 192), out))
+pub extern "c" fn lume_uw_ps_host(this: int, out: int) -> int / {io, sys} = (unsafe uw_ps_host(this, out))
+## directions: 0 the parent, 1 the next, 2 the one before, 3 the first child, 4 the last
+unsafe fn uw_pf_navigate(this, dir, out) =
+    let q = uw_pe(this) in
+    let z = uw_w64(out, 0) in
+    if uw_dead(q) then uw_na()
+    else if q.t == 0 then 0
+    else
+        let n = uw_r64(q.t) in
+        let k = uw_ix(q.t, q.id) in
+        if dir == 0 then (if k == 0 then 0 else uw_give(q.b, q.t, uw_r64(q.e + 8), 4, out))
+        else if k == 0 and dir < 3 then 0
+        else
+            let r = (if dir == 3 then uw_nkids(q.t, k + 1, n, 1, k) else if dir == 4 then uw_nkids(q.t, n, n, 0 - 1, k) else if dir == 1 then uw_nkids(q.t, k + 1, n, 1, uw_r64(q.e + 8)) else uw_nkids(q.t, k - 1, n, 0 - 1, uw_r64(q.e + 8))) in
+            if r == 0 then 0 else uw_give(q.b, q.t, r, 4, out)
+pub extern "c" fn lume_uw_pf_navigate(this: int, dir: int, out: int) -> int / {io, sys} = (unsafe uw_pf_navigate(this, bit_and(dir, 4294967295), out))
+## a SAFEARRAY of two numbers: UiaAppendRuntimeId (3) and the id; the window has the one the system gives it
+unsafe fn uw_pf_runtime(this, out) =
+    let id = uw_o1(this) in
+    let z = uw_w64(out, 0) in
+    if id == 0 then 0
+    else
+        let a = ws_callq("oleaut32.dll", "SafeArrayCreateVector", ws_l3(3, 0, 2)) in
+        if a == 0 then 2147942414
+        else
+            let ix = ws_put32(buf_new(8), 0, 0) in
+            let v = ws_put32(buf_new(8), 0, 3) in
+            let ia = buf_addr(ix) in
+            let va = buf_addr(v) in
+            let p0 = ws_call("oleaut32.dll", "SafeArrayPutElement", ws_l3(a, ia, va)) in
+            let s0 = ws_put32(ix, 0, 1) in
+            let s1 = ws_put32(v, 0, id) in
+            let p1 = ws_call("oleaut32.dll", "SafeArrayPutElement", ws_l3(a, ia, va)) in
+            let w = uw_w64(out, a) in
+            0
+pub extern "c" fn lume_uw_pf_runtime(this: int, out: int) -> int / {io, sys} = (unsafe uw_pf_runtime(this, out))
+## UiaRect: four doubles, pixels of the screen
+unsafe fn uw_origin(b) = let p = buf_new(8) in let pa = buf_addr(p) in let c = uw_callp(uw_mf(uw_r64(b + 184), 9), ws_l2(uw_r64(b + 192), pa)) in {x: ws_s32(p, 0), y: ws_s32(p, 4)}
+unsafe fn uw_wf64(a, n) = uw_w64(a, f64_bits(f64(n)))
+unsafe fn uw_pf_rect(this, out) =
+    let q = uw_pe(this) in
+    if uw_dead(q) then uw_na()
+    else
+        let o = uw_origin(q.b) in
+        let dpi = uw_r64(q.b + 48) in
+        let win = q.id == 0 in
+        let x0 = (if win then 0 else uw_topx(uw_r64(q.e + 40), dpi)) in
+        let y0 = (if win then 0 else uw_topx(uw_r64(q.e + 48), dpi)) in
+        let z0 = uw_wf64(out, o.x + x0) in
+        let z1 = uw_wf64(out + 8, o.y + y0) in
+        let z2 = uw_wf64(out + 16, if win then uw_r64(q.b + 32) else uw_topx(uw_r64(q.e + 40) + uw_r64(q.e + 56), dpi) - x0) in
+        let z3 = uw_wf64(out + 24, if win then uw_r64(q.b + 40) else uw_topx(uw_r64(q.e + 48) + uw_r64(q.e + 64), dpi) - y0) in
+        0
+pub extern "c" fn lume_uw_pf_rect(this: int, out: int) -> int / {io, sys} = (unsafe uw_pf_rect(this, out))
+pub extern "c" fn lume_uw_pf_roots(this: int, out: int) -> int / {io, sys} = let z = (unsafe uw_w64(out, 0)) in 0
+## what a client asks for goes to the program as an event "a11y"; it is refused for a node that is disabled (UIA_E_ELEMENTNOTENABLED)
+unsafe fn uw_ask(this, what, text) =
+    let q = uw_pe(this) in
+    if uw_dead(q) then uw_na()
+    else if q.id == 0 then 0
+    else if bit_and(uw_r64(q.e + 72), 4) != 0 then 2147746304
+    else let z = uw_push(q.b, 25, uw_r64(q.e + 40), uw_r64(q.e + 48), q.id, what, 0, text) in 0
+pub extern "c" fn lume_uw_pf_focus(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 2, ""))
+unsafe fn uw_pf_root(this, out) = let b = uw_ob(this) in let z = uw_w64(out, 0) in if uw_gone(b) then uw_na() else uw_give(b, 0, 0, 5, out)
+pub extern "c" fn lume_uw_pf_root(this: int, out: int) -> int / {io, sys} = (unsafe uw_pf_root(this, out))
+unsafe fn uw_pr_point(this, x, y, out) =
+    let q = uw_pe(this) in
+    let z = uw_w64(out, 0) in
+    if uw_dead(q) then uw_na()
+    else if q.t == 0 then 0
+    else
+        let c = uw_client(q.b, x, y) in
+        let dpi = uw_r64(q.b + 48) in
+        let k = uw_hit_node(q.t, uw_r64(q.t), uw_to64(c.x, dpi), uw_to64(c.y, dpi)) in
+        if k == 0 then 0 else uw_give(q.b, q.t, k, 4, out)
+pub extern "c" fn lume_uw_pr_point(this: int, x: f64, y: f64, out: int) -> int / {io, sys} = (unsafe uw_pr_point(this, f64_int(x), f64_int(y), out))
+unsafe fn uw_pr_focus(this, out) = let q = uw_pe(this) in let z = uw_w64(out, 0) in if uw_dead(q) then uw_na() else if q.t == 0 then 0 else let k = uw_r64(q.t + 24) in if k == 0 then 0 else uw_give(q.b, q.t, k, 4, out)
+pub extern "c" fn lume_uw_pr_focus(this: int, out: int) -> int / {io, sys} = (unsafe uw_pr_focus(this, out))
+pub extern "c" fn lume_uw_pi_invoke(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 1, ""))
+pub extern "c" fn lume_uw_pt_toggle(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 4, ""))
+pub extern "c" fn lume_uw_pe_expand(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 5, ""))
+pub extern "c" fn lume_uw_pe_collapse(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 6, ""))
+pub extern "c" fn lume_uw_pn_select(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 7, ""))
+pub extern "c" fn lume_uw_pn_add(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 7, ""))
+## one item at a time is selected: UIA_E_INVALIDOPERATION
+pub extern "c" fn lume_uw_pn_remove(this: int) -> int = 2148734217
+pub extern "c" fn lume_uw_pl_into(this: int) -> int / {io, sys} = (unsafe uw_ask(this, 8, ""))
+unsafe fn uw_pv_set(this, text) = let q = uw_pe(this) in if uw_dead(q) or q.id == 0 then uw_na() else if bit_and(uw_r64(q.e + 72), 128) != 0 then 2147746304 else uw_ask(this, 3, uw_wtext_at(text, 1048576))
+pub extern "c" fn lume_uw_pv_set(this: int, text: int) -> int / {io, sys} = (unsafe uw_pv_set(this, text))
+unsafe fn uw_pv_get(this, out) = let q = uw_pe(this) in let z = uw_w64(out, 0) in if uw_dead(q) or q.id == 0 then uw_na() else let w = uw_w64(out, uw_bstr(uw_wtext_at(uw_r64(q.e + 32), 1048576))) in 0
+pub extern "c" fn lume_uw_pv_get(this: int, out: int) -> int / {io, sys} = (unsafe uw_pv_get(this, out))
+## a flag of the node as 1 or 0
+unsafe fn uw_pflag(this, out, bits) = let q = uw_pe(this) in let z = uw_w32(out, 0) in if uw_dead(q) or q.id == 0 then uw_na() else let w = uw_w32(out, if bit_and(uw_r64(q.e + 72), bits) != 0 then 1 else 0) in 0
+pub extern "c" fn lume_uw_pv_readonly(this: int, out: int) -> int / {io, sys} = (unsafe uw_pflag(this, out, 128))
+pub extern "c" fn lume_uw_pt_state(this: int, out: int) -> int / {io, sys} = (unsafe uw_pflag(this, out, 8))
+pub extern "c" fn lume_uw_pe_state(this: int, out: int) -> int / {io, sys} = (unsafe uw_pflag(this, out, 16))
+pub extern "c" fn lume_uw_pn_is(this: int, out: int) -> int / {io, sys} = (unsafe uw_pflag(this, out, 72))
+unsafe fn uw_pn_container(this, out) = let q = uw_pe(this) in let z = uw_w64(out, 0) in if uw_dead(q) or q.id == 0 then uw_na() else let k = uw_r64(q.e + 8) in if k == 0 then 0 else uw_give(q.b, q.t, k, 3, out)
+pub extern "c" fn lume_uw_pn_container(this: int, out: int) -> int / {io, sys} = (unsafe uw_pn_container(this, out))
+## WM_GETOBJECT for UiaRootObjectId (-25): the window goes to UI Automation, which holds it. The first client that asks makes the program draw and give its
+## tree again
+unsafe fn uw_getobject(b, h, w, l) =
+    let first = uw_r64(b + 208) == 0 in
+    let s = uw_element(b, 0) in
+    let z = uw_w64(b + 208, 1) in
+    let p = (if first then uw_push(b, 23, 0, 0, 0, 0, 0, "") else 0) in
+    if s == 0 then 0 else let r = ws_callq("uiautomationcore.dll", "UiaReturnRawElementProvider", ws_l4(h, w, l, s)) in let f = uw_release(s) in r
+unsafe fn uw_raise(b, id, event) =
+    let e = uw_element(b, id) in
+    if e == 0 then 0
+    else
+        let r = (if event == 0 then ws_call("uiautomationcore.dll", "UiaRaiseStructureChangedEvent", ws_l4(e, 2, 0, 0)) else ws_call("uiautomationcore.dll", "UiaRaiseAutomationEvent", ws_l2(e, event))) in
+        let f = uw_release(e) in
+        r
+unsafe fn uw_tree_focus(t) = if t == 0 then 0 else let k = uw_r64(t + 24) in if k == 0 then 0 else uw_r64(uw_node(t, k))
+## puts a new tree in the window and tells the clients when the nodes are others (StructureChanged) or the focus is another
+unsafe fn uw_tree_set(b, t) =
+    let old = uw_r64(b + 152) in
+    let shape = (if old == 0 or t == 0 then true else uw_r64(old + 32) != uw_r64(t + 32)) in
+    let f0 = uw_tree_focus(old) in
+    let f1 = uw_tree_focus(t) in
+    let z = uw_w64(b + 152, t) in
+    let g = uw_free(old) in
+    if uw_r64(b + 208) == 0 or uw_gone(b) then 0
+    else let s = (if shape then uw_raise(b, 0, 0) else 0) in if f1 != 0 and f1 != f0 then uw_raise(b, f1, 20005) else s

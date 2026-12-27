@@ -109,10 +109,9 @@ fn lct_hd(xs) = match xs
 fn lct_tl(xs) = match xs
     Nil        => Nil
     Cons(h, t) => t
-fn lct_take1(xs, n, acc) = match xs
+fn lct_take_acc(xs, n, acc) = if n <= 0 then {a: lct_rev(acc), b: xs} else match xs
     Nil        => {a: lct_rev(acc), b: Nil}
     Cons(h, t) => lct_take_acc(t, n - 1, Cons(h, acc))
-fn lct_take_acc(xs, n, acc) = if n <= 0 then {a: lct_rev(acc), b: xs} else lct_take1(xs, n, acc)
 ## {a: the first n elements, b: the rest}
 fn lct_split(xs, n) = lct_take_acc(xs, n, Nil)
 fn lct_take(xs, n) = (lct_split(xs, n)).a
@@ -1059,7 +1058,7 @@ fn lct_hs_keys(secret) = let k = lct_tls13_traffic_keys(secret, 32) in {live: 1,
 fn lct_hs_keys_next(k) = {live: k.live, key: k.key, iv: k.iv, seq: k.seq + 1}
 fn lct_hs_sec(hs, c_hs, s_hs, c_ap, s_ap, exp_master) = {hs: hs, c_hs: c_hs, s_hs: s_hs, c_ap: c_ap, s_ap: s_ap, exp_master: exp_master}
 ## x509 / anchors / now / chain belong to the X.509 mode (see `lct_tls13_client_config_x509`); 0 / empty in the pinned-key mode
-fn lct_hs_cfg(rnd, sid, x_priv, pin, seed, cert_pk, req_cert) = {rnd: rnd, sid: sid, x_priv: x_priv, pin: pin, seed: seed, cert_pk: cert_pk, req_cert: req_cert, x509: 0, anchors: Nil, now: 0, chain: Nil}
+fn lct_hs_cfg(rnd, sid, x_priv, pin, seed, cert_pk, req_cert) = {rnd: rnd, sid: sid, x_priv: x_priv, pin: pin, seed: seed, cert_pk: cert_pk, req_cert: req_cert, x509: 0, anchors: Nil, now: 0, chain: Nil, host: Nil}
 ## client: 32-byte random, legacy_session_id (0..32 bytes, normally empty), 32-byte X25519 private key, the pinned
 ## 32-byte Ed25519 public key of the server. All of it is caller-supplied; random and private key must be fresh
 ## (`lct_tls13_client_config_os` draws them from the OS). A degenerate random or private key (all bytes equal, or the
@@ -1159,11 +1158,10 @@ fn lct_tls13_secrets(st) = let s = st.sec in if lct_tls13_connected(st) == 1 the
 fn lct_tls13_holds_nothing(st) = let s = st.sec in let c = st.cfg in let r = st.rd in let w = st.wr in if lct_isnil(s.hs) == 1 and lct_isnil(s.c_hs) == 1 and lct_isnil(s.s_hs) == 1 and lct_isnil(s.c_ap) == 1 and lct_isnil(s.s_ap) == 1 and lct_isnil(s.exp_master) == 1 and lct_isnil(c.x_priv) == 1 and lct_isnil(c.seed) == 1 and lct_isnil(r.key) == 1 and lct_isnil(r.iv) == 1 and lct_isnil(w.key) == 1 and lct_isnil(w.iv) == 1 and r.live == 0 and w.live == 0 and lct_isnil(st.tr) == 1 and lct_isnil(st.hbuf) == 1 then 1 else 0
 
 ## --- OS entropy and its health check ----------------------------------------------------------------------------------
-## `lct_os_random(n)` -> {ok, bytes}: exactly n bytes of the kernel CSPRNG, read from /dev/urandom. The runtime has no
-## bounded multi-byte read (`fs_read_file` on a device that never ends would never return), so each byte is one
-## `fs_read_byte` = open + lseek + read(1) + close: four system calls per byte, about 2 microseconds. No process is
-## spawned. A failed or short read gives ok == 0 and no bytes. (/dev/urandom does not block before the kernel pool is
-## initialised; that early-boot window is the operating system's to close, it cannot be seen from here.)
+## `lct_os_random(n)` -> {ok, bytes}: exactly n bytes of the kernel CSPRNG. On Linux by getrandom, which needs no file (a
+## container made from nothing may have no /dev, a busy server no descriptor left) and waits until the kernel pool is
+## initialised; elsewhere, or on a kernel without it, read from /dev/urandom (the Windows layer answers that name from
+## BCryptGenRandom). No process is spawned. A failed or short read gives ok == 0 and no bytes.
 ##
 ## `lct_entropy_check(bytes, n)` is a pure function of the bytes: 0 = no defect seen, else the first defect:
 ##   1 the length is not n (short read)             2 every byte is zero          3 every byte has the same value
@@ -1182,8 +1180,27 @@ fn lct_tls13_holds_nothing(st) = let s = st.sec in let c = st.cfg in let r = st.
 ## `lct_random_bytes_checked(n)` -> {ok, err, bytes} reads two blocks of max(n, 512) bytes, so that every check above
 ## (the 512-byte window included) runs on every draw, applies `lct_entropy_check2` and returns the first n bytes of the
 ## second block, or nothing (fail closed). A healthy source is refused about once per 10^9 draws (9.3e-10); retry then.
-fn lct_os_read_acc(n, acc) = if n <= 0 then {ok: 1, bytes: acc} else let b = fs_read_byte("/dev/urandom", 0) in if b < 0 or b > 255 then {ok: 0, bytes: Nil} else lct_os_read_acc(n - 1, Cons(b, acc))
-fn lct_os_random(n) = if n < 0 or n > 1048576 then {ok: 0, bytes: Nil} else lct_os_read_acc(n, Nil)
+fn lct_os_random(n) =
+    if n < 0 or n > 1048576 then
+        {ok: 0, bytes: Nil}
+    else if n == 0 then
+        {ok: 1, bytes: Nil}
+    else
+        let b = buf_new(n) in
+        if os_platform() == "linux" and lct_os_call(b, 0, n) or lct_os_device(b, n) then {ok: 1, bytes: lct_os_take(b, n - 1, Nil)} else {ok: 0, bytes: Nil}
+## the bytes as a list; the buffer keeps none
+fn lct_os_take(b, i, acc) = if i < 0 then acc else let v = buf_get(b, i) in let z = buf_set(b, i, 0) in lct_os_take(b, i - 1, Cons(v, acc))
+fn lct_os_call(b, i, n) = if i >= n then true else if i < 0 or n > buf_len(b) then false else let r = (unsafe sys_call(318, buf_addr(b) + i, n - i, 0, 0, 0)) in r > 0 and lct_os_call(b, i + r, n)
+fn lct_os_device(b, n) =
+    let p = buf_from_str("/dev/urandom" + chr(0)) in
+    let fd = (unsafe sys_call(2, buf_addr(p), 524288, 0, 0, 0)) in
+    if fd < 0 then
+        false
+    else
+        let r = lct_os_rest(fd, b, 0, n) in
+        let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+        r
+fn lct_os_rest(fd, b, i, n) = if i >= n then true else if i < 0 or n > buf_len(b) then false else let r = (unsafe sys_call(0, fd, buf_addr(b) + i, n - i, 0, 0)) in r > 0 and lct_os_rest(fd, b, i + r, n)
 ## 1 when a == b, for non-negative ints, without a branch
 fn lct_eqbit(a, b) = lct_k_eqbit(a, b)
 ## max(a, b) without a branch, for counts below 2^32
@@ -1251,7 +1268,7 @@ fn lct_weak_secret(bs) = lct_k_is_zero(lct_ent_or_xor(bs, lct_hd(bs), 0))
 ##     must be issued by an anchor (same DN, signature verifies); a chain may or may not include the root itself.
 ## What is NOT checked or implemented: any algorithm but Ed25519 (no RSA, ECDSA, Ed448), name constraints, policy
 ## constraints, extendedKeyUsage, subjectAltName / host name matching (the caller learns the leaf's key and raw
-## subject DN and nothing else: any certificate the anchors issue is accepted), revocation (no CRL, no OCSP), DN
+## subject DN and nothing else: any certificate the anchors issue is accepted), revocation (no CRL, no OCSP: std/tls has both, with std/crl and std/ocsp), DN
 ## normalisation, the DER ordering of SET OF, AKI / SKI matching, cross-certificate path building (the chain must be
 ## given in order). `now` is a parameter: the runtime has no wall-clock builtin, so the caller supplies the time.
 ## Errors (`lct_x509_err_name`): 1 truncated / a TLV overruns its container, 2 indefinite length, 3 non-minimal length,
@@ -1331,9 +1348,9 @@ fn lct_x509_atv_err(bs) = let o = lct_der_expect(bs, 6) in let v = lct_der_tlv(o
 fn lct_x509_rdn_err(bs, n) = if lct_isnil(bs) == 1 then (if n == 0 then 28 else 0) else let a = lct_der_expect(bs, 48) in if a.err != 0 then a.err else let e = lct_x509_atv_err(a.body) in if e != 0 then e else lct_x509_rdn_err(a.rest, n + 1)
 fn lct_x509_name_err(bs) = if lct_isnil(bs) == 1 then 0 else let s = lct_der_expect(bs, 49) in if s.err != 0 then s.err else let e = lct_x509_rdn_err(s.body, 0) in if e != 0 then e else lct_x509_name_err(s.rest)
 
-## extensions: {err, has_bc, ca, pathlen (-1 when absent), has_ku, ku (first byte * 256 + second byte), seen}
-fn lct_x509_ext0() = {err: 0, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0, seen: Nil}
-fn lct_x509_ext_err(e) = {err: e, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0, seen: Nil}
+## extensions: {err, has_bc, ca, pathlen (-1 when absent), has_ku, ku (first byte * 256 + second byte), dns, seen}
+fn lct_x509_ext0() = {err: 0, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0, dns: Nil, seen: Nil}
+fn lct_x509_ext_err(e) = {err: e, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0, dns: Nil, seen: Nil}
 fn lct_x509_oid_seen(seen, oid) = match seen
     Nil        => 0
     Cons(h, t) => if lct_bytes_eq(h, oid) == 1 then 1 else lct_x509_oid_seen(t, oid)
@@ -1346,9 +1363,36 @@ fn lct_x509_bc(acc, v) = let s = lct_der_only(v, 48) in if s.err != 0 then lct_x
 ## is set (so the unused bits are zero and there is no trailing zero bit), at least one bit (RFC 5280 4.2.1.3)
 fn lct_x509_ku2(acc, c, n) = let u = lct_hd(c) in let last = lct_nth(c, n - 1) in if n < 2 or n > 3 or u > 7 then lct_x509_ext_err(9) else if bit_and(last, bit_shl(2, u) - 1) != bit_shl(1, u) then lct_x509_ext_err(9) else {acc with has_ku: 1, ku: lct_nth(c, 1) * 256 + (if n == 3 then lct_nth(c, 2) else 0)}
 fn lct_x509_ku(acc, v) = let b = lct_der_only(v, 3) in if b.err != 0 then lct_x509_ext_err(b.err) else lct_x509_ku2(acc, b.body, b.len)
+## SubjectAltName (OID 2.5.29.17): SEQUENCE OF GeneralName; extract dNSName [2] (tag 130)
+fn lct_x509_ascii_ok(bs) = match bs
+    Nil        => 1
+    Cons(h, t) => if h >= 33 and h <= 126 then lct_x509_ascii_ok(t) else 0
+fn lct_x509_san_loop(bs, acc) =
+    if lct_isnil(bs) == 1 then
+        {err: 0, dns: lct_rev(acc)}
+    else
+        let g = lct_der_tlv(bs) in
+        if g.err != 0 then
+            {err: g.err, dns: Nil}
+        else if g.tag == 130 then
+            if g.len < 1 or lct_x509_ascii_ok(g.body) == 0 then
+                {err: 27, dns: Nil}
+            else
+                lct_x509_san_loop(g.rest, Cons(g.body, acc))
+        else
+            lct_x509_san_loop(g.rest, acc)
+fn lct_x509_san(acc, v) =
+    let s = lct_der_only(v, 48) in
+    if s.err != 0 then
+        lct_x509_ext_err(s.err)
+    else if lct_isnil(s.body) == 1 then
+        lct_x509_ext_err(27)
+    else
+        let r = lct_x509_san_loop(s.body, Nil) in
+        if r.err != 0 then lct_x509_ext_err(r.err) else {acc with dns: r.dns}
 fn lct_x509_exts_next(rest, acc) = if acc.err != 0 then acc else lct_x509_exts(rest, acc)
-## extnID 2.5.29.19 basicConstraints, 2.5.29.15 keyUsage; anything else: refused when critical, skipped otherwise
-fn lct_x509_ext2(rest, acc, oid, crit, v) = if v.err != 0 then lct_x509_ext_err(v.err) else if lct_x509_oid_seen(acc.seen, oid) == 1 then lct_x509_ext_err(26) else let acc1 = {acc with seen: Cons(oid, acc.seen)} in if lct_bytes_eq(oid, [85, 29, 19]) == 1 then lct_x509_exts_next(rest, lct_x509_bc(acc1, v.body)) else if lct_bytes_eq(oid, [85, 29, 15]) == 1 then lct_x509_exts_next(rest, lct_x509_ku(acc1, v.body)) else if crit == 1 then lct_x509_ext_err(25) else lct_x509_exts(rest, acc1)
+## extnID 2.5.29.19 basicConstraints, 2.5.29.15 keyUsage, 2.5.29.17 subjectAltName; anything else: refused when critical, skipped otherwise
+fn lct_x509_ext2(rest, acc, oid, crit, v) = if v.err != 0 then lct_x509_ext_err(v.err) else if lct_x509_oid_seen(acc.seen, oid) == 1 then lct_x509_ext_err(26) else let acc1 = {acc with seen: Cons(oid, acc.seen)} in if lct_bytes_eq(oid, [85, 29, 19]) == 1 then lct_x509_exts_next(rest, lct_x509_bc(acc1, v.body)) else if lct_bytes_eq(oid, [85, 29, 15]) == 1 then lct_x509_exts_next(rest, lct_x509_ku(acc1, v.body)) else if lct_bytes_eq(oid, [85, 29, 17]) == 1 then lct_x509_exts_next(rest, lct_x509_san(acc1, v.body)) else if crit == 1 then lct_x509_ext_err(25) else lct_x509_exts(rest, acc1)
 ## after the extnID: critical BOOLEAN DEFAULT FALSE, then extnValue OCTET STRING, then nothing
 fn lct_x509_ext1(rest, acc, oid, t) = if t.err != 0 then lct_x509_ext_err(t.err) else if t.tag == 1 then (if lct_x509_bool_ok(t) == 0 then lct_x509_ext_err(8) else lct_x509_ext2(rest, acc, oid, if lct_hd(t.body) == 255 then 1 else 0, lct_der_only(t.rest, 4))) else if t.tag != 4 then lct_x509_ext_err(6) else if lct_isnil(t.rest) == 0 then lct_x509_ext_err(5) else lct_x509_ext2(rest, acc, oid, 0, t)
 ## Extension ::= SEQUENCE { extnID, critical, extnValue }, one after the other
@@ -1360,9 +1404,9 @@ fn lct_x509_spki_bad(e) = {err: e, kalg: 0, key: Nil}
 fn lct_x509_spki(body) = let a = lct_der_expect(body, 48) in let k = lct_der_only(a.rest, 3) in let alg = if lct_bytes_eq(a.body, [6, 3, 43, 101, 112]) == 1 then 1 else if lct_bytes_eq(a.body, [6, 3, 43, 101, 110]) == 1 then 2 else 0 in if a.err != 0 then lct_x509_spki_bad(a.err) else if k.err != 0 then lct_x509_spki_bad(k.err) else if alg == 0 then lct_x509_spki_bad(23) else if k.len < 1 or lct_hd(k.body) != 0 then lct_x509_spki_bad(9) else if k.len != 33 then lct_x509_spki_bad(23) else {err: 0, kalg: alg, key: lct_tl(k.body)}
 
 ## a parsed certificate: {err, tbs: the signed bytes, sig, ver, serial, issuer / subject: raw DER, nb / na: seconds,
-## kalg, key, has_bc, ca, pathlen, has_ku, ku}; after an error every other field is empty
-fn lct_x509_none(e) = {err: e, tbs: Nil, sig: Nil, ver: 0, serial: Nil, issuer: Nil, subject: Nil, nb: 0, na: 0, kalg: 0, key: Nil, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0}
-fn lct_x509_p7(p, x) = if x.err != 0 then lct_x509_none(x.err) else {p with has_bc: x.has_bc, ca: x.ca, pathlen: x.pathlen, has_ku: x.has_ku, ku: x.ku}
+## kalg, key, has_bc, ca, pathlen, has_ku, ku, dns}; after an error every other field is empty
+fn lct_x509_none(e) = {err: e, tbs: Nil, sig: Nil, ver: 0, serial: Nil, issuer: Nil, subject: Nil, nb: 0, na: 0, kalg: 0, key: Nil, has_bc: 0, ca: 0, pathlen: 0 - 1, has_ku: 0, ku: 0, dns: Nil}
+fn lct_x509_p7(p, x) = if x.err != 0 then lct_x509_none(x.err) else {p with has_bc: x.has_bc, ca: x.ca, pathlen: x.pathlen, has_ku: x.has_ku, ku: x.ku, dns: x.dns}
 ## the optional tail: issuerUniqueID [1] / subjectUniqueID [2] are refused, extensions [3] need v3 and one entry
 fn lct_x509_p6(p, bs) = if lct_isnil(bs) == 1 then p else let t = lct_der_tlv(bs) in if t.err != 0 then lct_x509_none(t.err) else if t.tag == 129 or t.tag == 130 or t.tag == 161 or t.tag == 162 then lct_x509_none(24) else if t.tag != 163 then lct_x509_none(6) else if lct_isnil(t.rest) == 0 then lct_x509_none(5) else if p.ver != 3 then lct_x509_none(20) else let s = lct_der_only(t.body, 48) in if s.err != 0 then lct_x509_none(s.err) else if lct_isnil(s.body) == 1 then lct_x509_none(27) else lct_x509_p7(p, lct_x509_exts(s.body, lct_x509_ext0()))
 ## subject, subjectPublicKeyInfo
@@ -1439,8 +1483,50 @@ fn lct_x509_verify1(pa, n, anchors, now) = if pa.err != 0 then lct_x509_bad(pa.e
 ##     leaf_key: the leaf's 32-byte Ed25519 key, depth: certificates verified, leaf_subject: its subject DN, raw DER};
 ## when ok == 0 no key is returned.
 fn lct_x509_verify_chain(chain, trust_anchors, now_unix) = let n = lct_len(chain) in if n == 0 then lct_x509_bad(40, 0) else if n > lct_x509_max_chain() then lct_x509_bad(41, 0) else if lct_isnil(trust_anchors) == 1 then lct_x509_bad(57, 0) else lct_x509_verify1(lct_x509_parse_all(chain, 0, Nil), n, trust_anchors, now_unix)
+## RFC 6125 dNSName matching: exact ASCII case-insensitive match, or leftmost-label wildcard `*.example.com`
+## with at least two labels after `*.` (rejecting `*.com`, `*`, partial wildcards, and multi-label matches).
+fn lct_b_low(c) = if c >= 65 and c <= 90 then c + 32 else c
+fn lct_b_eq_ci(a, b) = match a
+    Nil        => lct_isnil(b)
+    Cons(x, r) => match b
+        Nil        => 0
+        Cons(y, s) => if lct_b_low(x) == lct_b_low(y) then lct_b_eq_ci(r, s) else 0
+fn lct_b_has(bs, ch) = match bs
+    Nil        => 0
+    Cons(h, t) => if h == ch then 1 else lct_b_has(t, ch)
+fn lct_b_after_dot(bs) = match bs
+    Nil        => Nil
+    Cons(h, t) => if h == 46 then t else lct_b_after_dot(t)
+fn lct_x509_dns_match(pat, host) =
+    if lct_isnil(pat) == 1 or lct_isnil(host) == 1 or lct_b_has(host, 42) == 1 then
+        0
+    else if lct_b_has(pat, 42) == 0 then
+        lct_b_eq_ci(pat, host)
+    else
+        match pat
+            Cons(a, Cons(b, suf)) =>
+                if a == 42 and b == 46 and lct_b_has(suf, 42) == 0 and lct_b_has(suf, 46) == 1 then
+                    let hdot = lct_b_after_dot(host) in
+                    let hlab = lct_len(host) - lct_len(hdot) - 1 in
+                    if lct_isnil(hdot) == 0 and hlab > 0 and lct_b_eq_ci(suf, hdot) == 1 then 1 else 0
+                else
+                    0
+            _ => 0
+fn lct_x509_dns_any(pats, host) = match pats
+    Nil        => 0
+    Cons(h, t) => if lct_x509_dns_match(h, host) == 1 then 1 else lct_x509_dns_any(t, host)
+fn lct_x509_verify_chain_host(chain, trust_anchors, now_unix, host) =
+    let v = lct_x509_verify_chain(chain, trust_anchors, now_unix) in
+    if v.ok == 0 then
+        v
+    else
+        let leaf = lct_x509_parse(lct_hd(chain)) in
+        if leaf.err == 0 and lct_x509_dns_any(leaf.dns, host) == 1 then
+            v
+        else
+            lct_x509_bad(58, 0)
 fn lct_x509_err_name(e) = if e == 0 then "ok" else if e == 1 then "truncated" else if e == 2 then "indefinite length" else if e == 3 then "non-minimal length" else if e == 4 then "length overflow" else if e == 5 then "trailing bytes" else if e == 6 then "unexpected tag" else if e == 7 then "bad INTEGER" else if e == 8 then "bad BOOLEAN" else if e == 9 then "bad BIT STRING" else if e == 10 then "bad time" else if e == 11 then "certificate too large" else if e == 20 then "bad version" else if e == 21 then "signature algorithm mismatch" else if e == 22 then "unsupported signature algorithm" else if e == 23 then "unsupported public key" else if e == 24 then "unique identifier" else if e == 25 then "unknown critical extension" else if e == 26 then "duplicate extension" else if e == 27 then "malformed extension" else if e == 28 then "malformed name" else if e == 29 then "notBefore after notAfter" else lct_x509_err_name2(e)
-fn lct_x509_err_name2(e) = if e == 40 then "empty chain" else if e == 41 then "chain too long" else if e == 42 then "not yet valid" else if e == 43 then "expired" else if e == 44 then "leaf without digitalSignature" else if e == 45 then "issuer without basicConstraints" else if e == 46 then "issuer is not a CA" else if e == 47 then "issuer without keyCertSign" else if e == 48 then "path length exceeded" else if e == 49 then "issuer name mismatch" else if e == 50 then "bad signature" else if e == 51 then "unknown issuer" else if e == 52 then "self-signed, not trusted" else if e == 53 then "malformed trust anchor" else if e == 54 then "trust anchor expired" else if e == 55 then "trust anchor not yet valid" else if e == 56 then "trust anchor is not a CA" else if e == 57 then "no trust anchors" else "unknown"
+fn lct_x509_err_name2(e) = if e == 40 then "empty chain" else if e == 41 then "chain too long" else if e == 42 then "not yet valid" else if e == 43 then "expired" else if e == 44 then "leaf without digitalSignature" else if e == 45 then "issuer without basicConstraints" else if e == 46 then "issuer is not a CA" else if e == 47 then "issuer without keyCertSign" else if e == 48 then "path length exceeded" else if e == 49 then "issuer name mismatch" else if e == 50 then "bad signature" else if e == 51 then "unknown issuer" else if e == 52 then "self-signed, not trusted" else if e == 53 then "malformed trust anchor" else if e == 54 then "trust anchor expired" else if e == 55 then "trust anchor not yet valid" else if e == 56 then "trust anchor is not a CA" else if e == 57 then "no trust anchors" else if e == 58 then "hostname mismatch" else "unknown"
 ## the RFC 8446 alert for a path validation error: 45 certificate_expired, 48 unknown_ca, 43 unsupported_certificate,
 ## 80 internal_error (the local trust store is unusable), 42 bad_certificate for everything else
 fn lct_x509_alert(err) = if err == 42 or err == 43 or err == 54 or err == 55 then 45 else if err == 51 or err == 52 then 48 else if err == 22 or err == 23 or err == 24 or err == 25 then 43 else if err == 53 or err == 57 then 80 else 42
@@ -1459,6 +1545,7 @@ fn lct_hs_cfg_void() = lct_hs_cfg(Nil, Nil, Nil, Nil, Nil, Nil, 0)
 fn lct_hs_weak(rnd, x_priv) = if lct_weak_secret(rnd) == 1 or lct_weak_secret(x_priv) == 1 or lct_bytes_eq(rnd, x_priv) == 1 then 1 else 0
 ## client: random, legacy_session_id, X25519 private key (all fresh per connection), trust anchors, the current time
 fn lct_tls13_client_config_x509(rnd, sid, x25519_private, trust_anchors, now_unix) = if lct_hs_weak(rnd, x25519_private) == 1 then lct_hs_cfg_void() else let c = lct_hs_cfg(rnd, sid, x25519_private, Nil, Nil, Nil, 0) in {c with x509: 1, anchors: trust_anchors, now: now_unix}
+fn lct_tls13_client_config_x509_host(rnd, sid, x25519_private, trust_anchors, now_unix, host) = if lct_hs_weak(rnd, x25519_private) == 1 then lct_hs_cfg_void() else let c = lct_hs_cfg(rnd, sid, x25519_private, Nil, Nil, Nil, 0) in {c with x509: 1, anchors: trust_anchors, now: now_unix, host: host}
 ## server: random, X25519 private key, the Ed25519 seed of the leaf key, its DER chain (leaf first; the leaf's key must
 ## be the seed's public key), 1 to send a CertificateRequest
 fn lct_tls13_server_config_x509(rnd, x25519_private, ed25519_seed, chain, request_client_cert) = if lct_hs_weak(rnd, x25519_private) == 1 or lct_weak_secret(ed25519_seed) == 1 then lct_hs_cfg_void() else let c = lct_hs_cfg(rnd, Nil, x25519_private, Nil, ed25519_seed, lct_ed25519_public_key(ed25519_seed), request_client_cert) in {c with x509: 1, chain: chain}
@@ -1467,6 +1554,7 @@ fn lct_tls13_server_config_x509(rnd, x25519_private, ed25519_seed, chain, reques
 fn lct_tls13_client_config_os(sid, pinned_server_key) = let r = lct_random_bytes_checked(64) in let s = lct_split(r.bytes, 32) in if r.ok == 0 then lct_hs_cfg_void() else lct_tls13_client_config(s.a, sid, s.b, pinned_server_key)
 fn lct_tls13_server_config_os(ed25519_seed, request_client_cert) = let r = lct_random_bytes_checked(64) in let s = lct_split(r.bytes, 32) in if r.ok == 0 then lct_hs_cfg_void() else lct_tls13_server_config(s.a, s.b, ed25519_seed, request_client_cert)
 fn lct_tls13_client_config_x509_os(sid, trust_anchors, now_unix) = let r = lct_random_bytes_checked(64) in let s = lct_split(r.bytes, 32) in if r.ok == 0 then lct_hs_cfg_void() else lct_tls13_client_config_x509(s.a, sid, s.b, trust_anchors, now_unix)
+fn lct_tls13_client_config_x509_host_os(sid, trust_anchors, now_unix, host) = let r = lct_random_bytes_checked(64) in let s = lct_split(r.bytes, 32) in if r.ok == 0 then lct_hs_cfg_void() else lct_tls13_client_config_x509_host(s.a, sid, s.b, trust_anchors, now_unix, host)
 fn lct_tls13_server_config_x509_os(ed25519_seed, chain, request_client_cert) = let r = lct_random_bytes_checked(64) in let s = lct_split(r.bytes, 32) in if r.ok == 0 then lct_hs_cfg_void() else lct_tls13_server_config_x509(s.a, s.b, ed25519_seed, chain, request_client_cert)
 ## what `lct_tls13_client_start` / `lct_tls13_server_start` refuse beyond the lengths: 1 = refuse
 fn lct_hs_cfg_c_bad(cfg) = if lct_hs_weak(cfg.rnd, cfg.x_priv) == 1 then 1 else if cfg.x509 == 1 then (if lct_isnil(cfg.pin) == 0 or lct_isnil(cfg.anchors) == 1 then 1 else 0) else if lct_len(cfg.pin) != 32 then 1 else 0
@@ -1492,7 +1580,7 @@ fn lct_tls13_parse_certificate_x509(body) = let c = lct_rd_vec8(body) in let l =
 fn lct_hs_c_ee_x509(st, body, msg) = let e = lct_rd_vec16(body) in if e.ok == 0 or lct_isnil(e.rest) == 0 or lct_ext_scan(e.b, Nil) == 0 then lct_hs_fail(st, 50) else if lct_ext_other(e.b, [10]) != 0 - 1 then lct_hs_fail(st, 110) else lct_hs_adv(st, 8, lct_app(st.tr, msg), st.cr)
 fn lct_hs_c_cert_x509b(st, cfg, v, msg) = if v.ok == 0 then lct_hs_fail(st, lct_x509_alert(v.err)) else let s2 = lct_hs_adv(st, 11, lct_app(st.tr, msg), st.cr) in {s2 with cfg: {cfg with pin: v.leaf_key}}
 ## Certificate in X.509 mode: path validation; the verified leaf key takes the place of the pin for CertificateVerify
-fn lct_hs_c_cert_x509(st, cfg, body, msg) = let p = lct_tls13_parse_certificate_x509(body) in if p.alert != 0 then lct_hs_fail(st, p.alert) else lct_hs_c_cert_x509b(st, cfg, lct_x509_verify_chain(p.chain, cfg.anchors, cfg.now), msg)
+fn lct_hs_c_cert_x509(st, cfg, body, msg) = let p = lct_tls13_parse_certificate_x509(body) in if p.alert != 0 then lct_hs_fail(st, p.alert) else let v = (if lct_isnil(cfg.host) == 1 then lct_x509_verify_chain(p.chain, cfg.anchors, cfg.now) else lct_x509_verify_chain_host(p.chain, cfg.anchors, cfg.now, cfg.host)) in lct_hs_c_cert_x509b(st, cfg, v, msg)
 ## the server key a CONNECTED client authenticated: the pinned key, or the verified leaf key in X.509 mode; else empty
 fn lct_tls13_peer_key(st) = if st.state == 7 then (st.cfg).pin else Nil
 
@@ -1900,6 +1988,17 @@ fn test_lct_x509_parse_and_path_validation() = let k = lct_kat_x509() in k.err =
 fn test_lct_x509_civil_dates_exhaustive_1950_2049() = let k = lct_kat_x509_dates() in k.err == "" and k.n == lct_kat_expected("x509_dates")
 fn test_lct_x509_tls13_handshake_and_rejections() = let k = lct_kat_x509_tls() in k.err == "" and k.n == lct_kat_expected("x509_tls")
 fn test_lct_x509_corruption_fuzz_accepts_nothing() = let r = lct_kat_x509_fuzz(lct_str_to_bytes("lume x509 fuzz: unit test"), 48) in r.accepted == 0 and r.n == 48 and r.same == 0 and r.e_parse >= 1 and r.e_sig >= 1 and r.e_parse + r.e_sig + r.e_other == 48
+fn test_sec_l3_san_and_hostname_matching() =
+    let exact = lct_x509_dns_match(lct_str_to_bytes("Example.COM"), lct_str_to_bytes("example.com")) == 1 in
+    let wc_ok = lct_x509_dns_match(lct_str_to_bytes("*.example.com"), lct_str_to_bytes("api.example.com")) == 1 in
+    let wc_multi = lct_x509_dns_match(lct_str_to_bytes("*.example.com"), lct_str_to_bytes("a.b.example.com")) == 0 in
+    let wc_tld = lct_x509_dns_match(lct_str_to_bytes("*.com"), lct_str_to_bytes("foo.com")) == 0 in
+    let wc_part = lct_x509_dns_match(lct_str_to_bytes("a*b.example.com"), lct_str_to_bytes("axb.example.com")) == 0 in
+    let wc_host = lct_x509_dns_match(lct_str_to_bytes("*.example.com"), lct_str_to_bytes("*.example.com")) == 0 in
+    let alert_ok = lct_x509_alert(58) == 42 and lct_x509_err_name(58) == "hostname mismatch" in
+    let san_der = lct_app([48, 17, 130, 15], lct_str_to_bytes("api.example.com")) in
+    let san_ok = (lct_x509_san(lct_x509_ext0(), san_der)).dns == [lct_str_to_bytes("api.example.com")] in
+    exact and wc_ok and wc_multi and wc_tld and wc_part and wc_host and alert_ok and san_ok
 ## number of checks each known-answer group must pass (the gate compares against these)
 fn test_lct_kernels_match_plain_references() = let k = lct_kat_kernels() in k.err == "" and k.n == lct_kat_expected("kernels")
 fn lct_kat_expected(group) = if group == "sha256" then 8 else if group == "sha512" then 6 else if group == "hmac" then 7 else if group == "hkdf" then 9 else if group == "chacha20" then 14 else if group == "poly1305" then 16 else if group == "aead" then 25 else if group == "ed25519" then 31 else if group == "ed25519_quick" then 5 else if group == "tls13" then 47 else if group == "x25519" then 23 else if group == "x25519_1000" then 1 else if group == "handshake" then 43 else if group == "handshake_rejects" then 45 else if group == "entropy" then 48 else if group == "x509" then 122 else if group == "x509_dates" then 21 else if group == "x509_tls" then 39 else if group == "kernels" then 16 else 0
@@ -1934,7 +2033,8 @@ fn lcs_s256_blocks(kt, s, i, end, st) = if i >= end then st else lcs_s256_blocks
 fn lcs_ref_sha256(s) = let n = count(s) in let full = (n / 64) * 64 in let kt = lcs_k256() in let st0 = {a: 1779033703, b: 3144134277, c: 1013904242, d: 2773480762, e: 1359893119, f: 2600822924, g: 528734635, h: 1541459225} in let st1 = lcs_s256_blocks(kt, s, 0, full, st0) in let rest = n - full in let tail = slice(s, full, n) + chr(128) + lcs_zeros(if rest < 56 then 55 - rest else 119 - rest) + lcs_be64s(n * 8) in let st = lcs_s256_blocks(kt, tail, 0, count(tail), st1) in lcs_be32s(st.a) + lcs_be32s(st.b) + lcs_be32s(st.c) + lcs_be32s(st.d) + lcs_be32s(st.e) + lcs_be32s(st.f) + lcs_be32s(st.g) + lcs_be32s(st.h)
 ## HMAC-SHA256 (RFC 2104 / 4231): a key longer than the block is hashed first; both pads are 64 bytes
 fn lcs_xorpad(k, i, v, b) = if i >= 64 then b else lcs_xorpad(k, i + 1, v, buf_set(b, i, bit_xor(if i < count(k) then ord_at(k, i) else 0, v)))
-fn lcs_hmac_sha256(key, msg) = let k = if count(key) > 64 then lcs_sha256(key) else key in let ip = buf_to_str(lcs_xorpad(k, 0, 54, buf_new(64)), 0, 64) in let op = buf_to_str(lcs_xorpad(k, 0, 92, buf_new(64)), 0, 64) in lcs_sha256(op + lcs_sha256(ip + msg))
+fn lcs_hm_half(secret_k, v) = let secret_p = buf_new(64) in let a = lcs_xorpad(secret_k, 0, v, secret_p) in let secret_s = buf_to_str(secret_p, 0, 64) in let st = buf_new(32) in let b = lcs_s256_start(st) in let c = crypto_sha256_blocks(st, secret_s, 0, 64) in st
+fn lcs_hmac_sha256(key, msg) = let k = if count(key) > 64 then lcs_sha256(key) else key in let secret_i = lcs_hm_half(k, 54) in let secret_o = lcs_hm_half(k, 92) in let secret_d = lcs_s256_end(secret_i, msg, 64) in lcs_s256_end(secret_o, secret_d, 64)
 ## 20 rounds of ChaCha20 (10 double rounds: columns, then diagonals) on the 16 words, then the 16 words
 fn lcs_cc_dr(n, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15) = if n <= 0 then {x0: x0, x1: x1, x2: x2, x3: x3, x4: x4, x5: x5, x6: x6, x7: x7, x8: x8, x9: x9, x10: x10, x11: x11, x12: x12, x13: x13, x14: x14, x15: x15} else let v1a = bit_and(x0 + x4, 4294967295) in let v1b = bit_or(bit_and(bit_shl(bit_xor(x12, v1a), 16), 4294967295), bit_shr(bit_xor(x12, v1a), 16)) in let v2a = bit_and(x8 + v1b, 4294967295) in let v2b = bit_or(bit_and(bit_shl(bit_xor(x4, v2a), 12), 4294967295), bit_shr(bit_xor(x4, v2a), 20)) in let v3a = bit_and(v1a + v2b, 4294967295) in let v3b = bit_or(bit_and(bit_shl(bit_xor(v1b, v3a), 8), 4294967295), bit_shr(bit_xor(v1b, v3a), 24)) in let v4a = bit_and(v2a + v3b, 4294967295) in let v4b = bit_or(bit_and(bit_shl(bit_xor(v2b, v4a), 7), 4294967295), bit_shr(bit_xor(v2b, v4a), 25)) in let v5a = bit_and(x1 + x5, 4294967295) in let v5b = bit_or(bit_and(bit_shl(bit_xor(x13, v5a), 16), 4294967295), bit_shr(bit_xor(x13, v5a), 16)) in let v6a = bit_and(x9 + v5b, 4294967295) in let v6b = bit_or(bit_and(bit_shl(bit_xor(x5, v6a), 12), 4294967295), bit_shr(bit_xor(x5, v6a), 20)) in let v7a = bit_and(v5a + v6b, 4294967295) in let v7b = bit_or(bit_and(bit_shl(bit_xor(v5b, v7a), 8), 4294967295), bit_shr(bit_xor(v5b, v7a), 24)) in let v8a = bit_and(v6a + v7b, 4294967295) in let v8b = bit_or(bit_and(bit_shl(bit_xor(v6b, v8a), 7), 4294967295), bit_shr(bit_xor(v6b, v8a), 25)) in let v9a = bit_and(x2 + x6, 4294967295) in let v9b = bit_or(bit_and(bit_shl(bit_xor(x14, v9a), 16), 4294967295), bit_shr(bit_xor(x14, v9a), 16)) in let v10a = bit_and(x10 + v9b, 4294967295) in let v10b = bit_or(bit_and(bit_shl(bit_xor(x6, v10a), 12), 4294967295), bit_shr(bit_xor(x6, v10a), 20)) in let v11a = bit_and(v9a + v10b, 4294967295) in let v11b = bit_or(bit_and(bit_shl(bit_xor(v9b, v11a), 8), 4294967295), bit_shr(bit_xor(v9b, v11a), 24)) in let v12a = bit_and(v10a + v11b, 4294967295) in let v12b = bit_or(bit_and(bit_shl(bit_xor(v10b, v12a), 7), 4294967295), bit_shr(bit_xor(v10b, v12a), 25)) in let v13a = bit_and(x3 + x7, 4294967295) in let v13b = bit_or(bit_and(bit_shl(bit_xor(x15, v13a), 16), 4294967295), bit_shr(bit_xor(x15, v13a), 16)) in let v14a = bit_and(x11 + v13b, 4294967295) in let v14b = bit_or(bit_and(bit_shl(bit_xor(x7, v14a), 12), 4294967295), bit_shr(bit_xor(x7, v14a), 20)) in let v15a = bit_and(v13a + v14b, 4294967295) in let v15b = bit_or(bit_and(bit_shl(bit_xor(v13b, v15a), 8), 4294967295), bit_shr(bit_xor(v13b, v15a), 24)) in let v16a = bit_and(v14a + v15b, 4294967295) in let v16b = bit_or(bit_and(bit_shl(bit_xor(v14b, v16a), 7), 4294967295), bit_shr(bit_xor(v14b, v16a), 25)) in let v17a = bit_and(v3a + v8b, 4294967295) in let v17b = bit_or(bit_and(bit_shl(bit_xor(v15b, v17a), 16), 4294967295), bit_shr(bit_xor(v15b, v17a), 16)) in let v18a = bit_and(v12a + v17b, 4294967295) in let v18b = bit_or(bit_and(bit_shl(bit_xor(v8b, v18a), 12), 4294967295), bit_shr(bit_xor(v8b, v18a), 20)) in let v19a = bit_and(v17a + v18b, 4294967295) in let v19b = bit_or(bit_and(bit_shl(bit_xor(v17b, v19a), 8), 4294967295), bit_shr(bit_xor(v17b, v19a), 24)) in let v20a = bit_and(v18a + v19b, 4294967295) in let v20b = bit_or(bit_and(bit_shl(bit_xor(v18b, v20a), 7), 4294967295), bit_shr(bit_xor(v18b, v20a), 25)) in let v21a = bit_and(v7a + v12b, 4294967295) in let v21b = bit_or(bit_and(bit_shl(bit_xor(v3b, v21a), 16), 4294967295), bit_shr(bit_xor(v3b, v21a), 16)) in let v22a = bit_and(v16a + v21b, 4294967295) in let v22b = bit_or(bit_and(bit_shl(bit_xor(v12b, v22a), 12), 4294967295), bit_shr(bit_xor(v12b, v22a), 20)) in let v23a = bit_and(v21a + v22b, 4294967295) in let v23b = bit_or(bit_and(bit_shl(bit_xor(v21b, v23a), 8), 4294967295), bit_shr(bit_xor(v21b, v23a), 24)) in let v24a = bit_and(v22a + v23b, 4294967295) in let v24b = bit_or(bit_and(bit_shl(bit_xor(v22b, v24a), 7), 4294967295), bit_shr(bit_xor(v22b, v24a), 25)) in let v25a = bit_and(v11a + v16b, 4294967295) in let v25b = bit_or(bit_and(bit_shl(bit_xor(v7b, v25a), 16), 4294967295), bit_shr(bit_xor(v7b, v25a), 16)) in let v26a = bit_and(v4a + v25b, 4294967295) in let v26b = bit_or(bit_and(bit_shl(bit_xor(v16b, v26a), 12), 4294967295), bit_shr(bit_xor(v16b, v26a), 20)) in let v27a = bit_and(v25a + v26b, 4294967295) in let v27b = bit_or(bit_and(bit_shl(bit_xor(v25b, v27a), 8), 4294967295), bit_shr(bit_xor(v25b, v27a), 24)) in let v28a = bit_and(v26a + v27b, 4294967295) in let v28b = bit_or(bit_and(bit_shl(bit_xor(v26b, v28a), 7), 4294967295), bit_shr(bit_xor(v26b, v28a), 25)) in let v29a = bit_and(v15a + v4b, 4294967295) in let v29b = bit_or(bit_and(bit_shl(bit_xor(v11b, v29a), 16), 4294967295), bit_shr(bit_xor(v11b, v29a), 16)) in let v30a = bit_and(v8a + v29b, 4294967295) in let v30b = bit_or(bit_and(bit_shl(bit_xor(v4b, v30a), 12), 4294967295), bit_shr(bit_xor(v4b, v30a), 20)) in let v31a = bit_and(v29a + v30b, 4294967295) in let v31b = bit_or(bit_and(bit_shl(bit_xor(v29b, v31a), 8), 4294967295), bit_shr(bit_xor(v29b, v31a), 24)) in let v32a = bit_and(v30a + v31b, 4294967295) in let v32b = bit_or(bit_and(bit_shl(bit_xor(v30b, v32a), 7), 4294967295), bit_shr(bit_xor(v30b, v32a), 25)) in lcs_cc_dr(n - 1, v19a, v23a, v27a, v31a, v32b, v20b, v24b, v28b, v28a, v32a, v20a, v24a, v23b, v27b, v31b, v19b)
 ## the keystream block for (key words, counter, nonce words): the 16 words after the rounds plus the input words
@@ -1956,13 +2056,15 @@ fn lcs_ref_poly1305(key, msg) = let t0 = lcs_le32(key, 0) in let t1 = lcs_le32(k
 fn lcs_p_final(h, s0, s1, s2, s3) = let c1 = bit_shr(h.h1, 26) in let h1 = bit_and(h.h1, 67108863) in let h2a = h.h2 + c1 in let c2 = bit_shr(h2a, 26) in let h2 = bit_and(h2a, 67108863) in let h3a = h.h3 + c2 in let c3 = bit_shr(h3a, 26) in let h3 = bit_and(h3a, 67108863) in let h4a = h.h4 + c3 in let c4 = bit_shr(h4a, 26) in let h4 = bit_and(h4a, 67108863) in let h0a = h.h0 + c4 * 5 in let c0 = bit_shr(h0a, 26) in let h0 = bit_and(h0a, 67108863) in let h1b = h1 + c0 in let g0 = h0 + 5 in let cg0 = bit_shr(g0, 26) in let g1 = h1b + cg0 in let cg1 = bit_shr(g1, 26) in let g2 = h2 + cg1 in let cg2 = bit_shr(g2, 26) in let g3 = h3 + cg2 in let cg3 = bit_shr(g3, 26) in let g4 = h4 + cg3 - 67108864 in let use_g = bit_and(bit_shr(g4 + 67108864, 26), 1) in let mg = 0 - use_g in let mh = bit_xor(mg, 0 - 1) in let k0 = bit_or(bit_and(h0, mh), bit_and(bit_and(g0, 67108863), mg)) in let k1 = bit_or(bit_and(h1b, mh), bit_and(bit_and(g1, 67108863), mg)) in let k2 = bit_or(bit_and(h2, mh), bit_and(bit_and(g2, 67108863), mg)) in let k3 = bit_or(bit_and(h3, mh), bit_and(bit_and(g3, 67108863), mg)) in let k4 = bit_or(bit_and(h4, mh), bit_and(bit_and(g4, 67108863), mg)) in let w0 = bit_and(bit_or(k0, bit_shl(k1, 26)), 4294967295) in let w1 = bit_and(bit_or(bit_shr(k1, 6), bit_shl(k2, 20)), 4294967295) in let w2 = bit_and(bit_or(bit_shr(k2, 12), bit_shl(k3, 14)), 4294967295) in let w3 = bit_and(bit_or(bit_shr(k3, 18), bit_shl(k4, 8)), 4294967295) in let f0 = w0 + s0 in let f1 = w1 + s1 + bit_shr(f0, 32) in let f2 = w2 + s2 + bit_shr(f1, 32) in let f3 = w3 + s3 + bit_shr(f2, 32) in lcs_le32s(lcs_m32(f0)) + lcs_le32s(lcs_m32(f1)) + lcs_le32s(lcs_m32(f2)) + lcs_le32s(lcs_m32(f3))
 ## AEAD_CHACHA20_POLY1305 (RFC 8439 2.8)
 fn lcs_pad16(n) = if n % 16 == 0 then "" else lcs_zeros(16 - n % 16)
-fn lcs_aead_tag(key, nonce, aad, ct) = let otk = lcs_chacha20(key, nonce, 0, lcs_zeros(32)) in lcs_poly1305(otk, aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_le64s(count(aad)) + lcs_le64s(count(ct)))
-fn lcs_aead_seal(key, nonce, aad, plain) = let ct = lcs_chacha20(key, nonce, 1, plain) in ct + lcs_aead_tag(key, nonce, aad, ct)
+fn lcs_aead_tag(secret_key, nonce, aad, ct) = let secret_b = buf_new(32) in let z = crypto_chacha20_xor(secret_b, lcs_zeros(32), secret_key, nonce, 0) in let secret_k = buf_to_str(secret_b, 0, 32) in lcs_poly1305(secret_k, aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_le64s(count(aad)) + lcs_le64s(count(ct)))
+fn lcs_aead_seal(secret_key, nonce, aad, plain) = let ct = lcs_chacha20(secret_key, nonce, 1, plain) in ct + lcs_aead_tag(secret_key, nonce, aad, ct)
 fn lcs_ct_diff(a, b, i, acc) = if i >= count(a) then acc else lcs_ct_diff(a, b, i + 1, bit_or(acc, bit_xor(ord_at(a, i), ord_at(b, i))))
 fn lcs_aead_open(key, nonce, aad, sealed) = let n = count(sealed) in if count(key) != 32 or count(nonce) != 12 or n < 16 then {ok: 0, plain: ""} else let ct = slice(sealed, 0, n - 16) in let tag = slice(sealed, n - 16, n) in if lcs_ct_diff(tag, lcs_aead_tag(key, nonce, aad, ct), 0, 0) != 0 then {ok: 0, plain: ""} else {ok: 1, plain: lcs_chacha20(key, nonce, 1, ct)}
 ## hex, both ways
 fn lcs_hexd(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0
-fn lcs_hex_go(s, i, b) = if i >= count(s) then b else lcs_hex_go(s, i + 1, buf_set(buf_set(b, 2 * i, ord_at("0123456789abcdef", bit_shr(ord_at(s, i), 4))), 2 * i + 1, ord_at("0123456789abcdef", bit_and(ord_at(s, i), 15))))
+## the digit by arithmetic, no table: a secret may be written with it ([C0009])
+fn lcs_hexc(d) = 48 + d + bit_and(bit_shr(9 - d, 8), 39)
+fn lcs_hex_go(s, i, b) = if i >= count(s) then b else lcs_hex_go(s, i + 1, buf_set(buf_set(b, 2 * i, lcs_hexc(bit_shr(ord_at(s, i), 4))), 2 * i + 1, lcs_hexc(bit_and(ord_at(s, i), 15))))
 fn lcs_hex(s) = if count(s) == 0 then "" else buf_to_str(lcs_hex_go(s, 0, buf_new(2 * count(s))), 0, 2 * count(s))
 fn lcs_unhex_go(h, i, b) = if 2 * i + 1 >= count(h) then b else lcs_unhex_go(h, i + 1, buf_set(b, i, lcs_hexd(ord_at(h, 2 * i)) * 16 + lcs_hexd(ord_at(h, 2 * i + 1))))
 fn lcs_unhex(h) = let n = count(h) / 2 in if n == 0 then "" else buf_to_str(lcs_unhex_go(h, 0, buf_new(n)), 0, n)
@@ -1971,16 +2073,47 @@ fn lcs_unhex(h) = let n = count(h) / 2 in if n == 0 then "" else buf_to_str(lcs_
 fn lcs_wset(b, i, w) = buf_set(buf_set(buf_set(buf_set(b, i, bit_and(w, 255)), i + 1, bit_and(bit_shr(w, 8), 255)), i + 2, bit_and(bit_shr(w, 16), 255)), i + 3, bit_shr(w, 24))
 fn lcs_wget(b, i) = buf_get(b, i) + buf_get(b, i + 1) * 256 + buf_get(b, i + 2) * 65536 + buf_get(b, i + 3) * 16777216
 fn lcs_s256_iv() = lcs_wset(lcs_wset(lcs_wset(lcs_wset(lcs_wset(lcs_wset(lcs_wset(lcs_wset(buf_new(32), 0, 1779033703), 4, 3144134277), 8, 1013904242), 12, 2773480762), 16, 1359893119), 20, 2600822924), 24, 528734635), 28, 1541459225)
-fn lcs_sha256(s) = let n = count(s) in let full = (n / 64) * 64 in let st = crypto_sha256_blocks(lcs_s256_iv(), s, 0, full) in let rest = n - full in let tail = slice(s, full, n) + chr(128) + lcs_zeros(if rest < 56 then 55 - rest else 119 - rest) + lcs_be64s(n * 8) in let st2 = crypto_sha256_blocks(st, tail, 0, count(tail)) in lcs_be32s(lcs_wget(st2, 0)) + lcs_be32s(lcs_wget(st2, 4)) + lcs_be32s(lcs_wget(st2, 8)) + lcs_be32s(lcs_wget(st2, 12)) + lcs_be32s(lcs_wget(st2, 16)) + lcs_be32s(lcs_wget(st2, 20)) + lcs_be32s(lcs_wget(st2, 24)) + lcs_be32s(lcs_wget(st2, 28))
+## The state, the padded end of the message and the words of the digest are in buffers that end with their scope (names secret_*: zeroed there).
+## lcs_s256_end(st, s, done): the rest s of a message of which `done` bytes (whole blocks) are in the state st already, which it writes over
+fn lcs_s256_start(b) = let z = buf_copy(b, 0, lcs_s256_begin(), 0, 32) in 0
+fn lcs_s256_begin() = "\x67\xe6\x09\x6a\x85\xae\x67\xbb\x72\xf3\x6e\x3c\x3a\xf5\x4f\xa5\x7f\x52\x0e\x51\x8c\x68\x05\x9b\xab\xd9\x83\x1f\x19\xcd\xe0\x5b"
+fn lcs_s256_end(secret_st, s, done) =
+    let n = count(s) in
+    let full = (n / 64) * 64 in
+    let a = crypto_sha256_blocks(secret_st, s, 0, full) in
+    let m = (if n - full < 56 then 64 else 128) in
+    let secret_b = buf_new(m) in
+    let b = (if n > full then buf_copy(secret_b, 0, s, full, n - full) else secret_b) in
+    let c = buf_set(secret_b, n - full, 128) in
+    let d = buf_copy(secret_b, m - 8, lcs_be64s((done + n) * 8), 0, 8) in
+    let secret_t = buf_to_str(secret_b, 0, m) in
+    let e = crypto_sha256_blocks(secret_st, secret_t, 0, m) in
+    lcs_s256_digest(secret_st)
+fn lcs_sha256(s) = let secret_h = buf_new(32) in let z = lcs_s256_start(secret_h) in lcs_s256_end(secret_h, s, 0)
+## a and b in one new text, and the first n bytes of s in one: what `+` and `slice` make may be the text they got, and these never are
+fn lcs_join(a, b) = let secret_b = buf_new(count(a) + count(b)) in let x = buf_copy(secret_b, 0, a, 0, count(a)) in let y = buf_copy(secret_b, count(a), b, 0, count(b)) in buf_to_str(secret_b, 0, count(a) + count(b))
+fn lcs_cut(s, n) = let secret_b = buf_new(n) in let x = buf_copy(secret_b, 0, s, 0, n) in buf_to_str(secret_b, 0, n)
+## the bytes of a text zeroed where they are: only for one that nobody else has (a key that lcs_* made and that was used)
+fn lcs_wipe(s) = (unsafe text_wipe(s))
 ## incremental SHA-256 (FIPS 180-4) over strs: lcs_sha256_init() -> state, lcs_sha256_update(state, data) -> state (as many
 ## times as needed, any sizes), lcs_sha256_final(state) -> the 32-byte digest. The state is a value: an older state stays
 ## valid and can be continued or finished again. Whole blocks go to the native crypto_sha256_blocks, as in lcs_sha256.
 fn lcs_s256_copy(h) = buf_from_str(buf_to_str(h, 0, 32))
-fn lcs_s256_digest(h) = lcs_be32s(lcs_wget(h, 0)) + lcs_be32s(lcs_wget(h, 4)) + lcs_be32s(lcs_wget(h, 8)) + lcs_be32s(lcs_wget(h, 12)) + lcs_be32s(lcs_wget(h, 16)) + lcs_be32s(lcs_wget(h, 20)) + lcs_be32s(lcs_wget(h, 24)) + lcs_be32s(lcs_wget(h, 28))
+fn lcs_s256_digest(h) = let secret_d = buf_new(32) in let z = lcs_pb_put(secret_d, h, 0) in buf_to_str(secret_d, 0, 32)
 fn lcs_sha256_init() = {h: lcs_s256_iv(), pend: "", n: 0}
 fn lcs_sha256_update(st, d) = let m = count(d) in let p = count(st.pend) in if p + m < 64 then {h: st.h, pend: st.pend + d, n: st.n + m} else let need = if p == 0 then 0 else 64 - p in let h1 = if p == 0 then lcs_s256_copy(st.h) else crypto_sha256_blocks(lcs_s256_copy(st.h), st.pend + slice(d, 0, need), 0, 64) in let full = need + ((m - need) / 64) * 64 in let h2 = crypto_sha256_blocks(h1, d, need, full) in {h: h2, pend: slice(d, full, m), n: st.n + m}
 fn lcs_sha256_final(st) = let rest = count(st.pend) in let tail = st.pend + chr(128) + lcs_zeros(if rest < 56 then 55 - rest else 119 - rest) + lcs_be64s(st.n * 8) in lcs_s256_digest(crypto_sha256_blocks(lcs_s256_copy(st.h), tail, 0, count(tail)))
 ## incremental HMAC-SHA256 (RFC 2104): lcs_hmac_sha256_init(key), lcs_hmac_sha256_update(state, data), lcs_hmac_sha256_final(state)
+## PBKDF2 with HMAC-SHA-256 (RFC 8018), one block: the 32 bytes of `iters` rounds. The two states of the key are worked out
+## once, and each round is two compressions
+fn lcs_pbkdf2_sha256(key, salt, iters) = let k = if count(key) > 64 then lcs_sha256(key) else key in let secret_i = lcs_hm_half(k, 54) in let secret_o = lcs_hm_half(k, 92) in let secret_u = lcs_hmac_sha256(key, salt + lcs_be32s(1)) in let secret_b = buf_new(64) in let z = lcs_pb_block(secret_b, secret_u) in let secret_t = buf_from_str(secret_u) in let secret_s = buf_new(32) in lcs_pb_go(secret_i, secret_o, secret_b, secret_t, secret_s, iters - 1)
+## a message of 32 bytes after a block of 64: the padding never changes
+fn lcs_pb_block(b, u) = let a = buf_copy(b, 0, u, 0, 32) in let c = buf_set(b, 32, 128) in let d = buf_set(b, 62, 3) in 0
+fn lcs_pb_put(b, st, i) = if i >= 32 then b else let w = buf_set(b, i, buf_get(st, i + 3)) in let x = buf_set(b, i + 1, buf_get(st, i + 2)) in let y = buf_set(b, i + 2, buf_get(st, i + 1)) in let z = buf_set(b, i + 3, buf_get(st, i)) in lcs_pb_put(b, st, i + 4)
+fn lcs_pb_xor(t, b, i) = if i >= 32 then t else lcs_pb_xor(buf_set(t, i, bit_xor(buf_get(t, i), buf_get(b, i))), b, i + 1)
+fn lcs_pb_go(secret_i, secret_o, blk, t, st, n) = if n <= 0 then buf_to_str(t, 0, 32) else let a = lcs_pb_one(secret_i, blk, st) in let b = lcs_pb_one(secret_o, blk, st) in let c = lcs_pb_xor(t, blk, 0) in lcs_pb_go(secret_i, secret_o, blk, t, st, n - 1)
+fn lcs_pb_one(secret_h, blk, st) = let a = buf_copy(st, 0, secret_h, 0, 32) in let secret_t = buf_to_str(blk, 0, 64) in let b = crypto_sha256_blocks(st, secret_t, 0, 64) in let c = lcs_pb_put(blk, st, 0) in 0
+fn test_lcs_pbkdf2_sha256_vectors() = lcs_hex(lcs_pbkdf2_sha256("password", "salt", 1)) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" and lcs_hex(lcs_pbkdf2_sha256("password", "salt", 4096)) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
 fn lcs_hmac_sha256_init(key) = let k = if count(key) > 64 then lcs_sha256(key) else key in let ip = buf_to_str(lcs_xorpad(k, 0, 54, buf_new(64)), 0, 64) in let op = buf_to_str(lcs_xorpad(k, 0, 92, buf_new(64)), 0, 64) in {inner: lcs_sha256_update(lcs_sha256_init(), ip), op: op}
 fn lcs_hmac_sha256_update(st, d) = {inner: lcs_sha256_update(st.inner, d), op: st.op}
 fn lcs_hmac_sha256_final(st) = lcs_sha256(st.op + lcs_sha256_final(st.inner))
@@ -1994,9 +2127,8 @@ fn lcs_poly1305(key, msg) = crypto_poly1305(key, msg)
 ##   lcs_aes128_gcm_seal(key16, nonce12, aad, plain) -> ciphertext + 16-byte tag
 ##   lcs_aes128_gcm_open(key16, nonce12, aad, sealed) -> {ok: 1, plain: str} or {ok: 0, plain: ""} (tag compared in constant time)
 ##   lcs_aes256_gcm_seal / lcs_aes256_gcm_open: the same with a 32-byte key;  lcs_aes_gcm_seal / _open take either size
-## A wrong key, nonce or block size gives "" (seal, ECB) or {ok: 0} (open). The S-box lookups are table lookups: this is
-## the reference implementation for the handshake-time packets QUIC protects with AES, not a constant-time bulk cipher
-## (the bulk of a LumeDesk connection is ChaCha20-Poly1305).
+## A wrong key, nonce or block size gives "" (seal, ECB) or {ok: 0} (open). The work is done by crypto_aes_ctr and crypto_ghash of the runtime,
+## in constant time; the functions with a table below (lcs_aes_key, lcs_aes_blk) are what the inverse cipher of ctap.src needs.
 fn lcs_aes_sbox() = lcs_unhex("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16")
 ## the column word w as its byte r (0 = the top row, the most significant byte)
 fn lcs_ab(w, r) = bit_and(bit_shr(w, 24 - 8 * r), 255)
@@ -2017,27 +2149,47 @@ fn lcs_kx(sb, b, nk, i, total, prev) = if i >= total then b else let t = if i % 
 fn lcs_kcopy(key, b, i, n) = if i >= n then b else lcs_kcopy(key, buf_set(b, i, ord_at(key, i)), i + 1, n)
 fn lcs_aes_key(key) = let sb = lcs_aes_sbox() in let nk = count(key) / 4 in let nr = nk + 6 in let total = 4 * (nr + 1) in let b = lcs_kx(sb, lcs_kcopy(key, buf_new(4 * total), 0, count(key)), nk, nk, total, lcs_be32(key, count(key) - 4)) in {sb: sb, rk: buf_to_str(b, 0, 4 * total), nr: nr}
 fn lcs_aes_keyok(key) = count(key) == 16 or count(key) == 32
-fn lcs_aes_ecb(key, block) = if (count(key) != 16 and count(key) != 32) or count(block) != 16 then "" else lcs_aes_blk(lcs_aes_key(key), block, 0)
+fn lcs_aes_ecb(key, block) = if (count(key) != 16 and count(key) != 32) or count(block) != 16 then "" else crypto_aes_ctr(key, block, lcs_zeros(16))
+## --- AES-CBC with a key of 16 or 32 bytes (SP 800-38A). For what still asks for it: CBC alone says nothing of who wrote the text, and the
+## inverse cipher reads its table at places that depend on the data. A length that is no number of whole blocks is "" --------------------
+fn lcs_ad_xor_go(a, b, i, n, out) = if i >= n then out else lcs_ad_xor_go(a, b, i + 1, n, buf_set(out, i, bit_xor(ord_at(a, i), ord_at(b, i))))
+fn lcs_ad_xor(a, b) = let n = count(a) in buf_to_str(lcs_ad_xor_go(a, b, 0, n, buf_new(n)), 0, n)
+fn lcs_ad_inv_sbox(sb, i, b) = if i >= 256 then b else lcs_ad_inv_sbox(sb, i + 1, buf_set(b, ord_at(sb, i), i))
+fn lcs_ad_ark(st, rk, r, i) = if i >= 16 then st else lcs_ad_ark(buf_set(st, i, bit_xor(buf_get(st, i), ord_at(rk, 16 * r + i))), rk, r, i + 1)
+## InvShiftRows + InvSubBytes: the byte of row r, column c comes from column c - r
+fn lcs_ad_isr(st, inv, out, i) = if i >= 16 then out else let r = i % 4 in let c = i / 4 in lcs_ad_isr(st, inv, buf_set(out, i, buf_get(inv, buf_get(st, r + 4 * ((c + 4 - r) % 4)))), i + 1)
+fn lcs_ad_x2(a) = if a >= 128 then bit_xor(bit_and(a * 2, 255), 27) else a * 2
+fn lcs_ad_m9(a) = bit_xor(lcs_ad_x2(lcs_ad_x2(lcs_ad_x2(a))), a)
+fn lcs_ad_m11(a) = bit_xor(bit_xor(lcs_ad_x2(lcs_ad_x2(lcs_ad_x2(a))), lcs_ad_x2(a)), a)
+fn lcs_ad_m13(a) = bit_xor(bit_xor(lcs_ad_x2(lcs_ad_x2(lcs_ad_x2(a))), lcs_ad_x2(lcs_ad_x2(a))), a)
+fn lcs_ad_m14(a) = bit_xor(bit_xor(lcs_ad_x2(lcs_ad_x2(lcs_ad_x2(a))), lcs_ad_x2(lcs_ad_x2(a))), lcs_ad_x2(a))
+fn lcs_ad_x4(a, b, c, d) = bit_xor(bit_xor(a, b), bit_xor(c, d))
+fn lcs_ad_imc(st, c) = if c >= 4 then st else
+    let a0 = buf_get(st, 4 * c) in
+    let a1 = buf_get(st, 4 * c + 1) in
+    let a2 = buf_get(st, 4 * c + 2) in
+    let a3 = buf_get(st, 4 * c + 3) in
+    let s0 = buf_set(st, 4 * c, lcs_ad_x4(lcs_ad_m14(a0), lcs_ad_m11(a1), lcs_ad_m13(a2), lcs_ad_m9(a3))) in
+    let s1 = buf_set(s0, 4 * c + 1, lcs_ad_x4(lcs_ad_m9(a0), lcs_ad_m14(a1), lcs_ad_m11(a2), lcs_ad_m13(a3))) in
+    let s2 = buf_set(s1, 4 * c + 2, lcs_ad_x4(lcs_ad_m13(a0), lcs_ad_m9(a1), lcs_ad_m14(a2), lcs_ad_m11(a3))) in
+    lcs_ad_imc(buf_set(s2, 4 * c + 3, lcs_ad_x4(lcs_ad_m11(a0), lcs_ad_m13(a1), lcs_ad_m9(a2), lcs_ad_m14(a3))), c + 1)
+fn lcs_ad_dec_rounds(st, ks, inv, r) = let t = lcs_ad_ark(lcs_ad_isr(st, inv, buf_new(16), 0), ks.rk, r, 0) in if r == 0 then t else lcs_ad_dec_rounds(lcs_ad_imc(t, 0), ks, inv, r - 1)
+fn lcs_ad_aes_dec_block(ks, inv, block) = let b = buf_from_str(block) in buf_to_str(lcs_ad_dec_rounds(lcs_ad_ark(b, ks.rk, ks.nr, 0), ks, inv, ks.nr - 1), 0, 16)
+fn lcs_ad_cbc_enc_go(ks, data, i, prev, acc) = if i >= count(data) then acc else let c = lcs_aes_blk(ks, lcs_ad_xor(slice(data, i, i + 16), prev), 0) in lcs_ad_cbc_enc_go(ks, data, i + 16, c, acc + c)
+fn lcs_ad_cbc_dec_go(ks, inv, data, i, prev, acc) = if i >= count(data) then acc else let c = slice(data, i, i + 16) in lcs_ad_cbc_dec_go(ks, inv, data, i + 16, c, acc + lcs_ad_xor(lcs_ad_aes_dec_block(ks, inv, c), prev))
+fn lcs_ad_cbc_ok(key, iv, data) = lcs_aes_keyok(key) and count(iv) == 16 and count(data) > 0 and count(data) % 16 == 0
+fn lcs_aes_cbc_encrypt(key, iv, data) = if lcs_ad_cbc_ok(key, iv, data) == false then "" else lcs_ad_cbc_enc_go(lcs_aes_key(key), data, 0, iv, "")
+fn lcs_aes_cbc_decrypt(key, iv, data) = if lcs_ad_cbc_ok(key, iv, data) == false then "" else let ks = lcs_aes_key(key) in lcs_ad_cbc_dec_go(ks, lcs_ad_inv_sbox(ks.sb, 0, buf_new(256)), data, 0, iv, "")
+
 fn lcs_aes128_ecb_encrypt(key, block) = if count(key) != 16 then "" else lcs_aes_ecb(key, block)
 fn lcs_aes256_ecb_encrypt(key, block) = if count(key) != 32 then "" else lcs_aes_ecb(key, block)
 
-## GHASH (SP 800-38D 6.4): X * H in GF(2^128), bit 0 = the most significant bit, R = 11100001 || 0^120; four 32-bit words
-fn lcs_gbit(x0, x1, x2, x3, i) = let w = if i < 32 then x0 else if i < 64 then x1 else if i < 96 then x2 else x3 in bit_and(bit_shr(w, 31 - i % 32), 1)
-fn lcs_gmul(x0, x1, x2, x3, v0, v1, v2, v3, z0, z1, z2, z3, i) = if i >= 128 then [z0, z1, z2, z3] else let on = lcs_gbit(x0, x1, x2, x3, i) in let y0 = if on == 1 then bit_xor(z0, v0) else z0 in let y1 = if on == 1 then bit_xor(z1, v1) else z1 in let y2 = if on == 1 then bit_xor(z2, v2) else z2 in let y3 = if on == 1 then bit_xor(z3, v3) else z3 in let lsb = bit_and(v3, 1) in let n3 = bit_or(bit_shr(v3, 1), bit_shl(bit_and(v2, 1), 31)) in let n2 = bit_or(bit_shr(v2, 1), bit_shl(bit_and(v1, 1), 31)) in let n1 = bit_or(bit_shr(v1, 1), bit_shl(bit_and(v0, 1), 31)) in let n0 = if lsb == 1 then bit_xor(bit_shr(v0, 1), 3774873600) else bit_shr(v0, 1) in lcs_gmul(x0, x1, x2, x3, n0, n1, n2, n3, y0, y1, y2, y3, i + 1)
-fn lcs_g4(ws, i) = match ws
-    Nil        => 0
-    Cons(h, t) => if i == 0 then h else lcs_g4(t, i - 1)
-## Y over the 16-byte blocks of s (its length a multiple of 16), starting from y0..y3
-fn lcs_ghash_go(h, s, i, n, y0, y1, y2, y3) = if i >= n then lcs_be32s(y0) + lcs_be32s(y1) + lcs_be32s(y2) + lcs_be32s(y3) else let z = lcs_gmul(bit_xor(y0, lcs_be32(s, i)), bit_xor(y1, lcs_be32(s, i + 4)), bit_xor(y2, lcs_be32(s, i + 8)), bit_xor(y3, lcs_be32(s, i + 12)), lcs_be32(h, 0), lcs_be32(h, 4), lcs_be32(h, 8), lcs_be32(h, 12), 0, 0, 0, 0, 0) in lcs_ghash_go(h, s, i + 16, n, lcs_g4(z, 0), lcs_g4(z, 1), lcs_g4(z, 2), lcs_g4(z, 3))
-fn lcs_ghash(h, aad, ct) = let s = aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_be64s(8 * count(aad)) + lcs_be64s(8 * count(ct)) in lcs_ghash_go(h, s, 0, count(s), 0, 0, 0, 0)
-## GCTR (SP 800-38D 6.5) from the counter block nonce || ctr (32-bit big-endian counter), into the buffer
-fn lcs_gctr_go(ks, nonce, ctr, data, pos, n, out) = if pos >= n then out else let k = lcs_aes_blk(ks, nonce + lcs_be32s(ctr), 0) in lcs_gctr_go(ks, nonce, bit_and(ctr + 1, 4294967295), data, pos + 16, n, lcs_gx(out, data, k, pos, 0, n))
-fn lcs_gx(out, data, k, pos, j, n) = if j >= 16 or pos + j >= n then out else lcs_gx(buf_set(out, pos + j, bit_xor(ord_at(data, pos + j), ord_at(k, j))), data, k, pos, j + 1, n)
-fn lcs_gctr(ks, nonce, ctr, data) = let n = count(data) in if n == 0 then "" else buf_to_str(lcs_gctr_go(ks, nonce, ctr, data, 0, n, buf_new(n)), 0, n)
-fn lcs_xor16(a, b) = buf_to_str(lcs_gx(buf_new(16), a, b, 0, 0, 16), 0, 16)
-fn lcs_gcm_tag(ks, nonce, aad, ct) = lcs_xor16(lcs_aes_blk(ks, nonce + lcs_be32s(1), 0), lcs_ghash(lcs_aes_blk(ks, lcs_zeros(16), 0), aad, ct))
-fn lcs_aes_gcm_seal(key, nonce, aad, plain) = if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 then "" else let ks = lcs_aes_key(key) in let ct = lcs_gctr(ks, nonce, 2, plain) in ct + lcs_gcm_tag(ks, nonce, aad, ct)
-fn lcs_aes_gcm_open(key, nonce, aad, sealed) = let n = count(sealed) in if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 or n < 16 then {ok: 0, plain: ""} else let ks = lcs_aes_key(key) in let ct = slice(sealed, 0, n - 16) in if lcs_ct_diff(slice(sealed, n - 16, n), lcs_gcm_tag(ks, nonce, aad, ct), 0, 0) != 0 then {ok: 0, plain: ""} else {ok: 1, plain: lcs_gctr(ks, nonce, 2, ct)}
+## GCM (SP 800-38D 7): the data from the counter 2 on, the tag with the counter 1. The key has a secret name all the way down, so that the stack is
+## cleared once, when the outermost of them ends, and not after each of its four calls of the runtime;
+## who opens keeps a plain name (whether the text was changed is a public answer, and it decides): there it is done twice
+fn lcs_gcm_tag(secret_key, nonce, aad, ct) = let secret_h = crypto_aes_ctr(secret_key, lcs_zeros(16), lcs_zeros(16)) in crypto_aes_ctr(secret_key, nonce + lcs_be32s(1), crypto_ghash(secret_h, aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_be64s(8 * count(aad)) + lcs_be64s(8 * count(ct))))
+fn lcs_aes_gcm_seal(secret_key, nonce, aad, plain) = if (count(secret_key) != 16 and count(secret_key) != 32) or count(nonce) != 12 then "" else let ct = crypto_aes_ctr(secret_key, nonce + lcs_be32s(2), plain) in ct + lcs_gcm_tag(secret_key, nonce, aad, ct)
+fn lcs_aes_gcm_open(key, nonce, aad, sealed) = let n = count(sealed) in if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 or n < 16 then {ok: 0, plain: ""} else let ct = slice(sealed, 0, n - 16) in if lcs_ct_diff(slice(sealed, n - 16, n), lcs_gcm_tag(key, nonce, aad, ct), 0, 0) != 0 then {ok: 0, plain: ""} else {ok: 1, plain: crypto_aes_ctr(key, nonce + lcs_be32s(2), ct)}
 fn lcs_aes128_gcm_seal(key, nonce, aad, plain) = if count(key) != 16 then "" else lcs_aes_gcm_seal(key, nonce, aad, plain)
 fn lcs_aes128_gcm_open(key, nonce, aad, sealed) = if count(key) != 16 then {ok: 0, plain: ""} else lcs_aes_gcm_open(key, nonce, aad, sealed)
 fn lcs_aes256_gcm_seal(key, nonce, aad, plain) = if count(key) != 32 then "" else lcs_aes_gcm_seal(key, nonce, aad, plain)
@@ -2050,8 +2202,8 @@ fn lcs_aes256_gcm_open(key, nonce, aad, sealed) = if count(key) != 32 then {ok: 
 ##   lcs_p256_sign(priv32, msg) -> DER signature (RFC 6979 nonce: no randomness needed, same input -> same signature)
 ##   lcs_p256_sign_raw(priv32, msg) -> r || s (64 bytes);   lcs_p256_public(priv32) -> pub65
 ## The public key must lie on the curve, r and s must be in [1, n - 1] and the DER strict (minimal integers, exact
-## lengths); anything else is a refusal (0, or "" from the signers). Numbers are eleven 24-bit limbs, least
-## significant first (264 bits), multiplied in Montgomery form: every limb product fits 48 bits, every sum 51.
+## lengths); anything else is a refusal (0, or "" from the signers). The numbers of the checks
+## here are eleven 24-bit limbs, least significant first.
 fn pk_hd(xs) = match xs
     Nil        => 0
     Cons(h, t) => h
@@ -2080,73 +2232,37 @@ fn pk_add(a, b, c) = match a
 fn pk_sub(a, b, w) = match a
     Nil        => Nil
     Cons(x, t) => let d = x - pk_hd(b) - w in if d < 0 then Cons(d + 16777216, pk_sub(t, pk_tl(b), 1)) else Cons(d, pk_sub(t, pk_tl(b), 0))
-fn pk_madd(a, b, m) = let s = pk_add(a, b, 0) in if pk_cmp(s, m) >= 0 then pk_sub(s, m, 0) else s
-fn pk_msub(a, b, m) = if pk_cmp(a, b) >= 0 then pk_sub(a, b, 0) else pk_sub(pk_add(a, m, 0), b, 0)
-fn pk_bit(x, i) = bit_and(bit_shr(pk_nth(x, i / 24), i % 24), 1)
-
-## Montgomery multiplication (CIOS), R = 2^264: a * b / R mod m for a, b < m (m odd, below 2^256)
-fn pk_row(ai, u, bs, ms, ts, carry, first) = match ts
-    Nil        => Cons(carry, Nil)
-    Cons(tj, tr) => let s = tj + ai * pk_hd(bs) + u * pk_hd(ms) + carry in if first == 1 then pk_row(ai, u, pk_tl(bs), pk_tl(ms), tr, bit_shr(s, 24), 0) else Cons(bit_and(s, 16777215), pk_row(ai, u, pk_tl(bs), pk_tl(ms), tr, bit_shr(s, 24), 0))
-fn pk_mm_go(xas, b, c, t) = match xas
-    Nil        => t
-    Cons(ai, rest) => let u = bit_and(bit_and(pk_hd(t) + ai * pk_hd(b), 16777215) * c.minv, 16777215) in pk_mm_go(rest, b, c, pk_row(ai, u, b, c.m, t, 0, 1))
-fn pk_take11(t, i) = if i >= 11 then Nil else Cons(pk_hd(t), pk_take11(pk_tl(t), i + 1))
-fn pk_mm(a, b, c) = let t = pk_mm_go(a, b, c, Cons(0, pk_small(0))) in let lo = pk_take11(t, 0) in if pk_nth(t, 11) > 0 or pk_cmp(lo, c.m) >= 0 then pk_sub(lo, c.m, 0) else lo
-## -m^-1 mod 2^24 (Newton), R^2 mod m (doublings), then the context {m, minv, r2, one}
-fn pk_newton(m0, x, k) = if k <= 0 then x else pk_newton(m0, bit_and(x * bit_and(2 - bit_and(m0 * x, 16777215) + 16777216, 16777215), 16777215), k - 1)
-fn pk_dbls(x, m, k) = if k <= 0 then x else pk_dbls(pk_madd(x, x, m), m, k - 1)
-fn pk_ctx(m) = let inv = pk_newton(pk_hd(m), 1, 6) in let c0 = {m: m, minv: bit_and(16777216 - inv, 16777215), r2: pk_small(0)} in let r2 = pk_dbls(pk_small(1), m, 528) in {m: m, minv: c0.minv, r2: r2}
-fn pk_tom(x, c) = pk_mm(x, c.r2, c)
-fn pk_fromm(x, c) = pk_mm(x, pk_small(1), c)
-## base^e (base in Montgomery form, e a plain number, bits 263..0) in Montgomery form
-fn pk_pow_go(base, e, c, i, acc) = if i < 0 then acc else let sq = pk_mm(acc, acc, c) in pk_pow_go(base, e, c, i - 1, if pk_bit(e, i) == 1 then pk_mm(sq, base, c) else sq)
-fn pk_pow(base, e, c) = pk_pow_go(base, e, c, 263, pk_tom(pk_small(1), c))
-fn pk_inv(xm, c) = pk_pow(xm, pk_sub(c.m, pk_small(2), 0), c)
-
-## the curve: y^2 = x^3 - 3x + b over p; n the order of G
-fn p256_p() = pk_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+## n, the order of the base point
 fn p256_n() = pk_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
-fn p256_b() = pk_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
-fn p256_gx() = pk_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
-fn p256_gy() = pk_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
-## Jacobian points {x, y, z} in Montgomery form over p; z = 0 is the point at infinity
-fn pf_mul(a, b, f) = pk_mm(a, b, f)
-fn pf_add(a, b, f) = pk_madd(a, b, f.m)
-fn pf_sub(a, b, f) = pk_msub(a, b, f.m)
-fn pj_inf() = {x: pk_small(0), y: pk_small(0), z: pk_small(0)}
-fn pj_dbl(q, f) = if pk_zero(q.z) then q else let delta = pf_mul(q.z, q.z, f) in let gamma = pf_mul(q.y, q.y, f) in let beta = pf_mul(q.x, gamma, f) in let a0 = pf_mul(pf_sub(q.x, delta, f), pf_add(q.x, delta, f), f) in let alpha = pf_add(pf_add(a0, a0, f), a0, f) in let b2 = pf_add(beta, beta, f) in let b4 = pf_add(b2, b2, f) in let b8 = pf_add(b4, b4, f) in let x3 = pf_sub(pf_mul(alpha, alpha, f), b8, f) in let yz = pf_add(q.y, q.z, f) in let z3 = pf_sub(pf_sub(pf_mul(yz, yz, f), gamma, f), delta, f) in let gg = pf_mul(gamma, gamma, f) in let g4 = pf_add(gg, gg, f) in let g8 = pf_add(pf_add(g4, g4, f), pf_add(g4, g4, f), f) in {x: x3, y: pf_sub(pf_mul(alpha, pf_sub(b4, x3, f), f), g8, f), z: z3}
-fn pj_add(p1, p2, f) = if pk_zero(p1.z) then p2 else if pk_zero(p2.z) then p1 else let z1z1 = pf_mul(p1.z, p1.z, f) in let z2z2 = pf_mul(p2.z, p2.z, f) in let u1 = pf_mul(p1.x, z2z2, f) in let u2 = pf_mul(p2.x, z1z1, f) in let s1 = pf_mul(p1.y, pf_mul(p2.z, z2z2, f), f) in let s2 = pf_mul(p2.y, pf_mul(p1.z, z1z1, f), f) in let hh = pf_sub(u2, u1, f) in let rr0 = pf_sub(s2, s1, f) in if pk_zero(hh) then (if pk_zero(rr0) then pj_dbl(p1, f) else pj_inf()) else let h2 = pf_add(hh, hh, f) in let ii = pf_mul(h2, h2, f) in let jj = pf_mul(hh, ii, f) in let rr = pf_add(rr0, rr0, f) in let vv = pf_mul(u1, ii, f) in let x3 = pf_sub(pf_sub(pf_mul(rr, rr, f), jj, f), pf_add(vv, vv, f), f) in let sj = pf_mul(s1, jj, f) in let y3 = pf_sub(pf_mul(rr, pf_sub(vv, x3, f), f), pf_add(sj, sj, f), f) in let zz = pf_add(p1.z, p2.z, f) in {x: x3, y: y3, z: pf_mul(pf_sub(pf_sub(pf_mul(zz, zz, f), z1z1, f), z2z2, f), hh, f)}
-fn pj_aff(x, y, f) = {x: pk_tom(x, f), y: pk_tom(y, f), z: pk_tom(pk_small(1), f)}
-## u1 * G + u2 * Q in one pass over the bits (Shamir's trick)
-fn pj_two(g, q, gq, u1, u2, f, i, acc) = if i < 0 then acc else let d = pj_dbl(acc, f) in let a = pk_bit(u1, i) in let b = pk_bit(u2, i) in pj_two(g, q, gq, u1, u2, f, i - 1, if a == 1 and b == 1 then pj_add(d, gq, f) else if a == 1 then pj_add(d, g, f) else if b == 1 then pj_add(d, q, f) else d)
-## the affine x of a Jacobian point, as a plain number (the point must not be at infinity)
-fn pj_x(q, f) = let zi = pk_inv(q.z, f) in pk_fromm(pf_mul(q.x, pf_mul(zi, zi, f), f), f)
-fn pj_y(q, f) = let zi = pk_inv(q.z, f) in pk_fromm(pf_mul(q.y, pf_mul(zi, pf_mul(zi, zi, f), f), f), f)
-fn p256_oncurve(x, y, f) = let xm = pk_tom(x, f) in let ym = pk_tom(y, f) in let x3 = pf_mul(xm, pf_mul(xm, xm, f), f) in let t3 = pf_add(pf_add(xm, xm, f), xm, f) in pk_cmp(pf_mul(ym, ym, f), pf_add(pf_sub(x3, t3, f), pk_tom(p256_b(), f), f)) == 0
-fn pk_modn(e, n) = if pk_cmp(e, n) >= 0 then pk_sub(e, n, 0) else e
+
+## ECDSA and ECDH over P-256. The curve is in the runtime (rt/rt_p256.src: crypto_p256_mul, _sign, _verify), where no branch and no address
+## depends on a key
+fn p256_inrange(s) = pk_inrange(pk_from(s, 0, 32), p256_n())
 fn pk_inrange(v, n) = pk_zero(v) == 0 and pk_cmp(v, n) < 0
-
-## the verification proper, with r, s, e already numbers
-fn p256_verify_rs(pub, msg, r, s) = let f = pk_ctx(p256_p()) in let n = p256_n() in let qx = pk_from(pub, 1, 32) in let qy = pk_from(pub, 33, 32) in if pk_inrange(r, n) == 0 or pk_inrange(s, n) == 0 or pk_cmp(qx, f.m) >= 0 or pk_cmp(qy, f.m) >= 0 or p256_oncurve(qx, qy, f) == 0 then 0 else let c = pk_ctx(n) in let e = pk_modn(pk_from(lcs_sha256(msg), 0, 32), n) in let w = pk_inv(pk_tom(s, c), c) in let u1 = pk_fromm(pk_mm(pk_tom(e, c), w, c), c) in let u2 = pk_fromm(pk_mm(pk_tom(r, c), w, c), c) in let g = pj_aff(p256_gx(), p256_gy(), f) in let q = pj_aff(qx, qy, f) in let pt = pj_two(g, q, pj_add(g, q, f), u1, u2, f, 255, pj_inf()) in if pk_zero(pt.z) then 0 else if pk_cmp(pk_modn(pj_x(pt, f), n), r) == 0 then 1 else 0
 fn p256_pubok(pub) = count(pub) == 65 and ord_at(pub, 0) == 4
-fn lcs_p256_verify_raw(pub, msg, sig) = if p256_pubok(pub) == 0 or count(sig) != 64 then 0 else p256_verify_rs(pub, msg, pk_from(sig, 0, 32), pk_from(sig, 32, 32))
-## strict DER: 30 L 02 lr r 02 ls s, short lengths, minimal positive integers of at most 32 value bytes
-fn p256_int(s, i, end) = if i + 2 > end or ord_at(s, i) != 2 then {ok: 0, v: Nil, next: 0} else let l = ord_at(s, i + 1) in let a = i + 2 in if l < 1 or l > 33 or a + l > end then {ok: 0, v: Nil, next: 0} else let b0 = ord_at(s, a) in if b0 >= 128 or (l > 1 and b0 == 0 and ord_at(s, a + 1) < 128) or (l == 33 and b0 != 0) then {ok: 0, v: Nil, next: 0} else {ok: 1, v: pk_from(s, a, l), next: a + l}
-fn p256_der(sig) = let n = count(sig) in if n < 8 or ord_at(sig, 0) != 48 or ord_at(sig, 1) >= 128 or ord_at(sig, 1) + 2 != n then {ok: 0, r: Nil, s: Nil} else let r = p256_int(sig, 2, n) in if r.ok == 0 then {ok: 0, r: Nil, s: Nil} else let s = p256_int(sig, r.next, n) in if s.ok == 0 or s.next != n then {ok: 0, r: Nil, s: Nil} else {ok: 1, r: r.v, s: s.v}
-fn lcs_p256_verify(pub, msg, sig) = if p256_pubok(pub) == 0 then 0 else let d = p256_der(sig) in if d.ok == 0 then 0 else p256_verify_rs(pub, msg, d.r, d.s)
+fn lcs_p256_verify_raw(pub, msg, sig) = if p256_pubok(pub) == 0 or count(sig) != 64 then 0 else crypto_p256_verify(slice(pub, 1, 65), lcs_sha256(msg), sig)
+## strict DER: 30 L 02 lr r 02 ls s, short lengths, minimal positive integers of at most 32 value bytes; v: 32 bytes
+fn p256_noint() = {ok: 0, v: "", next: 0}
+fn p256_int(s, i, end) = if i + 2 > end or ord_at(s, i) != 2 then p256_noint() else let l = ord_at(s, i + 1) in let a = i + 2 in if l < 1 or l > 33 or a + l > end then p256_noint() else let b0 = ord_at(s, a) in if b0 >= 128 or (l > 1 and b0 == 0 and ord_at(s, a + 1) < 128) or (l == 33 and b0 != 0) then p256_noint() else {ok: 1, v: if l == 33 then slice(s, a + 1, a + 33) else lcs_zeros(32 - l) + slice(s, a, a + l), next: a + l}
+## the 64 bytes r and s of a signature in DER; "" when it is not one
+fn p256_der(sig) = let n = count(sig) in if n < 8 or ord_at(sig, 0) != 48 or ord_at(sig, 1) >= 128 or ord_at(sig, 1) + 2 != n then "" else let r = p256_int(sig, 2, n) in if r.ok == 0 then "" else let s = p256_int(sig, r.next, n) in if s.ok == 0 or s.next != n then "" else r.v + s.v
+fn lcs_p256_verify(pub, msg, sig) = lcs_p256_verify_raw(pub, msg, p256_der(sig))
 
-## signing: k from RFC 6979 3.2 (HMAC-SHA256), r = (kG).x mod n, s = k^-1 (e + r d) mod n
-fn p256_k_loop(kk, v, n) = let v2 = lcs_hmac_sha256(kk, v) in let k = pk_from(v2, 0, 32) in if pk_inrange(k, n) then k else let kk2 = lcs_hmac_sha256(kk, v2 + chr(0)) in p256_k_loop(kk2, lcs_hmac_sha256(kk2, v2), n)
-fn p256_rfc6979(priv, h, n) = let x = priv in let h1 = pk_bytes(pk_modn(pk_from(h, 0, 32), n)) in let v0 = lcs_unhex("0101010101010101010101010101010101010101010101010101010101010101") in let k0 = lcs_zeros(32) in let k1 = lcs_hmac_sha256(k0, v0 + chr(0) + x + h1) in let v1 = lcs_hmac_sha256(k1, v0) in let k2 = lcs_hmac_sha256(k1, v1 + chr(1) + x + h1) in let v2 = lcs_hmac_sha256(k2, v1) in p256_k_loop(k2, v2, n)
-fn p256_kg(k, f) = let g = pj_aff(p256_gx(), p256_gy(), f) in pj_two(g, g, g, k, pk_small(0), f, 255, pj_inf())
-fn p256_sign_rs(priv, msg) = let n = p256_n() in let d = pk_from(priv, 0, 32) in if count(priv) != 32 or pk_inrange(d, n) == 0 then {ok: 0, r: Nil, s: Nil} else let f = pk_ctx(p256_p()) in let c = pk_ctx(n) in let h = lcs_sha256(msg) in let e = pk_modn(pk_from(h, 0, 32), n) in let k = p256_rfc6979(priv, h, n) in let r = pk_modn(pj_x(p256_kg(k, f), f), n) in let km = pk_inv(pk_tom(k, c), c) in let rd = pk_fromm(pk_mm(pk_tom(r, c), pk_tom(d, c), c), c) in let s = pk_fromm(pk_mm(km, pk_tom(pk_madd(e, rd, n), c), c), c) in if pk_zero(r) or pk_zero(s) then {ok: 0, r: Nil, s: Nil} else {ok: 1, r: r, s: s}
-fn lcs_p256_sign_raw(priv, msg) = let x = p256_sign_rs(priv, msg) in if x.ok == 0 then "" else pk_bytes(x.r) + pk_bytes(x.s)
+## signing: k from RFC 6979 3.2 (HMAC-SHA256)
+fn p256_k_loop(kk, v) = let v2 = lcs_hmac_sha256(kk, v) in if p256_inrange(v2) then v2 else let secret_m = lcs_join(v2, chr(0)) in let secret_k = lcs_hmac_sha256(kk, secret_m) in let secret_v = lcs_hmac_sha256(secret_k, v2) in p256_k_loop(secret_k, secret_v)
+fn p256_modn(h) = let e = pk_from(h, 0, 32) in let n = p256_n() in if pk_cmp(e, n) >= 0 then pk_bytes(pk_sub(e, n, 0)) else h
+fn p256_rfc6979(priv, h) = let secret_x = lcs_join(priv, p256_modn(h)) in let v0 = lcs_unhex("0101010101010101010101010101010101010101010101010101010101010101") in let secret_m = lcs_join(v0 + chr(0), secret_x) in let secret_k = lcs_hmac_sha256(lcs_zeros(32), secret_m) in let secret_v = lcs_hmac_sha256(secret_k, v0) in let secret_n = lcs_join(secret_v, chr(1)) in let secret_q = lcs_join(secret_n, secret_x) in let secret_j = lcs_hmac_sha256(secret_k, secret_q) in let secret_w = lcs_hmac_sha256(secret_j, secret_v) in p256_k_loop(secret_j, secret_w)
+fn p256_privok(priv) = if count(priv) != 32 then 1 == 0 else p256_inrange(priv)
+## r and s in 64 bytes; "" for a key out of range
+fn lcs_p256_sign_raw(priv, msg) = if p256_privok(priv) then (let h = lcs_sha256(msg) in let secret_k = p256_rfc6979(priv, h) in let s = crypto_p256_sign(priv, secret_k, h) in if pk_zero(pk_from(s, 0, 32)) or pk_zero(pk_from(s, 32, 32)) then "" else s) else ""
 ## a DER INTEGER of a positive number: leading zero bytes dropped, one 00 added when the top bit is set
 fn p256_strip(s) = if count(s) > 1 and ord_at(s, 0) == 0 then p256_strip(slice(s, 1, count(s))) else s
-fn p256_dint(v) = let b = p256_strip(pk_bytes(v)) in let c = if ord_at(b, 0) >= 128 then chr(0) + b else b in chr(2) + chr(count(c)) + c
-fn lcs_p256_sign(priv, msg) = let x = p256_sign_rs(priv, msg) in if x.ok == 0 then "" else let body = p256_dint(x.r) + p256_dint(x.s) in chr(48) + chr(count(body)) + body
-fn lcs_p256_public(priv) = let n = p256_n() in let d = pk_from(priv, 0, 32) in if count(priv) != 32 or pk_inrange(d, n) == 0 then "" else let f = pk_ctx(p256_p()) in let q = p256_kg(d, f) in chr(4) + pk_bytes(pj_x(q, f)) + pk_bytes(pj_y(q, f))
+fn p256_dint(v) = let b = p256_strip(v) in let c = if ord_at(b, 0) >= 128 then chr(0) + b else b in chr(2) + chr(count(c)) + c
+fn lcs_p256_sign(priv, msg) = let x = lcs_p256_sign_raw(priv, msg) in if x == "" then "" else let body = p256_dint(slice(x, 0, 32)) + p256_dint(slice(x, 32, 64)) in chr(48) + chr(count(body)) + body
+## ECDH (NIST SP 800-56A): the x of priv * point, 32 bytes; ok 0 when the point is not on the curve or the key is out of range
+fn lcs_p256_noshare() = {ok: 0, secret: ""}
+fn lcs_p256_shared(priv, pub) = if p256_pubok(pub) == false then lcs_p256_noshare() else if p256_privok(priv) then (let secret_r = crypto_p256_mul(priv, slice(pub, 1, 65)) in if count(secret_r) != 64 then lcs_p256_noshare() else {ok: 1, secret: lcs_cut(secret_r, 32)}) else lcs_p256_noshare()
+fn lcs_p256_public(priv) = if p256_privok(priv) then chr(4) + crypto_p256_mul(priv, "") else ""
 
 ## --- X25519 over strings (RFC 7748), by the runtime routine crypto_x25519 (written in Lume: rt/rt_x25519.src) ----------
 ##   lcs_x25519(k32, u32) -> 32 bytes   lcs_x25519_base(k32) -> the public key X25519(k, 9)
@@ -2170,3 +2286,4 @@ fn lct_ed_bmul(scalar) = lcs_s2l(crypto_ed25519_base(lcs_l2s32(scalar)))
 fn lcs_ed25519_public(seed) = if count(seed) != 32 then "" else lcs_l2s(lct_ed25519_public_key(lcs_s2l(seed)))
 fn lcs_ed25519_sign(seed, msg) = if count(seed) != 32 then "" else lcs_l2s(lct_ed25519_sign(lcs_s2l(seed), lcs_s2l(msg)))
 fn lcs_ed25519_verify(pk, msg, sig) = if count(pk) != 32 or count(sig) != 64 then 0 else lct_ed25519_verify(lcs_s2l(pk), lcs_s2l(msg), lcs_s2l(sig))
+fn test_lct_os_random_both_ways() = let a = buf_new(600) in let b = buf_new(600) in let d = lct_os_device(b, 600) in let c = (os_platform() != "linux" or lct_os_call(a, 0, 600) and lct_entropy_check(lct_os_take(a, 599, Nil), 600) == 0) in d and c and lct_entropy_check(lct_os_take(b, 599, Nil), 600) == 0 and buf_get(b, 0) == 0 and (lct_os_random(0)).ok == 1 and (lct_os_random(0 - 1)).ok == 0

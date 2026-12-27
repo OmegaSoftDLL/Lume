@@ -1,0 +1,166 @@
+## Functions whose work a language model does: the answer read as a type, the `ensures`, the tries, the budget, and the two protocols against a server.
+use std/llm
+use std/netctl
+use std/process
+
+type Item = record
+    desc: str
+    amount: f64
+type Invoice = record
+    number: str
+    total: f64
+    items: [Item]
+    note: str?
+type Mood = enum Calm | Cross(why: str)
+type Tree = record
+    name: str
+    parts: [Tree]
+
+extern llm fn extract(text: str, year: int) -> Invoice ! llm.Error / {llm}
+    """Extract the invoice fields from the text. Dates ISO-8601."""
+    ensures result.total == result.items.sum(.amount)
+extern llm fn title(text: str) -> str ! llm.Error / {llm}
+    """A title for the text, at most five words."""
+extern llm fn how_many(text: str) -> int ! llm.Error / {llm}
+    """How many animals the text names."""
+    ensures result >= 0
+    ensures result < 100
+extern llm fn moods(texts: [str]) -> [Mood] ! llm.Error / {llm}
+    """The mood of each text."""
+extern llm fn tree_of(text: str) -> Tree ! llm.Error / {llm}
+    """The parts of the thing."""
+
+const GOOD = "\{\"number\":\"7\",\"total\":3.5,\"items\":[\{\"desc\":\"a\",\"amount\":1.5},\{\"desc\":\"b\",\"amount\":2}],\"note\":null}"
+const SHORT = "\{\"number\":\"7\",\"total\":4,\"items\":[],\"note\":null}"
+
+fn told(r: any) -> str = match r
+    Ok(v)  => "ok " + str(v)
+    Err(e) => "err " + str(e)
+fn has(s: str, p: str) -> bool = s.contains(p)
+
+fn test_an_answer_is_read_as_its_type()
+    with llm.handler = llm.replay([GOOD])
+        match extract("x", 2026)
+            Ok(v)  => v.number == "7" and v.items[1].amount == 2.0 and v.note == None
+            Err(e) => false
+fn test_an_answer_that_breaks_the_contract_is_asked_again()
+    let h = llm.replay([SHORT, "```json\n" + GOOD + "\n```"])
+    with llm.handler = h
+        let r = told(extract("x", 2026))
+        has(r, "ok ") and llm.usage(h).calls == 2
+fn test_after_the_tries_it_says_why()
+    with llm.handler = llm.replay([SHORT, SHORT, SHORT, GOOD])
+        let r = told(extract("x", 2026))
+        has(r, "err BadAnswer(extract: this does not hold: ") and has(r, "result.total == result.items.sum(.amount)") and has(r, "after 3 answers")
+fn test_an_answer_of_another_type()
+    with llm.handler = llm.replay(["\{\"number\":7}"], retries: 0)
+        has(told(extract("x", 2026)), "$.number: a text is wanted, not a number (after 1 answer of replay)")
+fn test_no_json_at_all()
+    with llm.handler = llm.replay(["I cannot do that"], retries: 0)
+        has(told(extract("x", 2026)), "it is not JSON")
+fn test_a_text_a_number_and_a_list()
+    with llm.handler = llm.replay(["  Cats and dogs\n", "\{\"answer\": 12}", "\{\"answer\": [\"Calm\", \{\"Cross\": \{\"why\": \"rain\"\}\}]}"])
+        told(title("x")) == "ok Cats and dogs" and told(how_many("x")) == "ok 12" and told(moods(["a", "b"])) == "ok [Calm, Cross(rain)]"
+fn test_two_contracts()
+    with llm.handler = llm.replay(["\{\"answer\": -1}", "\{\"answer\": 100}", "\{\"answer\": 99}"])
+        told(how_many("x")) == "ok 99"
+fn test_without_a_handler() = has(told(title("x")), "err NoHandler(")
+fn test_a_handler_ends_with_its_block()
+    with llm.handler = llm.replay(["outer", "outer again"])
+        let a = told(title("x"))
+        with llm.handler = llm.replay(["inner"])
+            let b = told(title("x"))
+        a == "ok outer" and told(title("x")) == "ok outer again"
+fn early() -> str ! llm.Error / {llm}
+    with llm.handler = llm.replay([])
+        let a = title("x")?
+        "not here " + a
+fn test_a_handler_ends_when_the_block_is_left() = has(told(early()), "used up") and has(told(title("x")), "NoHandler")
+fn test_what_the_model_is_asked()
+    let seen = cell("")
+    let f = |r|
+        seen.set(r.system + "|" + r.messages[r.messages.len() - 1].text)
+        Ok(GOOD)
+    with llm.handler = llm.custom(f)
+        let r = extract("the \"text\"", 2026)
+        let s = seen.get()
+        has(s, "Extract the invoice fields") and has(s, "\"additionalProperties\":false") and has(s, "result.total == result.items.sum(.amount)") and has(s, "|\{\"text\":\"the \\\"text\\\"\",\"year\":2026}")
+fn test_a_budget()
+    let h = llm.local("m", budget: 0.5, url: "http://127.0.0.1:1", retries: 0)
+    h.used.set({calls: 1, tokens_in: 10, tokens_out: 10, spent: 0.5})
+    with llm.handler = h
+        has(told(title("x")), "err OverBudget(m: 0.5 of 0.5 is spent)")
+fn test_nobody_there()
+    with llm.handler = llm.local("m", url: "http://127.0.0.1:1")
+        has(told(title("x")), "err Unreachable(http://127.0.0.1:1/v1/chat/completions: ")
+fn test_the_schema_of_a_type() = Mood.json_schema() == "\{\"anyOf\":[\{\"type\":\"string\",\"enum\":[\"Calm\"]},\{\"type\":\"object\",\"properties\":\{\"Cross\":\{\"type\":\"object\",\"properties\":\{\"why\":\{\"type\":\"string\"\}\},\"required\":[\"why\"],\"additionalProperties\":false\}\},\"required\":[\"Cross\"],\"additionalProperties\":false}]}" and has(Tree.json_schema(), "\"items\":\{\"$ref\":\"#/$defs/Tree\"}")
+
+## a server of one process: it answers what f makes of each request
+fn req_all(c: int, acc: str) -> str
+    let i = find_at(acc, "\r\n\r\n", 0)
+    if i >= 0 and count(acc) >= i + 4 + want(acc)
+        return acc
+    let r = net_recv_some(c, 65536)
+    if r.n <= 0 then acc else req_all(c, acc + r.data)
+fn find_at(s: str, p: str, i: int) -> int = if i + count(p) > count(s) then -1 else if slice(s, i, i + count(p)) == p then i else find_at(s, p, i + 1)
+fn want(s: str) -> int = let i = find_at(s.lower(), "content-length: ", 0) in if i < 0 then 0 else toint(slice(s, i + 16, find_at(s, "\r\n", i)))
+fn answer_all(l: int, n: int, f: any) -> int
+    if n == 0
+        return 0
+    let c = net_tcp_accept(l)
+    let a = f(req_all(c, ""))
+    let z = net_send_str(c, "HTTP/1.1 " + a.s + " X\r\nContent-Type: application/json\r\nContent-Length: " + str(count(a.b)) + "\r\nConnection: close\r\n\r\n" + a.b)
+    let y = net_close(c)
+    answer_all(l, n - 1, f)
+fn served(n: int, f: any, client: any) -> any
+    let l = net_tcp_listen_addr("127.0.0.1", 0)
+    let port = net_local_port(l)
+    let pid = (unsafe os_fork())
+    if pid == 0
+        let z = answer_all(l, n, f)
+        os_exit(0)
+    let y = net_close(l)
+    let r = client("http://127.0.0.1:" + str(port))
+    let w = os_waitpid(pid)
+    r
+fn chat(text: str) -> str = "\{\"choices\":[\{\"message\":\{\"role\":\"assistant\",\"content\":\"" + text + "\"},\"finish_reason\":\"stop\"}],\"usage\":\{\"prompt_tokens\":1000,\"completion_tokens\":500\}\}"
+fn as_chat(q: str) -> any = {s: "200", b: chat(if has(q, "POST /v1/chat/completions ") and has(q, "Authorization: Bearer k1\r\n") and has(q, "\"model\":\"m1\"") and has(q, "\"response_format\":\{\"type\":\"json_schema\",\"json_schema\":\{\"name\":\"answer\",\"strict\":true,\"schema\":\{\"type\":\"object\"") and has(q, "\"role\":\"system\"") then "\{\\\"answer\\\": 12}" else "no")}
+fn test_the_chat_protocol()
+    served(1, as_chat, |u|
+        let h = llm.openai("m1", "k1", url: u, retries: 0, price_in: 2.0, price_out: 8.0)
+        with llm.handler = h
+            let r = told(how_many("x"))
+            r == "ok 12" and llm.usage(h).tokens_in == 1000 and llm.usage(h).spent > 0.00599 and llm.usage(h).spent < 0.00601)
+fn as_claude(q: str) -> any = {s: "200", b: if has(q, "POST /v1/messages ") and has(q, "x-api-key: k2\r\n") and has(q, "anthropic-version: ") and has(q, "\"output_config\":\{\"format\":\{\"type\":\"json_schema\",\"schema\":") and has(q, "\"max_tokens\":") then "\{\"content\":[\{\"type\":\"text\",\"text\":\"\{\\\"answer\\\": 3}\"}],\"stop_reason\":\"end_turn\",\"usage\":\{\"input_tokens\":5,\"output_tokens\":2\}\}" else "\{\"content\":[],\"stop_reason\":\"refusal\",\"usage\":\{\}\}"}
+fn test_the_messages_protocol()
+    served(1, as_claude, |u|
+        let h = llm.claude("m2", "k2", url: u, retries: 0)
+        with llm.handler = h
+            told(how_many("x")) == "ok 3" and llm.usage(h).tokens_in + llm.usage(h).tokens_out == 7)
+fn as_refusal(q: str) -> any = {s: "200", b: "\{\"content\":[],\"stop_reason\":\"refusal\",\"usage\":\{\}\}"}
+fn test_a_refusal()
+    served(1, as_refusal, |u|
+        with llm.handler = llm.claude("m2", "k2", url: u)
+            told(title("x")) == "err Refused(m2 refused to answer)")
+fn as_error(q: str) -> any = {s: "401", b: "\{\"error\":\{\"message\":\"bad key\"\}\}"}
+fn test_an_error_of_the_service()
+    served(1, as_error, |u|
+        with llm.handler = llm.openai("m", "k", url: u)
+            has(told(title("x")), "err Refused(") and has(told(Err("status 401: bad key")), "bad key"))
+
+## the questions of a test and their answers, kept in a file
+fn kept_at() -> str = "llm_ok_{os_getpid()}.answers.json"
+fn test_answers_are_kept()
+    let f = kept_at()
+    let one = llm.recorded(f, ask: llm.replay(["Cats", "Dogs"]))
+    var ok = true
+    with llm.handler = one
+        ok = told(title("a")) == "ok Cats" and told(title("b")) == "ok Dogs" and told(title("a")) == "ok Cats"
+    with llm.handler = llm.recorded(f)
+        ok = ok and told(title("b")) == "ok Dogs" and has(told(title("c")), "no answer to this question is kept")
+    with llm.handler = llm.recorded(f, ask: llm.replay(["Birds"]), fresh: true)
+        ok = ok and told(title("b")) == "ok Birds"
+    with llm.handler = llm.recorded(f)
+        ok = ok and told(title("b")) == "ok Birds" and told(title("a")) == "ok Cats"
+    let z = fs_remove(f)
+    ok

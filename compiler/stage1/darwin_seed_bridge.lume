@@ -1,0 +1,130 @@
+## darwin_seed_bridge.lume — the one-time bridge from the frozen seed to a native macOS toolchain (docs/42 section 10, C1).
+## The seed's assembler (`lume0 asm`) writes only ELF images linked at 0x400000, and XNU runs only Mach-O. On an Intel
+## Mac the legacy dispatcher builds lumec and lasm through this tool once; they then rebuild themselves with
+## `lumec --darwin` and `lasm --macho`, and the seed path is no longer used.
+##
+##   lume0 run darwin_seed_bridge.lume asm in.s out.s
+##       The Linux assembly of a hosted program (seed or plain lumec output) in the form `lumec --darwin` writes:
+##       _start -> __darwin_lume_start, every `syscall` -> `call __darwin_syscall` past the 128-byte red zone,
+##       os_platform() "macos", rt_darwin_layer (runtime_core.lume) appended. Assembly already in that form (what
+##       lumec on macOS writes by default) keeps its layer and only gets the fix-ups. Instead of the empty __darwin_fixups of
+##       `lumec --darwin` it writes one that stores, at start-up, the run-time address of the label of every
+##       `.quad label` word: the ELF holds addresses for 0x400000 and the Mach-O maps the same bytes at 0x100001000.
+##   lume0 run darwin_seed_bridge.lume lasm in.s out.s
+##       The same for an assembly that `lasm --macho` assembles, not the seed: lasm places the addresses of the labels itself, and the
+##       constants cannot be written in its program (ledger 837), so __darwin_fixups stays empty (ledger 963).
+##   lume0 run darwin_seed_bridge.lume hdr <hex of the ELF's first 120 bytes> <ELF size in bytes>
+##       Prints as hex the 4096-byte Mach-O header page of `lasm --macho` that maps the ELF, unchanged, behind it:
+##       __PAGEZERO over the low 4 GiB, one RWX __TEXT, LC_UNIXTHREAD at the ELF entry moved to the new base.
+use runtime_core
+use std.io
+
+fn starts_numeric(s: str) -> bool
+    s != "" and "-0123456789".index_of(s[0..1]) >= 0
+
+## `.quad label` words get a local label each (.Ldfx_N) and a fix-up pair in __darwin_fixups
+fn with_fixups(asm: str) -> str
+    let parts = asm.split("\n    .quad ")
+    var out = []
+    var fix = ["    .section .text\n__darwin_fixups:\n"]
+    var n = 0
+    var first = true
+    for p in parts
+        if first
+            out.push(p)
+            first = false
+        else
+            let nl = p.index_of("\n")
+            let op = if nl < 0 then p else p[0..nl]
+            if starts_numeric(op)
+                out.push("\n    .quad " + p)
+            else
+                out.push("\n.Ldfx_" + str(n) + ":\n    .quad " + p)
+                fix.push("    leaq " + op + "(%rip), %rax\n    movq %rax, .Ldfx_" + str(n) + "(%rip)\n")
+                n = n + 1
+    fix.push("    ret\n")
+    out.join("") + fix.join("")
+
+## assembly already in the --darwin form (lumec on macOS writes it by default) keeps its layer: only its empty
+## __darwin_fixups is replaced by the generated one
+## the seed assembler knows no xmm or x87 registers: a seed-built image (a bootstrap intermediate, never a cocoa
+## program) drops the layer's full System V call 1017 (sys_call(1017) then answers -ENOSYS there), and the one locked instruction
+## of its callback ring, which no program built by the seed uses
+fn seed_safe(a: str) -> str
+    let b = a.split("    cmpq $1017, %rax\n    je .Ld_fcall\n").join("").split("    lock xaddq %rax, (%r9)\n").join("")
+    let i = b.index_of("\n.Ld_fcall:\n")
+    if i < 0
+        return b
+    let j = b.index_of("\n.Ld_fcall_end:\n")
+    b[0..i] + b[j..b.len()]
+
+fn no_fixups(asm: str) -> str
+    asm + "    .section .text\n__darwin_fixups:\n    ret\n"
+
+fn darwin_asm(asm: str, by_lasm: bool) -> str
+    if asm.index_of("\n__darwin_syscall:\n") >= 0
+        if by_lasm
+            return asm
+        return seed_safe(with_fixups(asm.split("    .section .text\n__darwin_fixups:\n    ret\n").join("")))
+    let a1 = asm.split("    .globl _start\n_start:\n").join("    .globl __darwin_lume_start\n__darwin_lume_start:\n")
+    let a2 = a1.split("    syscall\n").join("    leaq -128(%rsp), %rsp\n    call __darwin_syscall\n    leaq 128(%rsp), %rsp\n")
+    let a3 = a2.split(".Lrt_platform:\n    .asciz \"linux\"\n").join(".Lrt_platform:\n    .asciz \"macos\"\n")
+    if by_lasm
+        return no_fixups(a3) + rt_darwin_layer()
+    seed_safe(with_fixups(a3) + rt_darwin_layer())
+
+fn hexdig(c: str) -> int
+    "0123456789abcdef".index_of(c.lower())
+
+fn hexch(d: int) -> str
+    "0123456789abcdef"[d..d + 1]
+
+## little-endian integer of `nb` bytes at byte offset `off` of a hex string
+fn le_at(h: str, off: int, nb: int) -> int
+    var v = 0
+    var i = nb - 1
+    while i >= 0
+        let k = (off + i) * 2
+        v = v * 256 + hexdig(h[k..k + 1]) * 16 + hexdig(h[k + 1..k + 2])
+        i = i - 1
+    v
+
+## a decimal number (the seed's parse_int returns an option)
+fn dec(s: str) -> int
+    var v = 0
+    for i in range(0, s.len())
+        v = v * 10 + hexdig(s[i..i + 1])
+    v
+
+fn hx(v0: int, nb: int) -> str
+    var v = v0
+    var out = []
+    for i in range(0, nb)
+        let b = v % 256
+        out.push(hexch(b / 16) + hexch(b % 16))
+        v = v / 256
+    out.join("")
+
+## segment_command_64; `name` is the segment name as hex (16 bytes, NUL padded)
+fn seg(name: str, va: int, vs: int, fs: int, prot: int) -> str
+    hx(25, 4) + hx(72, 4) + name + "00".repeat(16 - name.len() / 2) + hx(va, 8) + hx(vs, 8) + hx(0, 8) + hx(fs, 8) + hx(prot, 4) + hx(prot, 4) + hx(0, 4) + hx(0, 4)
+
+fn macho_header(elfhdr: str, elfsize: int) -> str
+    let entry = le_at(elfhdr, 24, 8) - 4194304 + 4294971392
+    let memsz = le_at(elfhdr, 104, 8)
+    let filesz = 4096 + elfsize
+    let vmsz = (4096 + memsz + 4095) / 4096 * 4096
+    let mh = hx(4277009103, 4) + hx(16777223, 4) + hx(3, 4) + hx(2, 4) + hx(3, 4) + hx(328, 4) + hx(1, 4) + hx(0, 4)
+    let th = hx(5, 4) + hx(184, 4) + hx(4, 4) + hx(42, 4) + "00".repeat(128) + hx(entry, 8) + "00".repeat(32)
+    mh + seg("5f5f504147455a45524f", 0, 4294967296, 0, 0) + seg("5f5f54455854", 4294967296, vmsz, filesz, 7) + th + "00".repeat(3736)
+
+fn main() -> int!str
+    let args = env.args()
+    if args.len() == 3 and (args[0] == "asm" or args[0] == "lasm")
+        let w = io.write_file(args[2], darwin_asm(io.read_file(args[1]), args[0] == "lasm"))
+        return 0
+    if args.len() == 3 and args[0] == "hdr"
+        io.println(macho_header(args[1], dec(args[2])))
+        return 0
+    io.println("usage: darwin_seed_bridge.lume asm|lasm <in.s> <out.s> | hdr <elf header hex> <elf size>")
+    return 2

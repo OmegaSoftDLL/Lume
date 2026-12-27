@@ -27,3 +27,75 @@ fn flip(s, i) = slice(s, 0, i) + chr(bit_xor(ord_at(s, i), 1)) + slice(s, i + 1,
 fn test_refuses_tampering() = let s = h(sig_sample()) in lcs_p256_verify_raw(pub(), "samplf", s) == 0 and lcs_p256_verify_raw(pub(), "sample", flip(s, 40)) == 0 and lcs_p256_verify_raw(pub(), "sample", flip(s, 3)) == 0 and lcs_p256_verify_raw(flip(pub(), 64), "sample", s) == 0
 fn test_refuses_out_of_range() = let n = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" in lcs_p256_verify_raw(pub(), "sample", lcs_zeros(32) + h(slice(sig_sample(), 64, 128))) == 0 and lcs_p256_verify_raw(pub(), "sample", h(slice(sig_sample(), 0, 64) + n)) == 0
 fn test_refuses_bad_keys_and_der() = let d = lcs_p256_sign(priv(), "test") in lcs_p256_verify("03" + slice(pub(), 1, 65), "test", d) == 0 and lcs_p256_verify(slice(pub(), 0, 64), "test", d) == 0 and lcs_p256_verify(pub(), "test", d + chr(0)) == 0 and lcs_p256_verify(pub(), "test", h("3046022200") + slice(d, 4, count(d))) == 0 and lcs_p256_verify(pub(), "test", "") == 0 and lcs_p256_sign(lcs_zeros(32), "x") == "" and lcs_p256_public(lcs_zeros(31)) == ""
+
+## --- a second opinion: the same curve by other formulas (Jacobian, with their special cases) over other numbers (eleven 24-bit limbs in
+## lists), slow and simple. The runtime must agree with it on every scalar below
+fn opk_madd(a, b, m) = let s = pk_add(a, b, 0) in if pk_cmp(s, m) >= 0 then pk_sub(s, m, 0) else s
+fn opk_msub(a, b, m) = if pk_cmp(a, b) >= 0 then pk_sub(a, b, 0) else pk_sub(pk_add(a, m, 0), b, 0)
+fn opk_bit(x, i) = bit_and(bit_shr(pk_nth(x, i / 24), i % 24), 1)
+
+## Montgomery multiplication (CIOS), R = 2^264: a * b / R mod m for a, b < m (m odd, below 2^256)
+fn opk_row(ai, u, bs, ms, ts, carry, first) = match ts
+    Nil        => Cons(carry, Nil)
+    Cons(tj, tr) => let s = tj + ai * pk_hd(bs) + u * pk_hd(ms) + carry in if first == 1 then opk_row(ai, u, pk_tl(bs), pk_tl(ms), tr, bit_shr(s, 24), 0) else Cons(bit_and(s, 16777215), opk_row(ai, u, pk_tl(bs), pk_tl(ms), tr, bit_shr(s, 24), 0))
+fn opk_mm_go(xas, b, c, t) = match xas
+    Nil        => t
+    Cons(ai, rest) => let u = bit_and(bit_and(pk_hd(t) + ai * pk_hd(b), 16777215) * c.minv, 16777215) in opk_mm_go(rest, b, c, opk_row(ai, u, b, c.m, t, 0, 1))
+fn opk_take11(t, i) = if i >= 11 then Nil else Cons(pk_hd(t), opk_take11(pk_tl(t), i + 1))
+fn opk_mm(a, b, c) = let t = opk_mm_go(a, b, c, Cons(0, pk_small(0))) in let lo = opk_take11(t, 0) in if pk_nth(t, 11) > 0 or pk_cmp(lo, c.m) >= 0 then pk_sub(lo, c.m, 0) else lo
+## -m^-1 mod 2^24 (Newton), R^2 mod m (doublings), then the context {m, minv, r2, one}
+fn opk_newton(m0, x, k) = if k <= 0 then x else opk_newton(m0, bit_and(x * bit_and(2 - bit_and(m0 * x, 16777215) + 16777216, 16777215), 16777215), k - 1)
+fn opk_dbls(x, m, k) = if k <= 0 then x else opk_dbls(opk_madd(x, x, m), m, k - 1)
+fn opk_ctx(m) = let inv = opk_newton(pk_hd(m), 1, 6) in let c0 = {m: m, minv: bit_and(16777216 - inv, 16777215), r2: pk_small(0)} in let r2 = opk_dbls(pk_small(1), m, 528) in {m: m, minv: c0.minv, r2: r2}
+fn opk_tom(x, c) = opk_mm(x, c.r2, c)
+fn opk_fromm(x, c) = opk_mm(x, pk_small(1), c)
+## base^e (base in Montgomery form, e a plain number, bits 263..0) in Montgomery form
+fn opk_pow_go(base, e, c, i, acc) = if i < 0 then acc else let sq = opk_mm(acc, acc, c) in opk_pow_go(base, e, c, i - 1, if opk_bit(e, i) == 1 then opk_mm(sq, base, c) else sq)
+fn opk_pow(base, e, c) = opk_pow_go(base, e, c, 263, opk_tom(pk_small(1), c))
+fn opk_inv(xm, c) = opk_pow(xm, pk_sub(c.m, pk_small(2), 0), c)
+
+## the curve: y^2 = x^3 - 3x + b over p; n the order of G
+fn op256_p() = pk_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+fn op256_b() = pk_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+fn op256_gx() = pk_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+fn op256_gy() = pk_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+## Jacobian points {x, y, z} in Montgomery form over p; z = 0 is the point at infinity
+fn opf_mul(a, b, f) = opk_mm(a, b, f)
+fn opf_add(a, b, f) = opk_madd(a, b, f.m)
+fn opf_sub(a, b, f) = opk_msub(a, b, f.m)
+fn opj_inf() = {x: pk_small(0), y: pk_small(0), z: pk_small(0)}
+fn opj_dbl(q, f) = if pk_zero(q.z) then q else let delta = opf_mul(q.z, q.z, f) in let gamma = opf_mul(q.y, q.y, f) in let beta = opf_mul(q.x, gamma, f) in let a0 = opf_mul(opf_sub(q.x, delta, f), opf_add(q.x, delta, f), f) in let alpha = opf_add(opf_add(a0, a0, f), a0, f) in let b2 = opf_add(beta, beta, f) in let b4 = opf_add(b2, b2, f) in let b8 = opf_add(b4, b4, f) in let x3 = opf_sub(opf_mul(alpha, alpha, f), b8, f) in let yz = opf_add(q.y, q.z, f) in let z3 = opf_sub(opf_sub(opf_mul(yz, yz, f), gamma, f), delta, f) in let gg = opf_mul(gamma, gamma, f) in let g4 = opf_add(gg, gg, f) in let g8 = opf_add(opf_add(g4, g4, f), opf_add(g4, g4, f), f) in {x: x3, y: opf_sub(opf_mul(alpha, opf_sub(b4, x3, f), f), g8, f), z: z3}
+fn opj_add(p1, p2, f) = if pk_zero(p1.z) then p2 else if pk_zero(p2.z) then p1 else let z1z1 = opf_mul(p1.z, p1.z, f) in let z2z2 = opf_mul(p2.z, p2.z, f) in let u1 = opf_mul(p1.x, z2z2, f) in let u2 = opf_mul(p2.x, z1z1, f) in let s1 = opf_mul(p1.y, opf_mul(p2.z, z2z2, f), f) in let s2 = opf_mul(p2.y, opf_mul(p1.z, z1z1, f), f) in let hh = opf_sub(u2, u1, f) in let rr0 = opf_sub(s2, s1, f) in if pk_zero(hh) then (if pk_zero(rr0) then opj_dbl(p1, f) else opj_inf()) else let h2 = opf_add(hh, hh, f) in let ii = opf_mul(h2, h2, f) in let jj = opf_mul(hh, ii, f) in let rr = opf_add(rr0, rr0, f) in let vv = opf_mul(u1, ii, f) in let x3 = opf_sub(opf_sub(opf_mul(rr, rr, f), jj, f), opf_add(vv, vv, f), f) in let sj = opf_mul(s1, jj, f) in let y3 = opf_sub(opf_mul(rr, opf_sub(vv, x3, f), f), opf_add(sj, sj, f), f) in let zz = opf_add(p1.z, p2.z, f) in {x: x3, y: y3, z: opf_mul(opf_sub(opf_sub(opf_mul(zz, zz, f), z1z1, f), z2z2, f), hh, f)}
+fn opj_aff(x, y, f) = {x: opk_tom(x, f), y: opk_tom(y, f), z: opk_tom(pk_small(1), f)}
+## u1 * G + u2 * Q in one pass over the bits (Shamir's trick)
+fn opj_two(g, q, gq, u1, u2, f, i, acc) = if i < 0 then acc else let d = opj_dbl(acc, f) in let a = opk_bit(u1, i) in let b = opk_bit(u2, i) in opj_two(g, q, gq, u1, u2, f, i - 1, if a == 1 and b == 1 then opj_add(d, gq, f) else if a == 1 then opj_add(d, g, f) else if b == 1 then opj_add(d, q, f) else d)
+## the affine x of a Jacobian point, as a plain number (the point must not be at infinity)
+fn opj_x(q, f) = let zi = opk_inv(q.z, f) in opk_fromm(opf_mul(q.x, opf_mul(zi, zi, f), f), f)
+fn opj_y(q, f) = let zi = opk_inv(q.z, f) in opk_fromm(opf_mul(q.y, opf_mul(zi, opf_mul(zi, zi, f), f), f), f)
+fn op256_oncurve(x, y, f) = let xm = opk_tom(x, f) in let ym = opk_tom(y, f) in let x3 = opf_mul(xm, opf_mul(xm, xm, f), f) in let t3 = opf_add(opf_add(xm, xm, f), xm, f) in pk_cmp(opf_mul(ym, ym, f), opf_add(opf_sub(x3, t3, f), opk_tom(op256_b(), f), f)) == 0
+fn opk_modn(e, n) = if pk_cmp(e, n) >= 0 then pk_sub(e, n, 0) else e
+
+fn op256_kg(k, f) = let g = opj_aff(op256_gx(), op256_gy(), f) in opj_two(g, g, g, k, pk_small(0), f, 255, opj_inf())
+fn o2_point(q, f) = if pk_zero(q.z) then lcs_zeros(64) else pk_bytes(opj_x(q, f)) + pk_bytes(opj_y(q, f))
+fn o2_mul(k, q, f) = o2_point(opj_two(q, q, q, pk_from(k, 0, 32), pk_small(0), f, 255, opj_inf()), f)
+fn o2_g(f) = opj_aff(op256_gx(), op256_gy(), f)
+fn o2_at(p, f) = opj_aff(pk_from(p, 0, 32), pk_from(p, 32, 32), f)
+fn o2_n(d) = let n = p256_n() in pk_bytes(if d < 0 then pk_sub(n, pk_small(0 - d), 0) else pk_add(n, pk_small(d), 0))
+fn o2_small(v) = pk_bytes(pk_small(v))
+## scalars: small ones, powers of two, around n, all ones, alternating bits, then the hashes of their own numbers
+fn o2_edge() = [o2_small(1), o2_small(2), o2_small(3), o2_small(15), o2_small(16), o2_small(17), o2_small(65536), o2_n(0 - 1), o2_n(0 - 2), o2_n(1), o2_n(2), h("8000000000000000000000000000000000000000000000000000000000000000"), h("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), h("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), h("5555555555555555555555555555555555555555555555555555555555555555"), h("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"), h("00000000000000000000000000000000ffffffffffffffffffffffffffffffff"), h("00000001000000010000000100000001000000010000000100000001ffffffff")]
+fn o2_all(ks, f, p) = match ks
+    Nil        => 1 == 1
+    Cons(k, t) => if crypto_p256_mul(k, "") == o2_mul(k, o2_g(f), f) and crypto_p256_mul(k, p) == o2_mul(k, o2_at(p, f), f) then o2_all(t, f, p) else (1 == 0)
+fn test_the_edges_agree() = o2_all(o2_edge(), opk_ctx(op256_p()), slice(opub(), 1, 65))
+## each result is the point of the next turn
+fn o2_walk(i, p, f) = if i <= 0 then 1 == 1 else let k = lcs_sha256("scalar " + str(i)) in let r = crypto_p256_mul(k, p) in if r == o2_mul(k, o2_at(p, f), f) then o2_walk(i - 1, r, f) else (1 == 0)
+fn test_a_walk_agrees() = o2_walk(12, slice(opub(), 1, 65), opk_ctx(op256_p()))
+fn test_the_order_gives_infinity() = crypto_p256_mul(o2_n(0), "") == lcs_zeros(64) and crypto_p256_mul(lcs_zeros(32), "") == lcs_zeros(64) and crypto_p256_mul(o2_n(0), slice(pub(), 1, 65)) == lcs_zeros(64)
+## x of the curve, y one more, and both numbers plus p (a second name of the same point) are refused
+fn test_points_off_the_curve() = let q = slice(pub(), 1, 65) in let p = h("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff") in crypto_p256_mul(o2_small(1), q) == q and crypto_p256_mul(o2_small(1), flip(q, 63)) == "" and crypto_p256_mul(o2_small(1), flip(q, 0)) == "" and crypto_p256_mul(o2_small(1), p + slice(q, 32, 64)) == "" and crypto_p256_mul(o2_small(1), slice(q, 0, 63)) == "" and crypto_p256_mul(o2_small(1), lcs_zeros(32) + pk_bytes(op256_b())) == "" and crypto_p256_mul(slice(q, 0, 31), q) == ""
+## signatures: made and verified for many keys, and refused after a change of any part
+fn o2_signs(i) = if i <= 0 then 1 == 1 else let d = lcs_sha256("key " + str(i)) in let m = "message " + str(i) in let q = lcs_p256_public(d) in let s = lcs_p256_sign_raw(d, m) in if lcs_p256_verify_raw(q, m, s) == 1 and lcs_p256_verify(q, m, lcs_p256_sign(d, m)) == 1 and lcs_p256_verify_raw(q, m + ".", s) == 0 and lcs_p256_verify_raw(q, m, flip(s, i % 64)) == 0 and lcs_p256_verify_raw(lcs_p256_public(lcs_sha256(d)), m, s) == 0 then o2_signs(i - 1) else (1 == 0)
+fn test_signatures_of_many_keys() = o2_signs(64)
+fn o2_shares(i) = if i <= 0 then 1 == 1 else let a = lcs_sha256("a" + str(i)) in let b = lcs_sha256("b" + str(i)) in let x = lcs_p256_shared(a, lcs_p256_public(b)) in let y = lcs_p256_shared(b, lcs_p256_public(a)) in if x.ok == 1 and y.ok == 1 and x.secret == y.secret then o2_shares(i - 1) else (1 == 0)
+fn test_both_sides_share() = o2_shares(16)

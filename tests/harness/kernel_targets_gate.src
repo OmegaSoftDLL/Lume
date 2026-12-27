@@ -1,0 +1,76 @@
+## kernel_targets_gate.src -- a program of `@target(freestanding)` built for each target of a kernel: the image is made from the program
+## itself on every system, the boot sector and the bytes of its texts are in it.
+##   lume run tests/harness/kernel_targets_gate.src           from the root of the repository
+## LUME_BIN names the driver.
+use std/process
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn dir() -> str = "build/kernel_targets_gate.{os_getpid()}"
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+## a handler that asks `unsafe`: the machine calls it, and the kernel's dispatcher (`__bm_irq`) calls it as certain
+fn handler() -> str = "@target(freestanding) @no_std\nmod boot\n\n@interrupt(irq: 0)\nfn tick() -> int / \{interrupt, unsafe}\n    let t = mmio_volatile_read32(4276092928)\n    mmio_volatile_write32(4276092928, bit_and(t, 255))\n\npub fn _start() -> never\n    loop\n        halt()\n"
+fn program() -> str = "@target(freestanding) @no_std\nmod boot\n\nfn shown(s: str) -> int = count(s)\n\npub fn _start() -> never\n    let k = shown(\"LUMEOS text\")\n    loop\n        halt()\n"
+## the status and all that was written
+fn made(args: any) -> any
+    let rc = os_run_capture(driver(), args, dir() + "/out", dir() + "/err")
+    (rc, fs_read_file(dir() + "/out") + fs_read_file(dir() + "/err"))
+## Intel HEX back to bytes: each record's checksum, and the data of type 0 in the order of its addresses
+fn hexd(o: int) -> int = if o <= 57 then o - 48 else o - 55
+fn h2(t: str, i: int) -> int = hexd(ord_at(t, i)) * 16 + hexd(ord_at(t, i + 1))
+fn rec_sum(t: str, i: int, n: int, acc: int) -> int = if i >= n then acc else rec_sum(t, i + 2, n, acc + h2(t, i))
+fn rec_bytes(t: str, i: int, n: int, b: any, at: int) -> int = if i >= n then at else let w = buf_set(b, at, h2(t, i)) in rec_bytes(t, i + 2, n, b, at + 1)
+fn line_end(t: str, i: int) -> int = if i >= count(t) or ord_at(t, i) == 10 then i else line_end(t, i + 1)
+## the bytes, or "" when a record is wrong (i: the place in the text, n: the bytes so far)
+fn unhex_go(t: str, i: int, b: any, base: int, n: int) -> str =
+    if i >= count(t) then buf_to_str(b, 0, n) else let e = line_end(t, i) in if e == i then unhex_go(t, e + 1, b, base, n) else unhex_rec(t, slice(t, i, e), e + 1, b, base, n)
+fn unhex_rec(t: str, l: str, next: int, b: any, base: int, n: int) -> str =
+    let k = h2(l, 1) in
+    let ty = h2(l, 7) in
+    if ord_at(l, 0) != 58 or count(l) != 11 + 2 * k or rec_sum(l, 1, count(l), 0) % 256 != 0 then ""
+    else if ty == 4 then unhex_go(t, next, b, (h2(l, 9) * 256 + h2(l, 11)) * 65536, n)
+    else if ty == 1 then buf_to_str(b, 0, n)
+    else if ty != 0 or base + h2(l, 3) * 256 + h2(l, 5) != n then ""
+    else unhex_go(t, next, b, base, rec_bytes(l, 9, 9 + 2 * k, b, n))
+fn unhex(t: str) -> str = unhex_go(t, 0, buf_new(count(t)), 0, 0)
+fn booted(b: str) -> bool = count(b) > 1024 and ord_at(b, 510) == 85 and ord_at(b, 511) == 170
+fn has(b: str, part: str) -> bool = b.contains(part)
+
+fn main()
+    fs_mkdir("build")
+    fs_mkdir(dir())
+    let src = dir() + "/k.lume"
+    fs_write_sync(src, program())
+    var bad = 0
+    let (r0, s0) = made(["build", src, "-o", dir() + "/k.kernel"])
+    let kernel = fs_read_file(dir() + "/k.kernel")
+    bad += told("kernel", r0 == 0 and booted(kernel) and has(kernel, "LUMEOS text"), "status {r0}: {s0}")
+    let (r1, s1) = made(["build", src, "--target", "x86_64-none-raw", "-o", dir() + "/k.bin"])
+    bad += told("raw", r1 == 0 and fs_read_file(dir() + "/k.bin") == kernel, "status {r1}: {s1}")
+    let (r2, s2) = made(["package", "iso", src, "-o", dir() + "/k.iso"])
+    let iso = fs_read_file(dir() + "/k.iso")
+    ## `lume package` protects the program (`--protect max`): its texts are not in the image as written
+    bad += told("iso", r2 == 0 and has(iso, "CD001") and has(iso, "EL TORITO"), "status {r2}: {s2}")
+    let (r4, s4) = made(["build", src, "--target", "x86_64-none-ihex", "-o", dir() + "/k.hex"])
+    let back = unhex(fs_read_file(dir() + "/k.hex"))
+    bad += told("ihex", r4 == 0 and back == kernel and has(back, "LUMEOS text"), "status {r4}, {count(back)} bytes back of {count(kernel)}: {s4}")
+    let (r5, s5) = made(["build", src, "--target", "x86_64-uefi-pe", "-o", dir() + "/k.efi"])
+    ## the UEFI image is a loader with the disk image of the kernel in it (scripts/uefi_image_selftest.src reads its headers)
+    let efi = fs_read_file(dir() + "/k.efi")
+    bad += told("uefi-pe holds the kernel", r5 == 0 and count(efi) > count(kernel) and ord_at(efi, 0) == 77 and ord_at(efi, 1) == 90 and has(efi, kernel), "status {r5}: {s5}")
+    let (r6, s6) = made(["package", "uefi", src, "-o", dir() + "/k2.efi"])
+    bad += told("package uefi is the same image", r6 == 0 and fs_read_file(dir() + "/k2.efi") == efi, "status {r6}: {s6}")
+    let (r7, s7) = made(["build", src, "--target", "aarch64-none-ihex", "-o", dir() + "/k7.hex"])
+    bad += told("a kernel for another machine refused by name", r7 != 0 and has(s7, "has no form of it") and fs_path_exists(dir() + "/k7.hex") == 0, "status {r7}: {s7}")
+    let ps = dir() + "/p.lume"
+    fs_write_sync(ps, "print 42\n")
+    let (r8, s8) = made(["build", ps, "--target", "x86_64-none-raw", "-o", dir() + "/p.bin"])
+    bad += told("a program that is no kernel refused for a kernel image", r8 != 0 and has(s8, "is not a kernel") and fs_path_exists(dir() + "/p.bin") == 0, "status {r8}: {s8}")
+    let hs = dir() + "/h.lume"
+    fs_write_sync(hs, handler())
+    let (r3, s3) = made(["build", hs, "-o", dir() + "/h.kernel"])
+    bad += told("unsafe handler", r3 == 0 and booted(fs_read_file(dir() + "/h.kernel")), "status {r3}: {s3}")
+    print (if bad == 0 then "KERNEL TARGETS GATE: OK" else "KERNEL TARGETS GATE: FAILED")
+    os_exit(if bad == 0 then 0 else 1)
+main()

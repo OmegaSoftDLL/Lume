@@ -1,0 +1,89 @@
+## otlp.src -- sends the traces, the metrics and, if asked, the logs of `observe` to an OpenTelemetry collector (`use std/otlp`): OTLP over
+## HTTP with JSON bodies, as the specification of OpenTelemetry has it.
+##
+##   otlp(o) -> o       the handle of obs_new, told by the variables of the environment where to send: nothing is sent, and nothing is
+##                      spent, without OTEL_EXPORTER_OTLP_ENDPOINT ("http://collector:4318"). Before the processes start:
+##                      httpd_run({httpd_options("0.0.0.0", 8080) with obs: [otlp(obs_new("shop"))]}, app)
+##
+##   OTEL_EXPORTER_OTLP_ENDPOINT                        /v1/traces, /v1/metrics and /v1/logs are added to it
+##   OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT  one whole address for a kind
+##   OTEL_EXPORTER_OTLP_HEADERS                         "name=value,name2=value2", values with %XX: the key of a service goes here
+##   OTEL_EXPORTER_OTLP_TIMEOUT, .._COMPRESSION         ms (10000); gzip
+##   OTEL_TRACES_EXPORTER, OTEL_METRICS_EXPORTER        "none": not that kind. OTEL_LOGS_EXPORTER=otlp: the logs too
+##   OTEL_TRACES_SAMPLER, OTEL_TRACES_SAMPLER_ARG       always_off, or traceidratio with "0.1": which of the traces that begin here are
+##                                                      sent; one that comes from another service keeps what that one decided
+##   OTEL_METRIC_EXPORT_INTERVAL                        ms (60000)
+##   OTEL_RESOURCE_ATTRIBUTES, OTEL_SERVICE_NAME        "deployment.environment=prod,service.version=1.2"
+##   OTEL_SDK_DISABLED=true                             nothing is sent
+##
+## A collector that does not answer, or answers 429, 502, 503 or 504, is tried again, with longer and longer waits up to 30 s; what does
+## not fit in the memory kept for it meanwhile is counted in obs_records_dropped_total.
+use text
+use json
+use observe
+use http
+use deflate
+
+fn ot_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+fn ot_pct(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else if at(s, i) == "%" and i + 2 < count(s) and ot_hex(ord_at(s, i + 1)) >= 0 and ot_hex(ord_at(s, i + 2)) >= 0 then
+        ot_pct(s, i + 3, acc + chr(ot_hex(ord_at(s, i + 1)) * 16 + ot_hex(ord_at(s, i + 2))))
+    else
+        ot_pct(s, i + 1, acc + at(s, i))
+## "a=b,c=d" -> [{k, v}]
+fn ot_pairs(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let e = str_find(h, "=", 0) in if e < 1 then ot_pairs(t) else Cons({k: str_trim(slice(h, 0, e)), v: ot_pct(str_trim(slice(h, e + 1, count(h))), 0, "")}, ot_pairs(t))
+fn ot_list(name) = ot_pairs(str_split(os_getenv(name), ","))
+fn ot_fields(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => if h.k == "service.name" then ot_fields(t) else Cons(obs_s(h.k, h.v), ot_fields(t))
+fn ot_named(ps, k) = match ps
+    Nil        => ""
+    Cons(h, t) => if h.k == k then h.v else ot_named(t, k)
+fn ot_digits(s, i) = if i >= count(s) then i > 0 else ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and ot_digits(s, i + 1)
+fn ot_int(name, v) = let s = os_getenv(name) in if ot_digits(s, 0) and count(s) < 10 then toint(s) else v
+## "0.25" -> 250000 in a million
+fn ot_ratio(s) =
+    let d = str_find(s, ".", 0) in
+    let a = (if d < 0 then s else slice(s, 0, d)) in
+    let b = (if d < 0 then "" else slice(s, d + 1, count(s))) in
+    if a == "" and b == "" or not ot_digits("0" + a + b, 0) or count(a) > 3 then 1000000
+    else if toint("0" + a) > 0 then 1000000
+    else toint(slice(b + "000000", 0, 6))
+fn ot_sampler() = let s = os_getenv("OTEL_TRACES_SAMPLER") in if str_contains(s, "always_off") == 1 then 0 else if str_contains(s, "traceidratio") == 1 then ot_ratio(os_getenv("OTEL_TRACES_SAMPLER_ARG")) else 1000000
+fn ot_base(s) = if count(s) > 0 and at(s, count(s) - 1) == "/" then ot_base(slice(s, 0, count(s) - 1)) else s
+fn ot_url(one, what) = let s = os_getenv("OTEL_EXPORTER_OTLP_" + one + "_ENDPOINT") in let b = ot_base(os_getenv("OTEL_EXPORTER_OTLP_ENDPOINT")) in if s != "" then s else if b == "" then "" else b + "/v1/" + what
+fn ot_pick(u, what) = if what == "traces" then u.traces else if what == "metrics" then u.metrics else u.logs
+fn ot_post(u, hs, ms, gz, what, body) =
+    let h = (if gz then Cons({k: "Content-Encoding", v: "gzip"}, hs) else hs) in
+    let r = http_request("POST", ot_pick(u, what), Cons({k: "Content-Type", v: "application/json"}, h), if gz then gzip_str(body) else body, ms) in
+    if r.ok != 1 then
+        {ok: false, again: true, err: r.err}
+    else if r.status >= 200 and r.status < 300 then
+        {ok: true, again: false, err: ""}
+    else
+        {ok: false, again: r.status == 429 or r.status == 502 or r.status == 503 or r.status == 504, err: what + " answered with status " + str(r.status) + " " + slice(r.body, 0, 200)}
+fn otlp(o) =
+    let u = {traces: ot_url("TRACES", "traces"), metrics: ot_url("METRICS", "metrics"), logs: ot_url("LOGS", "logs")} in
+    let t = u.traces != "" and os_getenv("OTEL_TRACES_EXPORTER") != "none" in
+    let me = os_getenv("OTEL_METRICS_EXPORTER") in
+    let m = u.metrics != "" and me != "none" and me != "prometheus" in
+    let l = u.logs != "" and os_getenv("OTEL_LOGS_EXPORTER") == "otlp" in
+    let ra = ot_list("OTEL_RESOURCE_ATTRIBUTES") in
+    let nm = ot_named(ra, "service.name") in
+    let o1 = {o with res: ot_fields(ra), svc: if nm != "" and os_getenv("OTEL_SERVICE_NAME") == "" then nm else o.svc} in
+    if os_getenv("OTEL_SDK_DISABLED") == "true" or not (t or m or l) then
+        o1
+    else
+        let w = (if os_getenv("OTEL_EXPORTER_OTLP_PROTOCOL") == "grpc" then os_fd_write(2, "otlp: this program sends OTLP over HTTP (port 4318 of a collector), not over gRPC\n") else 0) in
+        let hs = ot_list("OTEL_EXPORTER_OTLP_HEADERS") in
+        let ms = ot_int("OTEL_EXPORTER_OTLP_TIMEOUT", 10000) in
+        let gz = os_getenv("OTEL_EXPORTER_OTLP_COMPRESSION") == "gzip" in
+        obs_sending(o1, {traces: t, metrics: m, logs: l, every: ot_int("OTEL_METRIC_EXPORT_INTERVAL", 60000), post: fn(what, body) => ot_post(u, hs, ms, gz, what, body)}, if t then ot_sampler() else 0)
+
+fn test_otlp_numbers() = ot_ratio("0.25") == 250000 and ot_ratio("1") == 1000000 and ot_ratio("1.0") == 1000000 and ot_ratio("0") == 0 and ot_ratio(".5") == 500000 and ot_ratio("") == 1000000 and ot_ratio("x") == 1000000 and ot_ratio("0.0000001") == 0
+fn test_otlp_pairs() = let p = ot_pairs(str_split("a=b, c = d%20e%2C ,bad,=x,k=v=w", ",")) in count(p) == 3 and ot_named(p, "c") == "d e," and ot_named(p, "k") == "v=w"
+fn test_otlp_off_without_an_address() = let z = os_unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT") in let o = otlp(obs_new("p")) in obs_flush(o) == ""

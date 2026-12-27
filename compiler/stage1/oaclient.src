@@ -1,0 +1,419 @@
+## oaclient.src -- `lume new client FILE.yaml client.src`: a typed client of a service from its OpenAPI 3 (or Swagger 2) description, in JSON or YAML.
+##
+##   oaclient(p, file, text) -> {ok, module, count, types, notes, err}     p: what every name of the client begins with (`shop` gives shop_get_order and
+##                                                                         ShopOrder); module: the text of the source; notes: what it could not say, a list
+##
+## The client stands on std/apiclient. Each object of the description is a record with `@derive(Serde)`, a field that is not required is `T? = None`; each
+## operation is a function that answers `T ! ApiError`. What a type of Lume cannot say (oneOf, anyOf, an object with no properties) is `ApiJson`, a value of
+## std/json; a member whose name is no name of a field gets one that is, and keeps its own on the wire.
+use json
+use text
+use lbind
+use schema
+
+type OcTy = enum OcP(str) | OcN(str) | OcL(OcTy) | OcM(OcTy) | OcO(OcTy)
+
+fn oc_text(t) = match t
+    OcP(n) => n
+    OcN(n) => n
+    OcL(e) => "[" + oc_text(e) + "]"
+    OcM(e) => "map[str, " + oc_text(e) + "]"
+    OcO(e) => oc_text(e) + "?"
+fn oc_opt(t) = match t
+    OcO(e) => t
+    _      => OcO(t)
+fn oc_isopt(t) = match t
+    OcO(e) => true
+    _      => false
+fn oc_v(d) = "e" + str(d) + "_"
+fn oc_fn(d, b) = "fn(" + oc_v(d) + ") => " + b
+## the expression that reads the place v
+fn oc_rd(t, v, d) = match t
+    OcP(n) => if n == "int" then "sd_gint(" + v + ", \"-9223372036854775808\", \"9223372036854775807\")" else "sd_g" + n + "(" + v + ")"
+    OcN(n) => "sd_at(" + v + ", " + n + ".from_value(" + v + ".j))"
+    OcL(e) => "sd_glist(" + v + ", " + oc_fn(d, oc_rd(e, oc_v(d), d + 1)) + ")"
+    OcM(e) => "sd_gmap(" + v + ", fn(k_) => sd_gstr(k_), " + oc_fn(d, oc_rd(e, oc_v(d), d + 1)) + ")"
+    OcO(e) => "sd_gopt(" + v + ", " + oc_fn(d, oc_rd(e, oc_v(d), d + 1)) + ")"
+## the whole answer: its errors tell the place already
+fn oc_top(t) = match t
+    OcN(n) => n + ".from_value(p_.j)"
+    _      => oc_rd(t, "p_", 0)
+## the JSON value of x
+fn oc_wr(t, x, d) = match t
+    OcP(n) => if n == "int" then "sd_wnum(str(" + x + "))" else "sd_w" + n + "(" + x + ")"
+    OcN(n) => x + ".to_value()"
+    OcL(e) => "sd_wlist(" + x + ", " + oc_fn(d, oc_wr(e, oc_v(d), d + 1)) + ")"
+    OcM(e) => "sd_wmap(" + x + ", fn(k_) => sd_wstr(k_), " + oc_fn(d, oc_wr(e, oc_v(d), d + 1)) + ")"
+    OcO(e) => "sd_wopt(" + x + ", " + oc_fn(d, oc_wr(e, oc_v(d), d + 1)) + ")"
+
+## --- names
+fn oc_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => oc_rev(t, Cons(h, acc))
+fn oc_cat(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, oc_cat(t, b))
+fn oc_has(x, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or oc_has(x, t)
+fn oc_low(c) = if c >= 65 and c <= 90 then c + 32 else c
+fn oc_up(c) = if c >= 97 and c <= 122 then c - 32 else c
+fn oc_isid(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122
+fn oc_isup(c) = c >= 65 and c <= 90
+fn oc_islow(c) = c >= 97 and c <= 122 or c >= 48 and c <= 57
+## listPets, ListPets, list-pets, getHTTPStatus -> list_pets, get_http_status
+fn oc_snake(s, i, acc) =
+    if i >= count(s) then
+        if count(acc) > 0 and at(acc, count(acc) - 1) == "_" then slice(acc, 0, count(acc) - 1) else acc
+    else
+        let c = ord_at(s, i) in
+        let gap = count(acc) > 0 and at(acc, count(acc) - 1) != "_" in
+        if not oc_isid(c) then oc_snake(s, i + 1, if gap then acc + "_" else acc)
+        else if oc_isup(c) and gap and i > 0 and (oc_islow(ord_at(s, i - 1)) or i + 1 < count(s) and ord_at(s, i + 1) >= 97 and ord_at(s, i + 1) <= 122 and oc_isup(ord_at(s, i - 1))) then oc_snake(s, i + 1, acc + "_" + chr(oc_low(c)))
+        else oc_snake(s, i + 1, acc + chr(oc_low(c)))
+## pet_item, pet-item, petItem -> PetItem
+fn oc_camel(s, i, up, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord_at(s, i) in
+        if not oc_isid(c) then oc_camel(s, i + 1, true, acc) else oc_camel(s, i + 1, false, acc + chr(if up then oc_up(c) else c))
+fn oc_new(x, names, k) = let n = (if k == 1 then x else x + str(k)) in if oc_has(n, names) then oc_new(x, names, k + 1) else n
+fn oc_mangle(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in oc_mangle(s, i + 1, if oc_isid(c) then acc + chr(c) else if acc == "" or at(acc, count(acc) - 1) == "_" then acc else acc + "_")
+fn oc_trim_(s) = if count(s) > 0 and at(s, count(s) - 1) == "_" then slice(s, 0, count(s) - 1) else s
+## the name of a field for the member s; other: the member keeps its own name on the wire
+fn oc_field(s, seen) =
+    let f = sc_field(s) in
+    if f != "" and not oc_has(f, seen) then
+        {n: f, other: false}
+    else
+        let m = oc_trim_(oc_mangle(s, 0, "")) in
+        let g = (if m == "" then "member" else if ord_at(m, 0) < 58 then "n" + m else m) in
+        {n: oc_new(if sc_kw(g) then g + "1" else g, seen, 1), other: true}
+
+## --- the description
+fn oc_ref(v) = json_str(json_get(v, "$ref"))
+fn oc_deref(doc, v, n) = if n > 0 and oc_ref(v) != "" then oc_deref(doc, lb_oa_deref(doc, v), if at(oc_ref(v), 0) == "#" then n - 1 else 0) else v
+fn oc_same(doc, v) = oc_deref(doc, v, 20)
+fn oc_schemas(doc) = if json_has(doc, "swagger") then {at: "#/definitions/", v: json_get(doc, "definitions")} else {at: "#/components/schemas/", v: json_get(json_get(doc, "components"), "schemas")}
+## what a schema says of its type, without "null": {t, null}
+fn oc_kind(v) =
+    let t = json_get(v, "type") in
+    if json_kind(t) == "arr" then
+        let ts = [json_str(x) for x in t.items if json_str(x) != "null"] in
+        {t: if len(ts) == 1 then ts[0] else if len(ts) == 0 then "" else "any", null: len(ts) < json_len(t)}
+    else
+        {t: json_str(t), null: json_bool(json_get(v, "nullable")) or json_bool(json_get(v, "x-nullable"))}
+fn oc_isnull(v) = json_str(json_get(v, "type")) == "null"
+## the members of an object, those of allOf too: {ps: [{key, v}], req: [name], open: a part that is no object}
+fn oc_members(doc, v0, n) =
+    let v = oc_same(doc, v0) in
+    let all = json_get(v, "allOf") in
+    let here = {ps: [{key: f.key, v: f.value} for f in (json_get(v, "properties")).fields], req: [json_str(x) for x in (json_get(v, "required")).items], open: json_has(v, "oneOf") or json_has(v, "anyOf")} in
+    if n == 0 then here else let m = oc_parts(doc, all.items, n, {ps: Nil, req: Nil, open: false}) in {ps: oc_join(m.ps, here.ps), req: oc_cat(m.req, here.req), open: m.open or here.open}
+fn oc_parts(doc, xs, n, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => let m = oc_members(doc, h, n - 1) in oc_parts(doc, t, n, {ps: oc_join(acc.ps, m.ps), req: oc_cat(acc.req, m.req), open: m.open or acc.open})
+## the members of a and then of b; one that both have stays in its place and is what b, the later one, says
+fn oc_join(a, b) = let ks = [x.key for x in a] in oc_cat([oc_later(x, b) for x in a], [x for x in b if not oc_has(x.key, ks)])
+fn oc_later(x, b) = match b
+    Nil        => x
+    Cons(h, t) => if h.key == x.key then h else oc_later(x, t)
+fn oc_isobj(doc, v0) = let v = oc_same(doc, v0) in let k = oc_kind(v) in if k.t != "" and k.t != "object" or json_has(v, "oneOf") or json_has(v, "anyOf") then false else (oc_members(doc, v, 12)).ps != Nil
+
+## --- types. st: {names: the types taken, comps: [{ref, n}], out: [text], keep: [name], notes: [text]}
+fn oc_got(t, st) = {t: t, st: st}
+fn oc_find(cs, ref) = match cs
+    Nil        => ""
+    Cons(h, t) => if h.ref == ref then h.n else oc_find(t, ref)
+fn oc_type(doc, st, v, hint, n) =
+    let ref = oc_ref(v) in
+    let mine = oc_find(st.comps, ref) in
+    let k = oc_kind(v) in
+    if mine != "" then oc_got(OcN(mine), st)
+    else if n == 0 then oc_got(OcN("ApiJson"), st)
+    else if ref != "" then (if at(ref, 0) != "#" then oc_got(OcN("ApiJson"), oc_note(st, "a description in another file is not read: " + ref)) else oc_type(doc, st, lb_oa_deref(doc, v), hint, n - 1))
+    else if k.null then (let r = oc_plain(doc, st, v, hint, n, k.t) in oc_got(oc_opt(r.t), r.st))
+    else oc_plain(doc, st, v, hint, n, k.t)
+fn oc_note(st, s) = if oc_has(s, st.notes) then st else {st with notes: Cons(s, st.notes)}
+fn oc_plain(doc, st, v, hint, n, kind) =
+    let alts = oc_cat((json_get(v, "oneOf")).items, (json_get(v, "anyOf")).items) in
+    let real = [x for x in alts if not oc_isnull(x)] in
+    let all = json_get(v, "allOf") in
+    let more = json_get(v, "additionalProperties") in
+    if alts != Nil then
+        if len(real) == 1 and not json_has(v, "properties") then
+            let r = oc_type(doc, st, real[0], hint, n - 1) in
+            oc_got(if len(real) < len(alts) then oc_opt(r.t) else r.t, r.st)
+        else
+            oc_got(OcN("ApiJson"), oc_note(st, hint + " is one of several types: ApiJson"))
+    else if json_len(all) == 1 and not json_has(v, "properties") then oc_type(doc, st, json_at(all, 0), hint, n - 1)
+    else if kind == "string" then oc_got(OcP("str"), st)
+    else if kind == "integer" then oc_got(OcP("int"), st)
+    else if kind == "number" then oc_got(OcP("f64"), st)
+    else if kind == "boolean" then oc_got(OcP("bool"), st)
+    else if kind == "array" then (let r = oc_type(doc, st, json_get(v, "items"), hint + "Item", n - 1) in oc_got(OcL(r.t), r.st))
+    else if kind == "any" then oc_got(OcN("ApiJson"), oc_note(st, hint + " is one of several types: ApiJson"))
+    else if oc_isobj(doc, v) then
+        let name = oc_new(hint, st.names, 1) in
+        oc_got(OcN(name), oc_decl(doc, {st with names: Cons(name, st.names)}, v, name))
+    else if json_kind(more) == "obj" and json_len(more) > 0 then (let r = oc_type(doc, st, more, hint + "Value", n - 1) in oc_got(OcM(r.t), r.st))
+    else if kind == "" and json_len(json_get(v, "enum")) > 0 and json_kind(json_at(json_get(v, "enum"), 0)) == "str" then oc_got(OcP("str"), st)
+    else oc_got(OcN("ApiJson"), st)
+
+## the record called name, and what is inside it
+fn oc_decl(doc, st, v, name) =
+    let m = oc_members(doc, v, 12) in
+    let r = oc_fields(doc, st, m.ps, m.req, name, Nil, Nil) in
+    let s = oc_same(doc, v) in
+    let note = (if m.open then oc_note(r.st, name + " has alternatives (oneOf, anyOf) that its type does not tell") else r.st) in
+    {note with out: Cons(oc_doc(json_get(s, "description"), "") + oc_record(name, r.fs), note.out)}
+fn oc_fields(doc, st, ps, req, name, seen, acc) = match ps
+    Nil        => {st: st, fs: oc_rev(acc, Nil)}
+    Cons(p, t) =>
+        let f = oc_field(p.key, seen) in
+        let r = oc_type(doc, st, p.v, name + oc_camel(p.key, 0, true, ""), 40) in
+        let must = oc_has(p.key, req) in
+        let ty = (if must then r.t else oc_opt(r.t)) in
+        let s = (if must and oc_isopt(r.t) and not oc_has(p.key, r.st.keep) then {r.st with keep: Cons(p.key, r.st.keep)} else r.st) in
+        let vs = [json_str(x) for x in (json_get(oc_same(doc, p.v), "enum")).items if json_kind(x) == "str"] in
+        oc_fields(doc, s, t, req, name, Cons(f.n, seen), Cons({n: f.n, key: p.key, other: f.other, t: ty, must: must, vs: vs, says: json_get(p.v, "description")}, acc))
+## a text of the description in comments
+fn oc_doc(v, pad) = let s = lb_flat(json_str(v), 0, 0, "") in if s == "" then "" else pad + "# " + (if count(s) > 200 then oc_cut(s, 200) + " .." else s) + "\n"
+## never in the middle of a character
+fn oc_cut(s, n) = if n > 0 and ord_at(s, n) >= 128 and ord_at(s, n) < 192 then oc_cut(s, n - 1) else slice(s, 0, n)
+fn oc_row(f) = oc_doc(f.says, "    ") + (if f.vs == Nil then "" else "    # one of: " + oc_cut(lb_flat(str_join(f.vs, ", "), 0, 0, "") + "  ", if count(str_join(f.vs, ", ")) > 200 then 200 else count(lb_flat(str_join(f.vs, ", "), 0, 0, ""))) + "\n") + "    " + f.n + ": " + oc_text(f.t) + (if f.must then "" else " = None")
+fn oc_body(fs) = "\{\n" + oc_rows(fs) + "\}\n"
+fn oc_rows(fs) = match fs
+    Nil        => ""
+    Cons(h, t) => oc_row(h) + (if t == Nil then "\n" else ",\n" + oc_rows(t))
+fn oc_record(name, fs) =
+    let odd = [f for f in fs if f.other] in
+    let w = name + "Wire" in
+    if odd == Nil then
+        "@derive(Serde)\ntype " + name + " = " + oc_body(fs)
+    else
+        let copy = fn(x) => str_join([f.n + ": " + x + "." + f.n for f in fs], ", ") in
+        let names = "[" + str_join(["\{k: \"" + f.n + "\", v: " + lb_lit(f.key) + "\}" for f in odd], ", ") + "]" in
+        "type " + name + " = " + oc_body(fs) + "# " + name + " with the names of its fields; the ones of the service are put in and out here\n@derive(Serde)\ntype " + w + " = \{" + str_join([f.n + ": " + oc_text(f.t) + (if f.must then "" else " = None") for f in fs], ", ") + "\}\n" +
+        "impl Serde for " + name + "\n    fn to_value(self) -> any = api_names(" + w + "(" + copy("self") + ").to_value(), " + names + ", true)\n    fn from_value(v: any) -> " + name + " ! str = match " + w + ".from_value(api_names(v, " + names + ", false))\n        Ok(w)  => " + name + "(" + copy("w") + ")\n        Err(e) => fail e\n"
+fn oc_comps(doc, st, cs) = match cs
+    Nil        => st
+    Cons(h, t) => oc_comps(doc, oc_decl(doc, st, h.v, h.n), t)
+## a name for each object of the description, before any of them is written: they speak of each other
+fn oc_named(doc, pre, at0, fs, names, acc) = match fs
+    Nil        => {names: names, cs: oc_rev(acc, Nil)}
+    Cons(f, t) => if not oc_isobj(doc, f.value) or oc_ref(f.value) != "" then oc_named(doc, pre, at0, t, names, acc) else let n = oc_new(pre + oc_camel(f.key, 0, true, ""), names, 1) in oc_named(doc, pre, at0, t, Cons(n, names), Cons({ref: at0 + oc_ptr(f.key, 0, ""), n: n, v: f.value}, acc))
+fn oc_ptr(s, i, acc) = if i >= count(s) then acc else oc_ptr(s, i + 1, acc + (if at(s, i) == "~" then "~0" else if at(s, i) == "/" then "~1" else at(s, i)))
+
+## --- operations
+fn oc_json(ct) = let s = lb_lower(ct, 0, "") in str_find(s, "application/json", 0) == 0 or str_find(s, "+json", 0) > 0 or s == "*/*"
+fn oc_pick(fs, want) = match fs
+    Nil        => ""
+    Cons(h, t) => if want(h.key) then h.key else oc_pick(t, want)
+## what the operation sends: {how: "" | "json" | "form" | "parts" | "raw", kind, v: the schema, must}
+fn oc_sends(doc, op, ps) =
+    let rb = oc_same(doc, json_get(op, "requestBody")) in
+    let bp = [p for p in ps if p.w == "body"] in
+    let fd = [p for p in ps if p.w == "formData"] in
+    if json_kind(rb) == "obj" then
+        let c = json_get(rb, "content") in
+        let must = json_bool(json_get(rb, "required")) in
+        let js = oc_pick(c.fields, fn(k) => oc_json(k)) in
+        let ks = json_keys(c) in
+        let first = (if ks == Nil then "" else ks[0]) in
+        if js != "" then {how: "json", kind: if js == "*/*" then "application/json" else js, v: json_get(json_get(c, js), "schema"), must: must}
+        else if json_has(c, "application/x-www-form-urlencoded") then {how: "form", kind: "application/x-www-form-urlencoded", v: jv_null(), must: must}
+        else if json_has(c, "multipart/form-data") then {how: "parts", kind: "", v: jv_null(), must: must}
+        else if first == "" then oc_nothing()
+        else {how: "raw", kind: first, v: jv_null(), must: must}
+    else if bp != Nil then {how: "json", kind: "application/json", v: json_get((bp[0]).q, "schema"), must: json_bool(json_get((bp[0]).q, "required"))}
+    else if fd != Nil then
+        let c = lb_oa_consumes(doc, op) in
+        if c == "multipart/form-data" then {how: "parts", kind: "", v: jv_null(), must: true} else {how: "form", kind: "application/x-www-form-urlencoded", v: jv_null(), must: true}
+    else
+        oc_nothing()
+fn oc_nothing() = {how: "", kind: "", v: jv_null(), must: false}
+## what it answers: {how: "json" | "raw" | "", v, none: an answer with nothing is told too}
+fn oc_answers(doc, op) =
+    let fs = (json_get(op, "responses")).fields in
+    let good = [f for f in fs if count(f.key) == 3 and at(f.key, 0) == "2"] in
+    let use_ = (if good == Nil then [f for f in fs if f.key == "default"] else good) in
+    oc_ans(doc, op, use_, false, false)
+fn oc_ans(doc, op, fs, raw, none) = match fs
+    Nil        => {how: if raw then "raw" else "", v: jv_null(), none: none}
+    Cons(f, t) =>
+        let r = oc_same(doc, f.value) in
+        let c = json_get(r, "content") in
+        let js = oc_pick(c.fields, fn(k) => oc_json(k)) in
+        if js != "" then {how: "json", v: json_get(json_get(c, js), "schema"), none: none or oc_empty(doc, t)}
+        else if json_has(doc, "swagger") and json_has(r, "schema") then {how: "json", v: json_get(r, "schema"), none: none or oc_empty(doc, t)}
+        else if json_len(c) > 0 then oc_ans(doc, op, t, true, none)
+        else oc_ans(doc, op, t, raw, true)
+fn oc_empty(doc, fs) = match fs
+    Nil        => false
+    Cons(f, t) => let r = oc_same(doc, f.value) in json_len(json_get(r, "content")) == 0 and not json_has(r, "schema") or oc_empty(doc, t)
+fn oc_params(doc, vs) = [oc_param(oc_same(doc, v)) for v in vs]
+fn oc_param(q) = {name: json_str(json_get(q, "name")), w: json_str(json_get(q, "in")), must: json_bool(json_get(q, "required")), q: q}
+fn oc_isparam(p, ps) = [x for x in ps if x.name == p.name and x.w == p.w] != Nil
+## the arguments, each with a name of its own: {a, name, w, must, t, q}
+fn oc_args(doc, st, ps, hint, seen, acc) = match ps
+    Nil        => {st: st, as: oc_rev(acc, Nil)}
+    Cons(p, t) =>
+        let sch = (if json_has(p.q, "schema") then json_get(p.q, "schema") else if json_has(p.q, "content") then jv_null() else p.q) in
+        let r = oc_type(doc, st, sch, hint + oc_camel(p.name, 0, true, ""), 40) in
+        let ty = oc_argty(r.t) in
+        let n = oc_new(oc_argname(p.name), seen, 1) in
+        oc_args(doc, r.st, t, hint, Cons(n, seen), Cons({a: n, name: p.name, w: p.w, must: p.must or p.w == "path", t: ty, q: p.q}, acc))
+## an argument that goes in an address or a header: a plain value or a list of them; anything else is the text that goes there
+fn oc_argty(t) = match t
+    OcP(n) => t
+    OcO(e) => oc_argty(e)
+    OcL(e) => (match e
+        OcP(n) => t
+        _      => OcP("str"))
+    _      => OcP("str")
+fn oc_argname(s) = let n = oc_snake(s, 0, "") in let m = lb_arg_name(n, 0) in if m == "a0" and n != "a0" then (if n == "" then "arg" else "p_" + n) else if sc_kw(m) then "p_" + m else m
+fn oc_astext(t, x) = match t
+    OcP(n) => if n == "str" then x else if n == "bool" then "api_bool(" + x + ")" else "str(" + x + ")"
+    _      => x
+fn oc_texts(t, x) = match t
+    OcL(e) => if oc_text(e) == "str" then x else "[" + oc_astext(e, "x_") + " for x_ in " + x + "]"
+    _      => "[" + oc_astext(t, x) + "]"
+fn oc_islist(t) = match t
+    OcL(e) => true
+    _      => false
+## the pairs of one parameter
+fn oc_pair(p, x) =
+    let q = lb_lit(p.name) in
+    let coll = json_str(json_get(p.q, "collectionFormat")) in
+    let apart = (if json_has(p.q, "schema") then (if json_has(p.q, "explode") then json_bool(json_get(p.q, "explode")) else true) else coll == "multi") in
+    if not oc_islist(p.t) then "api_q(" + q + ", " + oc_astext(p.t, x) + ")"
+    else if apart and p.w == "query" then "api_qs(" + q + ", " + oc_texts(p.t, x) + ")"
+    else "api_ql(" + q + ", " + oc_texts(p.t, x) + ")"
+fn oc_pairs(ps) = match ps
+    Nil        => "Nil"
+    Cons(p, t) =>
+        let one = (if p.must then oc_pair(p, p.a) else "api_maybe(" + p.a + ", fn(v_) => " + oc_pair(p, "v_") + ")") in
+        if t == Nil then one else "api_and(" + one + ", " + oc_pairs(t) + ")"
+fn oc_path(path, i, start, as, acc) =
+    let e = lb_find(path, "\{", i) in
+    let z = (if e < 0 then 0 - 1 else lb_find(path, "\}", e)) in
+    if z < 0 then
+        str_join(oc_rev(if start < count(path) then Cons(lb_lit(slice(path, start, count(path))), acc) else acc, Nil), " + ")
+    else
+        let w = slice(path, e + 1, z) in
+        let a = [x for x in as if x.w == "path" and x.name == w] in
+        let arg = (if a == Nil then lb_lit("\{" + w + "\}") else "api_seg(" + (if oc_islist((a[0]).t) then "str_join(" + oc_texts((a[0]).t, (a[0]).a) + ", \",\")" else oc_astext((a[0]).t, (a[0]).a)) + ")") in
+        oc_path(path, z + 1, z + 1, as, Cons(arg, if e > start then Cons(lb_lit(slice(path, start, e)), acc) else acc))
+## the names of a path that the description does not describe are texts
+fn oc_missing(path, ps) = [{name: v.name, w: "path", must: true, q: jv_obj([jv_field("type", jv_str("string"))])} for v in lb_oa_tvars(path, 0, Nil) if not oc_isparam({name: v.name, w: "path"}, ps)]
+fn oc_op(doc, pre, tpre, path, method, item, st) =
+    let op = json_get(item, method) in
+    let mine = oc_params(doc, (json_get(op, "parameters")).items) in
+    let ps0 = oc_cat([p for p in oc_params(doc, (json_get(item, "parameters")).items) if not oc_isparam(p, mine)], mine) in
+    let ps = oc_cat(ps0, oc_missing(path, ps0)) in
+    let oid = json_str(json_get(op, "operationId")) in
+    let sn = oc_snake(if oid != "" then oid else method + "_" + path, 0, "") in
+    let name = oc_new(if str_find(sn, pre + "_", 0) == 0 then sn else pre + "_" + sn, st.fns, 1) in
+    let hint = tpre + oc_camel(if oid != "" then oid else method + "_" + path, 0, true, "") in
+    let line = oc_cat([p for p in ps if p.w == "path"], oc_cat([p for p in ps if p.w == "query"], [p for p in ps if p.w == "header" and not oc_taken(p.name)])) in
+    let r = oc_args(doc, st, line, hint, ["c", "payload", "a_", "ok", "err"], Nil) in
+    let s = oc_sends(doc, op, ps) in
+    let b = (if s.how == "json" then oc_type(doc, r.st, s.v, hint + "Body", 40) else oc_got(OcP("str"), r.st)) in
+    let an = oc_answers(doc, op) in
+    let o0 = (if an.how == "json" then oc_type(doc, b.st, an.v, hint + "Answer", 40) else oc_got(OcP(if an.how == "raw" then "str" else "int"), b.st)) in
+    let o = (if an.how == "json" and an.none then oc_opt(o0.t) else o0.t) in
+    let bt = (if s.how == "json" then oc_text(b.t) else if s.how == "raw" then "str" else "any") in
+    let must = [a.a + ": " + oc_text(a.t) for a in r.as if a.must] in
+    let may = [a.a + ": " + oc_text(a.t) + "? = None" for a in r.as if not a.must] in
+    let pay = (if s.how == "" then Nil else if s.must then ["payload: " + bt] else ["payload: " + bt + "? = None"]) in
+    let sig = str_join(oc_cat(["c"], oc_cat(must, oc_cat(pay, may))), ", ") in
+    let sent = fn(x) => (if s.how == "json" then "json_write(api_lean(" + oc_wr(b.t, x, 0) + ", " + pre + "_nulls()))" else if s.how == "form" then "api_form(" + x + ")" else x) in
+    let q = oc_pairs([a for a in r.as if a.w == "query"]) in
+    let hs = oc_pairs([a for a in r.as if a.w == "header"]) in
+    let up = lb_upper(method, 0, "") in
+    let call = fn(kind, body) => "api_send(c, \"" + up + "\", " + oc_path(path, 0, 0, r.as, Nil) + ", " + q + ", " + hs + ", " + kind + ", " + body + ")" in
+    let sends = (if s.how == "" then "    let a_ = " + call("\"\"", "\"\"") + "?\n"
+        else if s.how == "parts" and s.must then "    let m_ = api_parts(payload)\n    let a_ = " + call("m_.kind", "m_.body") + "?\n"
+        else if s.how == "parts" then "    let m_ = match payload\n        Some(v_) => api_parts(v_)\n        None     => \{kind: \"\", body: \"\"\}\n    let a_ = " + call("m_.kind", "m_.body") + "?\n"
+        else if s.must then "    let a_ = " + call(lb_lit(s.kind), sent("payload")) + "?\n"
+        else "    let m_ = match payload\n        Some(v_) => \{kind: " + lb_lit(s.kind) + ", body: " + sent("v_") + "\}\n        None     => \{kind: \"\", body: \"\"\}\n    let a_ = " + call("m_.kind", "m_.body") + "?\n") in
+    let gives = (if an.how == "json" then "    api_read(a_, fn(p_) => " + oc_top(o) + ")?\n" else if an.how == "raw" then "    a_.body\n" else "    a_.status\n") in
+    let cookies = [p.name for p in ps if p.w == "cookie"] in
+    let sum = oc_doc(if json_has(op, "summary") then json_get(op, "summary") else json_get(op, "description"), "") in
+    let head = "# " + up + " " + path + (if json_bool(json_get(op, "deprecated")) then "   (deprecated)" else "") + (if s.how == "form" then "   payload: [\{k, v\}]" + oc_formsays(doc, op, ps) else if s.how == "parts" then "   payload: [api_part(..), api_file(..)]" + oc_formsays(doc, op, ps) else if s.how == "raw" then "   payload: " + s.kind else "") + "\n" in
+    let ck = (if cookies == Nil then "" else "# it asks for a cookie: " + str_join(cookies, ", ") + " (put a Cookie in \{c with heads: ..\})\n") in
+    {o0.st with fns: Cons(name, st.fns), n: st.n + 1, ops: Cons(sum + head + ck + "fn " + name + "(" + sig + ") -> " + oc_text(o) + " ! ApiError\n" + sends + gives, st.ops)}
+## these headers are of std/http and of api_bearer, whatever the description says of them (OpenAPI 3 says the same)
+fn oc_taken(n) = let s = lb_lower(n, 0, "") in s == "accept" or s == "content-type" or s == "authorization"
+## the names a form takes
+fn oc_formsays(doc, op, ps) =
+    let c = json_get(oc_same(doc, json_get(op, "requestBody")), "content") in
+    let v = (if json_len(c) == 0 then jv_null() else (c.fields[0]).value) in
+    let ns = oc_cat([p.name for p in ps if p.w == "formData"], [m.key for m in (oc_members(doc, json_get(v, "schema"), 12)).ps]) in
+    if ns == Nil then "" else "   of " + lb_flat(str_join(ns, ", "), 0, 0, "")
+fn oc_methods(doc, pre, tpre, path, item, ms, st) = match ms
+    Nil        => st
+    Cons(m, t) => oc_methods(doc, pre, tpre, path, item, t, if json_kind(json_get(item, m)) == "obj" then oc_op(doc, pre, tpre, path, m, item, st) else st)
+fn oc_paths(doc, pre, tpre, fs, st) = match fs
+    Nil        => st
+    Cons(f, t) => oc_paths(doc, pre, tpre, t, oc_methods(doc, pre, tpre, f.key, oc_same(doc, f.value), ["get", "put", "post", "delete", "options", "head", "patch", "trace"], st))
+
+## --- who may call: a line for each scheme
+fn oc_schemes(doc) = let fs = (if json_has(doc, "swagger") then json_get(doc, "securityDefinitions") else json_get(json_get(doc, "components"), "securitySchemes")).fields in str_join([oc_scheme(f.key, oc_same(doc, f.value)) for f in fs], "")
+fn oc_scheme(name, v) =
+    let t = json_str(json_get(v, "type")) in
+    let s = lb_lower(json_str(json_get(v, "scheme")), 0, "") in
+    let n = lb_flat(json_str(json_get(v, "name")), 0, 0, "") in
+    let w = json_str(json_get(v, "in")) in
+    "#   " + lb_flat(name, 0, 0, "") + ": " + (if t == "basic" or t == "http" and s == "basic" then "api_basic(c, user, password)"
+        else if t == "http" then "api_bearer(c, token)"
+        else if t == "apiKey" and w == "query" then "api_key_query(c, " + lb_lit(n) + ", key)"
+        else if t == "apiKey" and w == "cookie" then "api_key(c, \"Cookie\", " + lb_lit(n + "=") + " + key)"
+        else if t == "apiKey" then "api_key(c, " + lb_lit(n) + ", key)"
+        else if t == "oauth2" then "api_bearer(c, t.access), with t of std/oauth" + oc_flow(v)
+        else if t == "openIdConnect" then "api_bearer(c, t.access), with t of std/oauth: oauth_app_of(name, " + lb_lit(oc_issuer(json_str(json_get(v, "openIdConnectUrl")))) + ", id, key, asks)"
+        else "not known here (" + lb_flat(t, 0, 0, "") + ")") + "\n"
+fn oc_issuer(u) = let i = str_find(u, "/.well-known/", 0) in if i < 0 then u else slice(u, 0, i)
+fn oc_flow(v) =
+    let f3 = json_get(json_get(v, "flows"), "authorizationCode") in
+    let f = (if json_kind(f3) == "obj" then f3 else v) in
+    let a = json_str(json_get(f, "authorizationUrl")) in
+    let k = json_str(json_get(f, "tokenUrl")) in
+    if a == "" or k == "" then "" else ": oauth_app(name, " + lb_lit(a) + ", " + lb_lit(k) + ", id, key, asks)\n#       asks, separated by blanks: " + lb_flat(str_join(json_keys(json_get(f, "scopes")), " "), 0, 0, "")
+
+fn oaclient(p, file, text) =
+    let d = lb_oa_read(text) in
+    let doc = d.value in
+    let info = json_get(doc, "info") in
+    let title = lb_flat(json_str(json_get(info, "title")), 0, 0, "") in
+    let bad = fn(e) => {ok: 0, module: "", count: 0, types: 0, notes: Nil, err: file + ": " + e} in
+    if not d.ok then bad(d.err)
+    else if json_kind(json_get(doc, "paths")) != "obj" then bad("no `paths` object: not an OpenAPI or Swagger description")
+    else
+        let pre = lb_prefix(p) in
+        let tpre = oc_camel(pre, 0, true, "") in
+        let sch = oc_schemas(doc) in
+        let nm = oc_named(doc, tpre, sch.at, (sch.v).fields, Nil, Nil) in
+        let st1 = oc_comps(doc, {names: nm.names, comps: nm.cs, out: Nil, keep: Nil, notes: Nil, fns: [pre + "_client", pre + "_nulls"], n: 0, ops: Nil}, nm.cs) in
+        let st = oc_paths(doc, pre, tpre, (json_get(doc, "paths")).fields, st1) in
+        let server = lb_oa_server(doc) in
+        let who = oc_schemes(doc) in
+        let notes = oc_rev(st.notes, Nil) in
+        let ns = (if server == "" or str_find(server, "http", 0) != 0 then oc_cat(["the description names no whole address of the service: give one in \{" + pre + "_client() with url: ..\}"], notes) else notes) in
+        let head = "# " + lb_base(file, count(file) - 1) + " as a client: " + (if title == "" then "the service" else title) + " " + lb_flat(json_str(json_get(info, "version")), 0, 0, "") + ". Written by `lume new client`; write it again when the description changes, and keep your code in\n" +
+            "# another file. Every function takes a client first and answers `T ! ApiError` (std/apiclient).\n" + (if who == "" then "" else "# Who calls:\n" + who) + str_join(["# Note: " + x + "\n" for x in ns], "") +
+            "use std/apiclient\nuse std/serde\nuse std/json\nuse std/text\n\nfn " + pre + "_client() = api_client(" + lb_lit(server) + ")\n" +
+            "# members that are sent as null when they have no value: the service asks for them\nfn " + pre + "_nulls() = [" + str_join([lb_lit(x) for x in st.keep], ", ") + "]\n\n" in
+        {ok: 1, module: head + str_join(oc_rev(st.out, Nil), "\n") + "\n" + str_join(oc_rev(st.ops, Nil), "\n"), count: st.n, types: len(st.out), notes: ns, err: ""}
+
+fn test_client_names() =
+    oc_snake("listPets", 0, "") == "list_pets" and oc_snake("getHTTPStatus", 0, "") == "get_http_status" and oc_snake("get_/pets/\{id\}/photos", 0, "") == "get_pets_id_photos" and oc_snake("repos/list-for-user", 0, "") == "repos_list_for_user" and
+    oc_camel("pet_item-2x", 0, true, "") == "PetItem2x" and (oc_field("first-name", Nil)).n == "first_name" and (oc_field("type", Nil)).n == "type_" and not (oc_field("type", Nil)).other and (oc_field("+1", Nil)).n == "n1" and (oc_field("$", Nil)).n == "member" and
+    (oc_field("a_b", ["a_b"])).n == "a_b2" and oc_argname("type") == "p_type" and oc_argname("X-Trace-Id") == "x_trace_id"
+fn test_client_of_a_small_description() =
+    let r = oaclient("shop", "x/shop.yaml", "openapi: 3.1.0\ninfo: \{title: Shop, version: 1\}\nservers:\n  - url: https://shop.example\npaths:\n  /orders/\{id\}:\n    get:\n      operationId: getOrder\n      parameters:\n        - \{name: id, in: path, required: true, schema: \{type: integer\}\}\n      responses:\n        '200':\n          content: \{application/json: \{schema: \{$ref: '#/components/schemas/order'\}\}\}\ncomponents:\n  schemas:\n    base: \{type: object, required: [id], properties: \{id: \{type: integer\}, note: \{type: string\}\}\}\n    order: \{allOf: [\{$ref: '#/components/schemas/base'\}, \{required: [note], properties: \{next: \{type: ['null', string]\}\}\}]\}\n") in
+    r.ok == 1 and r.count == 1 and r.types == 2 and str_find(r.module, "@derive(Serde)\ntype ShopOrder = \{\n    id: int,\n    note: str,\n    next: str? = None\n\}\n", 0) > 0 and
+    str_find(r.module, "fn shop_get_order(c, id: int) -> ShopOrder ! ApiError\n    let a_ = api_send(c, \"GET\", \"/orders/\" + api_seg(str(id)), Nil, Nil, \"\", \"\")?\n    api_read(a_, fn(p_) => ShopOrder.from_value(p_.j))?\n", 0) > 0
+fn test_client_refuses() = (oaclient("a", "a.json", "\{\"openapi\":\"3.0.0\"\}")).err == "a.json: no `paths` object: not an OpenAPI or Swagger description" and (oaclient("a", "a.json", "\{")).ok == 0

@@ -1,0 +1,58 @@
+# tests/runtime/gc_giveback_ok.src -- memory the collector frees goes back to the system and stays there (ledger 414).
+#
+# The program fills 256 MiB with buffers, lets go of them and collects. What the system counts for the process has to fall by most of that:
+# on Linux and macOS the pages in memory (the collector gives free chunks back with madvise), on Windows the commit charge (the pages are
+# decommitted; before 2026.51.27 they were committed again in the same call, so the charge of the process never went down). Then the
+# memory is taken again and used, and given back again: a chunk that went back is whole when the allocator hands it out.
+use std/arena
+use std/winsys
+use std/text
+
+## what the system counts for this process, in KiB: resident pages (Linux, macOS) or committed pages (Windows)
+fn gb_kb() -> int = if os_platform() == "windows" then gb_win() else if os_platform() == "macos" then gb_mac() else gb_linux()
+fn gb_win() -> int =
+    let me = (unsafe ws_callq("kernel32.dll", "GetCurrentProcess", Nil)) in
+    let m = ws_put32(buf_new(72), 0, 72) in
+    let ma = buf_addr(m) in
+    let k = (unsafe ws_call("kernel32.dll", "K32GetProcessMemoryInfo", ws_l3(me, ma, 72))) in
+    buf_get_u64le(m, 56) / 1024
+fn gb_linux() -> int = let s = fs_read_file("/proc/self/status") in let a = str_find(s, "VmRSS:", 0) in if a < 0 then 0 else gb_num(s, gb_blank(s, a + 6), 0)
+fn gb_mac() -> int =
+    let d = os_getenv("TMPDIR") in
+    let out = (if d == "" then "/tmp" else d) + "/lume_gb_" + str(os_getpid()) + ".out" in
+    let rc = os_run_capture("/bin/ps", ["-o", "rss=", "-p", str(os_getpid())], out, out + ".err") in
+    let s = fs_read_file(out) in
+    let r1 = fs_remove(out) in
+    let r2 = fs_remove(out + ".err") in
+    gb_num(s, gb_blank(s, 0), 0)
+fn gb_blank(s: str, i: int) -> int = if i < count(s) and (ord_at(s, i) == 32 or ord_at(s, i) == 9) then gb_blank(s, i + 1) else i
+fn gb_num(s: str, i: int, a: int) -> int = if i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 then gb_num(s, i + 1, a * 10 + ord_at(s, i) - 48) else a
+
+## n buffers of 1 MiB, every page written
+fn gb_fill(n: int, acc) = if n == 0 then acc else gb_fill(n - 1, Cons(gb_touch(buf_new(1048576), 0, n), acc))
+fn gb_touch(b, i: int, v: int) = if i >= 1048576 then b else let z = buf_set(b, i, (v + i / 4096) % 251) in gb_touch(b, i + 4096, v)
+fn gb_check(xs, n: int) -> bool = match xs
+    Nil        => n == 0
+    Cons(b, t) => if buf_get(b, 0) != n % 251 or buf_get(b, 1044480) != (n + 255) % 251 or buf_get(b, 1) != 0 then false else gb_check(t, n - 1)
+## the buffers are made and checked one call deeper than the collection, so that no word of the stack names them afterwards
+fn gb_round(n: int) -> int = let xs = gb_fill(n, Nil) in if gb_check(gb_rev(xs, Nil), n) then gb_kb() else 0 - 1
+fn gb_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => gb_rev(t, Cons(h, acc))
+fn gb_scrub(n: int, a: int) -> int = if n == 0 then a else (gb_scrub(n - 1, a + n) * 31 + count(str(n))) % 1000003
+fn gb_say(a: int, b: int, c: int, d: int, e: int) -> int = let w = os_fd_write(2, "gc_giveback_ok: KiB at the start " + str(a) + ", full " + str(b) + ", after the collection " + str(c) + ", full again " + str(d) + ", after the second collection " + str(e) + "\n") in 0
+
+fn test_freed_memory_goes_back_to_the_system() =
+    let u0 = gc_collect() in
+    let k0 = gb_kb() in
+    let k1 = gb_round(256) in
+    let z1 = gb_scrub(300, 0) in
+    let u1 = gc_collect() in
+    let k2 = gb_kb() in
+    let k3 = gb_round(256) in
+    let z2 = gb_scrub(300, 0) in
+    let u2 = gc_collect() in
+    let k4 = gb_kb() in
+    let good = k0 > 0 and k1 >= k0 + 250000 and k2 <= k1 - 180000 and k3 >= k2 + 180000 and k4 <= k3 - 180000 in
+    let said = (if good then 0 else gb_say(k0, k1, k2, k3, k4)) in
+    good

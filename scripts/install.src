@@ -1,5 +1,7 @@
 use fs_sha256_file
 use hostio
+use inuse
+use userpkg
 
 fn ni_chomp(s) = let n = count(s) in if n == 0 then "" else let c = at(s, n - 1) in if c == "\n" or c == "\r" then ni_chomp(slice(s, 0, n - 1)) else s
 fn ni_line_end(s, i) = if i >= count(s) or at(s, i) == "\n" then i else ni_line_end(s, i + 1)
@@ -9,16 +11,42 @@ fn ni_value(lines, prefix) = match lines
     Cons(h, t) => let line = ni_chomp(h) in if count(line) >= count(prefix) and slice(line, 0, count(prefix)) == prefix then slice(line, count(prefix), count(line)) else ni_value(t, prefix)
 fn ni_request(input) = let lines = ni_lines(input, 0) in {prefix: ni_value(lines, "@prefix "), root: ni_value(lines, "@from-local "), bin: ni_value(lines, "@from-dir ")}
 ## install one file: copied byte for byte, then marked executable (a no-op on Windows)
-fn ni_copy(source, destination) = if source == destination then 0 else let z = if fs_path_exists(destination) == 1 then fs_remove(destination) else 0 in if fs_copy(source, destination) != 1 then 1 else if fs_make_executable(destination) == 1 then 0 else 1
+## A tool that is running cannot be removed or overwritten on Windows (someone is building with this install), but its
+## image can be renamed: it is moved aside as <name>.old-<pid> and the new file takes its place. Before 2026-12-11 the
+## copy failed there, the install stopped half way and still exited 0.
+fn ni_clear(destination) = if fs_path_exists(destination) == 0 then 0 else let z = fs_remove(destination) in if fs_path_exists(destination) == 0 then 0 else let r = fs_rename(destination, destination + ".old-" + str(os_getpid())) in if fs_path_exists(destination) == 0 then 0 else 1
+fn ni_copy(source, destination) = if source == destination then 0 else let z = ni_clear(destination) in if fs_copy(source, destination) != 1 then 1 else if fs_make_executable(destination) == 1 then 0 else 1
 ## cp -R, in Lume (hostio)
 fn ni_tree(source, destination) = if hio_copy_tree(source, destination) == 1 then 0 else 1
+## the examples `lume new` starts a project from (examples/apps/NAME), when the tree being installed has them
+fn ni_example_names() = Cons("app", Cons("saas", Nil))
+fn ni_examples(root, prefix) = if ni_diags(root, prefix) != 0 then 1 else ni_examples_go(root, prefix, ni_example_names())
+## folders that go whole: examples/diagnostics, the wrong and the right program of each code, which `lume explain CODE` shows, and formal/, the judges in Lean of
+## `lume certify --outside`
+fn ni_diags(root, prefix) = if ni_whole(root, prefix, "examples/diagnostics") != 0 then 1 else if ni_whole(root, prefix, "skills") != 0 then 1 else ni_whole(root, prefix, "formal")
+fn ni_whole(root, prefix, d) = if root == prefix or not hio_is_dir(root + "/" + d) then 0 else if hio_mkdir_p(prefix + "/" + d) != 1 then 1 else ni_tree(root + "/" + d, prefix + "/" + d)
+fn ni_manifest_diags(prefix) = ni_manifest_whole(prefix, "examples/diagnostics") + ni_manifest_whole(prefix, "skills/lume") + ni_manifest_whole(prefix, "skills/lume/examples") + ni_manifest_whole(prefix, "skills/lume/references") + ni_manifest_whole(prefix, "formal") + ni_manifest_whole(prefix, "formal/lean") + ni_manifest_whole(prefix, "formal/lean/tests")
+fn ni_manifest_whole(prefix, d) = if hio_is_dir(prefix + "/" + d) then ni_manifest_files(prefix, d, hio_entries(prefix + "/" + d)) else ""
+fn ni_examples_go(root, prefix, names) = match names
+    Nil        => 0
+    Cons(h, t) => let s = root + "/examples/apps/" + h in
+        if root == prefix or fs_path_exists(s + "/main.src") != 1 then ni_examples_go(root, prefix, t)
+        else if hio_mkdir_p(prefix + "/examples/apps/" + h) != 1 then 1
+        else if ni_tree(s, prefix + "/examples/apps/" + h) != 0 then 1 else ni_examples_go(root, prefix, t)
+fn ni_manifest_examples(prefix, names) = match names
+    Nil        => ""
+    Cons(h, t) => ni_manifest_files(prefix, "examples/apps/" + h, hio_entries(prefix + "/examples/apps/" + h)) + ni_manifest_examples(prefix, t)
+fn ni_manifest_files(prefix, rel, names) = match names
+    Nil        => ""
+    Cons(h, t) => (if hio_is_dir(prefix + "/" + rel + "/" + h) then "" else ni_manifest_line(prefix, rel + "/" + h)) + ni_manifest_files(prefix, rel, t)
 fn ni_copy_optional(source, destination) = if source == destination then 0 else if fs_path_exists(source) == 1 then ni_copy(source, destination) else 0
 fn ni_mkdir_each(dirs) = match dirs
     Nil        => 0
     Cons(h, t) => if hio_mkdir_p(h) == 1 then ni_mkdir_each(t) else 1
 fn ni_mkdirs(prefix) = ni_mkdir_each(Cons(prefix + "/bin", Cons(prefix + "/compiler/stage1/lume", Cons(prefix + "/build/bin", Cons(prefix + "/evolve", Cons(prefix + "/scripts", Cons(prefix + "/docs", Cons(prefix + "/stdlib", Nil))))))))
 ## the file name of a tool in dir: the name itself, else the name with the host's executable extension (Windows)
-fn ni_host_name(dir, name) = if fs_path_exists(dir + "/" + name) == 1 then name else if fs_path_exists(dir + "/" + name + ".exe") == 1 then name + ".exe" else ""
+## a tree used from both systems has `lasm` (of Linux) beside `lasm.exe`: Windows takes the second
+fn ni_host_name(dir, name) = if os_platform() == "windows" and fs_path_exists(dir + "/" + name + ".exe") == 1 then name + ".exe" else if fs_path_exists(dir + "/" + name) == 1 then name else if fs_path_exists(dir + "/" + name + ".exe") == 1 then name + ".exe" else ""
 fn ni_app(xs, ys) = match xs
     Nil        => ys
     Cons(h, t) => Cons(h, ni_app(t, ys))
@@ -27,21 +55,46 @@ fn ni_app(xs, ys) = match xs
 ## neural cartridges, multi-ISA kernel back ends and their validator)
 fn ni_binary_names_wave12() = Cons("lstd", Cons("lchameleon", Cons("lsentience", Cons("lmanual", Cons("linteractive", Cons("ltv", Cons("lmcdc", Cons("lsafety_envelope", Cons("lqualify", Cons("lproof_cache", Cons("lconcurrency", Cons("lcrypto_tls", Cons("lneural_cartridge", Cons("ltv_multiarch", Cons("larm64", Cons("lriscv", Cons("lkir", Nil)))))))))))))))))
 ## Wave 14 tools: stack bound (`lume stack`), certificate checker (`lume smt-check`), runtime-helper verifier
-## (`lume tv-rt`), X.509 / entropy front end (`lume x509`, `lume entropy`). The gates (tests/harness, tests/cli) are
-## not installed, as before: the gate commands belong to a source checkout.
-fn ni_binary_names_wave14() = Cons("lstack", Cons("lsmt", Cons("ltv_rt", Cons("lx509", Cons("lquery", Nil)))))
-fn ni_binary_names() = ni_app(ni_binary_names_core(), ni_app(ni_binary_names_wave12(), ni_binary_names_wave14()))
+## (`lume tv-rt`), X.509 / entropy front end (`lume x509`, `lume entropy`). The tools of the gate commands (userpkg.src `up_gate_names`)
+## are installed too, with the texts the gates read (`up_bundles`): every command of the help works from an installed tree (ledger 636).
+## the installer itself and amalgamate are installed too: left out, an install kept whatever old copy the prefix had
+fn ni_binary_names_wave14() = Cons("llab", Cons("lstack", Cons("lsmt", Cons("ltv_rt", Cons("lx509", Cons("lquery", Cons("ldiscover", Cons("lwasm", Cons("la64", Cons("native_installer", Cons("amalgamate", Nil)))))))))))
+fn ni_binary_names() = ni_app(ni_binary_names_core(), ni_app(ni_binary_names_wave12(), ni_app(ni_binary_names_wave14(), up_gate_names())))
+## the texts of tools the gates read, into build/bin; with a gate that reads them installed, a text that is missing is an error
+fn ni_bundles_go(source, prefix, names) = match names
+    Nil        => 0
+    Cons(h, t) => let p = up_bundle_src(source, h) in if p == "" then 1 else let a = ni_copy(p, prefix + "/build/bin/" + h + ".bundled.src") in if a != 0 then a else ni_bundles_go(source, prefix, t)
+fn ni_install_bundles(source, prefix) = if ni_host_name(source, "smt_cert_gate") == "" and ni_host_name(source, "synergy_gate") == "" then 0 else ni_bundles_go(source, prefix, up_bundles())
+fn ni_manifest_bundles(prefix, names) = match names
+    Nil        => ""
+    Cons(h, t) => (if fs_path_exists(prefix + "/build/bin/" + h + ".bundled.src") == 1 then ni_manifest_line(prefix, "build/bin/" + h + ".bundled.src") else "") + ni_manifest_bundles(prefix, t)
 fn ni_binary_names_core() = Cons("lume_driver", Cons("lume_make", Cons("leconomy", Cons("lc", Cons("lumec", Cons("lumec0", Cons("lumec1", Cons("lumec2", Cons("lumec3", Cons("lasm", Cons("lasm0", Cons("lasm1", Cons("lasm2", Cons("lasm3", Cons("lcli", Cons("lcli0", Cons("lcli1", Cons("lcli2", Cons("lcli3", Cons("lmod", Cons("lcaas", Cons("lcert", Cons("levolve", Cons("levidence", Cons("ldoc", Cons("ltest", Cons("lfmt", Cons("lprotect", Cons("ltarget", Cons("lregistry", Cons("lregistry_cid", Cons("lsha", Cons("lmesh", Cons("los", Cons("lume0", Cons("lume0.exe", Cons("lume-target-check", Cons("lume-target-trap", Cons("lume-target-check.exe", Cons("lume-target-trap.exe", Nil))))))))))))))))))))))))))))))))))))))))
 fn ni_install_binary(source, prefix, name) = let f = ni_host_name(source, name) in if f == "" then 0 else let a = ni_copy(source + "/" + f, prefix + "/build/bin/" + f) in if a != 0 then a else ni_copy(source + "/" + f, prefix + "/bin/" + f)
 fn ni_install_binaries(source, prefix, names) = match names
     Nil        => 0
     Cons(h, t) => let installed = ni_install_binary(source, prefix, h) in if installed != 0 then installed else ni_install_binaries(source, prefix, t)
+## what an older install left beside the tools and no command uses: the launcher that was a program (build/bin/lume of 2026-11) and the stages of a build. One
+## that the tree being installed has stays, and so does everything that is not named here (ledger 824)
+fn ni_left_names() = Cons("lumec0", Cons("lumec1", Cons("lumec2", Cons("lumec3", Cons("lasm0", Cons("lasm1", Cons("lasm2", Cons("lasm3", Cons("lcli0", Cons("lcli1", Cons("lcli2", Cons("lcli3", Nil))))))))))))
+fn ni_prune1(path) = if fs_path_exists(path) == 1 then fs_remove(path) else 0
+fn ni_prune_left(source, prefix, names) = match names
+    Nil        => if fs_path_exists(source + "/lume") == 1 then 0 else ni_prune1(prefix + "/build/bin/lume")
+    Cons(h, t) =>
+        let z = (if ni_host_name(source, h) != "" then 0 else let a = ni_prune1(prefix + "/build/bin/" + h) in ni_prune1(prefix + "/bin/" + h)) in
+        ni_prune_left(source, prefix, t)
 fn ni_alias_lc(prefix) = let b = prefix + "/build/bin" in let lc = ni_host_name(b, "lc") in if lc != "" and ni_host_name(b, "lumec") == "" then let tgt = if lc == "lc.exe" then "lumec.exe" else "lumec" in let a = ni_copy(b + "/" + lc, b + "/" + tgt) in if a != 0 then a else ni_copy(b + "/" + lc, prefix + "/bin/" + tgt) else 0
 ## on Windows the launcher is the native driver itself: bin/lume.exe (and lume.exe at the prefix), as the POSIX
 ## shim `lume` is on Linux
 fn ni_win_launcher(source, prefix) = if os_platform() != "windows" or fs_path_exists(source + "/lume_driver.exe") == 0 then 0 else let a = ni_copy(source + "/lume_driver.exe", prefix + "/bin/lume.exe") in if a != 0 then a else ni_copy(source + "/lume_driver.exe", prefix + "/lume.exe")
 fn ni_install_l0(source, root, prefix) = let first = if fs_path_exists(source + "/lume0") == 1 then source + "/lume0" else if fs_path_exists(source + "/lume0.exe") == 1 then source + "/lume0.exe" else if fs_path_exists(root + "/bootstrap/lume0/lume0") == 1 then root + "/bootstrap/lume0/lume0" else root + "/bootstrap/lume0/lume0.exe" in if fs_path_exists(first) == 0 then 0 else let made = hio_mkdir_p(prefix + "/bootstrap/lume0") in if made != 1 then 1 else let name = if count(first) >= 4 and slice(first, count(first) - 4, count(first)) == ".exe" then "lume0.exe" else "lume0" in let a = ni_copy(first, prefix + "/bootstrap/lume0/" + name) in if a != 0 then a else ni_copy(first, prefix + "/bin/" + name)
-fn ni_install_files(req) = let prefix = req.prefix in let root = req.root in if root == prefix then ni_copy(root + "/lume", prefix + "/bin/lume") else let a = ni_copy(root + "/lume", prefix + "/lume") in if a != 0 then a else let b = ni_copy(root + "/lume", prefix + "/bin/lume") in if b != 0 then b else let c = ni_tree(root + "/compiler/stage1", prefix + "/compiler/stage1") in if c != 0 then c else let d = ni_tree(root + "/evolve", prefix + "/evolve") in if d != 0 then d else let e = ni_copy_optional(root + "/scripts/amalgamate.src", prefix + "/scripts/amalgamate.src") in if e != 0 then e else let f = ni_copy_optional(root + "/scripts/install.src", prefix + "/scripts/install.src") in if f != 0 then f else let g = ni_copy_optional(root + "/scripts/lume_legacy.sh", prefix + "/scripts/lume_legacy.sh") in if g != 0 then g else let h = ni_copy_optional(root + "/scripts/lume_make.src", prefix + "/scripts/lume_make.src") in if h != 0 then h else if fs_path_exists(root + "/stdlib") == 1 then ni_tree(root + "/stdlib", prefix + "/stdlib") else 0
+## An install is a mirror of the source tree, but ni_tree only adds/overwrites -- it never drops a file the source no
+## longer ships. A renamed-away `.lume` demo (the old lumec.lume, before it became lumec_mini.lume) therefore lingers
+## in a pre-existing install and SHADOWS the real `.src` amalgam of the same name: ld_srcpath2 prefers `.lume`, so
+## `use lumec` resolves to the stale demo (W0006 + its `use std.io` -> "module io not found"), breaking every fresh
+## lcaas/lcert rebuild. Guard the amalgam: if the source no longer has lumec.lume but the target has it next to
+## lumec.src, drop the stale one. Best-effort (the installer already fs_removes in ni_copy); it never fails the install.
+fn ni_prune_amalgam_shadow(root, prefix) = if fs_path_exists(root + "/compiler/stage1/lumec.lume") == 0 and fs_path_exists(prefix + "/compiler/stage1/lumec.lume") == 1 and fs_path_exists(prefix + "/compiler/stage1/lumec.src") == 1 then (let z = fs_remove(prefix + "/compiler/stage1/lumec.lume") in 0) else 0
+fn ni_install_files(req) = let prefix = req.prefix in let root = req.root in if root == prefix then ni_copy(root + "/lume", prefix + "/bin/lume") else let a = ni_copy(root + "/lume", prefix + "/lume") in if a != 0 then a else let b = ni_copy(root + "/lume", prefix + "/bin/lume") in if b != 0 then b else let c = ni_tree(root + "/compiler/stage1", prefix + "/compiler/stage1") in if c != 0 then c else let cp = ni_prune_amalgam_shadow(root, prefix) in let d = ni_tree(root + "/evolve", prefix + "/evolve") in if d != 0 then d else let dx = ni_examples(root, prefix) in if dx != 0 then dx else let e = ni_copy_optional(root + "/scripts/amalgamate.src", prefix + "/scripts/amalgamate.src") in if e != 0 then e else let f = ni_copy_optional(root + "/scripts/install.src", prefix + "/scripts/install.src") in if f != 0 then f else let fb = ni_copy_optional(root + "/docs/what-may-break.md", prefix + "/docs/what-may-break.md") in if fb != 0 then fb else let g = ni_copy_optional(root + "/scripts/lume_legacy.sh", prefix + "/scripts/lume_legacy.sh") in if g != 0 then g else let h = ni_copy_optional(root + "/scripts/lume_make.src", prefix + "/scripts/lume_make.src") in if h != 0 then h else if fs_path_exists(root + "/stdlib") == 1 then ni_tree(root + "/stdlib", prefix + "/stdlib") else 0
 fn ni_sha256(path) = fs_sha256_file(path)
 fn ni_manifest_line(prefix, relative) = ni_sha256(prefix + "/" + relative) + "  " + relative + "\n"
 fn ni_manifest_binaries(prefix, names) = match names
@@ -53,7 +106,7 @@ fn ni_source_names_engines() = Cons("lume_llm_core.src", Cons("lume_forensics_en
 fn ni_source_names_lume() = Cons("lume/01_lexer.src", Cons("lume/02_parser.src", Cons("lume/03_comptime.src", Cons("lume/04_parser_decls.src", Cons("runtime_core.lume", Cons("runtime_lume.lume", Cons("lume/05_codegen.src", Cons("lume/06_typecheck.src", Cons("own_flow.src", Cons("name_flow.src", Cons("lume/06b_phase3.src", Cons("lume/06c_phase4.src", Cons("lume/06d_phase5.src", Cons("lume/07_driver.src", Cons("lumec.src", Nil)))))))))))))))
 fn ni_source_names_wave12() = Cons("lstd.src", Cons("ltv.src", Cons("lmcdc.src", Cons("lsafety_envelope.src", Cons("lqualify.src", Cons("lproof_cache.src", Cons("lconcurrency.src", Cons("lcrypto_tls.src", Cons("lneural_cartridge.src", Cons("ltv_multiarch.src", Cons("larm64.src", Cons("lriscv.src", Cons("lkir.src", Nil)))))))))))))
 ## lrv32_lowered.src is imported by lneural_cartridge.src (`lume build --target safetensors`)
-fn ni_source_names_wave14() = Cons("lstack.src", Cons("lsmt.src", Cons("ltv_rt.src", Cons("lx509.src", Cons("lrv32_lowered.src", Cons("lquery.src", Nil))))))
+fn ni_source_names_wave14() = Cons("llab.src", Cons("lstack.src", Cons("lsmt.src", Cons("ltv_rt.src", Cons("lx509.src", Cons("lrv32_lowered.src", Cons("lquery.src", Cons("ldiscover.src", Nil))))))))
 fn ni_stdlib_names() = Cons("std.lume", Cons("crypto.lume", Nil))
 fn ni_source_names() = ni_source_names_core()
 fn ni_manifest_stdlib(prefix, names) = match names
@@ -63,13 +116,41 @@ fn ni_manifest_all_sources(prefix) = ni_manifest_sources(prefix, ni_source_names
 fn ni_manifest_sources(prefix, names) = match names
     Nil        => ""
     Cons(h, t) => (if fs_path_exists(prefix + "/compiler/stage1/" + h) == 1 then ni_manifest_line(prefix, "compiler/stage1/" + h) else "") + ni_manifest_sources(prefix, t)
-fn ni_manifest(prefix) = let text = ni_manifest_line(prefix, "lume") + ni_manifest_line(prefix, "bin/lume") + (if fs_path_exists(prefix + "/bin/lume.exe") == 1 then ni_manifest_line(prefix, "bin/lume.exe") else "") + ni_manifest_binaries(prefix, ni_binary_names()) + ni_manifest_all_sources(prefix) in if fs_write_sync(prefix + "/MANIFEST.sha256", text) == 1 then ni_sha256(prefix + "/MANIFEST.sha256") else ""
-fn ni_main(req) = if req.prefix == "" or req.root == "" then "installer requires @prefix and @from-local" else if fs_path_exists(req.root + "/lume") == 0 then "repository root has no lume launcher" else if ni_mkdirs(req.prefix) != 0 then "cannot create installation directories" else let files = ni_install_files(req) in if files != 0 then "cannot install source artifacts: native status " + str(files) else let source = if req.bin == "" then req.root + "/build/bin" else req.bin in let binaries = ni_install_binaries(source, req.prefix, ni_binary_names()) in if binaries != 0 then "cannot install native binaries: native status " + str(binaries) else let alias = ni_alias_lc(req.prefix) in if alias != 0 then "cannot install lumec alias" else let launcher = ni_win_launcher(source, req.prefix) in if launcher != 0 then "cannot install the Windows launcher" else let seeded = ni_install_l0(source, req.root, req.prefix) in if seeded != 0 then "cannot install frozen seed" else let digest = ni_manifest(req.prefix) in if digest == "" then "cannot write installation manifest" else "{\"ok\":true,\"installer\":\"lume-install-v1\",\"prefix\":\"" + req.prefix + "\",\"version\":\"1.2.0\",\"edition\":\"2026\",\"zero_c_steady_state\":true,\"manifest_sha256\":\"sha256:" + digest + "\"}"
-fn ni_dispatch(input) = let result = ni_main(ni_request(input)) in if count(result) >= 6 and slice(result, 0, 6) == "{\"ok\":" then result else ctfail("native installer failed: " + result + "\n")
+fn ni_manifest(prefix) = let text = ni_manifest_line(prefix, "lume") + ni_manifest_line(prefix, "bin/lume") + (if fs_path_exists(prefix + "/bin/lume.exe") == 1 then ni_manifest_line(prefix, "bin/lume.exe") else "") + ni_manifest_binaries(prefix, ni_binary_names()) + ni_manifest_bundles(prefix, up_bundles()) + (if fs_path_exists(prefix + "/build/bin/" + up_parity_name()) == 1 then ni_manifest_line(prefix, "build/bin/" + up_parity_name()) else "") + ni_manifest_all_sources(prefix) + ni_manifest_diags(prefix) + ni_manifest_examples(prefix, ni_example_names()) in if fs_write_sync(prefix + "/MANIFEST.sha256", text) == 1 then ni_sha256(prefix + "/MANIFEST.sha256") else ""
+fn ni_main(req) = if req.prefix == "" or req.root == "" then "installer requires @prefix and @from-local" else if fs_path_exists(req.root + "/lume") == 0 then "repository root has no lume launcher" else if ni_mkdirs(req.prefix) != 0 then "cannot create installation directories" else let files = ni_install_files(req) in if files != 0 then "cannot install source artifacts: native status " + str(files) else let source = if req.bin == "" then req.root + "/build/bin" else req.bin in let binaries = ni_install_binaries(source, req.prefix, ni_binary_names()) in if binaries != 0 then "cannot install native binaries: native status " + str(binaries) else let left = (if source == req.prefix + "/build/bin" then 0 else ni_prune_left(source, req.prefix, ni_left_names())) in let bundles = ni_install_bundles(source, req.prefix) in if bundles != 0 then "cannot install the texts the gates read (NAME.bundled.src of lsafety_envelope, lsmt, ltv, smt_cert_gate, left beside the tools by `lume build`)" else let parity = (let p0 = up_parity_put(up_path(req.root), up_path(req.prefix)) in if p0.err == "" then p0 else up_parity_put(up_parent(up_parent(up_path(source))), up_path(req.prefix))) in if parity.err != "" then "cannot install the texts lume cli-parity reads: " + parity.err else let alias = ni_alias_lc(req.prefix) in if alias != 0 then "cannot install lumec alias" else let launcher = ni_win_launcher(source, req.prefix) in if launcher != 0 then "cannot install the Windows launcher" else let seeded = ni_install_l0(source, req.root, req.prefix) in if seeded != 0 then "cannot install frozen seed" else let digest = ni_manifest(req.prefix) in if digest == "" then "cannot write installation manifest" else "{\"ok\":true,\"installer\":\"lume-install-v1\",\"prefix\":\"" + req.prefix + "\",\"version\":\"1.3.0\",\"edition\":\"2026\",\"zero_c_steady_state\":true,\"manifest_sha256\":\"sha256:" + digest + "\"}"
+## every install path answers through here: anything but the JSON object fails closed (exit 3). The --prefix command
+## line used to print the failure and exit 0, so update scripts took a half install for a success (2026-12-11).
+fn ni_checked(result) = if count(result) >= 6 and slice(result, 0, 6) == "{\"ok\":" then result else ctfail("native installer failed: " + result + "\n")
+## nothing is written while a command runs from the folder (inuse.src). LUME_INSTALL_WAIT: the seconds to wait for it to end (600), or `no` to write at
+## once. `--hold` and `--free` are for a script that changes more than this program does: it holds the folder itself (LUME_INSTALL_HELD).
+fn ni_wait_s() = let e = os_getenv("LUME_INSTALL_WAIT") in if e == "" then 600 else if e == "no" then 0 - 1 else ni_num(e, 0, 0)
+fn ni_num(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in if c < 48 or c > 57 or acc > 100000 then ctfail("native installer: LUME_INSTALL_WAIT is a number of seconds, or no\n") else ni_num(s, i + 1, acc * 10 + c - 48)
+fn ni_hold(prefix) =
+    let s = ni_wait_s() in
+    if s < 0 then iu_hold_now(prefix)
+    else let h = iu_hold(prefix, s) in if h.ok == 1 then 1 else ctfail("native installer: nothing was changed: " + prefix + " is in use by " + h.list + "\n")
+fn iu_hold_now(prefix) = fs_write_sync(iu_mark(prefix), str(os_getpid()) + "\n")
+fn ni_held(req) =
+    if req.prefix == "" or os_getenv("LUME_INSTALL_HELD") != "" or fs_path_exists(req.prefix) == 0 then ni_main(req)
+    else let h = ni_hold(req.prefix) in let r = ni_main(req) in let z = iu_free(req.prefix) in r
+fn ni_dispatch(input) = ni_checked(ni_held(ni_request(input)))
 
+## --user: the installation of a person who writes programs (userpkg.src), the usual form: the tools, the library, stdlib, the examples and the
+## manual, no source of the compiler. The package is made beside the prefix, checked against its list, and put in place; what was there goes to
+## <prefix>/previous. The whole tree (--prefix alone) is for who maintains Lume.
+fn ni_flag_on(i, flag) = if i >= os_arg_count() then 0 else if os_arg_at(i) == flag then 1 else ni_flag_on(i + 1, flag)
+fn ni_user(prefix, root, delivery) =
+    let pkg = up_path(prefix) + ".pkg-" + str(os_getpid()) in
+    let m = up_make(root, pkg, delivery, 1) in
+    if m.err != "" then "cannot make the package of a user: " + m.err
+    else
+        let r = up_install(pkg, prefix) in
+        let z = hio_remove_tree(pkg) in
+        if r.err != "" then r.err
+        else "{\"ok\":true,\"installer\":\"lume-install-v1\",\"form\":\"user\",\"prefix\":\"" + prefix + "\",\"delivery\":\"" + r.delivery + "\",\"files\":" + str(r.n) + ",\"library_modules\":" + str(up_len(m.mods, 0)) + ",\"manifest_sha256\":\"sha256:" + r.sha + "\"}"
 fn ni_arg0_idx() = if os_arg_count() >= 2 and os_arg_at(1) == "--" then 2 else 1
 fn ni_cli_flag(i, flag, def) = if i + 1 >= os_arg_count() then def else if os_arg_at(i) == flag then os_arg_at(i + 1) else ni_cli_flag(i + 1, flag, def)
-fn ni_entry() = let idx = ni_arg0_idx() in if os_arg_count() > idx and os_arg_at(idx) == "--write-manifest" then let pfx = if os_arg_count() > idx + 1 then os_arg_at(idx + 1) else "." in let digest = ni_manifest(pfx) in "{\"ok\":true,\"installer\":\"lume-install-v1\",\"prefix\":\"" + pfx + "\",\"manifest_sha256\":\"sha256:" + digest + "\"}" else if os_arg_count() > idx and ni_cli_flag(idx, "--prefix", "") != "" then ni_main({prefix: ni_cli_flag(idx, "--prefix", ""), root: ni_cli_flag(idx, "--from-local", "."), bin: ni_cli_flag(idx, "--from-dir", "build/bin")}) else if os_arg_count() > idx then ctfail("usage: install.src [--write-manifest [prefix] | --prefix <dir> [--from-local <root>] [--from-dir <bin>]]\n") else ni_dispatch(readall())
+fn ni_entry() = let idx = ni_arg0_idx() in if os_arg_count() > idx and os_arg_at(idx) == "--write-manifest" then let pfx = if os_arg_count() > idx + 1 then os_arg_at(idx + 1) else "." in let digest = ni_manifest(pfx) in "{\"ok\":true,\"installer\":\"lume-install-v1\",\"prefix\":\"" + pfx + "\",\"manifest_sha256\":\"sha256:" + digest + "\"}" else if ni_cli_flag(idx, "--hold", "") != "" then (let h = ni_hold(ni_cli_flag(idx, "--hold", "")) in "held") else if ni_cli_flag(idx, "--free", "") != "" then (let f = iu_free(ni_cli_flag(idx, "--free", "")) in "free") else if ni_flag_on(idx, "--user") == 1 and ni_cli_flag(idx, "--prefix", "") != "" then ni_checked(ni_user(ni_cli_flag(idx, "--prefix", ""), ni_cli_flag(idx, "--from-local", "."), ni_cli_flag(idx, "--delivery", ""))) else if os_arg_count() > idx and ni_cli_flag(idx, "--prefix", "") != "" then ni_checked(ni_held({prefix: ni_cli_flag(idx, "--prefix", ""), root: ni_cli_flag(idx, "--from-local", "."), bin: ni_cli_flag(idx, "--from-dir", "build/bin")})) else if os_arg_count() > idx then ctfail("usage: install.src [--write-manifest [prefix] | --prefix <dir> [--from-local <root>] [--from-dir <bin>] | --user --prefix <dir> [--from-local <root>] [--delivery <text>] | --hold <dir> | --free <dir>]\n") else ni_dispatch(readall())
 
 fn test_request_reads_all_install_modes() = let req = ni_request("@prefix /tmp/lume\n@from-local /work/lume\n@from-dir /work/lume/build/bin\n") in req.prefix == "/tmp/lume" and req.root == "/work/lume" and req.bin == "/work/lume/build/bin"
 fn test_binary_set_contains_cross_target_probes() = let names = ni_binary_names() in ni_install_binary("/definitely/missing", "/definitely/missing", "lume-target-check.exe") == 0
@@ -78,9 +159,12 @@ fn ni_has(names, name) = match names
     Nil        => 0
     Cons(h, t) => if h == name then 1 else ni_has(t, name)
 ## every tool a Wave 14 command dispatches to is installed and hashed, with the sources it is rebuilt from
-fn test_wave14_tools_are_installed_and_hashed() = let b = ni_binary_names() in let w = ni_source_names_wave14() in ni_has(b, "lstack") == 1 and ni_has(b, "lsmt") == 1 and ni_has(b, "ltv_rt") == 1 and ni_has(b, "lx509") == 1 and ni_has(b, "lquery") == 1 and ni_has(w, "lquery.src") == 1 and ni_has(b, "ltv") == 1 and ni_has(b, "lmcdc") == 1 and ni_has(b, "lsafety_envelope") == 1 and ni_has(w, "lx509.src") == 1 and ni_has(w, "lrv32_lowered.src") == 1 and ni_has(b, "native_driver_gate") == 0
+fn test_wave14_tools_are_installed_and_hashed() = let b = ni_binary_names() in let w = ni_source_names_wave14() in ni_has(b, "lstack") == 1 and ni_has(b, "lsmt") == 1 and ni_has(b, "ltv_rt") == 1 and ni_has(b, "lx509") == 1 and ni_has(b, "lquery") == 1 and ni_has(w, "lquery.src") == 1 and ni_has(b, "ltv") == 1 and ni_has(b, "lmcdc") == 1 and ni_has(b, "lsafety_envelope") == 1 and ni_has(w, "lx509.src") == 1 and ni_has(w, "lrv32_lowered.src") == 1 and ni_has(b, "native_driver_gate") == 1 and ni_has(b, "tv_gate") == 1 and ni_has(b, "smt_cert_gate") == 1
+fn test_clear_removes_or_moves_aside() = let p = "ni_clear_probe" + str(os_getpid()) in let w = fs_write_sync(p, "x") in ni_clear(p) == 0 and fs_path_exists(p) == 0 and ni_clear(p) == 0
 fn test_same_file_copy_and_same_root_install_are_safe() = ni_copy("/tmp/same_path_probe", "/tmp/same_path_probe") == 0 and ni_copy_optional("/tmp/same_path_probe", "/tmp/same_path_probe") == 0
 ## a tool is found under its own name or with the host executable extension; a missing tool is not installed
 fn test_host_name_finds_exe_tools() = let d = "ni_host_name_probe" + str(os_getpid()) in let m = fs_mkdir(d) in let w = fs_write_sync(d + "/tool.exe", "x") in let a = ni_host_name(d, "tool") in let b = ni_host_name(d, "none") in let z1 = fs_remove(d + "/tool.exe") in let z2 = fs_rmdir(d) in a == "tool.exe" and b == ""
+## the amalgam-shadow guard drops a stale lumec.lume left next to a real lumec.src when the source no longer ships it
+fn test_prune_amalgam_shadow_drops_stale_demo() = let p = "ni_prune_probe" + str(os_getpid()) in let m1 = fs_mkdir(p) in let m2 = fs_mkdir(p + "/compiler") in let m3 = fs_mkdir(p + "/compiler/stage1") in let w1 = fs_write_sync(p + "/compiler/stage1/lumec.lume", "use std.io") in let w2 = fs_write_sync(p + "/compiler/stage1/lumec.src", "amalgam") in let r = ni_prune_amalgam_shadow(p + "/nosrc", p) in let gone = fs_path_exists(p + "/compiler/stage1/lumec.lume") in let kept = fs_path_exists(p + "/compiler/stage1/lumec.src") in let z1 = fs_remove(p + "/compiler/stage1/lumec.src") in let z3 = fs_rmdir(p + "/compiler/stage1") in let z4 = fs_rmdir(p + "/compiler") in let z5 = fs_rmdir(p) in r == 0 and gone == 0 and kept == 1
 
 print ni_entry()

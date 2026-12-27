@@ -1,0 +1,2236 @@
+## wasmrun.src -- WebAssembly inside a Lume program (`use std/wasmrun`): plugins of others, each in a memory of its own, with a limit of work, of time and
+## of memory. The reader, the check of the module, the compiler to a compact form and the machine that runs it are Lume; nothing is installed.
+##
+##   let r = wasm_load(bytes) in                      {ok, err, at, mod}: the module read and checked whole; at: the byte of the error
+##   let p = wasm_new(r.mod, imports, wasm_limits()) in    {ok, err, kind, code, inst}: memory, tables and globals made, the start function run
+##   let a = wasm_call(p.inst, "add", [I32(2), I32(3)]) in  {ok, err, kind, code, vals, bits}
+##
+## WHAT IS RUN: WebAssembly 2.0 without vectors: all of 1.0, sign extension, float to int that saturates, several results, bulk memory, reference
+## types, imported and exported mutable globals. Tail calls (`return_call`, `return_call_indirect`) take no room on the stack inside one instance. Vectors (SIMD), threads, garbage collection, several memories and 64-bit memories are
+## refused by wasm_load, which names what the module asks for.
+## Exceptions: `try`, `catch`, `throw` and `rethrow` with tags that carry no value, in a module that declares one tag, which is what `lume build --target wasm32-web-dom`
+## writes. A failure that no `catch` takes ends the call with kind "throw"; a trap is no exception and no `catch` sees it. Other forms are refused by wasm_load.
+##
+## VALUES: I32(n) I64(n) (whole numbers with a sign), F32(x) F64(x), FuncRef(n) ExternRef(n) (n is -1 for null; the number of an ExternRef is the
+## program's own, FuncRef numbers come from the store). wasm_call_bits(inst, name, [ints]) takes and gives the bits themselves.
+##
+## IMPORTS: a list of wasm_import(module, name, what). what: wasm_fn("ii:i", fn(m, vals) => [..]) (letters: i i32, I i64, f f32, F f64, r funcref, e externref),
+## wasm_fn_bits(..) the same with bare numbers, wasm_export(inst, name) of another instance of the same store, wasm_memory(store, min, max),
+## wasm_table(store, "r", min, max), wasm_global(store, value, mutable). m is the instance that calls: wasm_mem_text(m, at, n) reads what it points to.
+## A function of the host that stops (ctfail, an index outside a list, ..) ends the call with kind "host" and the program goes on.
+##
+## LIMITS: {wasm_limits() with fuel: .., ms: .., pages: .., table: .., depth: ..}, always in force, for each call from the program with all it starts:
+##   fuel   instructions (a copy or a fill counts one for each 8 bytes)     ms     time by the clock, looked at about every million instructions
+##   pages  of 64 KB, all the memories of the store together                table  places, all its tables together        depth  calls inside calls
+## memory.grow and table.grow over the limit answer -1 to the module, as WebAssembly wants; a module that starts with more is refused.
+##
+## AFTER A FAILURE (kind): "trap" the module did what is not allowed, or called too deep; "throw" an exception nobody took; "host"; "exit" (proc_exit, wasm_exit; code): the instance may be used
+## again, and its memory is as the failure left it. "fuel" and "time": the work was cut in the middle, the store is dead and each later call answers kind "dead":
+## make a new instance (the module is checked once and used many times). "use": the call itself was wrong (no such export, wrong values), nothing ran.
+##
+## STORES: wasm_new makes a store for one instance, which nothing else can reach. wasm_store(limits) and wasm_new_in(store, mod, imports) put several
+## instances in one, to link them by their exports.
+##
+## PROGRAMS (WASI preview 1): wasi_run(mod, {wasi_options() with args: [..], env: [{k, v}], stdin: ".."}, limits) runs `_start` and answers {ok, code, out, errs,
+## err, kind}. They see their arguments, the clocks, random bytes and three streams; no file and no network.
+## A program of Lume built with `--target wasm32-web-dom` runs the same way: wasi_run answers what it asks the page for, as far as it needs no page.
+use std/utf8
+use std/map
+use std/time
+
+pub type WasmVal = enum I32(n: int) | I64(n: int) | F32(x: any) | F64(x: any) | FuncRef(n: int) | ExternRef(n: int)
+type WasmExt = enum WzFunc(st: int, id: int) | WzHost(sig: any, f: any, raw: int) | WzTable(st: int, t: any) | WzMem(st: int, m: any) | WzGlob(st: int, slot: int, ty: int, mut_: int)
+
+## --- small things -------------------------------------------------------------------------------------------------------------------
+fn wz_g(s, i) = buf_get_u64le(s, i * 8)
+fn wz_p(s, i, v) = buf_set_u64le(s, i * 8, v)
+fn wz_zx(v) = bit_and(v, 4294967295)
+fn wz_sx(v) = let x = bit_and(v, 4294967295) in if x >= 2147483648 then x - 4294967296 else x
+fn wz_u4(b, i) = buf_get(b, i) + buf_get(b, i + 1) * 256 + buf_get(b, i + 2) * 65536 + buf_get(b, i + 3) * 16777216
+fn wz_min64() = 0 - 9223372036854775807 - 1
+fn wz_try(f) = if (unsafe __lume_try_begin()) == 0 then (let v = f(0) in let z = __lume_try_end() in {v: [v], err: ""}) else {v: Nil, err: __lume_try_msg()}
+fn wz_trim(s) = let n = count(s) in if n > 0 and ord_at(s, n - 1) == 10 then slice(s, 0, n - 1) else s
+fn wz_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wz_rev(t, Cons(h, acc))
+fn wz_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => wz_len(t, n + 1)
+fn wz_nth(xs, k) = match xs
+    Nil        => ctfail("wasmrun: no such item\n")
+    Cons(h, t) => if k == 0 then h else wz_nth(t, k - 1)
+## the buffer of the cell with room for n bytes, the old ones kept
+fn wz_fit(c, n) = let b = c.get() in if buf_len(b) >= n then 0 else let nb = buf_new(n + n / 2 + 64) in let z = buf_copy(nb, 0, b, 0, buf_len(b)) in let w = c.set(nb) in 0
+
+## --- the state while a module is read: numbers in one buffer ------------------------------------------------------------------------------
+##  0 position | 1 end of the part being read | 2 end of the code written | 3 operands | 4 open blocks | 5 instructions not paid yet | 6 locals (operands begin there)
+##  7 most operands | 8 the last instruction written, when its result is the operand on top, or -1 | 9 its number when it compares, or 0 | 10 below it every
+##  operand is in its own place | 11 nothing runs here | 12 type 13 kind 14 value 15 place of the operand taken | 16 work left | 17 functions 18 of them
+##  imported | 19 types | 20 tables | 21 memories | 22 globals 23 imported | 24 segments of elements 25 of data (-1: the module does not say) | 26 calls to fill in |
+##  27 function | 28 where the instruction began | 29 .. 32 a test | 33 start | 34 items of elements | 35 data segments read | 36, 37 memory min max | 38, 39 a constant
+##  40 imports | 41 exports | 42 tags | 43 handlers
+fn wz_no(c, m) = ctfail(m + "\n")
+fn wz_bad(c, m) = let z = wz_p(c.s, 0, wz_g(c.s, 28)) in ctfail(m + "\n")
+fn wz_work(c, n) = let w = wz_g(c.s, 16) - n in let z = wz_p(c.s, 16, w) in if w < 0 then wz_no(c, "the module is too complex: its check would take too long") else 0
+fn wz_byte(c) =
+    let p = wz_g(c.s, 0) in
+    if p >= wz_g(c.s, 1) then
+        wz_no(c, "unexpected end")
+    else
+        let z = wz_p(c.s, 0, p + 1) in
+        buf_get(c.b, p)
+fn wz_left(c) = wz_g(c.s, 1) - wz_g(c.s, 0)
+fn wz_skip(c, n) = let p = wz_g(c.s, 0) in if n > wz_left(c) then wz_no(c, "unexpected end") else let z = wz_p(c.s, 0, p + n) in p
+fn wz_u32(c) = let v = wz_byte(c) in if v < 128 then v else wz_u32g(c, 7, v - 128)
+fn wz_u32g(c, k, acc) =
+    let v = wz_byte(c) in
+    if k == 28 and v > 15 then
+        wz_no(c, if v >= 128 then "integer representation too long" else "integer too large")
+    else if v < 128 then
+        acc + bit_shl(v, k)
+    else
+        wz_u32g(c, k + 7, acc + bit_shl(v - 128, k))
+## a number with a sign in n bits
+fn wz_sleb(c, n) = wz_slebg(c, n, 0, 0)
+fn wz_slebg(c, n, k, acc) =
+    let v = wz_byte(c) in
+    let a = bit_or(acc, bit_shl(bit_and(v, 127), k)) in
+    if k + 7 >= n then
+        let top = bit_shr(bit_and(v, 127), n - k - 1) in
+        if v >= 128 then
+            wz_no(c, "integer representation too long")
+        else if top == 0 then
+            a
+        else if top == bit_shl(1, 8 - n + k) - 1 then
+            (if k + 7 >= 64 then a else bit_or(a, bit_shl(0 - 1, k + 7)))
+        else
+            wz_no(c, "integer too large")
+    else if v >= 128 then
+        wz_slebg(c, n, k + 7, a)
+    else if v >= 64 then
+        bit_or(a, bit_shl(0 - 1, k + 7))
+    else
+        a
+## how many things follow: each takes a byte at least
+fn wz_count(c, what) = let n = wz_u32(c) in if n > wz_left(c) then wz_no(c, "unexpected end: more " + what + " than the module has bytes") else n
+fn wz_name(c) =
+    let n = wz_u32(c) in
+    let p = wz_skip(c, n) in
+    let s = buf_to_str(c.b, p, n) in
+    if utf8_check(s) >= 0 then
+        let z = wz_p(c.s, 0, p) in
+        wz_no(c, "malformed UTF-8 encoding")
+    else
+        {at: p, n: n, s: s}
+fn wz_vt(c) = let t = wz_byte(c) in if wz_isvt(t) then t else let z = wz_p(c.s, 0, wz_g(c.s, 0) - 1) in wz_novt(c, t)
+## the type of a null: one of the two, not the number of a type
+fn wz_ht(c) = let p = wz_g(c.s, 0) in if p < wz_g(c.s, 1) and buf_get(c.b, p) < wz_g(c.s, 19) then wz_no(c, "typed function references are not supported") else wz_rt(c)
+fn wz_isvt(t) = t == 127 or t == 126 or t == 125 or t == 124 or t == 112 or t == 111
+fn wz_novt(c, t) = wz_no(c, if t == 123 then "vectors (SIMD) are not supported" else if t == 99 or t == 100 then "typed function references are not supported" else if t >= 104 and t <= 116 then "garbage collection and exceptions are not supported" else "malformed value type")
+fn wz_rt(c) = let t = wz_vt(c) in if t == 112 or t == 111 then t else let z = wz_p(c.s, 0, wz_g(c.s, 0) - 1) in wz_no(c, "malformed reference type")
+fn wz_tname(t) = if t == 127 then "i32" else if t == 126 then "i64" else if t == 125 then "f32" else if t == 124 then "f64" else if t == 112 then "funcref" else if t == 111 then "externref" else "unknown"
+
+## --- the sections ------------------------------------------------------------------------------------------------------------------------
+fn wz_parse(c) =
+    let n = buf_len(c.b) in
+    let a = if n < 4 or wz_u4(c.b, 0) != 1836278016 then wz_no(c, "magic header not detected") else 0 in
+    let z = wz_p(c.s, 0, 4) in
+    let d = if n < 8 or wz_u4(c.b, 4) != 1 then wz_no(c, if n >= 8 and buf_get(c.b, 6) != 0 then "components are not supported, only modules" else "unknown binary version") else 0 in
+    let z2 = wz_p(c.s, 0, 8) in
+    let e = wz_secs(c, 0) in
+    let g = if wz_g(c.s, 17) - wz_g(c.s, 18) != wz_g(c.s, 27) then wz_no(c, "function and code section have inconsistent lengths") else 0 in
+    if wz_g(c.s, 25) >= 0 and wz_g(c.s, 25) != wz_g(c.s, 35) then wz_no(c, "data count and data section have inconsistent lengths") else 0
+fn wz_secs(c, last) =
+    let n = buf_len(c.b) in
+    let z = wz_p(c.s, 1, n) in
+    if wz_g(c.s, 0) >= n then
+        0
+    else
+        let at_ = wz_g(c.s, 0) in
+        let id = wz_byte(c) in
+        let size = wz_u32(c) in
+        let r = if id == 0 then last else if id == 12 then 19 else if id == 13 then 11 else id * 2 in
+        if size > wz_left(c) then
+            wz_no(c, "length out of bounds")
+        else if id > 13 then
+            let y = wz_p(c.s, 0, at_) in
+            wz_no(c, "malformed section id")
+        else if id != 0 and r <= last then
+            let y = wz_p(c.s, 0, at_) in
+            wz_no(c, "unexpected content after last section")
+        else
+            let e = wz_g(c.s, 0) + size in
+            let y = wz_p(c.s, 1, e) in
+            let w = wz_sec(c, id) in
+            if wz_g(c.s, 0) != e then wz_no(c, "section size mismatch") else wz_secs(c, r)
+fn wz_sec(c, id) =
+    if id == 0 then
+        let a = wz_name(c) in
+        wz_skip(c, wz_left(c))
+    else
+        let n = if id == 8 or id == 12 then 0 else wz_count(c, "items") in
+        if id == 1 then
+            let a = wz_p(c.s, 19, n) in
+            let b = c.ty.set(buf_new(n * 32)) in
+            wz_types(c, 0, n)
+        else if id == 2 then
+            let a = wz_p(c.s, 40, n) in
+            let b = c.im.set(buf_new(n * 64)) in
+            wz_imps(c, 0, n)
+        else if id == 3 then
+            let f0 = wz_g(c.s, 18) in
+            let a = wz_p(c.s, 17, f0 + n) in
+            let b = wz_fit(c.fu, (f0 + n) * 8) in
+            wz_funs(c, f0, f0 + n)
+        else if id == 4 then
+            wz_tables(c, n)
+        else if id == 5 then
+            wz_mems(c, n)
+        else if id == 6 then
+            wz_globs(c, n)
+        else if id == 7 then
+            let a = wz_p(c.s, 41, n) in
+            let b = c.ex.set(buf_new(n * 32)) in
+            wz_exps(c, 0, n, map_new())
+        else if id == 8 then
+            let at_ = wz_g(c.s, 0) in
+            let f = wz_u32(c) in
+            let z = wz_p(c.s, 28, at_) in
+            let a = wz_fun_ok(c, f) in
+            let t = wz_ty(c, wz_g(c.fu.get(), f)) in
+            if t.np != 0 or t.nr != 0 then wz_bad(c, "start function: it takes values or gives them") else wz_p(c.s, 33, f)
+        else if id == 9 then
+            let a = wz_p(c.s, 24, n) in
+            let b = c.el.set(buf_new(n * 64)) in
+            wz_elems(c, 0, n)
+        else if id == 12 then
+            wz_p(c.s, 25, wz_u32(c))
+        else if id == 13 then
+            let a = if n > 1 then wz_no(c, "exceptions with more than one tag are not supported") else wz_p(c.s, 42, n) in
+            wz_tags(c, n)
+        else if id == 10 then
+            wz_codes(c, n)
+        else
+            let a = wz_p(c.s, 35, n) in
+            let b = c.da.set(buf_new(n * 64)) in
+            wz_datas(c, 0, n)
+fn wz_types(c, i, n) =
+    if i >= n then
+        0
+    else
+        let k = wz_byte(c) in
+        if k != 96 then
+            let z = wz_p(c.s, 0, wz_g(c.s, 0) - 1) in
+            wz_no(c, if k == 94 or k == 95 or k == 80 or k == 79 or k == 78 then "types of garbage collection are not supported" else "malformed type: a function type begins with 0x60")
+        else
+            let np = wz_count(c, "types") in
+            let po = wz_vts(c, np) in
+            let nr = wz_count(c, "types") in
+            let ro = wz_vts(c, nr) in
+            if np > 1000 or nr > 1000 then
+                wz_no(c, "a function with more than 1000 parameters or results")
+            else
+                let t = c.ty.get() in
+                let a = wz_p(t, i * 4, np) in
+                let b = wz_p(t, i * 4 + 1, po) in
+                let d = wz_p(t, i * 4 + 2, nr) in
+                let e = wz_p(t, i * 4 + 3, ro) in
+                wz_types(c, i + 1, n)
+fn wz_vts(c, n) = let p = wz_g(c.s, 0) in let z = wz_vtsg(c, n) in p
+fn wz_vtsg(c, n) = if n <= 0 then 0 else let t = wz_vt(c) in wz_vtsg(c, n - 1)
+fn wz_ty(c, i) = let t = c.ty.get() in {np: wz_g(t, i * 4), po: wz_g(t, i * 4 + 1), nr: wz_g(t, i * 4 + 2), ro: wz_g(t, i * 4 + 3)}
+fn wz_tidx(c) = let p = wz_g(c.s, 0) in let i = wz_u32(c) in if i >= wz_g(c.s, 19) then (let z = wz_p(c.s, 0, p) in wz_no(c, "unknown type " + str(i))) else i
+## {min, max}: max -1 when there is none
+fn wz_lims(c, top, mem) =
+    let f = wz_byte(c) in
+    if f > 1 then
+        let z = wz_p(c.s, 0, wz_g(c.s, 0) - 1) in
+        wz_no(c, if f == 2 or f == 3 then "shared memories (threads) are not supported" else if f >= 4 and f <= 7 then "64-bit memories are not supported" else "malformed limits flags")
+    else
+        let a = wz_u32(c) in
+        let b = if f == 1 then wz_u32(c) else 0 - 1 in
+        if a > top or b > top then
+            wz_no(c, "memory size must be at most 65536 pages (4 GiB)")
+        else if b >= 0 and a > b then
+            wz_no(c, "size minimum must not be greater than maximum")
+        else
+            {min: a, max: b}
+fn wz_mut(c) = let m = wz_byte(c) in if m > 1 then wz_no(c, "malformed mutability") else m
+fn wz_addtab(c, t, l) =
+    let i = wz_g(c.s, 20) in
+    let z = wz_fit(c.tb, (i + 1) * 24) in
+    let b = c.tb.get() in
+    let y = wz_p(b, i * 3, t) in
+    let x = wz_p(b, i * 3 + 1, l.min) in
+    let w = wz_p(b, i * 3 + 2, l.max) in
+    if i >= 100 then wz_no(c, "more than 100 tables") else wz_p(c.s, 20, i + 1)
+fn wz_addmem(c, l) =
+    if wz_g(c.s, 21) > 0 then
+        wz_no(c, "multiple memories are not supported")
+    else
+        let a = wz_p(c.s, 36, l.min) in
+        let b = wz_p(c.s, 37, l.max) in
+        wz_p(c.s, 21, 1)
+fn wz_addglob(c, t, m, k, v) =
+    let i = wz_g(c.s, 22) in
+    let z = wz_fit(c.gl, (i + 1) * 32) in
+    let b = c.gl.get() in
+    let y = wz_p(b, i * 4, t) in
+    let x = wz_p(b, i * 4 + 1, m) in
+    let w = wz_p(b, i * 4 + 2, k) in
+    let u = wz_p(b, i * 4 + 3, v) in
+    wz_p(c.s, 22, i + 1)
+fn wz_imps(c, i, n) =
+    if i >= n then
+        0
+    else
+        let a = wz_name(c) in
+        let b = wz_name(c) in
+        let k = wz_byte(c) in
+        let r = wz_impk(c, k) in
+        let t = c.im.get() in
+        let z1 = wz_p(t, i * 8, a.at) in
+        let z2 = wz_p(t, i * 8 + 1, a.n) in
+        let z3 = wz_p(t, i * 8 + 2, b.at) in
+        let z4 = wz_p(t, i * 8 + 3, b.n) in
+        let z5 = wz_p(t, i * 8 + 4, k) in
+        let z6 = wz_p(t, i * 8 + 5, r.a) in
+        let z7 = wz_p(t, i * 8 + 6, r.b) in
+        let z8 = wz_p(t, i * 8 + 7, r.c) in
+        wz_imps(c, i + 1, n)
+fn wz_impk(c, k) =
+    if k == 0 then
+        let t = wz_tidx(c) in
+        let i = wz_g(c.s, 17) in
+        let a = wz_fit(c.fu, (i + 1) * 8) in
+        let b = wz_p(c.fu.get(), i, t) in
+        let d = wz_p(c.s, 17, i + 1) in
+        let e = wz_p(c.s, 18, i + 1) in
+        {a: t, b: 0, c: 0}
+    else if k == 1 then
+        let t = wz_rt(c) in
+        let l = wz_lims(c, 4294967295, 0) in
+        let z = wz_addtab(c, t, l) in
+        {a: t, b: l.min, c: l.max}
+    else if k == 2 then
+        let l = wz_lims(c, 65536, 1) in
+        let z = wz_addmem(c, l) in
+        {a: 0, b: l.min, c: l.max}
+    else if k == 3 then
+        let t = wz_vt(c) in
+        let m = wz_mut(c) in
+        let z = wz_addglob(c, t, m, 0, 0) in
+        let y = wz_p(c.s, 23, wz_g(c.s, 22)) in
+        {a: t, b: m, c: 0}
+    else
+        wz_no(c, if k == 4 then "exceptions (an import of a tag) are not supported" else "malformed import kind")
+fn wz_tags(c, n) =
+    if n <= 0 then
+        0
+    else
+        let a = wz_byte(c) in
+        let t = wz_ty(c, wz_tidx(c)) in
+        if a != 0 then wz_no(c, "malformed tag") else if t.nr != 0 then wz_no(c, "a tag gives no result") else if t.np != 0 then wz_no(c, "exceptions that carry values are not supported") else wz_tags(c, n - 1)
+fn wz_funs(c, i, n) = if i >= n then 0 else let z = wz_p(c.fu.get(), i, wz_tidx(c)) in wz_funs(c, i + 1, n)
+fn wz_tables(c, n) =
+    if n <= 0 then
+        0
+    else
+        let t = wz_rt(c) in
+        let l = wz_lims(c, 4294967295, 0) in
+        let z = wz_addtab(c, t, l) in
+        wz_tables(c, n - 1)
+fn wz_mems(c, n) = if n <= 0 then 0 else let l = wz_lims(c, 65536, 1) in let z = wz_addmem(c, l) in wz_mems(c, n - 1)
+fn wz_globs(c, n) =
+    if n <= 0 then
+        0
+    else
+        let t = wz_vt(c) in
+        let m = wz_mut(c) in
+        let e = wz_const(c, t) in
+        let z = wz_addglob(c, t, m, wz_g(c.s, 38), wz_g(c.s, 39)) in
+        wz_globs(c, n - 1)
+fn wz_fun_ok(c, f) = if f >= wz_g(c.s, 17) then wz_bad(c, "unknown function " + str(f)) else 0
+fn wz_refer(c, f) = let a = wz_fun_ok(c, f) in let b = wz_fit(c.rf, wz_g(c.s, 17)) in let z = buf_set(c.rf.get(), f, 1) in f
+## a constant expression of the type t: what it is goes to 38 (0 the bits of 39, 1 the global 39, 2 the function 39)
+fn wz_const(c, t) =
+    let z = wz_p(c.s, 28, wz_g(c.s, 0)) in
+    let op = wz_byte(c) in
+    let r = (if op == 65 then wz_cset(c, 127, 0, wz_sleb(c, 32)) else if op == 66 then wz_cset(c, 126, 0, wz_sleb(c, 64)) else if op == 67 then (let p = wz_skip(c, 4) in wz_cset(c, 125, 0, wz_u4(c.b, p))) else if op == 68 then (let p = wz_skip(c, 8) in wz_cset(c, 124, 0, buf_get_u64le(c.b, p))) else if op == 35 then wz_cglob(c, wz_u32(c)) else if op == 208 then (let k = wz_ht(c) in wz_cset(c, k, 0, 0)) else if op == 210 then (let f = wz_refer(c, wz_u32(c)) in wz_cset(c, 112, 2, f)) else if op == 11 then wz_bad(c, "type mismatch: an empty constant expression") else wz_bad(c, "constant expression required")) in
+    if r != t then
+        wz_bad(c, "type mismatch: a constant of type " + wz_tname(r) + " where " + wz_tname(t) + " is needed")
+    else
+        let y = wz_p(c.s, 28, wz_g(c.s, 0)) in
+        let e = wz_byte(c) in
+        if e == 11 then 0 else if e == 65 or e == 66 or e == 67 or e == 68 or e == 35 or e == 208 or e == 210 then wz_bad(c, "type mismatch: more than one value in a constant expression") else wz_bad(c, "constant expression required")
+fn wz_cset(c, t, k, v) = let a = wz_p(c.s, 38, k) in let b = wz_p(c.s, 39, v) in t
+fn wz_cglob(c, g) =
+    if g >= wz_g(c.s, 22) then
+        wz_bad(c, "unknown global " + str(g))
+    else if g >= wz_g(c.s, 23) then
+        wz_bad(c, "unknown global " + str(g) + ": a constant expression may only read an imported global")
+    else if wz_g(c.gl.get(), g * 4 + 1) != 0 then
+        wz_bad(c, "constant expression required: the global can change")
+    else
+        wz_cset(c, wz_g(c.gl.get(), g * 4), 1, g)
+fn wz_exps(c, i, n, m) =
+    if i >= n then
+        0
+    else
+        let p = wz_g(c.s, 0) in
+        let a = wz_name(c) in
+        let z = wz_p(c.s, 28, p) in
+        let k = wz_byte(c) in
+        let x = wz_u32(c) in
+        let top = if k == 0 then wz_g(c.s, 17) else if k == 1 then wz_g(c.s, 20) else if k == 2 then wz_g(c.s, 21) else if k == 3 then wz_g(c.s, 22) else wz_no(c, "malformed export kind") in
+        if map_has(m, a.s) == 1 then
+            wz_bad(c, "duplicate export name")
+        else if x >= top then
+            wz_bad(c, "unknown " + (if k == 0 then "function " else if k == 1 then "table " else if k == 2 then "memory " else "global ") + str(x))
+        else
+            let r = if k == 0 then wz_refer(c, x) else 0 in
+            let t = c.ex.get() in
+            let z1 = wz_p(t, i * 4, a.at) in
+            let z2 = wz_p(t, i * 4 + 1, a.n) in
+            let z3 = wz_p(t, i * 4 + 2, k) in
+            let z4 = wz_p(t, i * 4 + 3, x) in
+            wz_exps(c, i + 1, n, map_put(m, a.s, 1))
+## a segment: 0 mode (0 at the start, 1 when asked, 2 only declared) 1 table 2, 3 the place 4 type 5 items 6 the first one
+fn wz_elems(c, i, n) =
+    if i >= n then
+        0
+    else
+        let z = wz_p(c.s, 28, wz_g(c.s, 0)) in
+        let f = wz_u32(c) in
+        if f > 7 then
+            wz_bad(c, "malformed elements segment kind")
+        else
+            let mode = if f % 2 == 0 then 0 else if f % 4 == 1 then 1 else 2 in
+            let tab = if mode == 0 and f % 4 == 2 then wz_u32(c) else 0 in
+            let ok = if mode == 0 and tab >= wz_g(c.s, 20) then wz_bad(c, "unknown table " + str(tab)) else 0 in
+            let o = if mode == 0 then wz_const(c, 127) else wz_cset(c, 0, 0, 0) in
+            let ok_ = wz_g(c.s, 38) in
+            let ov = wz_g(c.s, 39) in
+            let ty = if f % 4 == 0 then 112 else if f >= 4 then wz_rt(c) else if wz_byte(c) != 0 then wz_no(c, "malformed element kind") else 112 in
+            let bad = if mode == 0 and wz_g(c.tb.get(), tab * 3) != ty then wz_bad(c, "type mismatch: elements of type " + wz_tname(ty) + " in a table of " + wz_tname(wz_g(c.tb.get(), tab * 3))) else 0 in
+            let m = wz_count(c, "elements") in
+            let first = wz_g(c.s, 34) in
+            let r = wz_fit(c.ei, (first + m) * 16) in
+            let w = wz_eitems(c, first, first + m, if f >= 4 then ty else 0) in
+            let z0 = wz_p(c.s, 34, first + m) in
+            let t = c.el.get() in
+            let z1 = wz_p(t, i * 8, mode) in
+            let z2 = wz_p(t, i * 8 + 1, tab) in
+            let z3 = wz_p(t, i * 8 + 2, ok_) in
+            let z4 = wz_p(t, i * 8 + 3, ov) in
+            let z5 = wz_p(t, i * 8 + 4, ty) in
+            let z6 = wz_p(t, i * 8 + 5, m) in
+            let z7 = wz_p(t, i * 8 + 6, first) in
+            wz_elems(c, i + 1, n)
+fn wz_eitems(c, i, n, ty) =
+    if i >= n then
+        0
+    else
+        let z = wz_p(c.s, 28, wz_g(c.s, 0)) in
+        let a = if ty == 0 then wz_cset(c, 112, 2, wz_refer(c, wz_u32(c))) else wz_const(c, ty) in
+        let b = c.ei.get() in
+        let y = wz_p(b, i * 2, wz_g(c.s, 38)) in
+        let x = wz_p(b, i * 2 + 1, wz_g(c.s, 39)) in
+        wz_eitems(c, i + 1, n, ty)
+## a segment: 0 mode 1, 2 the place 3 where its bytes are 4 how many
+fn wz_datas(c, i, n) =
+    if i >= n then
+        0
+    else
+        let z = wz_p(c.s, 28, wz_g(c.s, 0)) in
+        let f = wz_u32(c) in
+        let m = if f > 2 then wz_bad(c, "malformed data segment kind") else if f == 2 then wz_u32(c) else 0 in
+        let ok = if f != 1 and m >= wz_g(c.s, 21) then wz_bad(c, "unknown memory " + str(m)) else 0 in
+        let o = if f != 1 then wz_const(c, 127) else wz_cset(c, 0, 0, 0) in
+        let len = wz_u32(c) in
+        let p = wz_skip(c, len) in
+        let t = c.da.get() in
+        let z1 = wz_p(t, i * 8, if f == 1 then 1 else 0) in
+        let z2 = wz_p(t, i * 8 + 1, wz_g(c.s, 38)) in
+        let z3 = wz_p(t, i * 8 + 2, wz_g(c.s, 39)) in
+        let z4 = wz_p(t, i * 8 + 3, p) in
+        let z5 = wz_p(t, i * 8 + 4, len) in
+        wz_datas(c, i + 1, n)
+
+## --- the code: one pass that checks a function and writes it for the machine of rt_wexec.src ---------------------------------------------------
+## An operand has a type and a kind: 0 it is in its own place of the frame (after the locals), 1 it is still the local of the value, 2 it is still the
+## constant of the value. What is not in its place yet is one of the 32 on top. Where ways meet (a block begins or ends) every operand is in its place.
+fn wz_codes(c, n) =
+    let f0 = wz_g(c.s, 18) in
+    if n != wz_g(c.s, 17) - f0 then
+        wz_no(c, "function and code section have inconsistent lengths")
+    else
+        let a = wz_p(c.s, 16, (buf_len(c.b)) * 10 + 4000000) in
+        let b = c.fo.set(buf_new(wz_g(c.s, 17) * 8 + 8)) in
+        let d = wz_fit(c.rf, wz_g(c.s, 17)) in
+        let e = wz_fit(c.out, buf_len(c.b) * 8 + 256) in
+        let g = wz_code1(c, f0, f0 + n) in
+        let h = wz_calls(c, 0, wz_g(c.s, 26)) in
+        wz_p(c.s, 27, n)
+## the calls of functions written later
+fn wz_calls(c, i, n) =
+    if i >= n then
+        0
+    else
+        let r = c.rl.get() in
+        let at_ = wz_g(r, i * 2) in
+        let z = buf_set_u64le(c.out.get(), at_ + 16, wz_g(c.fo.get(), wz_g(r, i * 2 + 1)) - at_) in
+        wz_calls(c, i + 1, n)
+fn wz_code1(c, i, n) =
+    if i >= n then
+        0
+    else
+        let e0 = wz_g(c.s, 1) in
+        let size = wz_u32(c) in
+        if size > wz_left(c) then
+            wz_no(c, "unexpected end: the body of a function is longer than the section")
+        else
+            let e = wz_g(c.s, 0) + size in
+            let z = wz_p(c.s, 1, e) in
+            let t = wz_ty(c, wz_g(c.fu.get(), i)) in
+            let a = wz_lcopy(c, t.po, 0, t.np) in
+            let g = wz_count(c, "groups of locals") in
+            let nl = wz_locals(c, g, t.np) in
+            let at_ = wz_g(c.s, 2) in
+            let b1 = wz_p(c.fo.get(), i, at_) in
+            let b2 = wz_p(c.s, 3, 0) in
+            let b3 = wz_p(c.s, 4, 0) in
+            let b4 = wz_p(c.s, 5, 1 + (nl - t.np) / 4) in
+            let b5 = wz_p(c.s, 6, nl) in
+            let b6 = wz_p(c.s, 7, 0) in
+            let b7 = wz_p(c.s, 8, 0 - 1) in
+            let b8 = wz_p(c.s, 9, 0) in
+            let b9 = wz_p(c.s, 10, 0) in
+            let b10 = wz_p(c.s, 11, 0) in
+            let b11 = wz_p(c.s, 27, i) in
+            let h = wz_in3(c, 1039, t.np * 8, nl * 8, 0) in
+            let k = wz_open(c, 0, {np: 0, po: 0, nr: t.nr, ro: t.ro}, 0) in
+            let r = wz_ops(c) in
+            let hi = wz_g(c.s, 7) in
+            let y = buf_set_u64le(c.out.get(), at_ + 16, (if nl + hi > t.nr then nl + hi else t.nr) * 8) in
+            if wz_g(c.s, 0) != e then
+                wz_no(c, "END opcode expected: the body of a function goes on after its end")
+            else if wz_g(c.s, 2) > 1073741824 then
+                wz_no(c, "the module is too large")
+            else
+                let x = wz_p(c.s, 1, e0) in
+                wz_code1(c, i + 1, n)
+fn wz_lcopy(c, po, i, n) = let z = wz_work(c, n) in let y = buf_copy(c.lt, i, c.b, po, n) in 0
+fn wz_locals(c, g, n) =
+    if g <= 0 then
+        n
+    else
+        let k = wz_u32(c) in
+        let t = wz_vt(c) in
+        if n + k > 50000 then
+            wz_no(c, "too many locals")
+        else
+            let w = wz_work(c, k) in
+            let z = wz_lfill(c.lt, n, n + k, t) in
+            wz_locals(c, g - 1, n + k)
+fn wz_lfill(b, i, n, t) = if i >= n then 0 else let z = buf_set(b, i, t) in wz_lfill(b, i + 1, n, t)
+
+## --- writing instructions: h | x8, x12 | w16 | w24. Where nothing runs nothing is written ----------------------------------------------------------
+fn wz_room(c, n) = if wz_g(c.s, 2) + n > buf_len(c.out.get()) then wz_fit(c.out, wz_g(c.s, 2) * 2 + n) else 0
+fn wz_in2(c, num, x, y) =
+    if wz_g(c.s, 11) == 1 then
+        0
+    else
+        let r = wz_room(c, 64) in
+        let o = c.out.get() in
+        let p = wz_g(c.s, 2) in
+        let a = buf_set_u64le(o, p, wz_g(c.tab, num)) in
+        let b = buf_set_u64le(o, p + 8, x + y * 4294967296) in
+        let d = wz_p(c.s, 8, 0 - 1) in
+        let e = wz_p(c.s, 2, p + 16) in
+        p
+fn wz_in3(c, num, x, y, w) =
+    if wz_g(c.s, 11) == 1 then
+        0
+    else
+        let p = wz_in2(c, num, x, y) in
+        let a = buf_set_u64le(c.out.get(), p + 16, w) in
+        let e = wz_p(c.s, 2, p + 24) in
+        p
+fn wz_in4(c, num, x, y, w, v) =
+    if wz_g(c.s, 11) == 1 then
+        0
+    else
+        let p = wz_in3(c, num, x, y, w) in
+        let a = buf_set_u64le(c.out.get(), p + 24, v) in
+        let e = wz_p(c.s, 2, p + 32) in
+        p
+## the instruction at p gives the operand on top: a local.set after it may take it straight, a branch may take a comparison (cmp: its number)
+## the last instruction, when it made the operand just taken (which is in its place), or -1
+fn wz_last(c) = let li = wz_g(c.s, 8) in if li < 0 or wz_g(c.s, 13) != 0 or wz_g(c.s, 11) == 1 then 0 - 1 else if wz_u4(c.out.get(), li + 8) == wz_place(c, wz_g(c.s, 15)) then li else 0 - 1
+fn wz_made(c, p, cmp) = if wz_g(c.s, 11) == 1 then 0 else let a = wz_p(c.s, 8, p) in wz_p(c.s, 9, cmp)
+fn wz_place(c, i) = (wz_g(c.s, 6) + i) * 8
+fn wz_cost(c) = let v = wz_g(c.s, 5) in let z = wz_p(c.s, 5, 0) in v
+
+## --- operands ------------------------------------------------------------------------------------------------------------------------------
+fn wz_push(c, t, k, v) =
+    let h = wz_g(c.s, 3) in
+    if h >= 65536 then
+        wz_bad(c, "more than 65536 operands")
+    else
+        let k_ = if wz_g(c.s, 11) == 1 then 0 else k in
+        let a = buf_set(c.ot, h * 2, t) in
+        let b = buf_set(c.ot, h * 2 + 1, k_) in
+        let d = wz_p(c.s, 3, h + 1) in
+        let e = if h + 1 > wz_g(c.s, 7) then wz_p(c.s, 7, h + 1) else c.s in
+        let lz = wz_g(c.s, 10) in
+        if k_ == 0 then
+            (if lz == h then wz_push0(c.s, h + 1) else 0)
+        else
+            let f = wz_p(c.ov, h, v) in
+            if h - lz >= 32 then (let g = wz_mat(c, lz) in wz_push0(c.s, lz + 1)) else 0
+fn wz_push0(s, v) = let z = wz_p(s, 10, v) in 0
+## the operand i goes to its place
+fn wz_mat(c, i) =
+    let k = buf_get(c.ot, i * 2 + 1) in
+    if k == 0 then
+        0
+    else
+        let a = wz_into(c, wz_place(c, i), k, wz_g(c.ov, i), i) in
+        let b = buf_set(c.ot, i * 2 + 1, 0) in
+        0
+## write to the place d what the operand (k, v) of the number i is
+fn wz_into(c, d, k, v, i) = if k == 2 then wz_in3(c, 1027, d, 0, v) else let from = (if k == 1 then v * 8 else wz_place(c, i)) in if from == d then 0 else wz_in2(c, 1024, d, from)
+fn wz_mats(c, i, n) = if i >= n then 0 else let z = wz_mat(c, i) in wz_mats(c, i + 1, n)
+fn wz_flush(c) = let h = wz_g(c.s, 3) in let lz = wz_g(c.s, 10) in let z = wz_mats(c, lz, h) in wz_push0(c.s, h)
+## the n operands on top go to their places
+fn wz_top(c, n) = let h = wz_g(c.s, 3) in let lz = wz_g(c.s, 10) in wz_mats(c, if h - n > lz then h - n else lz, h)
+fn wz_fr(c, k) = wz_g(c.ct, (wz_g(c.s, 4) - 1) * 12 + k)
+fn wz_frp(c, k, v) = wz_p(c.ct, (wz_g(c.s, 4) - 1) * 12 + k, v)
+## take the operand on top, of type t (0: any); its type, kind, value and place are in 12 .. 15
+fn wz_pop(c, t) =
+    let h = wz_g(c.s, 3) in
+    if h <= wz_fr(c, 1) then
+        if wz_fr(c, 6) == 1 then
+            let a = wz_p(c.s, 12, 0) in
+            let b = wz_p(c.s, 13, 0) in
+            let d = wz_p(c.s, 15, h) in
+            0
+        else
+            wz_bad(c, "type mismatch: an operand is missing" + (if t == 0 then "" else ", " + wz_tname(t) + " is needed"))
+    else
+        let g = buf_get(c.ot, h * 2 - 2) in
+        if t != 0 and g != 0 and g != t then
+            wz_bad(c, "type mismatch: " + wz_tname(g) + " where " + wz_tname(t) + " is needed")
+        else
+            let k = buf_get(c.ot, h * 2 - 1) in
+            let a = wz_p(c.s, 12, g) in
+            let b = wz_p(c.s, 13, k) in
+            let d = if k != 0 then wz_p(c.s, 14, wz_g(c.ov, h - 1)) else c.s in
+            let e = wz_p(c.s, 15, h - 1) in
+            let f = wz_p(c.s, 3, h - 1) in
+            let i = if wz_g(c.s, 10) > h - 1 then wz_p(c.s, 10, h - 1) else c.s in
+            g
+## where the operand just taken is, as a field of an instruction
+fn wz_src(c) =
+    let k = wz_g(c.s, 13) in
+    if k == 1 then
+        wz_g(c.s, 14) * 8
+    else
+        let d = wz_place(c, wz_g(c.s, 15)) in
+        let z = if k == 2 then wz_in3(c, 1027, d, 0, wz_g(c.s, 14)) else 0 in
+        d
+## the n operands on top have the types at off
+fn wz_chk(c, off, n) = let w = wz_work(c, n) in wz_chkg(c, off, 0, n, wz_g(c.s, 3) - n, wz_fr(c, 1), wz_fr(c, 6))
+fn wz_chkg(c, off, i, n, h, lo, un) =
+    if i >= n then
+        0
+    else if h + i < lo then
+        if un == 1 then wz_chkg(c, off, i + 1, n, h, lo, un) else wz_bad(c, "type mismatch: an operand is missing, " + wz_tname(buf_get(c.b, off + i)) + " is needed")
+    else
+        let g = buf_get(c.ot, (h + i) * 2) in
+        let t = buf_get(c.b, off + i) in
+        if g == t or g == 0 then wz_chkg(c, off, i + 1, n, h, lo, un) else wz_bad(c, "type mismatch: " + wz_tname(g) + " where " + wz_tname(t) + " is needed")
+fn wz_drop(c, n) =
+    let lo = wz_fr(c, 1) in
+    let h = wz_g(c.s, 3) - n in
+    let x = if h < lo then lo else h in
+    let z = wz_p(c.s, 3, x) in
+    if wz_g(c.s, 10) > x then wz_push0(c.s, x) else 0
+fn wz_pushes(c, off, n) = let w = wz_work(c, n) in wz_pushg(c, off, 0, n)
+fn wz_pushg(c, off, i, n) = if i >= n then 0 else let z = wz_push(c, buf_get(c.b, off + i), 0, 0) in wz_pushg(c, off, i + 1, n)
+## check the n on top and take them; the same, and put them back with the types the module says (they are unknown where nothing runs)
+fn wz_take(c, off, n) = let a = wz_chk(c, off, n) in wz_drop(c, n)
+fn wz_retake(c, off, n) = let a = wz_chk(c, off, n) in if wz_g(c.s, 11) == 1 then (let b = wz_drop(c, n) in wz_pushes(c, off, n)) else 0
+
+## --- blocks: 0 what (0 function 2 block 3 loop 4 if 5 else) 1 operands below it 2, 3 parameters 4, 5 results 6 nothing runs any more 7 nothing ran when it began
+##     8 the branches to its end that wait 9 where a loop begins 10 the branch of an if to its else
+fn wz_open(c, op, t, test) =
+    let n = wz_g(c.s, 4) in
+    if n >= 20000 then
+        wz_bad(c, "blocks more than 20000 deep")
+    else
+        let dead = wz_g(c.s, 11) in
+        let a = wz_p(c.s, 4, n + 1) in
+        let z0 = wz_frp(c, 0, op) in
+        let z1 = wz_frp(c, 1, wz_g(c.s, 3) - t.np) in
+        let z2 = wz_frp(c, 2, t.po) in
+        let z3 = wz_frp(c, 3, t.np) in
+        let z4 = wz_frp(c, 4, t.ro) in
+        let z5 = wz_frp(c, 5, t.nr) in
+        let z6 = wz_frp(c, 6, 0) in
+        let z7 = wz_frp(c, 7, dead) in
+        let z8 = wz_frp(c, 8, 0) in
+        let z9 = wz_frp(c, 9, wz_g(c.s, 2)) in
+        let z10 = wz_frp(c, 10, test) in
+        wz_p(c.s, 8, 0 - 1)
+fn wz_btype(c) =
+    let p = wz_g(c.s, 0) in
+    let b = if p < wz_g(c.s, 1) then buf_get(c.b, p) else wz_no(c, "unexpected end") in
+    if b == 64 then
+        let z = wz_byte(c) in
+        {np: 0, po: 0, nr: 0, ro: 0}
+    else if b >= 64 and b < 128 then
+        let t = wz_vt(c) in
+        {np: 0, po: 0, nr: 1, ro: p}
+    else
+        let i = wz_sleb(c, 33) in
+        if i < 0 or i >= wz_g(c.s, 19) then wz_bad(c, "unknown type " + str(i)) else wz_ty(c, i)
+fn wz_block(c, op) =
+    let t = wz_btype(c) in
+    let z = if op == 4 then (let y = wz_pop(c, 127) in wz_test(c)) else 0 in
+    let a = wz_retake(c, t.po, t.np) in
+    let b = wz_flush(c) in
+    if op == 4 then
+        let n = wz_testneg(c) in
+        let f = wz_jump(c) in
+        wz_open(c, op, t, f)
+    else
+        let e = if op == 3 and wz_g(c.s, 5) > 0 and wz_g(c.s, 11) == 0 then wz_in2(c, 1044, 0, wz_cost(c)) else 0 in
+        wz_open(c, op, t, 0)
+## the places that wait for an address: each holds where the next one is and how far it is from the beginning of its instruction
+fn wz_link(c, head, f, d) = let z = if wz_g(c.s, 11) == 1 then c.s else buf_set_u64le(c.out.get(), f, head + d * 1099511627776) in f + 1
+fn wz_bind(c, head) =
+    if head == 0 then
+        0
+    else
+        let o = c.out.get() in
+        let w = buf_get_u64le(o, head - 1) in
+        let z = buf_set_u64le(o, head - 1, wz_g(c.s, 2) - (head - 1 - w / 1099511627776)) in
+        let y = wz_p(c.s, 8, 0 - 1) in
+        wz_bind(c, w % 1099511627776)
+fn wz_dead(c) =
+    let a = wz_frp(c, 6, 1) in
+    let b = wz_p(c.s, 11, 1) in
+    let h = wz_fr(c, 1) in
+    let d = wz_p(c.s, 3, h) in
+    if wz_g(c.s, 10) > h then wz_push0(c.s, h) else 0
+fn wz_else(c) =
+    if wz_fr(c, 0) != 4 then
+        wz_bad(c, "else without if")
+    else
+        let a = wz_done(c) in
+        let b = if wz_g(c.s, 11) == 1 then 0 else wz_flush(c) in
+        let d = if wz_g(c.s, 11) == 1 then c.s else (let f = wz_in3(c, 1032, wz_cost(c), 0, 0) in wz_frp(c, 8, wz_link(c, wz_fr(c, 8), f + 16, 16))) in
+        let e = if wz_fr(c, 7) == 1 then 0 else wz_bind(c, wz_fr(c, 10)) in
+        let f = wz_frp(c, 10, 0) in
+        let g = wz_frp(c, 0, 5) in
+        let h = wz_frp(c, 6, 0) in
+        let i = wz_p(c.s, 11, wz_fr(c, 7)) in
+        let j = wz_p(c.s, 3, wz_fr(c, 1)) in
+        let k = wz_push0(c.s, wz_fr(c, 1)) in
+        wz_pushes(c, wz_fr(c, 2), wz_fr(c, 3))
+## --- exceptions. A handler is four numbers: where its try begins and ends in the code written, where the catch begins, and nothing. The inner ones come first,
+## since they end first. An instruction that calls or throws leaves the address after it, so a place belongs to a try when begin < place <= end.
+fn wz_try_ends(c) =
+    let a = wz_done(c) in
+    let to = wz_g(c.s, 2) in
+    let b = if wz_g(c.s, 11) == 1 then 0 else wz_flush(c) in
+    let d = if wz_g(c.s, 11) == 1 then c.s else (let f = wz_in3(c, 1032, wz_cost(c), 0, 0) in wz_frp(c, 8, wz_link(c, wz_fr(c, 8), f + 16, 16))) in
+    to
+fn wz_catch(c, op) =
+    let k = wz_fr(c, 0) in
+    let t = if op == 7 then wz_tag(c) else 0 in
+    if k != 6 and k != 7 then
+        wz_bad(c, if k == 25 then "catch after catch_all" else "catch without try")
+    else
+        let to = wz_try_ends(c) in
+        let n = wz_g(c.s, 43) in
+        let a = if k != 6 or wz_fr(c, 7) == 1 then 0 else (let r = wz_fit(c.hd, (n + 1) * 32) in let h = c.hd.get() in let x = wz_p(h, n * 4, wz_fr(c, 9)) in let y = wz_p(h, n * 4 + 1, to) in let z = wz_p(h, n * 4 + 2, wz_g(c.s, 2)) in let w = wz_p(c.s, 43, n + 1) in 1) in
+        let b = wz_frp(c, 0, op) in
+        let d = wz_frp(c, 6, 0) in
+        let e = wz_p(c.s, 11, wz_fr(c, 7)) in
+        let g = wz_p(c.s, 3, wz_fr(c, 1)) in
+        let i = wz_push0(c.s, wz_fr(c, 1)) in
+        wz_p(c.s, 8, 0 - 1)
+fn wz_tag(c) = let t = wz_u32(c) in if t >= wz_g(c.s, 42) then wz_bad(c, "unknown tag " + str(t)) else t
+fn wz_throw(c) =
+    let a = if wz_g(c.s, 11) == 1 then 0 else wz_flush(c) in
+    let b = wz_asks(c, 98, 0, 0, 0, 0, 0, 0) in
+    wz_dead(c)
+## the exception of the catch d blocks out goes on
+fn wz_rethrow(c, d) =
+    let i = wz_g(c.s, 4) - 1 - d in
+    let k = if i < 0 then 0 else wz_g(c.ct, i * 12) in
+    if i < 0 then wz_bad(c, "unknown label " + str(d)) else if k != 7 and k != 25 then wz_bad(c, "rethrow outside a catch") else wz_throw(c)
+## who takes it: the frames are left one after the other, the instances too, until a try is found or the call from the program ends
+fn wz_unwind(st) =
+    let i = wz_inst(st, wz_g(st.c.get(), 13)) in
+    let h = wz_handler(i.m, wz_g(st.c.get(), 1) - (unsafe buf_addr(i.m.code)), 0) in
+    let q = wz_charge(st, 20 + i.m.k.nh / 4) in
+    if h >= 0 then
+        let a = wz_p(st.c.get(), 1, (unsafe buf_addr(i.m.code)) + h) in
+        wz_stop("", "")
+    else
+        let sp = wz_g(st.c.get(), 5) - 16 in
+        let o = (sp - (unsafe buf_addr(st.cs.get()))) / 8 in
+        let p = wz_g(st.cs.get(), o) in
+        let stub = (unsafe buf_addr(st.stub.get())) in
+        if p == stub then
+            wz_stop("throw", "an exception that no catch took")
+        else
+            let a = wz_p(st.c.get(), 2, wz_g(st.cs.get(), o + 1)) in
+            let b = wz_p(st.c.get(), 5, if p == stub + 24 then sp - 16 else sp) in
+            let d = wz_p(st.c.get(), 1, if p == stub + 24 then wz_g(st.cs.get(), o - 2) else p) in
+            let e = if p == stub + 24 then wz_enter(st, wz_inst(st, wz_g(st.cs.get(), o - 1))) else 0 in
+            wz_unwind(st)
+fn wz_handler(m, p, k) = if k >= m.k.nh then 0 - 1 else if p > wz_g(m.hd, k * 4) and p <= wz_g(m.hd, k * 4 + 1) then wz_g(m.hd, k * 4 + 2) else wz_handler(m, p, k + 1)
+## the operands of the block are its results, no more
+fn wz_done(c) =
+    let n = wz_fr(c, 5) in
+    let a = wz_chk(c, wz_fr(c, 4), n) in
+    if wz_g(c.s, 3) - wz_fr(c, 1) > n then wz_bad(c, "type mismatch: more operands than the block gives") else 0
+fn wz_same(b, i, j, n) = if n <= 0 then true else if buf_get(b, i) != buf_get(b, j) then false else wz_same(b, i + 1, j + 1, n - 1)
+fn wz_end(c) =
+    let a = wz_done(c) in
+    let op = wz_fr(c, 0) in
+    let nr = wz_fr(c, 5) in
+    let ro = wz_fr(c, 4) in
+    let live = wz_g(c.s, 11) == 0 in
+    let b = if op == 4 and (wz_fr(c, 3) != nr or not wz_same(c.b, wz_fr(c, 2), ro, nr)) then wz_bad(c, "type mismatch: an if without else gives what it takes") else 0 in
+    let was = wz_fr(c, 7) in
+    let ch = wz_fr(c, 8) in
+    let ts = if was == 1 then 0 else wz_fr(c, 10) in
+    if op == 0 then
+        let d = if live and ch == 0 then wz_ret(c, nr) else if ch == 0 then 0 else (let e = if live then wz_flush(c) else 0 in let f = wz_bind(c, ch) in let g = wz_p(c.s, 11, 0) in let h = wz_p(c.s, 3, 0) in let i = wz_push0(c.s, 0) in let j = wz_pushes(c, ro, nr) in wz_ret(c, nr)) in
+        let k = wz_p(c.s, 4, 0) in
+        0
+    else
+        let d = if live then wz_flush(c) else 0 in
+        let e = wz_bind(c, ch) in
+        let f = wz_bind(c, ts) in
+        let h = wz_fr(c, 1) in
+        let g = wz_p(c.s, 4, wz_g(c.s, 4) - 1) in
+        let i = wz_p(c.s, 11, was) in
+        let j = wz_p(c.s, 3, h) in
+        let k = wz_push0(c.s, h) in
+        let l = wz_p(c.s, 8, 0 - 1) in
+        let m = wz_pushes(c, ro, nr) in
+        1
+## leave the function with the nr operands on top
+fn wz_ret(c, nr) =
+    if wz_g(c.s, 11) == 1 then
+        0
+    else if nr == 0 then
+        wz_in2(c, 1040, 0, wz_cost(c))
+    else if nr == 1 then
+        let i = wz_g(c.s, 3) - 1 in
+        let k = buf_get(c.ot, i * 2 + 1) in
+        let z = if k == 2 then wz_mat(c, i) else 0 in
+        wz_in2(c, 1041, if k == 1 then wz_g(c.ov, i) * 8 else wz_place(c, i), wz_cost(c))
+    else
+        let z = wz_top(c, nr) in
+        wz_in3(c, 1042, wz_place(c, wz_g(c.s, 3) - nr), wz_cost(c), nr * 8)
+
+## --- a test for a branch: 29 its number (1033 the place is not 0, 1034 it is 0, or a comparison) 30 its first place 31 the second place or the constant ------
+fn wz_testp(c, n, a, b) = let x = wz_p(c.s, 29, n) in let y = wz_p(c.s, 30, a) in let z = wz_p(c.s, 31, b) in 0
+## from the i32 just taken; when the last instruction made it by comparing, that instruction goes and the branch compares
+fn wz_test(c) =
+    let li = wz_last(c) in
+    let ln = wz_g(c.s, 9) in
+    if wz_g(c.s, 11) == 1 then
+        wz_testp(c, 1033, 0, 0)
+    else if li >= 0 and ln != 0 then
+        let o = c.out.get() in
+        let a = wz_u4(o, li + 12) in
+        let b = if ln >= 256 then buf_get_u64le(o, li + 16) else wz_u4(o, li + 16) in
+        let z = wz_p(c.s, 2, li) in
+        let y = wz_p(c.s, 8, 0 - 1) in
+        wz_testp(c, ln, a, b)
+    else
+        wz_testp(c, 1033, wz_src(c), 0)
+fn wz_testneg(c) =
+    let n = wz_g(c.s, 29) in
+    let a = wz_g(c.s, 30) in
+    let b = wz_g(c.s, 31) in
+    if n >= 1033 then
+        wz_testp(c, 2067 - n, a, b)
+    else
+        let base = if n % 256 >= 81 then 81 else 70 in
+        let r = n % 256 - base in
+        let q = n - r in
+        if r < 2 then
+            wz_testp(c, q + 1 - r, a, b)
+        else if n < 256 then
+            wz_testp(c, q + (if r < 4 then r + 4 else r - 4), b, a)
+        else
+            let k = if base == 70 and (r == 2 or r == 4) then 4294967296 else 1 in
+            if r < 4 then wz_testp(c, q + r + 2, a, b - k) else wz_testp(c, q + r - 2, a, b + k)
+## the branch: the answer is the place of its address
+fn wz_jump(c) = wz_jump2(c, wz_cost(c))
+fn wz_jump2(c, cost) =
+    let n = wz_g(c.s, 29) in
+    let a = wz_g(c.s, 30) in
+    let b = wz_g(c.s, 31) in
+    let p = (if n >= 1033 then wz_in3(c, n, a, cost, 0) else wz_in4(c, n + 512, a, cost, 0, b)) in
+    wz_link(c, 0, p + 16, 16)
+
+## --- branches -----------------------------------------------------------------------------------------------------------------------------------
+## the block d levels out: {i its number, loop, n, off: what a branch to it carries, h: where that goes}
+fn wz_label(c, d) =
+    let i = wz_g(c.s, 4) - 1 - d in
+    if i < 0 then
+        wz_bad(c, "unknown label " + str(d))
+    else
+        let lp = wz_g(c.ct, i * 12) == 3 in
+        {i: i, loop_: lp, n: wz_g(c.ct, i * 12 + (if lp then 3 else 5)), off: wz_g(c.ct, i * 12 + (if lp then 2 else 4)), h: wz_g(c.ct, i * 12 + 1)}
+## the place f of an instruction that began d before gets the address of the label
+fn wz_aim(c, l, f, d) = if wz_g(c.s, 11) == 1 then 0 else if l.loop_ then (let z = buf_set_u64le(c.out.get(), f, wz_g(c.ct, l.i * 12 + 9) - (f - d)) in 0) else let y = wz_p(c.ct, l.i * 12 + 8, wz_link(c, wz_g(c.ct, l.i * 12 + 8), f, d)) in 0
+## the n operands on top go where the label wants them
+fn wz_carry(c, l) = let h = wz_g(c.s, 3) in if l.n == 0 or wz_g(c.s, 11) == 1 then 0 else if h - l.n == l.h then wz_top(c, l.n) else if l.n <= 4 then wz_carry1(c, h - l.n, l.h, l.n) else let z = wz_top(c, l.n) in wz_in3(c, 1031, wz_place(c, l.h), wz_place(c, h - l.n), l.n * 8)
+fn wz_carry1(c, from, to, n) = if n <= 0 then 0 else let z = wz_into(c, wz_place(c, to), buf_get(c.ot, from * 2 + 1), wz_g(c.ov, from), from) in wz_carry1(c, from + 1, to + 1, n - 1)
+fn wz_goto(c, l) = let p = wz_in3(c, 1032, wz_cost(c), 0, 0) in wz_aim(c, l, p + 16, 16)
+fn wz_br(c, d) =
+    let l = wz_label(c, d) in
+    let a = wz_chk(c, l.off, l.n) in
+    let b = if l.i == 0 then wz_ret(c, l.n) else (let e = wz_carry(c, l) in wz_goto(c, l)) in
+    wz_dead(c)
+fn wz_brif(c, d) =
+    let l = wz_label(c, d) in
+    let z = wz_pop(c, 127) in
+    let t = wz_test(c) in
+    let a = wz_retake(c, l.off, l.n) in
+    if wz_g(c.s, 11) == 1 then
+        0
+    else if l.n == 0 or wz_g(c.s, 3) - l.n == l.h then
+        let b = wz_top(c, l.n) in
+        let f = wz_jump(c) - 1 in
+        wz_aim(c, l, f, 16)
+    else
+        let b = if l.n > 4 then wz_top(c, l.n) else 0 in
+        let e = wz_testneg(c) in
+        let f = wz_jump(c) in
+        let g = wz_carry(c, l) in
+        let h = wz_goto(c, l) in
+        wz_bind(c, f)
+fn wz_brtab(c) =
+    let n = wz_u32(c) in
+    if n > 65520 or n > wz_left(c) then
+        wz_no(c, "br_table with more than 65520 labels")
+    else
+        let p0 = wz_g(c.s, 0) in
+        let z = wz_pop(c, 127) in
+        let s = wz_src(c) in
+        let ar = wz_brt1(c, 0, n, 0 - 1) in
+        let e = wz_g(c.s, 0) in
+        let d = if wz_g(c.s, 11) == 1 then 0 else (let a = wz_top(c, ar) in let r = wz_room(c, n * 8 + 64) in let p = wz_in3(c, 1035, s, wz_cost(c), n) in let q = wz_p(c.s, 2, p + 32 + n * 8) in let y = wz_p(c.s, 0, p0) in wz_brt2(c, p, 0, n)) in
+        let y = wz_p(c.s, 0, e) in
+        wz_dead(c)
+fn wz_brt1(c, i, n, ar) =
+    let l = wz_label(c, wz_u32(c)) in
+    let a = if ar >= 0 and l.n != ar then wz_bad(c, "type mismatch: the labels of a br_table do not take the same values") else wz_chk(c, l.off, l.n) in
+    if i >= n then l.n else wz_brt1(c, i + 1, n, l.n)
+fn wz_brt2(c, p, i, n) =
+    let l = wz_label(c, wz_u32(c)) in
+    let f = p + 24 + i * 8 in
+    let h = wz_g(c.s, 3) in
+    let a = if l.n == 0 or h - l.n == l.h then wz_aim(c, l, f, f - p) else (let y = buf_set_u64le(c.out.get(), f, wz_g(c.s, 2) - p) in let b = wz_carry(c, l) in wz_goto(c, l)) in
+    if i >= n then 0 else wz_brt2(c, p, i + 1, n)
+
+## --- calls ---------------------------------------------------------------------------------------------------------------------------------------
+fn wz_call(c, f) =
+    let a = wz_fun_ok(c, f) in
+    let t = wz_ty(c, wz_g(c.fu.get(), f)) in
+    let b = wz_chk(c, t.po, t.np) in
+    let d = if wz_g(c.s, 11) == 1 then 0 else wz_call1(c, f, t) in
+    let e = wz_drop(c, t.np) in
+    wz_pushes(c, t.ro, t.nr)
+fn wz_call1(c, f, t) =
+    let a = wz_top(c, t.np) in
+    let o = wz_place(c, wz_g(c.s, 3) - t.np) in
+    if f < wz_g(c.s, 18) then
+        wz_in3(c, 1038, o, wz_cost(c), f)
+    else
+        let p = wz_in3(c, 1036, o, wz_cost(c), 0) in
+        if f <= wz_g(c.s, 27) then
+            let z = buf_set_u64le(c.out.get(), p + 16, wz_g(c.fo.get(), f) - p) in
+            0
+        else
+            wz_later(c, p, f)
+## the instruction at p gets the address of the function f when it is known
+fn wz_later(c, p, f) =
+    let i = wz_g(c.s, 26) in
+    let r = wz_fit(c.rl, (i + 1) * 16) in
+    let x = wz_p(c.rl.get(), i * 2, p) in
+    let y = wz_p(c.rl.get(), i * 2 + 1, f) in
+    let w = wz_p(c.s, 26, i + 1) in
+    0
+## a call that ends the function: the values go to the places of the first locals and the machine goes on in the other function, in the same frame. A function that is
+## not of this instance is called, and its results given back
+fn wz_gives(c, t) = if t.nr != wz_g(c.ct, 5) or not wz_same(c.b, t.ro, wz_g(c.ct, 4), t.nr) then wz_bad(c, "type mismatch: a tail call of a function that gives something else") else 0
+fn wz_rcall(c, f) =
+    let a = wz_fun_ok(c, f) in
+    let t = wz_ty(c, wz_g(c.fu.get(), f)) in
+    let g = wz_gives(c, t) in
+    if f < wz_g(c.s, 18) then
+        let d = wz_call(c, f) in
+        wz_br(c, wz_g(c.s, 4) - 1)
+    else
+        let b = wz_chk(c, t.po, t.np) in
+        let d = if wz_g(c.s, 11) == 1 then 0 else (let e = wz_top(c, t.np) in let m = wz_moves(c, 0, t.np, wz_g(c.s, 3) - t.np) in let p = wz_in3(c, 1032, wz_cost(c), 0, 0) in if f <= wz_g(c.s, 27) then (let z = buf_set_u64le(c.out.get(), p + 16, wz_g(c.fo.get(), f) - p) in 0) else wz_later(c, p, f)) in
+        let e = wz_drop(c, t.np) in
+        wz_dead(c)
+fn wz_moves(c, i, n, from) = if i >= n then 0 else let z = wz_in2(c, 1024, i * 8, wz_place(c, from + i)) in wz_moves(c, i + 1, n, from)
+## through a table it is known only then whose function it is: wz_tailx goes there when it is of this instance, else the usual call follows
+fn wz_rcallx(c) =
+    let at_ = wz_g(c.s, 0) in
+    let i = wz_u32(c) in
+    let k = wz_u32(c) in
+    let t = if i >= wz_g(c.s, 19) then wz_bad(c, "unknown type " + str(i)) else wz_ty(c, i) in
+    let g = wz_gives(c, t) in
+    let h = wz_g(c.s, 3) in
+    let a = if wz_g(c.s, 11) == 1 or h - wz_fr(c, 1) < t.np + 1 or wz_g(c.s, 20) <= k then 0 else (let y = wz_top(c, t.np + 1) in let p = wz_in2(c, 1044, 0, wz_cost(c)) in let w = wz_in3(c, 1046, 0, 0, wz_place(c, h - t.np - 1)) in let q = buf_set_u64le(c.out.get(), w + 8, 97 + i * 256 + k * 68719476736) in 0) in
+    let z = wz_p(c.s, 0, at_) in
+    let d = wz_callx(c) in
+    wz_br(c, wz_g(c.s, 4) - 1)
+fn wz_tailx(st, i, x, y, o) =
+    let t = wz_nth(i.tbs, y) in
+    let np = wz_g(i.m.ty, x * 4) in
+    let k = wz_zx(wz_g(st.vs.get(), o + np)) in
+    let q = if k >= t.n.get() then 0 else wz_g(t.b.get(), k) in
+    let w = wz_charge(st, 20 + np) in
+    if q <= 0 or wz_g(st.fr.get(), q * 4) != wz_g(i.tids, x) or wz_g(st.fr.get(), q * 4 + 1) != i.id then
+        wz_stop("", "")
+    else
+        let z = buf_copy(st.vs.get(), wz_g(st.c.get(), 2) - (unsafe buf_addr(st.vs.get())), st.vs.get(), o * 8, np * 8) in
+        let p = wz_p(st.c.get(), 1, wz_g(st.fr.get(), q * 4 + 2)) in
+        wz_stop("", "")
+fn wz_callx(c) =
+    let i = wz_u32(c) in
+    let k = wz_u32(c) in
+    let a = if k >= wz_g(c.s, 20) then wz_bad(c, "unknown table " + str(k)) else if i >= wz_g(c.s, 19) then wz_bad(c, "unknown type " + str(i)) else if wz_g(c.tb.get(), k * 3) != 112 then wz_bad(c, "type mismatch: call_indirect through a table that is not of functions") else 0 in
+    let z = wz_pop(c, 127) in
+    let s = wz_src(c) in
+    let t = wz_ty(c, i) in
+    let b = wz_chk(c, t.po, t.np) in
+    let y = wz_top(c, t.np) in
+    let d = wz_in4(c, 1037, wz_place(c, wz_g(c.s, 3) - t.np), wz_cost(c), k + s * 4294967296, i * 8) in
+    let e = wz_drop(c, t.np) in
+    wz_pushes(c, t.ro, t.nr)
+
+## --- the plain instructions ------------------------------------------------------------------------------------------------------------------------
+fn wz_dst(c) = wz_place(c, wz_g(c.s, 3))
+fn wz_un(c, num, t, r) = let a = wz_pop(c, t) in let s = wz_src(c) in let p = wz_in2(c, num, wz_dst(c), s) in let m = wz_made(c, p, 0) in wz_push(c, r, 0, 0)
+fn wz_bin(c, num, t, r) =
+    let b = wz_pop(c, t) in
+    let sb = wz_src(c) in
+    let a = wz_pop(c, t) in
+    let sa = wz_src(c) in
+    let p = wz_in3(c, num, wz_dst(c), sa, sb) in
+    let m = wz_made(c, p, 0) in
+    wz_push(c, r, 0, 0)
+fn wz_swapped(c, num, t, r) =
+    let b = wz_pop(c, t) in
+    let sb = wz_src(c) in
+    let a = wz_pop(c, t) in
+    let sa = wz_src(c) in
+    let p = wz_in3(c, num, wz_dst(c), sb, sa) in
+    let m = wz_made(c, p, 0) in
+    wz_push(c, r, 0, 0)
+## whole numbers: r 0 add 1 sub 2 mul 3 .. 6 div rem 7 and 8 or 9 xor 10 shl 11 shr_s 12 shr_u 13 rotl 14 rotr; a constant goes into the instruction
+fn wz_int(c, num, t, r) =
+    let b = wz_pop(c, t) in
+    let kb = wz_g(c.s, 13) in
+    let vb = if kb == 2 then wz_g(c.s, 14) else 0 in
+    if kb == 2 and (r < 3 or r > 6) and not (r == 1 and vb == wz_min64()) then
+        let a = wz_pop(c, t) in
+        wz_intk(c, num, t, r, vb)
+    else
+        let sb = wz_src(c) in
+        let a = wz_pop(c, t) in
+        if wz_g(c.s, 13) == 2 and (r == 0 or r == 2 or r >= 7 and r <= 9) then
+            let v = wz_g(c.s, 14) in
+            let p = wz_in3(c, num + 256, wz_dst(c), sb, v) in
+            let m = wz_made(c, p, 0) in
+            wz_push(c, t, 0, 0)
+        else
+            let sa = wz_src(c) in
+            let p = wz_in3(c, num, wz_dst(c), sa, sb) in
+            let m = wz_made(c, p, 0) in
+            wz_push(c, t, 0, 0)
+fn wz_intk(c, num, t, r, v) =
+    let sa = wz_src(c) in
+    let mask = if t == 127 then 31 else 63 in
+    let n = if r == 1 then num + 255 else if r == 14 then num + 255 else num + 256 in
+    let k = if r == 1 then 0 - v else if r == 14 then bit_and(0 - bit_and(v, mask), mask) else if r >= 10 then bit_and(v, mask) else v in
+    let p = wz_in3(c, n, wz_dst(c), sa, k) in
+    let m = wz_made(c, p, 0) in
+    wz_push(c, t, 0, 0)
+## comparisons: r 0 eq 1 ne 2 lt_s 3 lt_u 4 gt_s 5 gt_u 6 le_s 7 le_u 8 ge_s 9 ge_u. The machine has eq ne lt le of two places, and eq ne lt gt with a constant
+fn wz_cmp(c, base, t, r) =
+    let b = wz_pop(c, t) in
+    let kb = wz_g(c.s, 13) in
+    let vb = if kb == 2 then wz_g(c.s, 14) else 0 in
+    if kb == 2 and wz_cmpk(base, r, vb) then
+        let a = wz_pop(c, t) in
+        let sa = wz_src(c) in
+        wz_cmpi(c, base, r, vb, sa)
+    else
+        let sb = wz_src(c) in
+        let a = wz_pop(c, t) in
+        let m = if r < 2 then r else if r == 2 or r == 3 or r == 6 or r == 7 then r + 2 else r - 2 in
+        if wz_g(c.s, 13) == 2 and wz_cmpk(base, m, wz_g(c.s, 14)) then
+            wz_cmpi(c, base, m, wz_g(c.s, 14), sb)
+        else
+            let sa = wz_src(c) in
+            let sw = r == 4 or r == 5 or r >= 8 in
+            let n = base + (if sw then r - 2 else r) in
+            let p = wz_in3(c, n, wz_dst(c), if sw then sb else sa, if sw then sa else sb) in
+            let d = wz_made(c, p, n) in
+            wz_push(c, 127, 0, 0)
+## the constant v as the machine wants it for the comparison r, and the step from it to the next one
+fn wz_cmpe(base, r, v) = if base == 81 then (if r >= 2 and r % 2 == 1 then bit_xor(v, wz_min64()) else v) else if r >= 2 and r % 2 == 0 then wz_sx(v) * 4294967296 else wz_zx(v)
+fn wz_cmpstep(base, r) = if base == 70 and r >= 2 and r % 2 == 0 then 4294967296 else 1
+fn wz_cmplo(base, r) = if base == 70 and r % 2 == 1 then 0 else wz_min64()
+fn wz_cmphi(base, r) = if base == 81 then 9223372036854775807 else if r % 2 == 1 then 4294967295 else 9223372032559808512
+## not at the ends of the numbers, where `lt` and `ge`, or `gt` and `le`, have no neighbour to compare with
+fn wz_cmpk(base, r, v) = if r < 2 then true else let e = wz_cmpe(base, r, v) in e != wz_cmplo(base, r) and e != wz_cmphi(base, r)
+fn wz_cmpi(c, base, r, v, sa) =
+    let e = wz_cmpe(base, r, v) in
+    let q = wz_cmpstep(base, r) in
+    let n = base + 256 + (if r < 6 then r else if r < 8 then r - 4 else r - 4) in
+    let k = if r < 6 then e else if r < 8 then e + q else e - q in
+    let p = wz_in3(c, n, wz_dst(c), sa, k) in
+    let d = wz_made(c, p, n) in
+    wz_push(c, 127, 0, 0)
+fn wz_eqz(c, base, t) =
+    let a = wz_pop(c, t) in
+    let x = (if base == 70 and wz_last(c) >= 0 and wz_g(c.s, 9) != 0 then (let d = wz_test(c) in let e = wz_testneg(c) in 1) else 0) in
+    let n = if x == 1 then wz_g(c.s, 29) else base + 256 in
+    let f = if x == 1 then wz_g(c.s, 30) else wz_src(c) in
+    let p = wz_in3(c, n, wz_dst(c), f, if x == 1 then wz_g(c.s, 31) else 0) in
+    let m = wz_made(c, p, n) in
+    wz_push(c, 127, 0, 0)
+fn wz_num(c, op) =
+    if op <= 79 then
+        (if op == 69 then wz_eqz(c, 70, 127) else wz_cmp(c, 70, 127, op - 70))
+    else if op <= 90 then
+        (if op == 80 then wz_eqz(c, 81, 126) else wz_cmp(c, 81, 126, op - 81))
+    else if op <= 102 then
+        let t = if op <= 96 then 125 else 124 in
+        let r = (op - 91) % 6 in
+        (if r == 3 or r == 5 then wz_swapped(c, op - 1, t, 127) else wz_bin(c, op, t, 127))
+    else if op <= 138 then
+        (if op <= 105 then wz_un(c, op, 127, 127) else if op <= 120 then wz_int(c, op, 127, op - 106) else if op <= 123 then wz_un(c, op, 126, 126) else wz_int(c, op, 126, op - 124))
+    else if op <= 166 then
+        let t = if op <= 152 then 125 else 124 in
+        let r = (op - 139) % 14 in
+        (if r < 7 then wz_un(c, op, t, t) else wz_bin(c, op, t, t))
+    else
+        wz_conv(c, op)
+## conversions; what only changes the name of the bits writes nothing
+fn wz_conv(c, op) =
+    if op == 167 or op >= 188 and op <= 191 then
+        let from = if op == 167 then 126 else if op == 188 then 125 else if op == 189 then 124 else if op == 190 then 127 else 126 in
+        let to = if op == 167 or op == 188 then 127 else if op == 189 then 126 else if op == 190 then 125 else 124 in
+        let a = wz_pop(c, from) in
+        let k = wz_g(c.s, 13) in
+        wz_push(c, to, k, if k == 0 then 0 else if k == 2 and to == 127 then wz_sx(wz_g(c.s, 14)) else wz_g(c.s, 14))
+    else if op >= 192 then
+        (let t = if op <= 193 then 127 else 126 in wz_un(c, op, t, t))
+    else
+        let from = if op == 172 or op == 173 or op == 178 or op == 179 or op == 183 or op == 184 then 127 else if op == 180 or op == 181 or op == 185 or op == 186 then 126 else if op == 168 or op == 169 or op == 174 or op == 175 or op == 187 then 125 else 124 in
+        let to = if op <= 171 then 127 else if op <= 177 then 126 else if op <= 182 then 125 else 124 in
+        wz_un(c, op, from, to)
+fn wz_memarg(c, nat) =
+    let al = wz_u32(c) in
+    let o = wz_u32(c) in
+    if al >= 64 and al < 128 then wz_bad(c, "multiple memories are not supported") else if al > nat then wz_bad(c, "alignment must not be larger than natural") else if wz_g(c.s, 21) == 0 then wz_bad(c, "unknown memory 0") else o
+fn wz_digit(s, i) = ord_at(s, i) - 48
+fn wz_mem(c, op) =
+    let i = op - 40 in
+    let o = wz_memarg(c, wz_digit("23230011001122232301012", i)) in
+    let q = wz_digit("01230000111111012300111", i) in
+    let t = 127 - q in
+    if op < 54 then
+        let a = wz_pop(c, 127) in
+        let s = wz_src(c) in
+        let p = wz_in3(c, op, wz_dst(c), s, o) in
+        let m = wz_made(c, p, 0) in
+        wz_push(c, t, 0, 0)
+    else
+        let v = wz_pop(c, t) in
+        let sv = wz_src(c) in
+        let a = wz_pop(c, 127) in
+        let sa = wz_src(c) in
+        wz_in3(c, op, sa, sv, o)
+fn wz_local(c) = let i = wz_u32(c) in if i >= wz_g(c.s, 6) then wz_bad(c, "unknown local " + str(i)) else i
+## the operands that are still the local k go to their places before it changes; the answer: how many there were
+fn wz_unalias(c, i, h, k, n) = if i >= h then n else if buf_get(c.ot, i * 2 + 1) == 1 and wz_g(c.ov, i) == k then (let z = wz_mat(c, i) in wz_unalias(c, i + 1, h, k, n + 1)) else wz_unalias(c, i + 1, h, k, n)
+fn wz_lset(c, k) =
+    let t = buf_get(c.lt, k) in
+    let a = wz_pop(c, t) in
+    if wz_g(c.s, 11) == 1 then
+        0
+    else
+        let kd = wz_g(c.s, 13) in
+        let v = if kd == 0 then 0 else wz_g(c.s, 14) in
+        let i = wz_g(c.s, 15) in
+        if kd == 1 and v == k then
+            0
+        else
+            let li = wz_last(c) in
+            let n = wz_unalias(c, wz_g(c.s, 10), wz_g(c.s, 3), k, 0) in
+            if n == 0 and kd == 0 and li >= 0 then
+                let o = c.out.get() in
+                let y = buf_get_u64le(o, li + 8) in
+                let z = buf_set_u64le(o, li + 8, y - y % 4294967296 + k * 8) in
+                let x = wz_p(c.s, 8, 0 - 1) in
+                0
+            else
+                wz_into(c, k * 8, kd, v, i)
+fn wz_select(c, t) =
+    let a = wz_pop(c, 127) in
+    let sc = wz_src(c) in
+    let b = wz_pop(c, t) in
+    let sb = wz_src(c) in
+    let d = wz_pop(c, if t == 0 then b else t) in
+    let sa = wz_src(c) in
+    let r = if t != 0 then t else if d == 0 then b else d in
+    if t == 0 and (r == 112 or r == 111) then
+        wz_bad(c, "type mismatch: select of references needs its type")
+    else
+        let p = wz_in3(c, 1028, wz_dst(c), sa, sb + sc * 4294967296) in
+        let m = wz_made(c, p, 0) in
+        wz_push(c, r, 0, 0)
+## what the machine asks this module to do (wz_misc): k its number, x and y what the instruction names, n operands of the types t1 .. in their places
+fn wz_asks(c, k, x, y, t1, t2, t3, n) =
+    let a = if wz_g(c.s, 11) == 1 then 0 else wz_top(c, if wz_g(c.s, 3) - wz_fr(c, 1) < n then 0 else n) in
+    let b = if n >= 3 then wz_pop(c, t3) else 0 in
+    let d = if n >= 2 then wz_pop(c, t2) else 0 in
+    let e = if n >= 1 then wz_pop(c, t1) else 0 in
+    if wz_g(c.s, 11) == 1 then
+        0
+    else
+        let w = wz_in3(c, 1046, 0, 0, wz_dst(c)) in
+        let q = buf_set_u64le(c.out.get(), w + 8, k + x * 256 + y * 68719476736) in
+        0
+fn wz_tab(c, k) = if k >= wz_g(c.s, 20) then wz_bad(c, "unknown table " + str(k)) else wz_g(c.tb.get(), k * 3)
+fn wz_hasmem(c) = if wz_g(c.s, 21) == 0 then wz_bad(c, "unknown memory 0") else 0
+fn wz_zero(c) = let z = wz_byte(c) in if z != 0 then wz_no(c, "zero byte expected (multiple memories are not supported)") else 0
+fn wz_dseg(c) =
+    let i = wz_u32(c) in
+    if wz_g(c.s, 25) < 0 then wz_bad(c, "data count section required") else if i >= wz_g(c.s, 25) then wz_bad(c, "unknown data segment " + str(i)) else i
+fn wz_eseg(c) = let i = wz_u32(c) in if i >= wz_g(c.s, 24) then wz_bad(c, "unknown elem segment " + str(i)) else i
+fn wz_fc(c) =
+    let op = wz_u32(c) in
+    if op < 8 then
+        let f = if op % 4 < 2 then 125 else 124 in
+        wz_un(c, 448 + op / 4 * 4 + op % 2 * 2 + op % 4 / 2, f, if op < 4 then 127 else 126)
+    else if op == 8 then
+        let i = wz_dseg(c) in
+        let z = wz_zero(c) in
+        let y = wz_hasmem(c) in
+        wz_asks(c, 2, i, 0, 127, 127, 127, 3)
+    else if op == 9 then
+        wz_asks(c, 3, wz_dseg(c), 0, 0, 0, 0, 0)
+    else if op == 10 or op == 11 then
+        let z = wz_zero(c) in
+        let y = if op == 10 then wz_zero(c) else 0 in
+        let x = wz_hasmem(c) in
+        let a = if wz_g(c.s, 11) == 1 then 0 else wz_top(c, if wz_g(c.s, 3) - wz_fr(c, 1) < 3 then 0 else 3) in
+        let b = wz_pop(c, 127) in
+        let d = wz_pop(c, 127) in
+        let e = wz_pop(c, 127) in
+        wz_in2(c, if op == 10 then 1026 else 1025, wz_dst(c), 0)
+    else if op == 12 then
+        let i = wz_eseg(c) in
+        let t = wz_u32(c) in
+        let k = wz_tab(c, t) in
+        let e = wz_g(c.el.get(), i * 8 + 4) in
+        if e != k then wz_bad(c, "type mismatch: elements of " + wz_tname(e) + " in a table of " + wz_tname(k)) else wz_asks(c, 6, i, t, 127, 127, 127, 3)
+    else if op == 13 then
+        wz_asks(c, 7, wz_eseg(c), 0, 0, 0, 0, 0)
+    else if op == 14 then
+        let d = wz_u32(c) in
+        let s = wz_u32(c) in
+        if wz_tab(c, d) != wz_tab(c, s) then wz_bad(c, "type mismatch: a copy between tables of different types") else wz_asks(c, 8, d, s, 127, 127, 127, 3)
+    else if op == 15 then
+        let t = wz_u32(c) in
+        let a = wz_asks(c, 9, t, 0, wz_tab(c, t), 127, 0, 2) in
+        wz_push(c, 127, 0, 0)
+    else if op == 16 then
+        let t = wz_u32(c) in
+        let k = wz_tab(c, t) in
+        let a = wz_asks(c, 10, t, 0, 0, 0, 0, 0) in
+        wz_push(c, 127, 0, 0)
+    else if op == 17 then
+        let t = wz_u32(c) in
+        wz_asks(c, 11, t, 0, 127, wz_tab(c, t), 127, 3)
+    else
+        wz_bad(c, "illegal opcode fc " + str(op))
+fn wz_glob(c) = let i = wz_u32(c) in if i >= wz_g(c.s, 22) then wz_bad(c, "unknown global " + str(i)) else i
+fn wz_illegal(c, op) =
+    wz_bad(c, if op == 253 then "vectors (SIMD) are not supported" else if op == 254 then "threads (atomic instructions) are not supported" else if op == 20 or op == 21 or op >= 211 and op <= 214 then "typed function references are not supported" else if op == 251 then "garbage collection is not supported" else if op == 10 or op == 24 or op == 31 then "exceptions with `delegate` or `try_table` are not supported" else "illegal opcode " + str(op))
+## one instruction; 0 when it closed the function
+fn wz_op(c, op) =
+    if op >= 40 and op < 63 then
+        wz_mem(c, op)
+    else if op >= 69 and op <= 196 then
+        wz_num(c, op)
+    else if op == 32 then
+        let i = wz_local(c) in
+        wz_push(c, buf_get(c.lt, i), 1, i)
+    else if op == 33 then
+        wz_lset(c, wz_local(c))
+    else if op == 34 then
+        let i = wz_local(c) in
+        let z = wz_lset(c, i) in
+        wz_push(c, buf_get(c.lt, i), 1, i)
+    else if op == 65 then
+        wz_push(c, 127, 2, wz_sleb(c, 32))
+    else if op == 66 then
+        wz_push(c, 126, 2, wz_sleb(c, 64))
+    else if op == 67 then
+        wz_push(c, 125, 2, wz_u4(c.b, wz_skip(c, 4)))
+    else if op == 68 then
+        wz_push(c, 124, 2, buf_get_u64le(c.b, wz_skip(c, 8)))
+    else if op == 2 or op == 3 or op == 4 or op == 6 then
+        wz_block(c, op)
+    else if op == 7 or op == 25 then
+        wz_catch(c, op)
+    else if op == 8 then
+        let t = wz_tag(c) in
+        wz_throw(c)
+    else if op == 9 then
+        wz_rethrow(c, wz_u32(c))
+    else if op == 5 then
+        wz_else(c)
+    else if op == 12 then
+        wz_br(c, wz_u32(c))
+    else if op == 13 then
+        wz_brif(c, wz_u32(c))
+    else if op == 14 then
+        wz_brtab(c)
+    else if op == 15 then
+        wz_br(c, wz_g(c.s, 4) - 1)
+    else if op == 16 then
+        wz_call(c, wz_u32(c))
+    else if op == 17 then
+        wz_callx(c)
+    else if op == 18 then
+        wz_rcall(c, wz_u32(c))
+    else if op == 19 then
+        wz_rcallx(c)
+    else if op == 26 then
+        wz_pop(c, 0)
+    else if op == 27 then
+        wz_select(c, 0)
+    else if op == 28 then
+        let n = wz_u32(c) in
+        if n != 1 then wz_bad(c, "invalid result arity: select gives one value") else wz_select(c, wz_vt(c))
+    else if op == 35 then
+        let i = wz_glob(c) in
+        let p = wz_in2(c, 1029, wz_dst(c), i * 4) in
+        let m = wz_made(c, p, 0) in
+        wz_push(c, wz_g(c.gl.get(), i * 4), 0, 0)
+    else if op == 36 then
+        let i = wz_glob(c) in
+        if wz_g(c.gl.get(), i * 4 + 1) == 0 then
+            wz_bad(c, "global is immutable")
+        else
+            let a = wz_pop(c, wz_g(c.gl.get(), i * 4)) in
+            let s = wz_src(c) in
+            wz_in2(c, 1030, s, i * 4)
+    else if op == 0 then
+        let z = wz_in2(c, 1043, 23, 0) in
+        wz_dead(c)
+    else if op == 1 then
+        0
+    else if op == 63 then
+        let z = wz_zero(c) in
+        let y = wz_hasmem(c) in
+        let p = wz_in2(c, 63, wz_dst(c), 0) in
+        let m = wz_made(c, p, 0) in
+        wz_push(c, 127, 0, 0)
+    else if op == 64 then
+        let z = wz_zero(c) in
+        let y = wz_hasmem(c) in
+        let a = wz_asks(c, 1, 0, 0, 127, 0, 0, 1) in
+        wz_push(c, 127, 0, 0)
+    else if op == 252 then
+        wz_fc(c)
+    else if op == 37 then
+        let t = wz_u32(c) in
+        let k = wz_tab(c, t) in
+        let a = wz_asks(c, 4, t, 0, 127, 0, 0, 1) in
+        wz_push(c, k, 0, 0)
+    else if op == 38 then
+        let t = wz_u32(c) in
+        wz_asks(c, 5, t, 0, 127, wz_tab(c, t), 0, 2)
+    else if op == 208 then
+        wz_push(c, wz_ht(c), 2, 0)
+    else if op == 209 then
+        let a = wz_pop(c, 0) in
+        if a != 0 and a != 112 and a != 111 then
+            wz_bad(c, "type mismatch: ref.is_null of " + wz_tname(a))
+        else
+            let s = wz_src(c) in
+            let p = wz_in3(c, 337, wz_dst(c), s, 0) in
+            let m = wz_made(c, p, 337) in
+            wz_push(c, 127, 0, 0)
+    else if op == 210 then
+        let f = wz_u32(c) in
+        let a = wz_fun_ok(c, f) in
+        if buf_get(c.rf.get(), f) == 0 then
+            wz_bad(c, "undeclared function reference")
+        else
+            let b = wz_asks(c, 12, f, 0, 0, 0, 0, 0) in
+            wz_push(c, 112, 0, 0)
+    else
+        wz_illegal(c, op)
+fn wz_ops(c) =
+    let p = wz_g(c.s, 0) in
+    let z = wz_p(c.s, 28, p) in
+    let y = wz_p(c.s, 5, wz_g(c.s, 5) + 1 - wz_g(c.s, 11)) in
+    let op = wz_byte(c) in
+    if op == 11 then
+        let e = wz_end(c) in
+        if e == 0 then 0 else wz_ops(c)
+    else
+        let r = wz_op(c, op) in
+        wz_ops(c)
+
+## --- a module ---------------------------------------------------------------------------------------------------------------------------------------
+fn wz_new(b) =
+    let e = buf_new(0) in
+    {b: b, s: buf_new(512), ot: buf_new(131104), ov: buf_new(524288), ct: buf_new(1920192), lt: buf_new(52000), tab: buf_new(8448), out: cell(e), ty: cell(e), im: cell(e), fu: cell(e), tb: cell(e), gl: cell(e), ex: cell(e), rf: cell(e), el: cell(e), ei: cell(e), da: cell(e), fo: cell(e), rl: cell(e), hd: cell(e)}
+fn wz_any(x: any) -> any = x
+## the module in the bytes, checked and ready to run: {ok, err, at, mod}. at: the byte where it is wrong. The bytes are copied
+fn wasm_load(bytes: any) -> any =
+    let b = buf_slice(bytes, 0, buf_len(bytes)) in
+    let c = wz_new(b) in
+    let t = (unsafe __lume_wx_tab(c.tab)) in
+    let a = wz_p(c.s, 25, 0 - 1) in
+    let d = wz_p(c.s, 33, 0 - 1) in
+    let r = wz_try(fn(u) => wz_parse(c)) in
+    if r.v == Nil then
+        wz_any({ok: 0, err: wz_trim(r.err), at: wz_g(c.s, 0), mod: Nil})
+    else
+        let n = wz_g(c.s, 2) in
+        let code = buf_slice(c.out.get(), 0, n) in
+        let k = {nf: wz_g(c.s, 17), ni: wz_g(c.s, 18), nt: wz_g(c.s, 19), ntab: wz_g(c.s, 20), nmem: wz_g(c.s, 21), ng: wz_g(c.s, 22), nel: wz_g(c.s, 24), nei: wz_g(c.s, 34), nda: wz_g(c.s, 35), start: wz_g(c.s, 33), mmin: wz_g(c.s, 36), mmax: wz_g(c.s, 37), nim: wz_g(c.s, 40), nex: wz_g(c.s, 41), nh: wz_g(c.s, 43)} in
+        let m = {b: b, code: code, k: k, ty: c.ty.get(), im: c.im.get(), fu: c.fu.get(), tb: c.tb.get(), gl: c.gl.get(), ex: c.ex.get(), el: c.el.get(), ei: c.ei.get(), da: c.da.get(), fo: c.fo.get(), hd: c.hd.get(), names: wz_names(b, c.ex.get(), 0, k.nex, map_new())} in
+        wz_any({ok: 1, err: "", at: 0, mod: m})
+fn wz_names(b, ex, i, n, m) = if i >= n then m else wz_names(b, ex, i + 1, n, map_put(m, buf_to_str(b, wz_g(ex, i * 4), wz_g(ex, i * 4 + 1)), {k: wz_g(ex, i * 4 + 2), x: wz_g(ex, i * 4 + 3)}))
+## the types of the function type i: the letters of its parameters, a colon, those of its results, as numbers of the format
+fn wz_sig(m, i) = buf_to_str(m.b, wz_g(m.ty, i * 4 + 1), wz_g(m.ty, i * 4)) + ":" + buf_to_str(m.b, wz_g(m.ty, i * 4 + 3), wz_g(m.ty, i * 4 + 2))
+fn wz_letters() = "refFIi"
+fn wz_letter(t) = if t == 112 then "r" else if t == 111 then "e" else at("FfIi", t - 124)
+fn wz_lets(s, i, acc) = if i >= count(s) then acc else wz_lets(s, i + 1, acc + (if ord_at(s, i) == 58 then ":" else wz_letter(ord_at(s, i))))
+fn wz_code(l) = if l == "i" then 127 else if l == "I" then 126 else if l == "f" then 125 else if l == "F" then 124 else if l == "r" then 112 else if l == "e" then 111 else ctfail("wasmrun: a type is one of i I f F r e, not '" + l + "'\n")
+fn wz_unlets(s, i, acc) = if i >= count(s) then acc else wz_unlets(s, i + 1, acc + (if at(s, i) == ":" then ":" else chr(wz_code(at(s, i)))))
+fn wz_kname(k) = if k == 0 then "func" else if k == 1 then "table" else if k == 2 then "memory" else "global"
+## what a module gives: [{name, kind, sig}], in its order; kind func (sig as in wasm_fn), table, memory or global (sig: its letter)
+fn wasm_exports(m: any) -> any = wz_expl(m, m.k.nex - 1, Nil)
+fn wz_expl(m, i, acc) =
+    if i < 0 then
+        acc
+    else
+        let k = wz_g(m.ex, i * 4 + 2) in
+        let x = wz_g(m.ex, i * 4 + 3) in
+        let s = if k == 0 then wz_lets(wz_sig(m, wz_g(m.fu, x)), 0, "") else if k == 1 then wz_letter(wz_g(m.tb, x * 3)) else if k == 3 then wz_letter(wz_g(m.gl, x * 4)) else "" in
+        wz_expl(m, i - 1, Cons({name: buf_to_str(m.b, wz_g(m.ex, i * 4), wz_g(m.ex, i * 4 + 1)), kind: wz_kname(k), sig: s}, acc))
+## what a module wants: [{mod, name, kind, sig}]
+fn wasm_imports(m: any) -> any = wz_impl(m, m.k.nim - 1, Nil)
+fn wz_impl(m, i, acc) =
+    if i < 0 then
+        acc
+    else
+        let r = wz_imp(m, i) in
+        let s = if r.k == 0 then wz_lets(wz_sig(m, r.a), 0, "") else if r.k == 2 then "" else wz_letter(r.a) in
+        wz_impl(m, i - 1, Cons({mod: r.mod, name: r.name, kind: wz_kname(r.k), sig: s}, acc))
+fn wz_imp(m, i) = {mod: buf_to_str(m.b, wz_g(m.im, i * 8), wz_g(m.im, i * 8 + 1)), name: buf_to_str(m.b, wz_g(m.im, i * 8 + 2), wz_g(m.im, i * 8 + 3)), k: wz_g(m.im, i * 8 + 4), a: wz_g(m.im, i * 8 + 5), b: wz_g(m.im, i * 8 + 6), c: wz_g(m.im, i * 8 + 7)}
+
+## --- a store: what its instances share. The context c is the one of rt_wexec.src; an entry of fr is {type, instance (0: the host), place of the code, number} --------
+fn wasm_limits() = {fuel: 10000000000, ms: 10000, pages: 1024, table: 100000, depth: 10000}
+fn wasm_store(lim: any) -> any =
+    let c = buf_new(256) in
+    let vs = buf_new(lim.depth * 512 + 1048640) in
+    let cs = buf_new(lim.depth * 16 + 64) in
+    let stub = buf_new(48) in
+    let tab = (unsafe __lume_wx_tab(buf_new(8448))) in
+    let a = wz_p(stub, 0, wz_g(tab, 1045)) in
+    let b = wz_p(stub, 3, wz_g(tab, 1046)) in
+    let d = wz_p(stub, 4, 99) in
+    let e = wz_p(c, 5, (unsafe buf_addr(cs))) in
+    let f = wz_p(c, 6, (unsafe buf_addr(cs)) + lim.depth * 16) in
+    let g = wz_p(c, 7, (unsafe buf_addr(vs)) + buf_len(vs) - 64) in
+    wz_any({id: (unsafe buf_addr(c)), c: cell(c), vs: cell(vs), cs: cell(cs), stub: cell(stub), lim: lim, fr: cell(buf_new(64)), nf: cell(1), gb: cell(buf_new(64)), ng: cell(0), sigs: cell(map_new()), nsig: cell(0), hosts: cell(map_new()), insts: cell(map_new()), ni: cell(0), pages: cell(0), places: cell(0), dead: cell(""), left: cell(0), till: cell(0), runs: cell(0), base: cell(0), exit: cell(Nil)})
+fn wz_tid(st, sig) =
+    let m = st.sigs.get() in
+    if map_has(m, sig) == 1 then
+        map_get(m, sig)
+    else
+        let n = st.nsig.get() + 1 in
+        let a = st.nsig.set(n) in
+        let b = st.sigs.set(map_put(m, sig, n)) in
+        n
+fn wz_addfun(st, tid, inst, at_, i) =
+    let n = st.nf.get() in
+    let z = wz_fit(st.fr, (n + 1) * 32) in
+    let b = st.fr.get() in
+    let y = wz_p(b, n * 4, tid) in
+    let x = wz_p(b, n * 4 + 1, inst) in
+    let w = wz_p(b, n * 4 + 2, at_) in
+    let v = wz_p(b, n * 4 + 3, i) in
+    let u = st.nf.set(n + 1) in
+    n
+fn wz_colon(s, i) = if ord_at(s, i) == 58 then i else wz_colon(s, i + 1)
+fn wz_addhost(st, sig, f, raw) = let n = wz_addfun(st, wz_tid(st, sig), 0, 0, 0) in let z = st.hosts.set(map_put(st.hosts.get(), n, {sig: sig, np: wz_colon(sig, 0), nr: count(sig) - 1 - wz_colon(sig, 0), f: f, raw: raw})) in n
+fn wz_addmem2(st, min, max) =
+    if st.pages.get() + min > st.lim.pages then
+        Nil
+    else
+        let z = st.pages.set(st.pages.get() + min) in
+        [{b: cell(buf_new(min * 65536)), n: cell(min), max: max}]
+fn wz_addtab2(st, ty, min, max) =
+    if st.places.get() + min > st.lim.table then
+        Nil
+    else
+        let z = st.places.set(st.places.get() + min) in
+        [{b: cell(buf_new(min * 8)), n: cell(min), max: max, ty: ty}]
+fn wz_addgl(st, v) =
+    let n = st.ng.get() in
+    let z = wz_fit(st.gb, (n + 1) * 8) in
+    let y = wz_p(st.gb.get(), n, v) in
+    let x = st.ng.set(n + 1) in
+    n
+## a function of the host. sig: the letters of its parameters, a colon, those of its results: "ii:i"
+fn wasm_fn(sig: str, f: any) -> any = wz_any(WzHost(wz_fsig(sig), f, 0))
+fn wasm_fn_bits(sig: str, f: any) -> any = wz_any(WzHost(wz_fsig(sig), f, 1))
+fn wz_fsig(sig) = let s = wz_unlets(sig, 0, "") in if wz_colons(s, 0, 0) != 1 then ctfail("wasmrun: a function is written \"parameters:results\", not '" + sig + "'\n") else s
+fn wz_colons(s, i, n) = if i >= count(s) then n else wz_colons(s, i + 1, if ord_at(s, i) == 58 then n + 1 else n)
+fn wasm_import(module: str, name: str, what: any) -> any = wz_any({mod: module, name: name, what: what})
+fn wz_one(xs, what) = match xs
+    Cons(h, t) => h
+    Nil        => ctfail("wasmrun: " + what + " is over the limit of the store\n")
+fn wasm_memory(st: any, min: int, max: int) -> any = wz_any(WzMem(st.id, wz_one(wz_addmem2(st, min, max), "the memory")))
+fn wasm_table(st: any, kind: str, min: int, max: int) -> any = wz_any(WzTable(st.id, wz_one(wz_addtab2(st, wz_code(kind), min, max), "the table")))
+fn wasm_global(st: any, v: any, mutable: bool) -> any = let t = wz_vtype(v) in wz_any(WzGlob(st.id, wz_addgl(st, wz_one(wz_bits(t, v), "the value")), t, if mutable then 1 else 0))
+
+## --- values ------------------------------------------------------------------------------------------------------------------------------------------
+fn wz_vtype(v: any) -> any = match v
+    I32(n)       => 127
+    I64(n)       => 126
+    F32(x)       => 125
+    F64(x)       => 124
+    FuncRef(n)   => 112
+    ExternRef(n) => 111
+## [the 64 bits of v in a place of the type t], or Nil when it is not of that type
+fn wz_bits(t: any, v: any) -> any = match v
+    I32(n)       => if t == 127 and n >= 0 - 2147483648 and n <= 4294967295 then [wz_zx(n)] else Nil
+    I64(n)       => if t == 126 then [n] else Nil
+    F32(x)       => if t == 125 then [wasm_f32_bits(f64(x))] else Nil
+    F64(x)       => if t == 124 then [f64_bits(f64(x))] else Nil
+    FuncRef(n)   => if t == 112 then [if n < 0 then 0 else n] else Nil
+    ExternRef(n) => if t == 111 then [if n < 0 then 0 else n + 1] else Nil
+fn wz_val(t: any, b: any) -> any = if t == 127 then I32(wz_sx(b)) else if t == 126 then I64(b) else if t == 125 then F32(wasm_f32_of(wz_zx(b))) else if t == 124 then F64(f64_from_bits(b)) else if t == 112 then FuncRef(if b == 0 then 0 - 1 else b) else ExternRef(b - 1)
+## the bits as the program sees them: an i32 and an f32 in 32 bits, i32 with its sign
+fn wz_tidy(t, b) = if t == 127 then wz_sx(b) else if t == 125 then wz_zx(b) else b
+## an f32 as its 32 bits, and back; a NaN keeps what fits of it
+fn wasm_f32_of(b: int) -> any = f64_from_bits(wz_widen(b))
+fn wasm_f32_bits(x: any) -> int = wz_narrow(f64_bits(x))
+fn wz_widen(b) =
+    let s = if b >= 2147483648 then wz_min64() else 0 in
+    let e = bit_and(bit_shr(b, 23), 255) in
+    let m = bit_and(b, 8388607) in
+    if e == 255 then
+        bit_or(s, bit_or(9218868437227405312, bit_shl(m, 29)))
+    else if e == 0 then
+        (if m == 0 then s else wz_widen0(s, 897, m))
+    else
+        bit_or(s, bit_or(bit_shl(e + 896, 52), bit_shl(m, 29)))
+fn wz_widen0(s, e, m) = if m >= 8388608 then bit_or(s, bit_or(bit_shl(e, 52), bit_shl(m - 8388608, 29))) else wz_widen0(s, e - 1, m * 2)
+fn wz_narrow(b) =
+    let s = if b < 0 then 2147483648 else 0 in
+    let e = bit_and(bit_shr(b, 52), 2047) in
+    let m = bit_and(b, 4503599627370495) in
+    if e == 2047 then
+        s + 2139095040 + (if m == 0 then 0 else bit_or(4194304, bit_shr(m, 29)))
+    else if e < 873 then
+        s
+    else
+        let k = if e < 897 then 29 + 897 - e else 29 in
+        let v = m + 4503599627370496 in
+        let q = if k > 54 then 0 else bit_shr(v, k) in
+        let r = if k > 54 then 1 else v - bit_shl(q, k) in
+        let half = if k > 54 then 2 else bit_shl(1, k - 1) in
+        let u = if r > half or r == half and q % 2 == 1 then q + 1 else q in
+        let w = (if e < 897 then u else u + (e - 897) * 8388608) in
+        if w >= 2139095040 then s + 2139095040 else s + w
+
+## --- the machine -----------------------------------------------------------------------------------------------------------------------------------------
+## the registers of the instance i in the context: its memory, its tables, its numbers
+fn wz_enter(st, i) =
+    let a = wz_setmem(st.c.get(), i.me) in
+    let b = wz_p(st.c.get(), 9, (unsafe buf_addr(st.gb.get()))) in
+    let d = wz_p(st.c.get(), 10, (unsafe buf_addr(i.gmap))) in
+    let e = wz_settabs(i.tabs, 0, i.tbs) in
+    let f = wz_p(st.c.get(), 11, (unsafe buf_addr(i.tabs))) in
+    let g = wz_p(st.c.get(), 12, (unsafe buf_addr(st.fr.get()))) in
+    let h = wz_p(st.c.get(), 13, i.id) in
+    wz_p(st.c.get(), 16, (unsafe buf_addr(i.tids)))
+fn wz_setmem(c, me) = match me
+    Nil        => let a = wz_p(c, 3, 0) in wz_p(c, 4, 0)
+    Cons(m, t) => let a = wz_p(c, 3, (unsafe buf_addr(m.b.get()))) in wz_p(c, 4, m.n.get() * 65536)
+fn wz_settabs(b, k, ts) = match ts
+    Nil        => b
+    Cons(t, r) => let x = wz_p(b, k * 2, (unsafe buf_addr(t.b.get()))) in let y = wz_p(b, k * 2 + 1, t.n.get()) in wz_settabs(b, k + 1, r)
+fn wz_stop(kind, err) = {kind: kind, err: err, code: 0}
+fn wz_trapname(k) = if k == 16 then "integer divide by zero" else if k == 17 then "integer overflow" else if k == 18 then "undefined element" else if k == 19 then "out of bounds memory access" else if k == 20 then "uninitialized element" else if k == 21 then "indirect call type mismatch" else if k == 22 then "invalid conversion to integer" else if k == 23 then "unreachable" else if k == 24 then "call stack exhausted" else "out of bounds table access"
+fn wz_trap(k) = wz_stop("trap", wz_trapname(k))
+fn wz_charge(st, n) = wz_p(st.c.get(), 0, wz_g(st.c.get(), 0) - n)
+fn wz_kill(st, kind, err) = let z = st.dead.set(kind) in wz_stop(kind, err)
+fn wz_late(st) = st.till.get() > 0 and os_monotonic_ns() > st.till.get()
+fn wz_ontime(st) = if wz_late(st) then wz_kill(st, "time", "the limit of time was reached") else wz_stop("", "")
+## the machine runs until the function it was given ends; kind "" when it did
+fn wz_run(st) =
+    let k = (unsafe __lume_wx_run(st.c.get())) in
+    if k == 0 then
+        wz_stop("", "")
+    else
+        let r = if k == 1 then wz_slice(st) else if k == 2 then wz_out(st, 0) else if k == 3 then wz_out(st, 1) else if k == 4 then wz_misc(st) else wz_trap(k) in
+        if r.kind != "" then r else wz_run(st)
+fn wz_slice(st) =
+    let want = wz_g(st.c.get(), 14) in
+    let all = st.left.get() + wz_g(st.c.get(), 0) in
+    if all < want then
+        wz_kill(st, "fuel", "the limit of instructions was reached")
+    else
+        let give = (let g = if want > 1000000 then want else 1000000 in if g > all then all else g) in
+        let a = st.left.set(all - give) in
+        let b = wz_p(st.c.get(), 0, give) in
+        wz_ontime(st)
+fn wz_inst(st, id) = map_get(st.insts.get(), id)
+## the machine called what is not in this instance: a function of the host, or of another instance
+fn wz_out(st, direct) =
+    let i = wz_inst(st, wz_g(st.c.get(), 13)) in
+    let f = if direct == 1 then wz_g(st.c.get(), 14) else wz_g(i.fmap, wz_g(st.c.get(), 14)) in
+    let at_ = wz_g(st.c.get(), 2) + wz_g(st.c.get(), 15) in
+    let to = wz_g(st.fr.get(), f * 4 + 1) in
+    if to == 0 then
+        wz_host(st, i, map_get(st.hosts.get(), f), at_)
+    else
+        let sp = wz_g(st.c.get(), 5) in
+        if sp + 32 > wz_g(st.c.get(), 6) then
+            wz_trap(24)
+        else
+            let o = (sp - (unsafe buf_addr(st.cs.get()))) / 8 in
+            let a = wz_p(st.cs.get(), o, wz_g(st.c.get(), 1)) in
+            let b = wz_p(st.cs.get(), o + 1, i.id) in
+            let d = wz_p(st.cs.get(), o + 2, (unsafe buf_addr(st.stub.get())) + 24) in
+            let e = wz_p(st.cs.get(), o + 3, wz_g(st.c.get(), 2)) in
+            let g = wz_p(st.c.get(), 5, sp + 32) in
+            let h = wz_p(st.c.get(), 1, wz_g(st.fr.get(), f * 4 + 2)) in
+            let j = wz_p(st.c.get(), 2, at_) in
+            let k = wz_enter(st, wz_inst(st, to)) in
+            wz_stop("", "")
+## a function of the host, its arguments and then its results at at_ in the frames
+fn wz_host(st, i, h, at_) =
+    let o = (at_ - (unsafe buf_addr(st.vs.get()))) / 8 in
+    let p = wz_g(st.c.get(), 1) in
+    let f = wz_g(st.c.get(), 2) in
+    let sp = wz_g(st.c.get(), 5) in
+    let base = st.base.get() in
+    let room = if h.np > h.nr then h.np else h.nr in
+    if (o + room) * 8 > buf_len(st.vs.get()) - 64 then
+        wz_trap(24)
+    else
+        let y = st.base.set((o + room) * 8) in
+        let args = wz_args(st.vs.get(), h, o, h.np - 1, Nil) in
+        let g = h.f in
+        let r = wz_try(|u| wz_put(st.vs.get(), h, o, 0, g(i, args))) in
+        let z = st.base.set(base) in
+        let a = wz_p(st.c.get(), 1, p) in
+        let b = wz_p(st.c.get(), 2, f) in
+        let d = wz_p(st.c.get(), 5, sp) in
+        let e = wz_enter(st, i) in
+        if st.dead.get() != "" then
+            wz_stop(st.dead.get(), "a call inside this one reached a limit")
+        else match st.exit.get()
+            Cons(code, t) => let x = st.exit.set(Nil) in {kind: "exit", err: "the program ended with the code " + str(code), code: code}
+            Nil           => if r.v == Nil then wz_stop("host", wz_trim(r.err)) else wz_ontime(st)
+fn wz_args(vs, h, o, k, acc) = if k < 0 then acc else let t = ord_at(h.sig, k) in let v = wz_g(vs, o + k) in wz_args(vs, h, o, k - 1, Cons(if h.raw == 1 then wz_any(wz_tidy(t, v)) else wz_val(t, v), acc))
+fn wz_put(vs, h, o, k, rs) = match rs
+    Nil        => if k == h.nr then 1 else ctfail("the function of the host gave " + str(k) + " results, not " + str(h.nr) + "\n")
+    Cons(v, t) => if k >= h.nr then ctfail("the function of the host gave more than " + str(h.nr) + " results\n") else let b = (if h.raw == 1 then [v] else wz_bits(ord_at(h.sig, h.np + 1 + k), v)) in if b == Nil then ctfail("the result " + str(k) + " of the function of the host is not " + wz_tname(ord_at(h.sig, h.np + 1 + k)) + "\n") else let z = wz_p(vs, o + k, wz_one(b, "")) in wz_put(vs, h, o, k + 1, t)
+
+## --- what the machine asks: memory.grow, tables, segments -----------------------------------------------------------------------------------------------------
+fn wz_grow(st, m, by, unit, all, lim) =
+    let n = m.n.get() in
+    let top = if m.max >= 0 then m.max else if unit == 65536 then 65536 else 4294967295 in
+    if by > top - n or all.get() + by > lim then
+        0 - 1
+    else
+        let need = (n + by) * unit in
+        let b = m.b.get() in
+        let a = (if need > buf_len(b) then (let twice = buf_len(b) * 2 in let most = (lim - all.get() + n) * unit in let cap = if twice < need then need else if twice > most then most else twice in let nb = buf_new(cap) in let x = buf_copy(nb, 0, b, 0, n * unit) in let y = wz_charge(st, n * unit / 8) in let w = m.b.set(nb) in 1) else 0) in
+        let d = m.n.set(n + by) in
+        let e = all.set(all.get() + by) in
+        n
+fn wz_misc(st) =
+    let w = wz_g(st.c.get(), 14) in
+    let op = w % 256 in
+    let x = w / 256 % 268435456 in
+    let y = w / 68719476736 in
+    if op == 98 then
+        wz_unwind(st)
+    else if op == 99 then
+        let sp = wz_g(st.c.get(), 5) - 16 in
+        let o = (sp - (unsafe buf_addr(st.cs.get()))) / 8 in
+        let a = wz_p(st.c.get(), 5, sp) in
+        let b = wz_p(st.c.get(), 1, wz_g(st.cs.get(), o)) in
+        let d = wz_enter(st, wz_inst(st, wz_g(st.cs.get(), o + 1))) in
+        wz_stop("", "")
+    else
+        let i = wz_inst(st, wz_g(st.c.get(), 13)) in
+        let o = (wz_g(st.c.get(), 2) + wz_g(st.c.get(), 15) - (unsafe buf_addr(st.vs.get()))) / 8 in
+        if op == 1 then
+            let m = wz_one(i.me, "") in
+            let r = wz_grow(st, m, wz_zx(wz_g(st.vs.get(), o)), 65536, st.pages, st.lim.pages) in
+            let a = wz_p(st.vs.get(), o, r) in
+            let b = wz_setmem(st.c.get(), i.me) in
+            wz_stop("", "")
+        else if op == 97 then
+            wz_tailx(st, i, x, y, o)
+        else if op == 12 then
+            let a = wz_p(st.vs.get(), o, wz_g(i.fmap, x)) in
+            wz_stop("", "")
+        else if op == 3 then
+            let a = wz_p(i.das, x * 2 + 1, 0) in
+            wz_stop("", "")
+        else if op == 7 then
+            let a = wz_p(i.els, x * 2 + 1, 0) in
+            wz_stop("", "")
+        else if op == 10 then
+            let a = wz_p(st.vs.get(), o, (wz_nth(i.tbs, x)).n.get()) in
+            wz_stop("", "")
+        else
+            let a = wz_g(st.vs.get(), o) in
+            let b = wz_g(st.vs.get(), o + 1) in
+            let n = wz_zx(wz_g(st.vs.get(), o + 2)) in
+            if op == 2 then
+                wz_minit(st, i, x, wz_zx(a), wz_zx(b), n)
+            else if op == 6 then
+                wz_tinit(st, i, x, wz_nth(i.tbs, y), wz_zx(a), wz_zx(b), n)
+            else
+                let t = wz_nth(i.tbs, x) in
+                if op == 4 then
+                    (if wz_zx(a) >= t.n.get() then wz_trap(25) else let z = wz_p(st.vs.get(), o, wz_g(t.b.get(), wz_zx(a))) in wz_stop("", ""))
+                else if op == 5 then
+                    (if wz_zx(a) >= t.n.get() then wz_trap(25) else let z = wz_p(t.b.get(), wz_zx(a), b) in wz_stop("", ""))
+                else if op == 8 then
+                    let f = wz_nth(i.tbs, y) in
+                    if wz_zx(b) + n > f.n.get() or wz_zx(a) + n > t.n.get() then
+                        wz_trap(25)
+                    else
+                        let z = wz_tcopy(t.b.get(), wz_zx(a) * 8, f.b.get(), wz_zx(b) * 8, n * 8) in
+                        let q = wz_charge(st, n) in
+                        wz_stop("", "")
+                else if op == 9 then
+                    let k = wz_zx(b) in
+                    let r = wz_grow(st, t, k, 8, st.places, st.lim.table) in
+                    let z = if r >= 0 then wz_tfill(t.b.get(), r, r + k, a) else 0 in
+                    let q = wz_charge(st, if r >= 0 then k else 0) in
+                    let u = wz_p(st.vs.get(), o, r) in
+                    let v = wz_settabs(i.tabs, 0, i.tbs) in
+                    wz_stop("", "")
+                else if wz_zx(a) + n > t.n.get() then
+                    wz_trap(25)
+                else
+                    let z = wz_tfill(t.b.get(), wz_zx(a), wz_zx(a) + n, b) in
+                    let q = wz_charge(st, n) in
+                    wz_stop("", "")
+fn wz_tcopy(d, di, s, si, n) = let t = buf_slice(s, si, n) in buf_copy(d, di, t, 0, n)
+fn wz_tfill(b, i, n, v) = if i >= n then 0 else let z = wz_p(b, i, v) in wz_tfill(b, i + 1, n, v)
+fn wz_minit(st, i, x, d, s, n) =
+    let m = wz_one(i.me, "") in
+    if s + n > wz_g(i.das, x * 2 + 1) or d + n > m.n.get() * 65536 then
+        wz_trap(19)
+    else
+        let z = buf_copy(m.b.get(), d, i.m.b, wz_g(i.das, x * 2) + s, n) in
+        let q = wz_charge(st, n / 8) in
+        wz_stop("", "")
+fn wz_tinit(st, i, x, t, d, s, n) =
+    if s + n > wz_g(i.els, x * 2 + 1) or d + n > t.n.get() then
+        wz_trap(25)
+    else
+        let z = buf_copy(t.b.get(), d * 8, i.eiv, (wz_g(i.els, x * 2) + s) * 8, n * 8) in
+        let q = wz_charge(st, n) in
+        wz_stop("", "")
+
+## --- instances --------------------------------------------------------------------------------------------------------------------------------------------------
+fn wz_nogo(kind, err) = wz_any({ok: 0, err: err, kind: kind, code: 0, used: 0, inst: Nil})
+## an instance alone in a store of its own
+fn wasm_new(m: any, imports: any, lim: any) -> any = wasm_new_in(wasm_store(lim), m, imports)
+fn wasm_new_in(st: any, m: any, imports: any) -> any =
+    if st.dead.get() != "" then
+        wz_nogo("dead", "the store is dead: a call reached the limit of " + st.dead.get())
+    else
+        let r = wz_link2(st, m, imports, 0, {fs: Nil, ts: Nil, ms: Nil, gs: Nil, nf: 0}) in
+        if r.err != "" then wz_nogo("link", r.err) else wz_make(st, m, r)
+fn wz_findi(xs, mod_, name) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.name == name and h.mod == mod_ then [h.what] else wz_findi(t, mod_, name)
+fn wz_link2(st, m, xs, i, a) =
+    if i >= m.k.nim then
+        {err: "", fs: wz_rev(a.fs, Nil), ts: wz_rev(a.ts, Nil), ms: a.ms, gs: wz_rev(a.gs, Nil)}
+    else
+        let r = wz_imp(m, i) in
+        match wz_findi(xs, r.mod, r.name)
+            Nil        => {err: "unknown import " + r.mod + "." + r.name, fs: Nil, ts: Nil, ms: Nil, gs: Nil}
+            Cons(w, t) => let b = wz_fits(st, m, r, w, a) in if b == Nil then {err: "incompatible import type: " + r.mod + "." + r.name + " is to be a " + wz_kname(r.k) + (if r.k == 0 then " " + wz_lets(wz_sig(m, r.a), 0, "") else ""), fs: Nil, ts: Nil, ms: Nil, gs: Nil} else wz_link2(st, m, xs, i + 1, wz_one(b, ""))
+fn wz_maxok(max, want) = want < 0 or max >= 0 and max <= want
+fn wz_fits(st, m, r, w, a) = match w
+    WzHost(sig, f, raw)      => if r.k == 0 and sig == wz_sig(m, r.a) then [{a with fs: Cons({id: 0, h: [{sig: sig, f: f, raw: raw}]}, a.fs)}] else Nil
+    WzFunc(s, id)            => if r.k == 0 and s == st.id and wz_g(st.fr.get(), id * 4) == wz_tid(st, wz_sig(m, r.a)) then [{a with fs: Cons({id: id, h: Nil}, a.fs)}] else Nil
+    WzTable(s, t)            => if r.k == 1 and s == st.id and t.ty == r.a and t.n.get() >= r.b and wz_maxok(t.max, r.c) then [{a with ts: Cons(t, a.ts)}] else Nil
+    WzMem(s, t)              => if r.k == 2 and s == st.id and t.n.get() >= r.b and wz_maxok(t.max, r.c) then [{a with ms: [t]}] else Nil
+    WzGlob(s, slot, ty, mut_) => if r.k == 3 and s == st.id and ty == r.a and mut_ == r.b then [{a with gs: Cons(slot, a.gs)}] else Nil
+fn wz_make(st, m, r) =
+    let k = m.k in
+    let id = st.ni.get() + 1 in
+    let me = if r.ms == Nil and k.nmem == 1 then wz_addmem2(st, k.mmin, k.mmax) else r.ms in
+    let tb = wz_mktabs(st, m, wz_len(r.ts, 0), r.ts) in
+    if me == Nil and k.nmem == 1 then
+        wz_nogo("link", "the module starts with " + str(k.mmin) + " pages of memory, over the limit of the store")
+    else if tb.err != "" then
+        wz_nogo("link", tb.err)
+    else
+        let a0 = st.ni.set(id) in
+        let fmap = buf_new(k.nf * 8 + 8) in
+        let a1 = wz_mkimpf(st, fmap, 0, r.fs) in
+        let tids = buf_new(k.nt * 8 + 8) in
+        let a2 = wz_mktids(st, m, tids, 0) in
+        let a3 = wz_mkfuns(st, m, fmap, tids, id, (unsafe buf_addr(m.code)), k.ni) in
+        let gmap = buf_new(k.ng * 4 + 8) in
+        let a4 = wz_mkimpg(gmap, 0, r.gs) in
+        let a5 = wz_mkglobs(st, m, fmap, gmap, wz_len(r.gs, 0)) in
+        let eiv = buf_new(k.nei * 8 + 8) in
+        let a6 = wz_mkitems(st, m, fmap, gmap, eiv, 0) in
+        let els = buf_new(k.nel * 16 + 8) in
+        let a7 = wz_mkels(m, els, 0) in
+        let das = buf_new(k.nda * 16 + 8) in
+        let a8 = wz_mkdas(m, das, 0) in
+        let i = {st: st, m: m, id: id, fmap: fmap, tids: tids, gmap: gmap, me: me, tbs: tb.ts, tabs: buf_new(k.ntab * 16 + 8), eiv: eiv, els: els, das: das} in
+        let a9 = st.insts.set(map_put(st.insts.get(), id, i)) in
+        let b = wz_start(st, m, i, 0) in
+        let e = if b.kind != "" then b else wz_startd(st, m, i, 0) in
+        if e.kind != "" then
+            wz_nogo(e.kind, e.err)
+        else if k.start < 0 then
+            wz_any({ok: 1, err: "", kind: "", code: 0, used: 0, inst: i})
+        else
+            let g = wz_callf(st, wz_g(fmap, k.start), Nil, 1) in
+            wz_any({ok: g.ok, err: g.err, kind: g.kind, code: g.code, used: g.used, inst: if g.ok == 1 then wz_any(i) else Nil})
+fn wz_mktabs(st, m, i, ts) =
+    if i >= m.k.ntab then
+        {err: "", ts: ts}
+    else
+        let t = wz_addtab2(st, wz_g(m.tb, i * 3), wz_g(m.tb, i * 3 + 1), wz_g(m.tb, i * 3 + 2)) in
+        if t == Nil then {err: "the module starts with a table of " + str(wz_g(m.tb, i * 3 + 1)) + " places, over the limit of the store", ts: Nil} else wz_mktabs(st, m, i + 1, wz_rev(wz_rev(ts, Nil), t))
+fn wz_mkimpf(st, fmap, i, fs) = match fs
+    Nil        => 0
+    Cons(f, t) => let id = (if f.h == Nil then f.id else let h = wz_one(f.h, "") in wz_addhost(st, h.sig, h.f, h.raw)) in let z = wz_p(fmap, i, id) in wz_mkimpf(st, fmap, i + 1, t)
+fn wz_mktids(st, m, b, i) = if i >= m.k.nt then 0 else let z = wz_p(b, i, wz_tid(st, wz_sig(m, i))) in wz_mktids(st, m, b, i + 1)
+fn wz_mkfuns(st, m, fmap, tids, id, code, i) = if i >= m.k.nf then 0 else let f = wz_addfun(st, wz_g(tids, wz_g(m.fu, i)), id, code + wz_g(m.fo, i), i) in let z = wz_p(fmap, i, f) in wz_mkfuns(st, m, fmap, tids, id, code, i + 1)
+fn wz_set4(b, i, v) = let a = buf_set(b, i, v % 256) in let c = buf_set(b, i + 1, v / 256 % 256) in let d = buf_set(b, i + 2, v / 65536 % 256) in buf_set(b, i + 3, v / 16777216 % 256)
+fn wz_mkimpg(gmap, i, gs) = match gs
+    Nil        => 0
+    Cons(g, t) => let z = wz_set4(gmap, i * 4, g * 8) in wz_mkimpg(gmap, i + 1, t)
+## the value of a constant expression
+fn wz_eval(st, fmap, gmap, k, v) = if k == 0 then v else if k == 1 then wz_g(st.gb.get(), wz_u4(gmap, v * 4) / 8) else wz_g(fmap, v)
+fn wz_mkglobs(st, m, fmap, gmap, i) = if i >= m.k.ng then 0 else let g = wz_addgl(st, wz_eval(st, fmap, gmap, wz_g(m.gl, i * 4 + 2), wz_g(m.gl, i * 4 + 3))) in let z = wz_set4(gmap, i * 4, g * 8) in wz_mkglobs(st, m, fmap, gmap, i + 1)
+fn wz_mkitems(st, m, fmap, gmap, b, i) = if i >= m.k.nei then 0 else let z = wz_p(b, i, wz_eval(st, fmap, gmap, wz_g(m.ei, i * 2), wz_g(m.ei, i * 2 + 1))) in wz_mkitems(st, m, fmap, gmap, b, i + 1)
+fn wz_mkels(m, b, i) = if i >= m.k.nel then 0 else let y = wz_p(b, i * 2, wz_g(m.el, i * 8 + 6)) in let z = wz_p(b, i * 2 + 1, wz_g(m.el, i * 8 + 5)) in wz_mkels(m, b, i + 1)
+fn wz_mkdas(m, b, i) = if i >= m.k.nda then 0 else let y = wz_p(b, i * 2, wz_g(m.da, i * 8 + 3)) in let z = wz_p(b, i * 2 + 1, wz_g(m.da, i * 8 + 4)) in wz_mkdas(m, b, i + 1)
+## the segments that go in at the start, then each is over
+fn wz_start(st, m, i, k) =
+    if k >= m.k.nel then
+        wz_stop("", "")
+    else
+        let mode = wz_g(m.el, k * 8) in
+        let r = if mode != 0 then wz_stop("", "") else wz_tinit(st, i, k, wz_nth(i.tbs, wz_g(m.el, k * 8 + 1)), wz_zx(wz_eval(st, i.fmap, i.gmap, wz_g(m.el, k * 8 + 2), wz_g(m.el, k * 8 + 3))), 0, wz_g(m.el, k * 8 + 5)) in
+        let z = if mode != 1 then wz_p(i.els, k * 2 + 1, 0) else i.els in
+        if r.kind != "" then r else wz_start(st, m, i, k + 1)
+fn wz_startd(st, m, i, k) =
+    if k >= m.k.nda then
+        wz_stop("", "")
+    else
+        let mode = wz_g(m.da, k * 8) in
+        let r = if mode != 0 then wz_stop("", "") else wz_minit(st, i, k, wz_zx(wz_eval(st, i.fmap, i.gmap, wz_g(m.da, k * 8 + 1), wz_g(m.da, k * 8 + 2))), 0, wz_g(m.da, k * 8 + 4)) in
+        let z = if mode == 0 then wz_p(i.das, k * 2 + 1, 0) else i.das in
+        if r.kind != "" then r else wz_startd(st, m, i, k + 1)
+
+## --- calls from the program ---------------------------------------------------------------------------------------------------------------------------------------
+fn wz_res(ok, err, kind, code, used, vals, bits) = wz_any({ok: ok, err: err, kind: kind, code: code, used: used, vals: vals, bits: bits})
+fn wz_use(err) = wz_res(0, err, "use", 0, 0, Nil, Nil)
+fn wz_sigof(st, f) = wz_sigi(st.insts.get(), st, f)
+fn wz_sigi(is, st, f) = let to = wz_g(st.fr.get(), f * 4 + 1) in if to == 0 then (map_get(st.hosts.get(), f)).sig else let i = map_get(is, to) in wz_sig(i.m, wz_g(i.m.fu, wz_g(st.fr.get(), f * 4 + 3)))
+## the function f of the store with the bits args
+fn wz_callf(st, f, args, raw) =
+    let sig = wz_sigof(st, f) in
+    let np = wz_colon(sig, 0) in
+    let nr = count(sig) - np - 1 in
+    let base = st.base.get() in
+    let room = if np > nr then np else nr in
+    let first = st.runs.get() == 0 in
+    let a = if first then (let x = st.left.set(st.lim.fuel) in let y = wz_p(st.c.get(), 0, 0) in st.till.set(if st.lim.ms > 0 then os_monotonic_ns() + st.lim.ms * 1000000 else 0)) else 0 in
+    if wz_len(args, 0) != np then
+        wz_use("the function takes " + str(np) + " values, not " + str(wz_len(args, 0)))
+    else if st.runs.get() >= 8 or base + room * 8 > buf_len(st.vs.get()) - 64 then
+        wz_res(0, wz_trapname(24), "trap", 0, 0, Nil, Nil)
+    else
+        let sp = wz_g(st.c.get(), 5) in
+        let o = base / 8 in
+        let b = wz_argsin(st.vs.get(), o, args) in
+        let r = wz_go(st, f, (unsafe buf_addr(st.vs.get())) + base, sp) in
+        let d = wz_p(st.c.get(), 5, sp) in
+        let used = if first then st.lim.fuel - st.left.get() - wz_g(st.c.get(), 0) else 0 in
+        if r.kind != "" then wz_res(0, r.err, r.kind, r.code, used, Nil, Nil) else wz_res(1, "", "", 0, used, if raw == 1 then Nil else wz_vals(st.vs.get(), o, sig, np + 1, nr - 1, Nil), wz_bitsof(st.vs.get(), o, sig, np + 1, nr - 1, Nil))
+fn wz_argsin(vs, o, args) = match args
+    Nil        => 0
+    Cons(v, t) => let z = wz_p(vs, o, v) in wz_argsin(vs, o + 1, t)
+fn wz_vals(vs, o, sig, q, k, acc) = if k < 0 then acc else wz_vals(vs, o, sig, q, k - 1, Cons(wz_val(ord_at(sig, q + k), wz_g(vs, o + k)), acc))
+fn wz_bitsof(vs, o, sig, q, k, acc) = if k < 0 then acc else wz_bitsof(vs, o, sig, q, k - 1, Cons(wz_tidy(ord_at(sig, q + k), wz_g(vs, o + k)), acc))
+fn wz_go(st, f, at_, sp) =
+    let to = wz_g(st.fr.get(), f * 4 + 1) in
+    let a = st.runs.set(st.runs.get() + 1) in
+    let r = (if to == 0 then (let b = wz_p(st.c.get(), 2, at_) in wz_host(st, wz_hosti(st), map_get(st.hosts.get(), f), at_)) else if sp + 16 > wz_g(st.c.get(), 6) then wz_trap(24) else (let q = (sp - (unsafe buf_addr(st.cs.get()))) / 8 in let b = wz_p(st.cs.get(), q, (unsafe buf_addr(st.stub.get()))) in let d = wz_p(st.cs.get(), q + 1, at_) in let e = wz_p(st.c.get(), 5, sp + 16) in let g = wz_p(st.c.get(), 1, wz_g(st.fr.get(), f * 4 + 2)) in let h = wz_p(st.c.get(), 2, at_) in let k = wz_enter(st, wz_inst(st, to)) in wz_run(st))) in
+    let z = st.runs.set(st.runs.get() - 1) in
+    r
+## a function of the host called by the host itself: the instance it sees is the one that ran last, or the first
+fn wz_hosti(st) = let k = wz_g(st.c.get(), 13) in wz_inst(st, if k == 0 then 1 else k)
+fn wz_tobits(sig, i, vs, acc) = match vs
+    Nil        => {err: "", v: wz_rev(acc, Nil)}
+    Cons(v, t) => if ord_at(sig, i) == 58 then {err: "", v: wz_rev(acc, vs)} else let b = wz_bits(ord_at(sig, i), v) in if b == Nil then {err: "the value " + str(i + 1) + " is not " + wz_tname(ord_at(sig, i)), v: Nil} else wz_tobits(sig, i + 1, t, Cons(wz_one(b, ""), acc))
+fn wz_expo(i, name, k) = let m = i.m.names in if map_has(m, name) == 0 then Nil else let e = map_get(m, name) in if e.k == k then [e.x] else Nil
+## call an exported function: {ok, err, kind, code, used, vals, bits}. used: the instructions it took
+fn wasm_call(i: any, name: str, vals: any) -> any = match wz_expo(i, name, 0)
+    Nil        => wz_use("no function is exported as '" + name + "'")
+    Cons(x, t) => wasm_call_ref(i, wz_g(i.fmap, x), vals)
+## the same with the function of a FuncRef
+fn wasm_call_ref(i: any, f: int, vals: any) -> any =
+    let st = i.st in
+    if st.dead.get() != "" then
+        wz_res(0, "the store is dead: a call reached the limit of " + st.dead.get(), "dead", 0, 0, Nil, Nil)
+    else if f < 1 or f >= st.nf.get() then
+        wz_use("no such function")
+    else
+        let a = wz_tobits(wz_sigof(st, f), 0, vals, Nil) in
+        if a.err != "" then wz_use(a.err) else wz_callf(st, f, a.v, 0)
+## the same with bare bits: an i32 or an f32 is 32 bits; vals is empty, the results are in bits
+fn wasm_call_bits(i: any, name: str, args: any) -> any = match wz_expo(i, name, 0)
+    Nil        => wz_use("no function is exported as '" + name + "'")
+    Cons(x, t) => if i.st.dead.get() != "" then wz_res(0, "the store is dead: a call reached the limit of " + i.st.dead.get(), "dead", 0, 0, Nil, Nil) else wz_callf(i.st, wz_g(i.fmap, x), args, 1)
+## what an instance exports, to be the import of another one of the same store
+fn wasm_export(i: any, name: str) -> any =
+    let m = i.m.names in
+    if map_has(m, name) == 0 then
+        ctfail("wasmrun: nothing is exported as '" + name + "'\n")
+    else
+        let e = map_get(m, name) in
+        if e.k == 0 then
+            wz_any(WzFunc(i.st.id, wz_g(i.fmap, e.x)))
+        else if e.k == 1 then
+            wz_any(WzTable(i.st.id, wz_nth(i.tbs, e.x)))
+        else if e.k == 2 then
+            wz_any(WzMem(i.st.id, wz_one(i.me, "")))
+        else
+            wz_any(WzGlob(i.st.id, wz_u4(i.gmap, e.x * 4) / 8, wz_g(i.m.gl, e.x * 4), wz_g(i.m.gl, e.x * 4 + 1)))
+fn wasm_dead(i: any) -> str = i.st.dead.get()
+## for a function of the host: end the program that runs with a code, and count its own work as n instructions
+fn wasm_exit(i: any, code: int) -> any = let z = i.st.exit.set([code]) in ctfail("exit\n")
+fn wasm_charge(i: any, n: int) -> int = let z = wz_charge(i.st, if n < 0 then 0 else n) in 1
+
+## --- memory and globals, from outside ----------------------------------------------------------------------------------------------------------------------------------
+## the memory of the instance: its bytes, or 0 when it has none
+fn wasm_mem_size(i: any) -> int = match i.me
+    Nil        => 0
+    Cons(m, t) => m.n.get() * 65536
+## the places of an exported table, -1 when there is none
+fn wasm_table_size(i: any, name: str) -> int = match wz_expo(i, name, 1)
+    Nil        => 0 - 1
+    Cons(x, t) => (wz_nth(i.tbs, x)).n.get()
+fn wz_inmem(i, at_, n) = at_ >= 0 and n >= 0 and at_ <= wasm_mem_size(i) - n
+fn wz_memb(i) = (wz_one(i.me, "")).b.get()
+## [the n bytes at at_], Nil when they are not all in the memory; and the same as a text
+fn wasm_mem_get(i: any, at_: int, n: int) -> any = if wz_inmem(i, at_, n) and i.me != Nil then wz_any([buf_slice(wz_memb(i), at_, n)]) else Nil
+fn wasm_mem_text(i: any, at_: int, n: int) -> any = if wz_inmem(i, at_, n) and i.me != Nil then wz_any([buf_to_str(wz_memb(i), at_, n)]) else Nil
+## 1, or 0 when the place is not all in the memory (then nothing is written); a buffer, and a text
+fn wasm_mem_put(i: any, at_: int, data: any) -> int = wz_memput(i, at_, data, buf_len(data))
+fn wasm_mem_put_text(i: any, at_: int, text: str) -> int = wz_memput(i, at_, text, count(text))
+fn wz_memput(i, at_, data, n) =
+    if wz_inmem(i, at_, n) and i.me != Nil then
+        let z = buf_copy(wz_memb(i), at_, data, 0, n) in
+        1
+    else
+        0
+## a number of 32 bits without a sign, -1 when the place is outside; and its writing, 1 or 0
+fn wasm_mem_u32(i: any, at_: int) -> int = if wz_inmem(i, at_, 4) then wz_u4(wz_memb(i), at_) else 0 - 1
+fn wasm_mem_set_u32(i: any, at_: int, v: int) -> int = if wz_inmem(i, at_, 4) then (let z = wz_set4(wz_memb(i), at_, wz_zx(v)) in 1) else 0
+fn wasm_mem_set_u64(i: any, at_: int, v: int) -> int = if wz_inmem(i, at_, 8) then (let z = buf_set_u64le(wz_memb(i), at_, v) in 1) else 0
+## [the value of an exported global], Nil when there is none; and its change, 1, or 0 (no such global, it cannot change, another type)
+fn wasm_global_get(i: any, name: str) -> any = match wz_expo(i, name, 3)
+    Nil        => Nil
+    Cons(x, t) => wz_any([wz_val(wz_g(i.m.gl, x * 4), wz_g(i.st.gb.get(), wz_u4(i.gmap, x * 4) / 8))])
+fn wasm_global_bits(i: any, name: str) -> any = match wz_expo(i, name, 3)
+    Nil        => Nil
+    Cons(x, t) => wz_any([wz_tidy(wz_g(i.m.gl, x * 4), wz_g(i.st.gb.get(), wz_u4(i.gmap, x * 4) / 8))])
+fn wasm_global_set(i: any, name: str, v: any) -> int = match wz_expo(i, name, 3)
+    Nil        => 0
+    Cons(x, t) => if wz_g(i.m.gl, x * 4 + 1) == 0 then 0 else match wz_bits(wz_g(i.m.gl, x * 4), v)
+        Nil        => 0
+        Cons(b, r) => let z = wz_p(i.st.gb.get(), wz_u4(i.gmap, x * 4) / 8, b) in 1
+
+## --- WASI preview 1: a program that sees its arguments, the clocks, random bytes and three streams -------------------------------------------------------------------------------
+## out: how many bytes each of the two streams keeps; what a program writes over it is refused (NOSPC) and `cut` is 1
+fn wasi_options() = {args: ["program"], env: Nil, stdin: "", out: 1048576}
+## the state of one program, for wasi_imports; wasi_run does it all
+fn wasi_new(o: any) -> any = wz_any({o: o, args: wz_zero_ends(o.args, Nil), env: wz_zero_ends(wz_envs(o.env, Nil), Nil), at_: cell(0), outs: cell(Nil), nout: cell(0), errs: cell(Nil), nerr: cell(0), cut: cell(0)})
+fn wz_envs(es, acc) = match es
+    Nil        => wz_rev(acc, Nil)
+    Cons(e, t) => wz_envs(t, Cons(e.k + "=" + e.v, acc))
+fn wz_zero_ends(xs, acc) = match xs
+    Nil        => wz_rev(acc, Nil)
+    Cons(h, t) => wz_zero_ends(t, Cons(h + chr(0), acc))
+fn wasi_out(w: any) -> str = wz_joined(w.outs.get(), w.nout.get())
+fn wasi_errs(w: any) -> str = wz_joined(w.errs.get(), w.nerr.get())
+fn wz_joined(xs, n) = let b = buf_new(n) in let z = wz_join1(b, xs, n) in buf_to_str(b, 0, n)
+fn wz_join1(b, xs, e) = match xs
+    Nil        => 0
+    Cons(h, t) => let p = e - count(h) in let z = buf_copy(b, p, h, 0, count(h)) in wz_join1(b, t, p)
+## the function `_start` of a module of a program, with nothing but what o gives it: {ok, kind, code, err, out, errs, cut, used}. ok 1 when it ended by itself,
+## whatever its code
+fn wasi_run(m: any, o: any, lim: any) -> any =
+    let w = wasi_new(o) in
+    let p = wasm_new(m, wasi_imports(w), lim) in
+    let r = (if p.ok == 1 then wasm_call(p.inst, "_start", Nil) else p) in
+    wz_any({ok: if r.ok == 1 or r.kind == "exit" then 1 else 0, kind: if r.kind == "exit" then "" else r.kind, code: r.code, err: if r.kind == "exit" then "" else r.err, out: wasi_out(w), errs: wasi_errs(w), cut: w.cut.get(), used: r.used})
+fn wz_sys(name, sig, f) = wasm_import("wasi_snapshot_preview1", name, wasm_fn_bits(sig, f))
+fn wz_no_sys(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wz_no_sys(t, Cons(wz_sys(h.n, h.s, fn(m, a) => [52]), acc))
+fn wz_a(xs, k) = wz_zx(wz_nth(xs, k))
+fn wasi_imports(w: any) -> any =
+    let none = [{n: "fd_advise", s: "iIIi:i"}, {n: "fd_allocate", s: "iII:i"}, {n: "fd_datasync", s: "i:i"}, {n: "fd_fdstat_set_rights", s: "iII:i"}, {n: "fd_filestat_set_size", s: "iI:i"}, {n: "fd_filestat_set_times", s: "iIIi:i"}, {n: "fd_pread", s: "iiiIi:i"}, {n: "fd_pwrite", s: "iiiIi:i"}, {n: "fd_readdir", s: "iiiIi:i"}, {n: "fd_renumber", s: "ii:i"}, {n: "fd_sync", s: "i:i"}, {n: "path_create_directory", s: "iii:i"}, {n: "path_filestat_get", s: "iiiii:i"}, {n: "path_filestat_set_times", s: "iiiiIIi:i"}, {n: "path_link", s: "iiiiiii:i"}, {n: "path_open", s: "iiiiiIIii:i"}, {n: "path_readlink", s: "iiiiii:i"}, {n: "path_remove_directory", s: "iii:i"}, {n: "path_rename", s: "iiiiii:i"}, {n: "path_symlink", s: "iiiii:i"}, {n: "path_unlink_file", s: "iii:i"}, {n: "proc_raise", s: "i:i"}, {n: "sock_accept", s: "iii:i"}, {n: "sock_recv", s: "iiiiii:i"}, {n: "sock_send", s: "iiiii:i"}, {n: "sock_shutdown", s: "ii:i"}] in
+    let some = [wz_sys("args_sizes_get", "ii:i", fn(m, a) => wz_sizes(m, w.args, a)), wz_sys("args_get", "ii:i", fn(m, a) => wz_texts(m, w.args, wz_a(a, 0), wz_a(a, 1))), wz_sys("environ_sizes_get", "ii:i", fn(m, a) => wz_sizes(m, w.env, a)), wz_sys("environ_get", "ii:i", fn(m, a) => wz_texts(m, w.env, wz_a(a, 0), wz_a(a, 1))), wz_sys("clock_res_get", "ii:i", fn(m, a) => if wz_a(a, 0) > 3 then [28] else wz_ok(wasm_mem_set_u64(m, wz_a(a, 1), 1000))), wz_sys("clock_time_get", "iIi:i", fn(m, a) => if wz_a(a, 0) > 3 then [28] else wz_ok(wasm_mem_set_u64(m, wz_a(a, 2), wz_clock(wz_a(a, 0))))), wz_sys("fd_write", "iiii:i", fn(m, a) => wz_fdwrite(w, m, wz_a(a, 0), wz_a(a, 1), wz_a(a, 2), wz_a(a, 3))), wz_sys("fd_read", "iiii:i", fn(m, a) => wz_fdread(w, m, wz_a(a, 0), wz_a(a, 1), wz_a(a, 2), wz_a(a, 3))), wz_sys("fd_close", "i:i", fn(m, a) => wz_isfd(a, 0)), wz_sys("fd_seek", "iIii:i", fn(m, a) => wz_isfd(a, 70)), wz_sys("fd_tell", "ii:i", fn(m, a) => wz_isfd(a, 70)), wz_sys("fd_fdstat_get", "ii:i", fn(m, a) => wz_fdstat(m, wz_a(a, 0), wz_a(a, 1))), wz_sys("fd_fdstat_set_flags", "ii:i", fn(m, a) => wz_isfd(a, 0)), wz_sys("fd_filestat_get", "ii:i", fn(m, a) => wz_filestat(m, wz_a(a, 0), wz_a(a, 1))), wz_sys("fd_prestat_get", "ii:i", fn(m, a) => [8]), wz_sys("fd_prestat_dir_name", "iii:i", fn(m, a) => [8]), wz_sys("sched_yield", ":i", fn(m, a) => [0]), wz_sys("random_get", "ii:i", fn(m, a) => wz_randget(m, wz_a(a, 0), wz_a(a, 1))), wz_sys("poll_oneoff", "iiii:i", fn(m, a) => wz_poll(w, m, wz_a(a, 0), wz_a(a, 1), wz_a(a, 2), wz_a(a, 3))), wz_sys("proc_exit", "i:", fn(m, a) => wasm_exit(m, wz_a(a, 0)))] in
+    Cons(wasm_import("lume", "host", wasm_fn_bits("IIIIII:I", fn(m, a) => [wz_lume(w, m, wz_nth(a, 0), wz_nth(a, 1), wz_nth(a, 2), wz_nth(a, 3))])), wz_no_sys(none, some))
+## the system calls of a module that Lume made (rt_wasm.src): the arguments, the three streams, the clocks, random bytes and the end; -38 for the rest
+fn wz_lume(w, m, nr, a, b, c) =
+    if nr == 0 then
+        wz_lread(w, m, a, b, c)
+    else if nr == 1 then
+        (if a != 1 and a != 2 then 0 - 9 else if c < 0 then 0 - 22 else wz_lwrite(w, m, a, b, c))
+    else if nr == 1050 then
+        wz_largs(w, m, a)
+    else if nr == 60 or nr == 231 then
+        wasm_exit(m, bit_and(a, 255))
+    else if nr == 1051 then
+        0
+    else if nr == 2 or nr == 257 then
+        (let p = wz_ltext(m, if nr == 2 then a else b, 0) in if p == "/dev/urandom" or p == "/dev/random" then 9 else 0 - 2)
+    else if nr == 3 then
+        (if a == 9 then 0 else 0 - 9)
+    else if nr == 39 then
+        1
+    else if nr == 201 then
+        time_unix_ns() / 1000000000
+    else if nr == 228 then
+        let t = wz_clock(a) in
+        if wasm_mem_set_u64(m, b, t / 1000000000) == 1 and wasm_mem_set_u64(m, b + 8, t % 1000000000) == 1 then 0 else 0 - 14
+    else if nr == 1052 then
+        let z = wz_nap(m, (if a < 0 then 0 else if a > 1000000000 then 1000000000 else a) * 1000000) in
+        0
+    else if nr == 35 then
+        match wasm_mem_get(m, a, 16)
+            Nil        => 0 - 14
+            Cons(t, r) => let s = wz_g(t, 0) in let z = wz_nap(m, (if s < 0 then 0 else if s > 1000000 then 1000000 else s) * 1000000000 + bit_and(wz_g(t, 1), 1073741823)) in 0
+    else if nr == 318 then
+        (if b < 0 then 0 - 22 else let r = wz_randget(m, a, b) in if r == [0] then b else 0 - 14)
+    else
+        0 - 38
+fn wz_lread(w, m, fd, p, n) =
+    let left = count(w.o.stdin) - w.at_.get() in
+    let q = if n > left then left else n in
+    if n < 0 then
+        0 - 22
+    else if fd == 9 then
+        (let r = wz_randget(m, p, n) in if r == [0] then n else 0 - 14)
+    else if fd != 0 then
+        0 - 9
+    else if q <= 0 then
+        0
+    else if wasm_mem_put_text(m, p, slice(w.o.stdin, w.at_.get(), w.at_.get() + q)) == 0 then
+        0 - 14
+    else
+        let z = w.at_.set(w.at_.get() + q) in
+        let y = wasm_charge(m, q / 8 + 20) in
+        q
+fn wz_lwrite(w, m, fd, p, n) =
+    let had = if fd == 1 then w.nout else w.nerr in
+    let to = if fd == 1 then w.outs else w.errs in
+    if had.get() + n > w.o.out then
+        let z = w.cut.set(1) in
+        0 - 28
+    else match wasm_mem_text(m, p, n)
+        Nil        => 0 - 14
+        Cons(s, t) => let a = if n > 0 then to.set(Cons(s, to.get())) else to in let b = had.set(had.get() + n) in let c = wasm_charge(m, n / 8 + 20) in n
+fn wz_ltext(m, p, n) = if n > 4096 then "" else match wasm_mem_text(m, p + n, 1)
+    Nil        => ""
+    Cons(s, t) => if ord(s) == 0 then (match wasm_mem_text(m, p, n)
+        Nil        => ""
+        Cons(x, r) => x) else wz_ltext(m, p, n + 1)
+## 0: how many bytes the arguments take; else they are written at p: how many, their addresses, 0, those of the environment, 0, and the texts
+fn wz_largs(w, m, p) =
+    let na = wz_len(w.args, 0) in
+    let ne = wz_len(w.env, 0) in
+    let head = 8 * (na + ne + 3) in
+    if p == 0 then
+        head + wz_total(w.args, 0) + wz_total(w.env, 0)
+    else
+        let z = wasm_mem_set_u64(m, p, na) in
+        let e = wz_lput(m, w.args, p + 8, p + head) in
+        let f = wz_lput(m, w.env, p + 8 * (na + 2), e) in
+        0
+fn wz_lput(m, xs, v, t) = match xs
+    Nil        => let z = wasm_mem_set_u64(m, v, 0) in t
+    Cons(h, r) => let a = wasm_mem_set_u64(m, v, t) in let b = wasm_mem_put_text(m, t, h) in wz_lput(m, r, v + 8, t + count(h))
+fn wz_ok(k) = if k == 1 then [0] else [21]
+fn wz_isfd(a, e) = if wz_a(a, 0) > 2 then [8] else [e]
+fn wz_clock(k) = if k == 0 then time_unix_ns() else os_monotonic_ns()
+fn wz_total(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => wz_total(t, n + count(h))
+fn wz_sizes(m, xs, a) = if wasm_mem_set_u32(m, wz_a(a, 0), wz_len(xs, 0)) == 1 then wz_ok(wasm_mem_set_u32(m, wz_a(a, 1), wz_total(xs, 0))) else [21]
+fn wz_texts(m, xs, v, p) = match xs
+    Nil        => [0]
+    Cons(h, t) => if wasm_mem_set_u32(m, v, p) == 0 or wasm_mem_put_text(m, p, h) == 0 then [21] else wz_texts(m, t, v + 4, p + count(h))
+fn wz_fdwrite(w, m, fd, iov, n, res) = if fd != 1 and fd != 2 then [8] else if n > 1024 then [28] else wz_fdw(w, m, fd, iov, n, res, 0)
+fn wz_fdw(w, m, fd, iov, n, res, done) =
+    if n <= 0 then
+        wz_ok(wasm_mem_set_u32(m, res, done))
+    else
+        let p = wasm_mem_u32(m, iov) in
+        let k = wasm_mem_u32(m, iov + 4) in
+        let had = if fd == 1 then w.nout else w.nerr in
+        let to = if fd == 1 then w.outs else w.errs in
+        if p < 0 or k < 0 then
+            [21]
+        else if had.get() + k > w.o.out then
+            let z = w.cut.set(1) in
+            [51]
+        else match wasm_mem_text(m, p, k)
+            Nil        => [21]
+            Cons(s, t) => let a = if k > 0 then to.set(Cons(s, to.get())) else to in let b = had.set(had.get() + k) in let c = wasm_charge(m, k / 8 + 20) in wz_fdw(w, m, fd, iov + 8, n - 1, res, done + k)
+fn wz_fdread(w, m, fd, iov, n, res) = if fd != 0 then [8] else if n > 1024 then [28] else wz_fdr(w, m, iov, n, res, 0)
+fn wz_fdr(w, m, iov, n, res, done) =
+    let left = count(w.o.stdin) - w.at_.get() in
+    if n <= 0 or left <= 0 then
+        wz_ok(wasm_mem_set_u32(m, res, done))
+    else
+        let p = wasm_mem_u32(m, iov) in
+        let k = wasm_mem_u32(m, iov + 4) in
+        let q = if k > left then left else k in
+        if p < 0 or k < 0 or wasm_mem_put_text(m, p, slice(w.o.stdin, w.at_.get(), w.at_.get() + q)) == 0 then
+            [21]
+        else
+            let z = w.at_.set(w.at_.get() + q) in
+            wz_fdr(w, m, iov + 8, n - 1, res, done + q)
+## a character device: the three streams
+fn wz_fdstat(m, fd, p) = if fd > 2 then [8] else let b = buf_new(24) in let a = buf_set(b, 0, 2) in let r = buf_set_u64le(b, 8, if fd == 0 then 2 else 64) in wz_ok(wasm_mem_put(m, p, b))
+fn wz_filestat(m, fd, p) = if fd > 2 then [8] else let b = buf_new(64) in let a = buf_set(b, 16, 2) in wz_ok(wasm_mem_put(m, p, b))
+fn wz_randget(m, p, n) =
+    if n == 0 then
+        [0]
+    else if not wz_inmem(m, p, n) then
+        [21]
+    else
+        let b = buf_new(if n < 65536 then n else 65536) in
+        let z = wasm_charge(m, n / 4) in
+        wz_randput(m, b, p, n)
+fn wz_randput(m, b, p, n) =
+    if n <= 0 then
+        [0]
+    else
+        let k = if n < buf_len(b) then n else buf_len(b) in
+        if wz_random(b, k) == 0 then [29] else let z = wasm_mem_put(m, p, buf_slice(b, 0, k)) in wz_randput(m, b, p + k, n - k)
+## k random bytes of the system in b: 1, or 0
+fn wz_random(b, k) =
+    if os_platform() == "linux" and wz_rand1(b, 0, k) == 1 then
+        1
+    else
+        let p = buf_from_str("/dev/urandom" + chr(0)) in
+        let fd = (unsafe sys_call(2, buf_addr(p), 524288, 0, 0, 0)) in
+        if fd < 0 then
+            0
+        else
+            let r = wz_rand2(fd, b, 0, k) in
+            let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+            r
+fn wz_rand1(b, i, n) = if i >= n then 1 else let r = (unsafe sys_call(318, buf_addr(b) + i, n - i, 0, 0, 0)) in if r <= 0 then 0 else wz_rand1(b, i + r, n)
+fn wz_rand2(fd, b, i, n) = if i >= n then 1 else let r = (unsafe sys_call(0, fd, buf_addr(b) + i, n - i, 0, 0)) in if r <= 0 then 0 else wz_rand2(fd, b, i + r, n)
+## what is waited for: a stream is ready at once; the shortest clock is waited for, never longer than the limit of time
+fn wz_poll(w, m, in_, out, n, res) =
+    if n < 1 or n > 1024 then
+        [28]
+    else if not wz_inmem(m, in_, n * 48) or not wz_inmem(m, out, n * 32) then
+        [21]
+    else
+        let s = wz_one(wasm_mem_get(m, in_, n * 48), "") in
+        let now = os_monotonic_ns() in
+        let fds = wz_pollfd(s, 0, n, 0) in
+        let soon = if fds > 0 then 0 else wz_soonest(s, 0, n, now, 0 - 1) in
+        let z = if fds > 0 then 0 else wz_nap(m, soon - now) in
+        let t = os_monotonic_ns() in
+        wz_pollput(w, m, s, 0, n, out, 0, res, fds, {from: now, to: if t < soon then soon else t})
+fn wz_pollfd(s, i, n, k) = if i >= n then k else wz_pollfd(s, i + 1, n, if buf_get(s, i * 48 + 8) == 0 then k else k + 1)
+## when the clock of the subscription i rings, on the monotonic clock
+fn wz_ring(s, i, now) =
+    let t = buf_get_u64le(s, i * 48 + 24) in
+    let far = 1000000000000000000 in
+    let v = if t < 0 or t > far then far else t in
+    if buf_get(s, i * 48 + 40) % 2 == 0 then now + v else if wz_u4(s, i * 48 + 16) == 0 then now + (v - time_unix_ns()) else v
+fn wz_soonest(s, i, n, now, best) = if i >= n then best else let t = wz_ring(s, i, now) in wz_soonest(s, i + 1, n, now, if best < 0 or t < best then t else best)
+fn wz_nap(m, ns) =
+    let till = m.st.till.get() in
+    let now = os_monotonic_ns() in
+    let most = if till > 0 and till - now < ns then till - now + 1000000 else ns in
+    if most <= 0 then 0 else os_sleep_ms((most + 999999) / 1000000)
+fn wz_pollput(w, m, s, i, n, out, k, res, fds, now) =
+    if i >= n then
+        wz_ok(wasm_mem_set_u32(m, res, k))
+    else
+        let tag = buf_get(s, i * 48 + 8) in
+        if tag == 0 and (fds > 0 or wz_ring(s, i, now.from) > now.to) then
+            wz_pollput(w, m, s, i + 1, n, out, k, res, fds, now)
+        else
+            let e = buf_new(32) in
+            let a = buf_copy(e, 0, s, i * 48, 8) in
+            let fd = wz_u4(s, i * 48 + 16) in
+            let b = buf_set(e, 8, if tag != 0 and fd > 2 then 8 else 0) in
+            let d = buf_set(e, 10, tag) in
+            let f = if tag == 1 and fd == 0 then buf_set_u64le(e, 16, count(w.o.stdin) - w.at_.get()) else e in
+            let z = wasm_mem_put(m, out + k * 32, e) in
+            wz_pollput(w, m, s, i + 1, n, out, k + 1, res, fds, now)

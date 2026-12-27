@@ -1,0 +1,160 @@
+## stack_bound_gate.src -- `@stack_bound(N)`: programs that keep the bound are built and run, the others are not, and the operand forms of the
+## text that lstack does not follow have no bound.
+##   lume run tests/harness/stack_bound_gate.src              from the root of the repository
+## LUME_BIN names the driver, LUME_LSTACK the tool lstack beside it.
+use std/process
+
+fn env_or(name: str, other: str) -> str = let e = os_getenv(name) in if e == "" then other else e
+fn driver() -> str = env_or("LUME_BIN", "build/bin/lume_driver")
+fn lstack() -> str = env_or("LUME_LSTACK", "build/bin/lstack")
+fn dir() -> str = "build/stack_bound_gate.{os_getpid()}"
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+## the status and all that was written
+fn asked(tool: str, args: any, input: str) -> any
+    fs_write_sync(dir() + "/in", input)
+    let rc = os_run_input_capture_timeout(tool, args, dir() + "/in", dir() + "/out", dir() + "/err", 600000)
+    (rc, fs_read_file(dir() + "/out") + fs_read_file(dir() + "/err"))
+fn source(name: str, text: str) -> str
+    let p = dir() + "/" + name + ".lume"
+    fs_write_sync(p, text)
+    p
+fn refused(name: str, text: str, out: str, extra: any, says: str) -> int
+    let (rc, s) = asked(driver(), Cons("build", Cons(source(name, text), Cons("-o", Cons(dir() + "/" + out, extra)))), "")
+    told(name, rc != 0 and s.contains(says), "status {rc}, without `{says}`: {s}")
+fn built(name: str, text: str, out: str, extra: any) -> int
+    let (rc, s) = asked(driver(), Cons("build", Cons(source(name, text), Cons("-o", Cons(dir() + "/" + out, extra)))), "")
+    told(name, rc == 0 and fs_path_exists(dir() + "/" + out) == 1 and not s.contains("error"), "status {rc}: {s}")
+fn runs(name: str, text: str, says: str) -> int
+    let (rc, s) = asked(driver(), ["run", source(name, text)], "")
+    told(name, s.contains(says), "status {rc}, without `{says}`: {s}")
+
+## lstack's answer for one function: bounded, and no path to the allocator
+fn stacked(name: str, text: str, fnm: str) -> int
+    let (rc, s) = asked(driver(), ["stack", "--json", "--fn", fnm, source(name, text)], "")
+    told(name, rc == 0 and s.contains("\"status\":\"bounded\"") and not s.contains("__lume_alloc_a"), "status {rc}: {s}")
+## the frame lstack reads for `f` with n numbers kept in a list: 8 bytes more for each number
+fn frame_of(n: int) -> int
+    let (rc, s) = asked(driver(), ["stack", "--json", "--fn", "f", source("frame_{n}", framed(n, 4000))], "")
+    let key = "\"frame_bytes\":"
+    let i = s.index_of(key)
+    if rc != 0 or i < 0 or not s.contains("\"status\":\"bounded\"") then 0 - 1 else digits(s, i + count(key), 0)
+fn digits(s: str, i: int, acc: int) -> int = if i >= count(s) then acc else let c = ord_at(s, i) in if c < 48 or c > 57 then acc else digits(s, i + 1, acc * 10 + c - 48)
+fn frame_grows(name: str, small: int, large: int) -> int
+    let a = frame_of(small)
+    let b = frame_of(large)
+    told(name, a > 0 and b - a == (large - small) * 8, "the frames are {a} and {b} bytes")
+## a `@no_alloc` function: bounded on the paths [E0210] proved (the others, never taken, are named beside the bound)
+fn proven(name: str, text: str, fnm: str) -> int
+    let (rc, s) = asked(driver(), ["stack", "--json", "--fn", fnm, source(name, text)], "")
+    told(name, rc == 0 and s.contains("\"status\":\"bounded\""), "status {rc}: {s}")
+## code that may not use the heap: a 64-bit register read and a sum there stop on a number past 63 bits instead of making a heap cell
+fn timer() -> str = "@interrupt(irq: 0)\nfn on_pit_timer() -> int =\n    let ticks = (unsafe mmio_volatile_read64(524320)) in\n    (unsafe mmio_volatile_write64(524320, ticks + 1))\n"
+fn reader(v: str) -> str = "@no_alloc\nfn r(a: int) -> int / \{unsafe}\n    requires a >= 0 and a <= 140737488355327\n    = mmio_volatile_read64(a)\nlet b = buf_new(8)\nlet z = buf_set_u64le(b, 0, {v})\nlet p = unsafe buf_addr(b)\nprint (unsafe r(p))\n"
+fn kernel_reader() -> str = "@target(freestanding) @no_std\nmod boot\n\n@no_alloc\n@interrupt(irq: 0) fn tick() -> int / \{interrupt, unsafe}\n    mmio_volatile_read64(4276092928)\n\npub fn _start() -> never\n    loop\n        halt()\n"
+fn sq() -> str = "@no_alloc\nfn sq(x: int) -> int\n    requires x >= 0 - 30000 and x <= 30000\n= x * x\n"
+## what code that may not use the heap calls (ledger 444): a function of the program, the machine's add under `lock`, the read of
+## a variable of `@port` in a kernel; and a `@no_alloc` function whose numbers [E0210] proved, a masked read among them
+fn helper() -> str = "fn bump(t: int, k: int) -> int = if k <= 0 then t else bump(t + k, k - 1)\nfn twice(t: int) -> int = bump(t, 2) * 2\n@interrupt(irq: 0)\nfn on_pit_timer(t: int) -> int = twice(t)\n"
+fn adder() -> str = "@interrupt(irq: 0)\nfn on_pit_timer() -> int = (unsafe atomic_xadd64(524320, 1))\n"
+fn port_reader() -> str = "@target(freestanding) @no_std\nmod boot\n@port(96) var kbd: u8\n@interrupt(irq: 1) fn key() -> int / \{interrupt, unsafe}\n    let c = kbd\n    mmio_volatile_write64(757664, c + 1)\npub fn _start() -> never\n    loop\n        halt()\n"
+fn masked(op: str) -> str = "@no_alloc\nfn low(a: int) -> int / \{unsafe}\n    requires a >= 0 and a <= 140737488355327\n    = let m = " + op + " in let p = mmio_volatile_read32(a) in m * 2 + p + 1\nlet b = buf_new(8)\nlet z = buf_set_u64le(b, 0, 4611686018427387903)\nlet q = unsafe buf_addr(b)\nprint (unsafe low(q))\n"
+fn dist(n: str) -> str = "@stack_bound{n}\nfn dist(x: int, y: int) -> int\n    requires x >= 0 - 30000 and x <= 30000\n    requires y >= 0 - 30000 and y <= 30000\n= sq(x) + sq(y)\n"
+## the program of the first cases; `loop_text` is a self tail call, which x86-64 turns into a jump and the other processors into a call
+fn prog(n: str) -> str = sq() + dist("(" + n + ")") + "print dist(3, 4)\n"
+fn loop_text() -> str = "@stack_bound(4000)\nfn f(n: int, s: int) -> int\n    requires n >= 0 and n <= 1000000\n    requires s >= 0 and s <= 9\n= if n == 0 then s else f(n - 1, s)\nprint f(10, 7)\n"
+## a `@no_alloc` function that keeps n numbers in a list of its frame and reads them all
+fn items(i: int, n: int) -> str = if i >= n then "" else (if i == 0 then "" else ", ") + "a + {i}" + items(i + 1, n)
+fn reads(i: int, n: int) -> str = if i >= n then "" else (if i == 0 then "" else " + ") + "xs[{i}]" + reads(i + 1, n)
+fn framed(n: int, bound: int) -> str = "@stack_bound({bound})\nfn f(a: int) -> int\n    requires a >= 0 and a <= 1000\n=\n    let xs = [" + items(0, n) + "]\n    " + reads(0, n) + "\nprint f(1)\n"
+fn text_of(body: str) -> str = "## @stack_bound f 4096\nf:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $64, %rsp\n{body}    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn read_text(name: str, text: str, says: str) -> int
+    let p = dir() + "/t.s"
+    fs_write_sync(p, text)
+    let (rc, s) = asked(lstack(), Nil, "@root .\n@asm {p}\n@bounds 1\n")
+    told(name, if says == "" then rc == 0 and s.trim() == "" else rc != 0 and s.contains(says), "status {rc}: {s}")
+
+## the same text read as a program for AArch64 Linux, where `syscall`, `divq` and x87 are routines on this stack
+fn layered(name: str, body: str, says: str) -> int
+    let p = dir() + "/t.s"
+    fs_write_sync(p, text_of(body))
+    let (rc, s) = asked(lstack(), Nil, "@root .\n@asm {p}\n@bounds 1\n@arch aarch64\n")
+    told(name, if says == "" then rc == 0 and s.trim() == "" else rc != 0 and s.contains(says), "status {rc}: {s}")
+
+fn main()
+    fs_mkdir("build")
+    fs_mkdir(dir())
+    var bad = 0
+    bad += runs("a_bound_that_holds", sq() + dist("(400)") + "print dist(3, 4)\n", "25\n")
+    bad += refused("a_bound_that_does_not", sq() + dist("(40)") + "print dist(3, 4)\n", "a.exe", Nil, "function 'dist' takes ")
+    bad += refused("where_it_is_written", sq() + dist("(40)") + "print dist(3, 4)\n", "a.exe", Nil, "where_it_is_written.lume:6:")
+    bad += refused("a_function_nobody_calls", sq() + dist("(40)") + "print 1\n", "a.exe", Nil, "[E0211]")
+    bad += refused("a_text_has_no_bound", "@stack_bound(4096)\nfn f(n: int) -> str\n    requires n >= 0 and n <= 9\n= \"a\" + str(n)\nprint f(1)\n", "a.exe", Nil, "[E0210]")
+    bad += refused("recursion_has_no_bound", "@stack_bound(4096)\nfn f(n: int) -> int\n    requires n >= 0 and n <= 9\n= if n == 0 then 0 else 1 + f(n - 1)\nprint f(1)\n", "a.exe", Nil, "[E0210]")
+    bad += runs("a_loop_has_one", "@stack_bound(400)\nfn f(n: int, s: int) -> int\n    requires n >= 0 and n <= 1000000\n    requires s >= 0 and s <= 9\n= if n == 0 then s else f(n - 1, s)\nprint f(1000000, 7)\n", "7\n")
+    bad += runs("an_argument_that_is_boxed", sq() + dist("(400)") + "print dist(toint(str(9000000000000000000)), 1)\n", "does not fit 63 bits")
+    bad += runs("a_bool_argument", "@stack_bound(400)\nfn f(b: bool, n: int) -> int\n    requires n >= 0 and n <= 9\n= if b then n else 0\nfn some(b: any) -> any = b\nprint f(true, 5) + f(some(true), 2) + f(some(false), 1)\n", "7\n")
+    bad += refused("without_a_number", dist(""), "a.exe", Nil, "[P0002]")
+    bad += refused("seven_parameters", "@stack_bound(400)\nfn f(a: bool, b: bool, c: bool, d: bool, e: bool, g: bool, h: bool) -> int = if a then 1 else 0\nprint 1\n", "a.exe", Nil, "[E0212]")
+    bad += built("arm64_a_bound_that_holds", prog("288"), "a64.elf", ["--target", "aarch64-android-elf"])
+    bad += refused("arm64_a_bound_that_does_not", prog("287"), "a64b.elf", ["--target", "aarch64-android-elf"], "[E0211]: function 'dist' takes 288 bytes of stack and '@stack_bound(287)' allows 287")
+    ## aarch64-linux-elf is the whole language (la64): the bound is of the same stack as on x86-64, and a loop has one
+    bad += built("arm64_linux_a_bound_that_holds", prog("400"), "al.elf", ["--target", "aarch64-linux-elf"])
+    bad += refused("arm64_linux_a_bound_that_does_not", prog("40"), "alb.elf", ["--target", "aarch64-linux-elf"], "function 'dist' takes ")
+    bad += built("arm64_linux_a_loop_has_one", loop_text(), "all.elf", ["--target", "aarch64-linux-elf"])
+    bad += layered("arm64_a_routine_of_the_layer_is_not_assumed", "    divq %rcx\n", "routine of the layer")
+    bad += layered("arm64_a_system_call_is_not_assumed", "    syscall\n", "routine of the layer")
+    bad += layered("arm64_what_the_machine_does_has_a_bound", "    addq %rcx, %rax\n", "")
+    bad += built("arm64_of_a_mac", prog("288"), "a64.macho", ["--target", "aarch64-macos-macho"])
+    bad += refused("arm64_of_a_mac_that_does_not", prog("287"), "a64b.macho", ["--target", "aarch64-macos-macho"], "function 'dist' takes 288 bytes")
+    bad += built("arm64_without_a_system", prog("288"), "a64.hex", ["--target", "aarch64-none-ihex"])
+    bad += built("riscv_a_bound_that_holds", prog("288"), "rv.elf", ["--target", "riscv64-linux-elf"])
+    bad += refused("riscv_a_bound_that_does_not", prog("287"), "rvb.elf", ["--target", "riscv64-linux-elf"], "[E0211]: function 'dist' takes 288 bytes of stack and '@stack_bound(287)' allows 287")
+    bad += refused("riscv_without_a_system_that_does_not", prog("287"), "rvb.hex", ["--target", "riscv64-none-ihex"], "function 'dist' takes 288 bytes")
+    bad += built("arm64_kernel_a_bound_that_holds", prog("96"), "ka.elf", ["--target", "aarch64-linux-gnu"])
+    bad += refused("arm64_kernel_a_bound_that_does_not", prog("95"), "kab.elf", ["--target", "aarch64-linux-gnu"], "function 'dist' takes 96 bytes of stack and '@stack_bound(95)' allows 95 (48 are its own")
+    bad += refused("arm64_bare_kernel_that_does_not", prog("95"), "kbb.elf", ["--target", "aarch64-none-elf"], "function 'dist' takes 96 bytes")
+    bad += built("riscv_kernel_a_bound_that_holds", prog("48"), "kr.elf", ["--target", "riscv64-none-elf"])
+    bad += refused("riscv_kernel_a_bound_that_does_not", prog("47"), "krb.elf", ["--target", "riscv64-none-elf"], "function 'dist' takes 48 bytes of stack and '@stack_bound(47)' allows 47 (24 are its own")
+    bad += refused("riscv_linux_kernel_that_does_not", prog("47"), "klb.elf", ["--target", "riscv64-linux-gnu"], "function 'dist' takes 48 bytes")
+    bad += built("riscv32_kernel_a_bound_that_holds", prog("24"), "k32.elf", ["--target", "riscv32-none-elf"])
+    bad += refused("riscv32_kernel_a_bound_that_does_not", prog("23"), "k32b.bin", ["--target", "riscv32-none-bin"], "function 'dist' takes 24 bytes of stack and '@stack_bound(23)' allows 23 (12 are its own")
+    bad += refused("arm64_a_loop_is_a_call_there", loop_text(), "la.elf", ["--target", "aarch64-android-elf"], "call cycle f -> f")
+    bad += refused("riscv_kernel_a_loop_is_a_call_there", loop_text(), "lr.elf", ["--target", "riscv64-none-elf"], "call cycle f -> f")
+    bad += refused("a_target_whose_code_is_not_read", prog("400"), "a.pe", ["--target", "x86_64-windows-pe"], "[E0212]")
+    bad += refused("its_name_is_said", prog("400"), "a.pe", ["--target", "x86_64-windows-pe"], "x86_64-windows-pe")
+    bad += runs("a_list_in_the_frame", framed(40, 4000), "820\n")
+    bad += refused("a_list_in_the_frame_is_counted", framed(40, 300), "a.exe", Nil, "function 'f' takes ")
+    bad += runs("a_short_list_fits_the_same_bound", framed(4, 300), "10\n")
+    bad += frame_grows("each_item_is_a_slot_of_the_frame", 4, 40)
+    bad += read_text("the_layer_of_windows_is_not_assumed", text_of("    call __win_syscall\n") + "__win_syscall:\n    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n    subq $464, %rsp\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n", "non-constant stack adjustment")
+    bad += refused("web_assembly", sq() + dist("(400)") + "print dist(3, 4)\n", "a.wasm", ["--target", "wasm32-web-dom"], "[E0212]")
+    bad += refused("written_apart", (sq() + dist("(40)") + "print dist(3, 4)\n").replace("@stack_bound", "@ stack_bound"), "a.exe", Nil, "[E0211]")
+    bad += refused("written_apart_for_another_target", (sq() + dist("(400)") + "print dist(3, 4)\n").replace("@stack_bound", "@ stack_bound"), "a.wasm", ["--target", "wasm32-web-dom"], "[E0212]")
+    bad += refused("a_protected_program", sq() + dist("(400)") + "print dist(3, 4)\n", "a.exe", ["--protect", "standard"], "[E0212]")
+    bad += refused("a_kernel", "@target(freestanding) @no_std\nmod boot\n" + sq() + dist("(40)") + "pub fn _start() -> never\n    let z = dist(3, 4)\n    loop\n        halt()\n", "a.kernel", Nil, "function 'dist' takes ")
+    bad += runs("a_text_that_names_it", "let s = \"@stack_bound(4)\"\n## @stack_bound(4)\nprint s\n", "@stack_bound(4)\n")
+    bad += stacked("a_timer_handler_has_a_bound", timer(), "on_pit_timer")
+    bad += stacked("a_no_alloc_read_has_a_bound", reader("77"), "r")
+    bad += stacked("a_kernel_handler_has_a_bound", kernel_reader(), "tick")
+    bad += runs("a_read_that_fits", reader("77"), "77\n")
+    bad += runs("a_read_that_does_not_fit", reader("4611686018427387909"), "lume: a number needs more than 63 bits in code that may not use the heap")
+    bad += runs("a_text_in_a_handler", "@interrupt(irq: 0)\nfn h(s: str) -> str / \{interrupt}\n    = s + \"c\"\n\nprint h(\"ab\")\n", "lume: + - * on a value that is not a number")
+    bad += stacked("a_handler_that_calls_a_function", helper() + "print 1\n", "on_pit_timer")
+    bad += runs("the_function_is_as_it_was_elsewhere", helper() + "print twice(4611686018427387900)\nprint on_pit_timer(5)\n", "9223372036854775806\n16\n")
+    bad += runs("the_function_stops_in_a_handler", helper() + "print on_pit_timer(4611686018427387900)\n", "lume: a number needs more than 63 bits in code that may not use the heap")
+    bad += stacked("a_locked_add_in_a_handler", adder(), "on_pit_timer")
+    bad += stacked("a_port_read_in_a_kernel_handler", port_reader(), "key")
+    bad += proven("a_masked_read_has_a_bound", masked("bit_and(mmio_volatile_read64(a), 65535)"), "low")
+    bad += runs("a_masked_read_is_proven", masked("bit_and(mmio_volatile_read64(a), 65535)"), "4295098366\n")
+    bad += refused("a_shifted_read_is_not", masked("bit_shr(mmio_volatile_read64(a), 2)"), "a.exe", Nil, "[E0210]")
+    bad += read_text("a_known_place", text_of("    movq %rax, 8(%rsp)\n    movq %rax, -16(%rbp)\n"), "")
+    bad += read_text("an_index_on_the_stack", text_of("    movq %rax, (%rsp,%rcx,8)\n"), "depends on a register")
+    bad += read_text("an_index_under_the_frame", text_of("    movq %rax, -8(%rbp, %rcx, 8)\n"), "depends on a register")
+    bad += read_text("the_frame_as_an_index", text_of("    leaq (%rcx,%rbp,8), %rax\n"), "depends on a register")
+    bad += read_text("a_symbol_as_the_place", text_of("    movq %rax, table(%rsp)\n"), "depends on a register or a symbol")
+    bad += read_text("a_stack_moved_by_a_register", text_of("    subq %rcx, %rsp\n"), "cannot be told")
+    print (if bad == 0 then "STACK BOUND GATE: OK" else "STACK BOUND GATE: FAILED")
+    os_exit(if bad == 0 then 0 else 1)
+main()

@@ -1,0 +1,80 @@
+## flash_attention.src -- REAL FlashAttention online (streaming) softmax (depth-hardening docs/45 P2.2, domain 78
+## FlashAttention3_TensorCore: M -> R). The sovereign model (lchameleon.src fp_flash_attention_o1_sram_tiles) only
+## computed ceil(seq_len / tile_size) -- a tile COUNT, never an attention output. This module is the real algorithm:
+## the online softmax that FlashAttention runs block by block, keeping a running max `m`, a running denominator `l` and
+## a running weighted-value accumulator `acc`, and RESCALING the earlier partial result whenever a new block raises the
+## max. The max subtraction (s_i - m) is FlashAttention's numerical-stability trick, done here as an exact bit shift.
+##
+## Scores are small non-negative integers; a score's softmax weight is 2^score (exact, so the whole computation stays
+## integer-exact, with no floating point). The running state stores l and acc in the 2^(s - m + K) domain for a fixed
+## headroom K, so every exponent is non-negative and the state is an exact integer; the common 2^(K - m) factor cancels
+## in the ratio acc/l, which is the attention output.
+##
+## Oracle (self-verifiable, no constant table): FlashAttention's correctness claim -- the streaming, block-by-block
+## result is IDENTICAL to a single naive pass over the whole row, for ANY block partition. Checked exactly by
+## cross-multiplication of the ratio acc/l against the naive numerator/denominator, over three different partitions
+## (one block, 2+3, and all singletons), and block-size invariance between partitions. A tile count cannot do this.
+
+fn kk() = 20
+fn pow2(e) = bit_shl(1, e)
+fn max2(a, b) = if a >= b then a else b
+
+## --- naive one-pass softmax-weighted sum (the reference): weight(s) = 2^s ----------------------------------------------
+fn naive_num(xs) = match xs
+    Nil        => 0
+    Cons(e, t) => e.v * pow2(e.s) + naive_num(t)
+fn naive_den(xs) = match xs
+    Nil        => 0
+    Cons(e, t) => pow2(e.s) + naive_den(t)
+
+## --- online softmax over blocks ---------------------------------------------------------------------------------------
+## state {m: running max score, l: running denominator, acc: running weighted-value numerator} in the 2^(s - m + K) domain
+fn blk_max(xs, m) = match xs
+    Nil        => m
+    Cons(e, t) => blk_max(t, max2(m, e.s))
+## one block: add each entry's weight 2^(s - m + K) to l and 2^(s - m + K) * v to acc (m = this block's max)
+fn blk_accum(xs, m, l, acc) = match xs
+    Nil        => {m: m, l: l, acc: acc}
+    Cons(e, t) => let w = pow2(e.s - m + kk()) in blk_accum(t, m, l + w, acc + e.v * w)
+fn block_state(xs) = let m = blk_max(xs, 0) in blk_accum(xs, m, 0, 0)
+## combine two partial states: lift both to the shared max by right-shifting (exact: the max subtraction) and add
+fn combine(a, b) =
+    let m = max2(a.m, b.m) in
+    {m: m,
+     l: bit_shr(a.l, m - a.m) + bit_shr(b.l, m - b.m),
+     acc: bit_shr(a.acc, m - a.m) + bit_shr(b.acc, m - b.m)}
+## fold the blocks; the Nil identity {0,0,0} is neutral for combine
+fn online(blocks) = match blocks
+    Nil         => {m: 0, l: 0, acc: 0}
+    Cons(blk, r) => combine(block_state(blk), online(r))
+
+## --- oracle helpers ---------------------------------------------------------------------------------------------------
+## the online ratio acc/l equals the naive num/den, by cross-multiplication (exact)
+fn same_as_naive(st, xs) = st.acc * naive_den(xs) == st.l * naive_num(xs)
+## two states carry the same ratio (block-size invariance)
+fn same_ratio(a, b) = a.acc * b.l == b.acc * a.l
+
+fn rows() = [{s: 3, v: 10}, {s: 1, v: 20}, {s: 4, v: 5}, {s: 0, v: 7}, {s: 2, v: 9}]
+fn part_one() = [[{s: 3, v: 10}, {s: 1, v: 20}, {s: 4, v: 5}, {s: 0, v: 7}, {s: 2, v: 9}]]
+fn part_two() = [[{s: 3, v: 10}, {s: 1, v: 20}], [{s: 4, v: 5}, {s: 0, v: 7}, {s: 2, v: 9}]]
+fn part_singletons() = [[{s: 3, v: 10}], [{s: 1, v: 20}], [{s: 4, v: 5}], [{s: 0, v: 7}], [{s: 2, v: 9}]]
+
+## --- oracle checks ----------------------------------------------------------------------------------------------------
+## one block (no rescale needed) matches the naive pass
+fn test_flash_one_block_matches_naive() = same_as_naive(online(part_one()), rows()) == 1
+## a 2+3 block split (a real rescale between the two blocks) matches the naive pass
+fn test_flash_two_blocks_matches_naive() = same_as_naive(online(part_two()), rows()) == 1
+## fully streaming (every token its own block, max subtraction at each step) matches the naive pass
+fn test_flash_singletons_match_naive() = same_as_naive(online(part_singletons()), rows()) == 1
+## block-size invariance: different partitions give the identical attention output
+fn test_flash_block_size_invariant() =
+    same_ratio(online(part_two()), online(part_singletons())) == 1 and
+    same_ratio(online(part_one()), online(part_two())) == 1
+## the running max equals the global maximum score (4), proving the max is tracked, not ignored
+fn test_flash_running_max() = online(part_singletons()).m == 4
+## the attention output floor(acc/l) equals floor(naive_num/naive_den) = floor(243/31) = 7
+fn test_flash_output_value() =
+    let st = online(part_two()) in
+    st.acc / st.l == 7 and naive_num(rows()) == 243 and naive_den(rows()) == 31
+
+print "flash_attention ready"

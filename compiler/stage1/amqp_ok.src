@@ -1,0 +1,217 @@
+## amqp_ok.src -- std/amqp: frames and tables, a server that is wrong, slow or gone, made here; and, with
+## LUME_TEST_AMQP=amqp://guest:guest@127.0.0.1:5672, a real one (the names of the test begin with lume_ok_).
+use amqp
+use wire
+use json
+use netctl
+use testing
+
+fn at_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+fn at_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + at_rep(s, n - 1) else let h = at_rep(s, n / 2) in h + h
+fn at_count(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => at_count(t, n + 1)
+fn at_show(ms) = match ms
+    Nil        => ""
+    Cons(m, t) => "[" + m.key + " " + m.data + (if m.again == 1 then " again" else "") + "]" + at_show(t)
+fn at_app(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, at_app(t, ys))
+
+fn at_table() = jv_obj([jv_field("a", jv_str("x\0y")), jv_field("b", jv_int(0 - 5)), jv_field("big", jv_int(9007199254740993)), jv_field("c", jv_bool(true)), jv_field("d", jv_null()), jv_field("e", jv_arr([jv_int(1), jv_str("two"), jv_obj([jv_field("k", jv_int(3))])]))])
+fn test_tables() = let t = at_table() in let w = am_wt(t) in at_is("table", json_write(am_rt(w, 0, 8)), json_write(t)) and wi_r64(wi_w64(0 - 1), 0) == 0 - 1 and wi_r64(wi_w64(0 - 4294967297), 0) == 0 - 4294967297 and wi_r64(wi_w64(1234567890123456789), 0) == 1234567890123456789
+## a table cut anywhere ends, and never stops the program
+fn at_cuts(w, n) = if n < 0 then true else let z = am_rt(slice(w, 0, n), 0, 8) in at_cuts(w, n - 1)
+fn at_deep(n) = if n == 0 then jv_int(1) else jv_arr([at_deep(n - 1)])
+fn test_tables_cut_and_deep() = let w = am_wt(at_table()) in at_cuts(w, count(w)) and count(json_write(am_rt(am_wt(jv_obj([jv_field("x", at_deep(200))])), 0, 16))) < 60 and json_write(am_rt(wi_w32(1000) + chr(1) + "aQ", 0, 8)) == "\{}"
+
+## --- a server of one connection that says the next text after each thing it reads ---
+fn at_says(fd, xs, hold) = match xs
+    Nil        => if hold then os_sleep_ms(3000) else 0
+    Cons(h, t) => let g = net_recv_some(fd, 65536) in if g.n <= 0 then 0 else let s = net_send_str(fd, h) in at_says(fd, t, hold)
+fn at_with(xs, hold, f) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let c = net_tcp_accept(l) in let s = at_says(c, xs, hold) in let z = net_close(c) in os_exit(0))
+    else
+        let z = net_close(l) in
+        let out = f("amqp://127.0.0.1:" + str(port)) in
+        let k = os_kill(pid, 9) in
+        let w = os_waitpid(pid) in
+        out
+fn at_hello() = am_m(0, 10, 10, chr(0) + chr(9) + wi_w32(0) + am_wl("PLAIN") + am_wl("en_US"))
+fn at_tune() = am_m(0, 10, 30, wi_w16(2047) + wi_w32(131072) + wi_w16(60))
+## each text is said after what the client sends: its first words, its name, tune-ok (with open, or alone)
+fn at_good() = [at_hello(), at_tune(), am_m(0, 10, 41, chr(0)), am_m(1, 20, 11, wi_w32(0)), am_m(1, 85, 11, ""), am_m(2, 20, 11, wi_w32(0)), am_m(3, 20, 11, wi_w32(0))]
+fn at_open(xs, hold, ms) = at_with(xs, hold, fn(a) => let o = amqp_open(a, ms) in if o.ok == 1 then "open" else o.err)
+fn at_wrong() = "the server sent something that is not of its protocol"
+fn at_over(code, why) = am_m(0, 10, 50, wi_w16(code) + am_ws(why) + wi_w16(0) + wi_w16(0))
+fn test_the_first_words() =
+    at_is("other", at_open(["HTTP/1.1 400 Bad\r\n\r\n"], true, 500), "this is not a server of AMQP") and at_is("version", at_open(["AMQP" + chr(3) + chr(1) + chr(0) + chr(0)], false, 500), "the server speaks another version of AMQP") and at_is("silence", at_open(Nil, true, 300), "nothing came within 300 ms") and at_is("huge", at_open([chr(1) + chr(0) + chr(0) + wi_w32(2000000000)], true, 500), "this is not a server of AMQP") and
+    at_is("who", at_open([at_hello(), at_over(403, "ACCESS_REFUSED - no")], false, 500), "ACCESS_REFUSED - no") and at_is("end", at_open([at_hello()], false, 500), "the server ended the connection") and at_is("frame", at_open([at_hello(), slice(at_tune(), 0, 19) + "x"], true, 500), at_wrong())
+## what the server says when one message is published
+fn at_publishes(text) = at_with(at_app(at_good(), [text]), true, fn(a) =>
+    let o = amqp_open(a, 1000) in
+    let p = amqp_publish(o.c, "", "q", "x") in
+    if o.ok != 1 then "not open: " + o.err else if p.ok == 1 then "kept" else p.err)
+fn at_ack(n) = am_m(1, 60, 80, wi_w64(n) + chr(0))
+fn at_return() = am_m(1, 60, 50, wi_w16(312) + am_ws("NO_ROUTE") + am_ws("") + am_ws("q")) + am_frame(2, 1, wi_w16(60) + wi_w16(0) + wi_w64(1) + wi_w16(0)) + am_frame(3, 1, "x")
+fn test_publishing_is_answered() =
+    at_is("kept", at_publishes(at_ack(1)), "kept") and at_is("beats", at_publishes(am_frame(8, 0, "") + at_ack(1)), "kept") and at_is("not kept", at_publishes(am_m(1, 60, 120, wi_w64(1) + chr(0))), "the server could not keep the message") and at_is("back", at_publishes(at_return() + at_ack(1)), "no queue takes the key \"q\"") and
+    at_is("of another", at_publishes(at_ack(2)), at_wrong() + ": the message may have been kept") and at_is("silence", at_publishes(am_frame(8, 0, "")), "nothing came within 1000 ms: the message may have been kept") and at_is("stopped", at_publishes(am_m(0, 10, 60, am_ws("low on memory"))), "nothing came within 1000 ms (the server has little memory or disk and stops who publishes): the message may have been kept")
+fn test_what_cannot_be_sent() = at_with(at_good(), true, fn(a) =>
+    let o = amqp_open(a, 1000) in
+    let long = at_rep("x", 256) in
+    let p = amqp_publish(o.c, "", long, "x") in
+    let q = amqp_queue(o.c, long) in
+    let w = amqp_wait(o.c, 10) in
+    o.ok == 1 and p.ok == 0 and q.ok == 0 and at_is("no consumer", w.err, "there is no consumer: amqp_consume makes one") and amqp_up(o.c))
+fn test_addresses() = (amqp_open("amqp://example.com", 100)).ok == 0 and at_is("other", (amqp_open("http://127.0.0.1", 100)).err, "the address begins with amqp:// or amqps://") and at_is("vhost", (am_conf("amqp://a:b@127.0.0.1/%2Fx")).vhost, "/x") and (am_conf("amqps://h.com")).to.port == 5671
+
+## --- a real server ---
+fn at_server() = os_getenv("LUME_TEST_AMQP")
+fn at_drops(c, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = amqp_drop_queue(c, "lume_ok_" + h) in at_drops(c, t)
+fn at_real(f) =
+    if at_server() == "" then
+        skip_test("LUME_TEST_AMQP is not set")
+    else
+        let o = amqp_open(at_server(), 5000) in
+        if o.ok != 1 then
+            at_is("open", o.err, "")
+        else
+            let z = at_drops(o.c, ["a", "b", "dead"]) in
+            let x = amqp_drop_exchange(o.c, "lume_ok_x") in
+            let ok = f(o.c) in
+            let y = at_drops(o.c, ["a", "b", "dead"]) in
+            let w = amqp_drop_exchange(o.c, "lume_ok_x") in
+            let k = amqp_close(o.c) in
+            ok
+fn at_q() = "lume_ok_a"
+fn test_real_messages() = at_real(fn(c) =>
+    let q = amqp_queue(c, at_q()) in
+    let big = at_rep("0123456789abcdef", 40000) in
+    let p1 = amqp_publish(c, "", at_q(), "one\0\r\n") in
+    let p2 = amqp_publish_with(c, "", at_q(), {amqp_props() with type: "order", id: "i-1", correlation: "c", reply_to: "r", content: "text/plain", headers: at_table(), expires_ms: 60000}, big) in
+    let p3 = amqp_publish(c, "", at_q(), "") in
+    let q2 = amqp_queue(c, at_q()) in
+    let s = amqp_consume(c, at_q(), 10) in
+    let g = at_all(c, 3, Nil) in
+    let m = g[1] in
+    let e = at_acks(c, g) in
+    let f = amqp_settle(c) in
+    let q3 = amqp_queue(c, at_q()) in
+    at_is("made", q.err + p1.err + p2.err + p3.err + s.err + f.err, "") and q2.ready == 3 and at_count(g, 0) == 3 and (g[0]).data == "one\0\r\n" and m.data == big and (g[2]).data == "" and at_is("properties", m.type + "," + m.id + "," + m.correlation + "," + m.reply_to + "," + m.content + "," + m.queue, "order,i-1,c,r,text/plain,lume_ok_a") and at_is("headers", json_write(m.headers), json_write(at_table())) and m.again == 0 and e and q3.ready == 0)
+fn at_all(c, want, acc) = if want <= 0 then acc else let w = amqp_wait(c, 3000) in if w.got == Nil then acc else at_all(c, want - at_count(w.got, 0), at_app(acc, w.got))
+fn at_acks(c, ms) = match ms
+    Nil        => true
+    Cons(m, t) => let a = amqp_ack(c, m) in a.ok == 1 and at_acks(c, t)
+## what goes to no queue, what is not there, what is made otherwise: told, and the connection goes on
+fn test_real_refusals() = at_real(fn(c) =>
+    let lost = amqp_publish(c, "", "lume_ok_none", "x") in
+    let no = amqp_publish(c, "lume_ok_noexchange", "k", "x") in
+    let q = amqp_queue(c, at_q()) in
+    let other = amqp_queue_with(c, at_q(), jv_obj([jv_field("x-message-ttl", jv_int(1000))])) in
+    let t = amqp_take(c, "lume_ok_none") in
+    let s = amqp_consume(c, "lume_ok_none", 1) in
+    let good = amqp_publish(c, "", at_q(), "still") in
+    let g = amqp_take(c, at_q()) in
+    let m = (g.got)[0] in
+    let a = amqp_ack(c, m) in
+    let e = amqp_take(c, at_q()) in
+    at_is("lost", lost.err, "no queue takes the key \"lume_ok_none\"") and at_is("exchange", slice(no.err, 0, 22), "NOT_FOUND - no exchang") and at_is("other", slice(other.err, 0, 19), "PRECONDITION_FAILED") and at_is("take", slice(t.err, 0, 9), "NOT_FOUND") and at_is("consume", slice(s.err, 0, 9), "NOT_FOUND") and good.ok == 1 and at_is("still", at_show(g.got), "[lume_ok_a still]") and a.ok == 1 and e.ok == 1 and e.got == Nil)
+## the same message told twice as done ends its channel: the next call tells it, and the one after works
+fn test_real_done_twice() = at_real(fn(c) =>
+    let q = amqp_queue(c, at_q()) in
+    let p = amqp_publish(c, "", at_q(), "x") in
+    let m = ((amqp_take(c, at_q())).got)[0] in
+    let a = amqp_ack(c, m) in
+    let b = amqp_ack(c, m) in
+    let s = amqp_settle(c) in
+    let old = amqp_ack(c, m) in
+    let p2 = amqp_publish(c, "", at_q(), "y") in
+    let n = ((amqp_take(c, at_q())).got)[0] in
+    let d = amqp_ack(c, n) in
+    let d2 = amqp_ack(c, n) in
+    let p3 = amqp_publish(c, "", at_q(), "z") in
+    let p4 = amqp_publish(c, "", at_q(), "w") in
+    let g = amqp_take(c, at_q()) in
+    at_is("twice", slice(s.err, 0, 19), "PRECONDITION_FAILED") and at_is("old", old.err, "the connection that gave this message is over: it is in its queue again") and p2.ok == 1 and p3.ok == 1 and p4.ok == 1 and at_is("goes on", at_show(g.got), "[lume_ok_a z]"))
+fn at_texts(i, n) = if i > n then Nil else Cons(str(i), at_texts(i + 1, n))
+fn at_sum(ms, t) = match ms
+    Nil        => t
+    Cons(m, r) => at_sum(r, t + toint(m.data))
+fn test_real_many() = at_real(fn(c) =>
+    let q = amqp_queue(c, at_q()) in
+    let p = amqp_publish_many(c, "", at_q(), at_texts(1, 5000)) in
+    let no = amqp_publish_many(c, "", "lume_ok_none", at_texts(1, 10)) in
+    let s = amqp_consume(c, at_q(), 200) in
+    let t = at_works(c, 5000, 0) in
+    p.ok == 1 and p.kept == 5000 and no.ok == 0 and no.kept == 0 and s.ok == 1 and at_is("sum", str(t), "12502500"))
+fn at_works(c, left, sum) = if left <= 0 then sum else let w = amqp_wait(c, 3000) in if w.got == Nil then 0 - 1 else let a = at_acks(c, w.got) in at_works(c, left - at_count(w.got, 0), at_sum(w.got, sum))
+fn test_real_exchanges() = at_real(fn(c) =>
+    let a = amqp_queue(c, "lume_ok_a") in
+    let b = amqp_queue(c, "lume_ok_b") in
+    let x = amqp_exchange(c, "lume_ok_x", "topic") in
+    let b1 = amqp_bind(c, "lume_ok_a", "lume_ok_x", "orders.#") in
+    let b2 = amqp_bind(c, "lume_ok_b", "lume_ok_x", "*.new") in
+    let p1 = amqp_publish(c, "lume_ok_x", "orders.new", "1") in
+    let p2 = amqp_publish(c, "lume_ok_x", "orders.old.x", "2") in
+    let p3 = amqp_publish(c, "lume_ok_x", "other", "3") in
+    let u = amqp_unbind(c, "lume_ok_b", "lume_ok_x", "*.new") in
+    let p4 = amqp_publish(c, "lume_ok_x", "users.new", "4") in
+    let s = amqp_consume(c, "lume_ok_a", 5) in
+    let s2 = amqp_consume(c, "lume_ok_b", 5) in
+    let g = at_all(c, 3, Nil) in
+    let a1 = at_show(g) in
+    x.ok == 1 and b1.ok == 1 and p1.ok == 1 and p2.ok == 1 and at_is("none", p3.err, "no queue takes the key \"other\" of the exchange lume_ok_x") and u.ok == 1 and p4.ok == 0 and (at_is("both", a1, "[orders.new 1][orders.old.x 2][orders.new 1]") or at_is("both, in the other order", a1, "[orders.new 1][orders.new 1][orders.old.x 2]")))
+## a worker that ends in the middle: its message comes again; one refused goes to the dead letters, with where it came from
+fn test_real_failures() = at_real(fn(c) =>
+    let d = amqp_queue(c, "lume_ok_dead") in
+    let q = amqp_queue_with(c, at_q(), jv_obj([jv_field("x-queue-type", jv_str("quorum")), jv_field("x-dead-letter-exchange", jv_str("")), jv_field("x-dead-letter-routing-key", jv_str("lume_ok_dead"))])) in
+    let p = amqp_publish(c, "", at_q(), "job") in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let o = amqp_open(at_server(), 5000) in let s = amqp_consume(o.c, at_q(), 1) in let w = amqp_wait(o.c, 5000) in let z = os_exit(if at_count(w.got, 0) == 1 then 0 else 1) in false)
+    else
+        let w = os_waitpid_status(pid) in
+        let s = amqp_consume(c, at_q(), 1) in
+        let g = amqp_wait(c, 5000) in
+        let b = amqp_back(c, (g.got)[0]) in
+        let g2 = amqp_wait(c, 5000) in
+        let r = amqp_reject(c, (g2.got)[0]) in
+        let f = amqp_settle(c) in
+        let s2 = amqp_consume(c, "lume_ok_dead", 1) in
+        let g3 = amqp_wait(c, 5000) in
+        let m = (g3.got)[0] in
+        at_is("queue", q.err + p.err, "") and w == 0 and at_is("again", at_show(g.got), "[lume_ok_a job again]") and b.ok == 1 and r.ok == 1 and f.ok == 1 and at_is("dead", at_show(g3.got), "[lume_ok_dead job]") and at_is("why", json_str(json_pointer(m.headers, "/x-death/0/reason")), "rejected") and at_is("from", json_str(json_pointer(m.headers, "/x-death/0/queue")), at_q()))
+## messages that come while a command waits for its answer are kept, in order
+fn at_mix(c, i) = if i > 200 then true else let p = amqp_publish(c, "", at_q(), str(i)) in let s = (if i % 50 == 0 then amqp_settle(c) else {ok: 1, err: ""}) in p.ok == 1 and s.ok == 1 and at_mix(c, i + 1)
+fn at_ordered(ms, i) = match ms
+    Nil        => i == 201
+    Cons(m, t) => m.data == str(i) and at_ordered(t, i + 1)
+fn test_real_kept_in_order() = at_real(fn(c) =>
+    let q = amqp_queue(c, at_q()) in
+    let s = amqp_consume(c, at_q(), 1000) in
+    let ok = at_mix(c, 1) in
+    let g = at_all(c, 200, Nil) in
+    ok and at_ordered(g, 1))
+fn test_real_reopen_and_gone() = at_real(fn(c) =>
+    let q = amqp_queue(c, at_q()) in
+    let p = amqp_publish(c, "", at_q(), "x") in
+    let s = amqp_consume(c, at_q(), 1) in
+    let g = amqp_wait(c, 3000) in
+    let r = amqp_reopen(c) in
+    let old = amqp_ack(c, (g.got)[0]) in
+    let s2 = amqp_consume(c, at_q(), 1) in
+    let g2 = amqp_wait(c, 3000) in
+    let late = amqp_ack(c, (g.got)[0]) in
+    let d = amqp_drop_queue(c, at_q()) in
+    let w = amqp_wait(c, 3000) in
+    let z = amqp_close(c) in
+    let e = amqp_publish(c, "", at_q(), "x") in
+    r.ok == 1 and old.ok == 0 and at_is("again", at_show(g2.got), "[lume_ok_a x again]") and late.ok == 0 and at_is("gone", w.err, "the queue lume_ok_a is gone") and at_is("closed", e.err, "the connection is closed"))
+fn test_real_password() = if at_server() == "" then skip_test("LUME_TEST_AMQP is not set") else let u = wire_url(at_server()) in let o = amqp_open("amqp://guest:wrong@" + u.host + ":" + str(u.port), 5000) in let v = amqp_open("amqp://guest:guest@" + u.host + ":" + str(u.port) + "/nowhere", 5000) in at_is("password", slice(o.err, 0, 14), "ACCESS_REFUSED") and at_is("vhost", slice(v.err, 0, 11), "NOT_ALLOWED")

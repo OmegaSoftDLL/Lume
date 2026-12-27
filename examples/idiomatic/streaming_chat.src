@@ -1,0 +1,149 @@
+## streaming_chat.src -- a chat in the terminal whose answers are written while they are made, over std/evloop.
+##   lume test examples/idiomatic/streaming_chat.src
+##   lume run examples/idiomatic/streaming_chat.src "What is a loop?" "And a lane?"      asks a server that this program starts itself
+##   lume run examples/idiomatic/streaming_chat.src -                                   reads the questions from the terminal, an empty line ends
+##   CHAT_URL=https://host/v1/chat/completions CHAT_MODEL=name CHAT_KEY=... lume run ...  asks that one: the usual form of the providers, "stream": true
+## The server here is no model: it answers with what it was told, a word at a time, in the form a provider has. No provider was asked by the tests.
+## The shape to copy: what an event means is a pure function (sc_piece), the state is a value that goes from event to event, and the same loop
+## has the stream, the sign that it still thinks and the limit of time. A window or a child program would be one more line.
+use std/evloop
+use std/sse
+use std/http
+use std/json
+use std/netctl
+use std/text
+
+## --- what goes and what comes (pure) ------------------------------------------------------------------------------------------------------
+fn sc_msg(role, text) = jv_obj([jv_field("role", jv_str(role)), jv_field("content", jv_str(text))])
+fn sc_body(model, msgs) = json_write(jv_obj([jv_field("model", jv_str(model)), jv_field("stream", jv_bool(true)), jv_field("messages", jv_arr(msgs))]))
+fn sc_first(v) = match v.items
+    Nil        => jv_null()
+    Cons(h, t) => h
+## one event of the stream: "" for those that carry no text (who speaks, the end "[DONE]")
+fn sc_piece(data) =
+    let r = json_parse(data) in
+    if not r.ok then
+        ""
+    else
+        let c = json_get(json_get(sc_first(json_get(r.value, "choices")), "delta"), "content") in
+        if c.k == "str" then c.s else ""
+fn sc_chunk(word) = "data: " + json_write(jv_obj([jv_field("choices", jv_arr([jv_obj([jv_field("delta", jv_obj([jv_field("content", jv_str(word))]))])]))])) + "\n\n"
+
+## --- one question ---------------------------------------------------------------------------------------------------------------------------
+fn sc_say(on, text) = if on then os_fd_write(1, text) else 0
+fn sc_state() = {text: "", err: "", dots: 0}
+fn sc_on(l, on, st, ev) =
+    if ev.k == "event" then
+        let p = sc_piece(ev.data) in
+        let z = sc_say(on, (if p != "" and st.text == "" then "\r   \r" else "") + p) in
+        {st with text: st.text + p}
+    else if ev.k == "error" then
+        let z = loop_stop(l) in
+        {st with err: ev.why + ": " + ev.err}
+    else if ev.k == "end" then
+        (let z = loop_stop(l) in st)
+    else
+        st
+fn sc_dots(on, st) = if st.text != "" then st else let z = sc_say(on, "\r" + slice("...", 0, st.dots % 3 + 1) + "  ") in {st with dots: st.dots + 1}
+## {text, err}: the whole answer, when the last piece came
+fn sc_ask(l, to, msgs, on) =
+    let hs = (if to.key == "" then Nil else [{k: "Authorization", v: "Bearer " + to.key}]) in
+    let a = loop_sse(l, "POST", to.url, Cons({k: "Content-Type", v: "application/json"}, hs), sc_body(to.model, msgs), sse_options(), |st, ev| sc_on(l, on, st, ev)) in
+    let t = loop_every(l, 200, |st, ev| sc_dots(on, st)) in
+    let g = loop_after(l, 120000, |st, ev| let z = loop_stop(l) in {st with err: "no end after two minutes"}) in
+    let r = loop_run(l, sc_state()) in
+    let z = loop_cancel(l, a) + loop_cancel(l, t) + loop_cancel(l, g) + sc_say(on, "\n") in
+    r
+
+## --- the conversation -----------------------------------------------------------------------------------------------------------------------
+fn sc_line(acc) = let c = io_read_byte() in if c < 0 or c == 10 then str_trim(acc) else sc_line(acc + chr(c))
+fn sc_next(qs, ask) = match qs
+    Cons(q, t) => let z = sc_say(true, "> " + q + "\n") in q
+    Nil        => if ask then let z = sc_say(true, "> ") in sc_line("") else ""
+fn sc_rest(qs) = match qs
+    Cons(q, t) => t
+    Nil        => Nil
+## msgs: all that was said, the oldest first; a server has no memory of its own
+fn sc_talk(l, to, qs, ask, msgs) =
+    let q = sc_next(qs, ask) in
+    if q == "" then
+        0
+    else
+        let m = sc_app(msgs, sc_msg("user", q)) in
+        let r = sc_ask(l, to, m, true) in
+        if r.err != "" then
+            (let z = sc_say(true, "the answer broke off, " + r.err + "\n") in 1)
+        else
+            sc_talk(l, to, sc_rest(qs), ask, sc_app(m, sc_msg("assistant", r.text)))
+fn sc_app(xs, x) = match xs
+    Nil        => [x]
+    Cons(h, t) => Cons(h, sc_app(t, x))
+
+## --- the server of the example --------------------------------------------------------------------------------------------------------------
+fn sc_count(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => sc_count(t, n + 1)
+fn sc_last(xs, last) = match xs
+    Nil        => last
+    Cons(h, t) => sc_last(t, (json_get(h, "content")).s)
+fn sc_answer(body) =
+    let ms = (json_get((json_parse(body)).value, "messages")).items in
+    "You said \"" + sc_last(ms, "") + "\", and with it there are " + str(sc_count(ms, 0)) + " messages. This came word by word."
+fn sc_request(c, acc) =
+    let e = str_find(acc, "\r\n\r\n", 0) in
+    let k = str_find(ht_lower(acc), "content-length: ", 0) in
+    let n = (if e < 0 or k < 0 then 0 else toint(slice(acc, k + 16, str_find(acc, "\r\n", k)))) in
+    if e >= 0 and count(acc) >= e + 4 + n then
+        slice(acc, e + 4, e + 4 + n)
+    else
+        let d = net_recv_str(c, 4096) in
+        if d == "" then "" else sc_request(c, acc + d)
+fn sc_words(c, ws) = match ws
+    Nil        => ht_sendall(c, "data: [DONE]\n\n", 5000, 0)
+    Cons(w, t) => if ht_sendall(c, sc_chunk(w + (if t == Nil then "" else " ")), 5000, 0) != 1 then 0 else let z = os_sleep_ms(40) in sc_words(c, t)
+fn sc_one(c) =
+    let b = sc_request(c, "") in
+    let h = ht_sendall(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n", 5000, 0) in
+    let z = sc_words(c, str_split(sc_answer(b), " ")) in
+    net_close(c)
+fn sc_serve(ls) =
+    scope s
+        while true
+            let c = net_tcp_accept(ls)
+            if c >= 0
+                s.spawn sc_one(c)
+## work(to) with the server running; it ends with the work. The server is made before the loop, so it has nothing of it
+fn sc_with_server(work) =
+    let ls = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(ls) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let z = sc_serve(ls) in os_exit(0))
+    else
+        let c = net_close(ls) in
+        let r = work({url: "http://127.0.0.1:" + str(port) + "/v1/chat/completions", model: "words", key: ""}) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) in
+        r
+fn sc_loop(work) = let l = loop_new_with({loop_options() with run: 0}) in let r = work(l) in let z = loop_close(l) in r
+
+fn sc_args(i) = if i >= os_arg_count() then Nil else Cons(os_arg_at(i), sc_args(i + 1))
+fn sc_main() =
+    let qs = sc_args(1) in
+    let ask = (match qs
+        Cons(q, t) => q == "-" and t == Nil
+        Nil        => false) in
+    let url = os_getenv("CHAT_URL") in
+    let talk = |to| sc_loop(|l| sc_talk(l, to, (if ask then Nil else qs), ask, Nil)) in
+    if qs == Nil then
+        let z = sc_say(true, "usage: streaming_chat <question>... | streaming_chat -\n") in 0
+    else if url == "" then sc_with_server(talk) else talk({url: url, model: os_getenv("CHAT_MODEL"), key: os_getenv("CHAT_KEY")})
+
+print (if sc_main() == 0 then "end of the chat" else "the chat stopped")
+
+## --- tests ----------------------------------------------------------------------------------------------------------------------------------
+fn test_what_an_event_says() = sc_piece("{{\"choices\":[{{\"delta\":{{\"content\":\"a\\nb\"}}}}]}}") == "a\nb" and sc_piece("[DONE]") == "" and sc_piece("{{\"choices\":[]}}") == "" and sc_piece(slice(sc_chunk("ol" + chr(195) + chr(161)), 6, count(sc_chunk("ol" + chr(195) + chr(161))))) == "ol" + chr(195) + chr(161)
+fn test_an_answer_in_pieces() = sc_with_server(|to| sc_loop(|l|
+    let a = sc_ask(l, to, [sc_msg("user", "one")], false) in
+    let b = sc_ask(l, to, [sc_msg("user", "one"), sc_msg("assistant", a.text), sc_msg("user", "two")], false) in
+    a.err == "" and str_contains(a.text, "You said \"one\", and with it there are 1 messages") == 1 and str_contains(b.text, "You said \"two\", and with it there are 3 messages") == 1))
+fn test_a_server_that_is_not_there() = sc_loop(|l| (sc_ask(l, {url: "http://127.0.0.1:1/", model: "", key: ""}, [sc_msg("user", "one")], false)).err != "")

@@ -1,0 +1,140 @@
+# httpd_next_selftest.src -- a 100% Lume self-test: a server of `use std/httpd` changes its program while it serves (the option `next`).
+#   Usage:  lume run scripts/httpd_next_selftest.src     (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+#   One server is built and copied under several names; what it answers is its own name, so that a client sees which one serves. Four clients
+#   ask without a pause during every change, two of them on connections that stay open: not one request may be lost.
+use std/netctl
+use std/text
+use std/sysinfo
+
+fn hs_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn hs_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "lume_next_selftest" else e
+fn hs_path(name) = hs_work() + "/" + name
+fn hs_win() = os_platform() == "windows"
+fn hs_exe(name) = hs_path(if hs_win() then name + ".exe" else name)
+fn hs_mark(name, ok, why) = os_fd_write(1, (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + why) + "\n") * 0 + (if ok then 0 else 1)
+## what the program does is in its name: "exits" ends at once, "silent" never listens, "moved" listens on another address, "breaks" has a setup
+## that fails
+fn hs_source() =
+    "use std/httpd\nuse std/text\n" +
+    "fn is(s) = str_find(os_arg_at(0), s, 0) >= 0\n" +
+    "fn name() = let i = str_find(os_arg_at(0), \"srv_\", 0) in slice(os_arg_at(0), i, i + 5)\n" +
+    "fn routes() = [httpd_route(\"GET\", \"/name\", fn(q) => httpd_text(200, name() + \" \" + os_arg_at(1))), httpd_route(\"GET\", \"/slow\", fn(q) => let z = os_sleep_ms(1500) in httpd_text(200, \"slow \" + name()))]\n" +
+    "fn up(p) = fs_write_sync(os_arg_at(2), str(p)) + fs_write_sync(os_arg_at(2) + \".pid\", str(os_getpid()))\n" +
+    "fn setup(k) = if is(\"breaks\") then ctfail(\"no database\\n\") else k\n" +
+    "fn opts() = \{httpd_options(if is(\"moved\") then \"127.0.0.2\" else \"127.0.0.1\", 0) with workers: 2, log: 0, drain: 2500, setup: fn(k) => setup(k), ready: fn(p) => up(p), next: os_arg_at(3)\}\n" +
+    "fn main() = if is(\"exits\") then os_exit(3) else if is(\"silent\") then os_sleep_ms(90000) else let e = httpd_run(opts(), httpd_app(routes(), Nil)) in let z = os_fd_write(2, name() + \": \" + e + \"\\n\") in fs_write_sync(os_arg_at(4), e)\n" +
+    "print str(main())\n"
+fn hs_build() =
+    let d = fs_mkdir(hs_work()) in
+    let w = fs_write_sync(hs_path("srv.src"), hs_source()) in
+    let r = os_run_capture(hs_bin(), ["build", hs_path("srv.src"), "-o", hs_exe("srv_a")], hs_path("b.out"), hs_path("b.err")) in
+    if r == 0 then "" else fs_read_file(hs_path("b.out")) + fs_read_file(hs_path("b.err"))
+fn hs_copies(names) = match names
+    Nil        => 0
+    Cons(h, t) => fs_copy(hs_exe("srv_a"), hs_exe(h)) + hs_copies(t)
+fn hs_text(f, left) = let s = fs_read_file(f) in if s != "" or left <= 0 then s else let z = os_sleep_ms(50) in hs_text(f, left - 1)
+
+## --- the clients -----------------------------------------------------------------------------------------------------------------
+fn hs_ask(fd, path) = net_send_str(fd, "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n")
+fn hs_more(fd, acc) =
+    let i = str_find(acc, "\r\n\r\n", 0) in
+    let n = str_find(acc, "Content-Length: ", 0) in
+    if i >= 0 and n >= 0 and count(acc) >= i + 4 + toint(slice(acc, n + 16, str_find(acc, "\r\n", n))) then
+        acc
+    else
+        let s = net_recv_str(fd, 4096) in
+        if s == "" then "" else hs_more(fd, acc + s)
+fn hs_body(r) = str_after(r, "\r\n\r\n")
+fn hs_one(port, path) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 3000) in
+    if fd < 0 then
+        ""
+    else
+        let s = hs_ask(fd, path) in
+        let r = hs_more(fd, "") in
+        let z = net_close(fd) in
+        hs_body(r)
+## keep: the connection stays, until the server says that it ends; n: answers, bad: requests without one
+fn hs_client(port, keep, fd0, n, bad, out) =
+    if fs_path_exists(hs_path("enough")) == 1 then
+        fs_write_sync(out, str(n) + " " + str(bad))
+    else
+        let fd = (if fd0 >= 0 then fd0 else net_tcp_connect_addr_timeout("127.0.0.1", port, 3000)) in
+        let r = (if fd < 0 then "" else let s = hs_ask(fd, "/name") in hs_more(fd, "")) in
+        let ok = str_find(r, "HTTP/1.1 200", 0) == 0 and str_find(hs_body(r), "srv_", 0) == 0 in
+        let stay = ok and keep and str_find(r, "Connection: close", 0) < 0 in
+        let z = (if fd >= 0 and not stay then net_close(fd) else 0) + (if keep then os_sleep_ms(n % 7) else os_sleep_ms(3)) in
+        hs_client(port, keep, if stay then fd else 0 - 1, if ok then n + 1 else n, if ok then bad else bad + 1, out)
+fn hs_clients(port, k) =
+    if k == 0 then
+        Nil
+    else
+        let a = fs_remove(hs_path("c" + str(k))) in
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then (let r = hs_client(port, k % 2 == 0, 0 - 1, 0, 0, hs_path("c" + str(k))) in let e = os_exit(0) in Nil) else Cons(pid, hs_clients(port, k - 1))
+fn hs_tally(k) = if k == 0 then "" else hs_tally(k - 1) + hs_text(hs_path("c" + str(k)), 200) + "; "
+fn hs_lost(k) = if k == 0 then 0 else let t = fs_read_file(hs_path("c" + str(k))) in (if toint("0" + t) > 20 and str_after(t, " ") == "0" then 0 else 1) + hs_lost(k - 1)
+fn hs_waits(pids) = match pids
+    Nil        => 0
+    Cons(h, t) => os_waitpid(h) + hs_waits(t)
+
+## --- the changes -----------------------------------------------------------------------------------------------------------------
+## as a deploy does it: written beside, then renamed
+fn hs_point(path) = let a = fs_write_sync(hs_path("next.tmp"), path + "\n") in let z = os_sleep_ms(20) in fs_rename(hs_path("next.tmp"), hs_path("next"))
+fn hs_until(port, name, left) = let b = hs_one(port, "/name") in if str_find(b, name, 0) == 0 then b else if left <= 0 then "still " + b else let z = os_sleep_ms(50) in hs_until(port, name, left - 1)
+fn hs_says(s, left) = if str_find(fs_read_file(hs_path("s.err")), s, 0) >= 0 then true else if left <= 0 then false else let z = os_sleep_ms(50) in hs_says(s, left - 1)
+fn hs_refused(port, name, why, now) =
+    let a = hs_point(hs_exe(name)) in
+    let s = hs_says(hs_exe(name) + " " + why, 300) in
+    let b = hs_one(port, "/name") in
+    hs_mark("a program that " + name + ": the one before goes on", s and str_find(b, now, 0) == 0, "it answers \"" + b + "\"" + (if s then "" else ", and nothing was said"))
+fn hs_changed(port, name) = let a = hs_point(hs_exe(name)) in hs_until(port, name, 400)
+fn hs_gone(port, left) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 300) in if fd < 0 then true else let z = net_close(fd) + os_sleep_ms(50) in left > 0 and hs_gone(port, left - 1)
+fn hs_other(was, left) = let n = toint("0" + fs_read_file(hs_path("port.pid"))) in if n > 0 and n != was or left <= 0 then n else let z = os_sleep_ms(50) in hs_other(was, left - 1)
+fn hs_start() =
+    let a = fs_remove(hs_path("port")) + fs_remove(hs_path("end")) + fs_remove(hs_path("next")) + fs_remove(hs_path("enough")) in
+    os_spawn_capture(hs_exe("srv_a"), ["kept", hs_path("port"), hs_path("next"), hs_path("end")], hs_path("s.out"), hs_path("s.err"))
+fn hs_cases() =
+    let pid = hs_start() in
+    let port = toint("0" + hs_text(hs_path("port"), 600)) in
+    let a = hs_until(port, "srv_a", 100) in
+    let cs = hs_clients(port, 4) in
+    let z = os_sleep_ms(500) in
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 1000) in
+    let s = hs_ask(fd, "/slow") + os_sleep_ms(200) in
+    let b = hs_changed(port, "srv_b") in
+    let f1 = hs_mark("another program serves, with the same arguments", b == "srv_b kept", b) in
+    let r = hs_more(fd, "") in
+    let f2 = hs_mark("the answer that was being worked out still comes", hs_body(r) == "slow srv_a", r) + net_close(fd) * 0 in
+    let w = os_sleep_ms(3000) in
+    let f3 = hs_refused(port, "exits", "ended before it was ready", "srv_b") + hs_refused(port, "moved", "ended before it was ready", "srv_b") in
+    let n = hs_point(hs_path("nothing")) in
+    let f4 = hs_mark("a program that is not there", hs_says("no program " + hs_path("nothing"), 100) and str_find(hs_one(port, "/name"), "srv_b", 0) == 0, fs_read_file(hs_path("s.err"))) in
+    let c = hs_changed(port, "srv_c") in
+    let f5 = hs_mark("a second change", c == "srv_c kept", c) in
+    let w2 = os_sleep_ms(3500) in
+    let en = fs_write_sync(hs_path("enough"), "1") in
+    let wt = hs_waits(cs) in
+    let t = hs_tally(4) in
+    let f6 = hs_mark("no request was lost (" + t + ")", hs_lost(4) == 0, t) in
+    let gp = toint("0" + fs_read_file(hs_path("port.pid"))) in
+    let k = os_kill(gp, 9) in
+    let q = hs_other(gp, 200) in
+    let d = hs_until(port, "srv_c", 200) in
+    let f7 = hs_mark("the program that serves breaks, and is started again", gp > 0 and gp != pid and q != gp and d == "srv_c kept", d + ", process " + str(gp) + " then " + str(q) + ", kill " + str(k)) in
+    let e = os_kill(pid, if hs_win() then 9 else 15) in
+    let st = (if hs_win() then "stopped" else hs_text(hs_path("end"), 200)) in
+    let g = hs_gone(port, 200) in
+    let f8 = hs_mark("the first process is asked to stop: all end", g and st == "stopped", "it said \"" + st + "\"" + (if g then "" else " and it still listens")) in
+    let wp = os_waitpid(pid) in
+    f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
+fn hs_main() =
+    let b = hs_build() in
+    if b != "" then
+        "the server was not built:\n" + b
+    else
+        let c = hs_copies(["srv_b", "srv_c", "exits", "moved"]) in
+        let f = hs_cases() in
+        if f == 0 then "all passed" else let z = os_fd_write(2, fs_read_file(hs_path("s.err"))) in ctfail(str(f) + " failed\n")
+
+print hs_main()

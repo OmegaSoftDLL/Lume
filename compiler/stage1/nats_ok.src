@@ -1,0 +1,296 @@
+## nats_ok.src -- std/nats: a server that is wrong, slow or gone, made here; and, with LUME_TEST_NATS_SERVER=<the program nats-server>, real
+## ones, which the test starts on this computer: streams on disk, names and passwords, TLS, keys and the JWT of a user.
+use nats
+use wire
+use json
+use text
+use encoding
+use netctl
+use lcrypto_tls
+use hostio
+use testing
+
+fn nt_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn nt_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn nt_key() = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOADw/6YkXZUa2JVf
+RDGGKY16sPsXSXvr6M4Z2b+bEYChRANCAATebILKBYlJ3uLu2POtohHfpOduMDv4
+O7Zg1HdZvIAHgUK9IMu4r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYte
+-----END PRIVATE KEY-----
+"""
+
+fn nt_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+fn nt_show(ms) = match ms
+    Nil        => ""
+    Cons(m, t) => "[" + m.subject + " " + m.data + "]" + nt_show(t)
+fn nt_count(ms, n) = match ms
+    Nil        => n
+    Cons(m, t) => nt_count(t, n + 1)
+fn nt_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + nt_rep(s, n - 1) else let h = nt_rep(s, n / 2) in h + h
+
+## --- a server of one connection that says the next text after each thing it reads ---
+fn nt_says(fd, xs, hold) = match xs
+    Nil        => if hold then os_sleep_ms(3000) else 0
+    Cons(h, t) => let g = net_recv_some(fd, 65536) in if g.n <= 0 then 0 else let s = net_send_str(fd, h) in nt_says(fd, t, hold)
+fn nt_info() = "INFO \{\"server_id\":\"X\",\"version\":\"2\",\"headers\":true,\"max_payload\":1048576}\r\n"
+fn nt_with(first, xs, hold, f) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let c = net_tcp_accept(l) in let i = net_send_str(c, first) in let s = nt_says(c, xs, hold) in let z = net_close(c) in os_exit(0))
+    else
+        let z = net_close(l) in
+        let out = f("nats://127.0.0.1:" + str(port)) in
+        let k = os_kill(pid, 9) in
+        let w = os_waitpid(pid) in
+        out
+fn nt_first(first, xs, ms) = nt_with(first, xs, true, fn(a) => let o = nats_open(a, ms) in let z = nats_close(o.n) in if o.ok == 1 then "open" else o.err)
+fn test_the_first_words() =
+    nt_is("not nats", nt_first("SSH-2.0-x\r\n", Nil, 500), "this is not a server of NATS") and nt_is("not json", nt_first("INFO \{x\r\n", Nil, 500), "this is not a server of NATS") and nt_is("silence", nt_first("", Nil, 300), "nothing came within 300 ms") and nt_is("refused", nt_first(nt_info(), ["-ERR 'Authorization Violation'\r\n"], 500), "Authorization Violation") and nt_is("good", nt_first(nt_info(), ["+OK\r\nPONG\r\n"], 500), "open")
+## what comes is read with one open connection and one subscription, number 2
+fn nt_hears(text) = nt_with(nt_info(), ["PONG\r\n", text], true, fn(a) =>
+    let o = nats_open(a, 1000) in
+    let s = nats_subscribe(o.n, "a.>", "") in
+    let w = nats_wait(o.n, 1000) in
+    let z = nats_close(o.n) in
+    if o.ok != 1 then "not open: " + o.err else if w.ok != 1 then "refused: " + w.err else nt_show(w.got))
+fn nt_wrong() = "refused: the server sent something that is not of its protocol"
+fn test_messages() =
+    nt_is("one", nt_hears("MSG a.b 2 5\r\nhe\r\no\r\n"), "[a.b he\r\no]") and nt_is("two", nt_hears("MSG a.b 2 1\r\nx\r\nMSG a.c 2 back 0\r\n\r\n"), "[a.b x][a.c ]") and
+    nt_is("header", nt_hears("HMSG a.b 2 19 21\r\nNATS/1.0\r\nK: vw\r\n\r\nhi\r\n"), "[a.b hi]")
+fn test_what_is_not_the_protocol() =
+    nt_is("longer", nt_hears("MSG a.b 2 2\r\nabc\r\n"), nt_wrong()) and nt_is("size", nt_hears("MSG a.b 2 x\r\n"), nt_wrong()) and nt_is("few", nt_hears("MSG a.b\r\n"), nt_wrong()) and nt_is("many", nt_hears("MSG a b c d e\r\n"), nt_wrong()) and nt_is("head", nt_hears("HMSG a.b 2 9 2\r\nhi\r\n"), nt_wrong()) and nt_is("huge", nt_hears("MSG a.b 2 999999999\r\n"), "refused: a message of 999999999 bytes, more than the server says it carries") and nt_is("other", nt_hears("HTTP/1.1 400\r\n"), nt_wrong())
+fn test_the_server_asks_and_warns() = nt_is("ping", nt_hears("PING\r\nMSG a.b 2 1\r\nx\r\n"), "[a.b x]") and nt_is("stop", nt_hears("-ERR 'Stale Connection'\r\n"), "refused: Stale Connection") and nt_is("no right", nt_hears("-ERR 'Permissions Violation for Subscription to \"a.>\"'\r\n"), "refused: Permissions Violation for Subscription to \"a.>\"")
+fn test_what_cannot_be_sent() = nt_with(nt_info(), ["PONG\r\n"], true, fn(a) =>
+    let o = nats_open(a, 1000) in
+    let n = o.n in
+    let x = nats_publish(n, "a b", "x") in
+    let y = nats_publish(n, "a\r\nPUB b 0", "x") in
+    let z = nats_publish_with(n, "a", [{name: "K", value: "v\r\nOther: 1"}], "x") in
+    let w = nats_publish(n, "a", nt_rep("x", 1048577)) in
+    let s = nats_subscribe(n, "", "") in
+    x.ok == 0 and y.ok == 0 and z.ok == 0 and nt_is("long", w.err, "a message of 1048577 bytes: the server takes 1048576") and s.ok == 0 and nats_up(n))
+fn test_addresses() =
+    nt_is("clear", (nats_open("nats://example.com", 100)).err, (wire_choice(wire_url("nats://example.com"), false)).err) and (nats_open("nats://example.com", 100)).ok == 0 and nt_is("other", (nats_open("http://127.0.0.1", 100)).err, "the address begins with nats:// or tls://")
+
+## --- keys. The key of a user of the documentation of NATS is not one: made here from known bytes ---
+fn nt_seed(b) = let s = chr(149) + chr(0) + b in let c = na_crc(s, 0, 34, 0) in na_e32(s + chr(c % 256) + chr(c / 256), 0, 0, 0, "")
+fn test_keys() =
+    let b = nt_rep("\x01\x02\xfe\xff", 8) in
+    let t = nt_seed(b) in
+    na_crc("123456789", 0, 9, 0) == 12739 and slice(t, 0, 2) == "SU" and count(t) == 58 and na_seed(t) == b and na_seed("A" + wi_from(t, 1)) == "" and na_seed(slice(t, 0, 57) + "A") == "" and na_seed("") == "" and slice(na_key(160, b), 0, 1) == "U" and (na_creds("nothing", "x")).ok == 0
+
+## --- a real server, with a configuration of the test; its folder goes away at the end ---
+fn nt_prog() = os_getenv("LUME_TEST_NATS_SERVER")
+fn nt_free() = let l = net_tcp_listen_addr("127.0.0.1", 0) in let p = net_local_port(l) in let z = net_close(l) in p
+fn nt_until(a, n) = let o = nats_open(a, 2000) in if o.ok == 1 or n == 0 or not wi_starts(o.err, "cannot connect") then o else let z = os_sleep_ms(50) in nt_until(a, n - 1)
+fn nt_dir() = "nats_ok_" + str(os_getpid())
+fn nt_start(port, conf) =
+    let d = nt_dir() in
+    let m = fs_mkdir(d) in
+    let k1 = fs_write_sync(d + "/ca.pem", nt_ca()) in
+    let k2 = fs_write_sync(d + "/leaf.pem", nt_leaf()) in
+    let k3 = fs_write_sync(d + "/key.pem", nt_key()) in
+    let z = fs_write_sync(d + "/c.conf", "host: 127.0.0.1\nport: " + str(port) + "\nlog_file: \"" + d + "/log.txt\"\n" + conf) in
+    os_spawn_capture(nt_prog(), ["-c", d + "/c.conf"], d + "/out", d + "/err")
+fn nt_end(pid) = let k = os_kill(pid, 9) in os_waitpid(pid)
+fn nt_real(conf, f) =
+    if nt_prog() == "" then
+        skip_test("LUME_TEST_NATS_SERVER is not set")
+    else
+        let port = nt_free() in
+        let pid = nt_start(port, conf) in
+        let out = f(port) in
+        let z = nt_end(pid) in
+        let r = hio_remove_tree(nt_dir()) in
+        out
+fn nt_store() = "jetstream \{ store_dir: \"" + nt_dir() + "/js\" }\n"
+fn nt_at(p) = "nats://127.0.0.1:" + str(p)
+fn nt_child(p, f) = let k = (unsafe os_fork()) in if k == 0 then (let o = nt_until(nt_at(p), 100) in let z = os_exit(if o.ok == 1 and f(o.n) then 0 else 1) in 0) else k
+fn nt_good(pid) = os_waitpid_status(pid) == 0
+fn test_real_messages() = nt_real("", fn(p) =>
+    let a = nt_until(nt_at(p), 100) in
+    let b = nats_open(nt_at(p), 2000) in
+    let s1 = nats_subscribe(a.n, "orders.*", "") in
+    let s2 = nats_subscribe(a.n, "orders.>", "") in
+    let f = nats_flush(a.n) in
+    let big = nt_rep("0123456789abcdef", 60000) in
+    let p1 = nats_publish(b.n, "orders.new", "one\r\ntwo") in
+    let p2 = nats_publish_with(b.n, "orders.new.sp", [{name: "Kind", value: "x y"}], big) in
+    let p3 = nats_flush(b.n) in
+    let g1 = nats_wait(a.n, 2000) in
+    let g2 = (if nt_count(g1.got, 0) < 3 then nats_wait(a.n, 2000) else {ok: 1, got: Nil, err: ""}) in
+    let xs = na_app(g1.got, g2.got) in
+    let last = xs[2] in
+    let u = nats_unsubscribe(a.n, s1.sid) in
+    let q = nats_publish(a.n, "orders.x", "z") in
+    let g3 = nats_wait(a.n, 2000) in
+    let g4 = nats_wait(a.n, 100) in
+    s1.ok == 1 and f.ok == 1 and p2.ok == 1 and p3.ok == 1 and nt_count(xs, 0) == 3 and (xs[0]).data == "one\r\ntwo" and last.sid == s2.sid and nats_header(last, "Kind") == "x y" and last.data == big and nt_is("after", nt_show(g3.got), "[orders.x z]") and g4.ok == 1 and g4.got == Nil)
+## four programs answer together; what comes for this one while it asks is kept for nats_wait
+fn nt_serve(n) =
+    let w = nats_wait(n, 5000) in
+    if w.ok != 1 then false else nt_serves(n, w.got)
+fn nt_serves(n, ms) = match ms
+    Nil        => nt_serve(n)
+    Cons(m, t) => if m.data == "stop" then true else let r = nats_reply(n, m, str(toint(m.data) * 2)) in nt_serves(n, t)
+fn nt_double(n, k) = if k == 0 then true else let z = nats_publish(n, "side", str(k)) in let a = nats_request(n, "double", str(k), 5000) in if a.ok == 1 and a.m.data == str(k * 2) then nt_double(n, k - 1) else nt_is("double " + str(k), a.m.data + a.err, str(k * 2))
+fn nt_all(n, want, acc) = if want <= 0 then acc else let w = nats_wait(n, 2000) in if w.got == Nil then acc else nt_all(n, want - nt_count(w.got, 0), na_app(acc, w.got))
+fn nt_order(ms, k) = match ms
+    Nil        => k == 0
+    Cons(m, t) => m.data == str(k) and nt_order(t, k - 1)
+fn test_real_questions() = nt_real("", fn(p) =>
+    let o = nt_until(nt_at(p), 100) in
+    let n = o.n in
+    let none = nats_request(n, "double", "1", 2000) in
+    let kids = fn(i) => nt_child(p, fn(c) => let a = nats_subscribe(c, "double", "workers") in let b = nats_subscribe(c, "end", "") in let r = nats_publish(c, "ready", "") in nt_serve(c)) in
+    let s0 = nats_subscribe(n, "ready", "") in
+    let f0 = nats_flush(n) in
+    let k1 = kids(1) in
+    let k2 = kids(2) in
+    let r = nt_all(n, 2, Nil) in
+    let s = nats_subscribe(n, "side", "") in
+    let ok = nt_double(n, 300) in
+    let side = nt_all(n, 300, Nil) in
+    let late = nats_subscribe(n, "deaf", "") in
+    let f = nats_flush(n) in
+    let quiet = nats_request(n, "deaf", "x", 200) in
+    let e = nats_publish(n, "end", "stop") in
+    let e2 = nats_flush(n) in
+    nt_is("nobody", none.err, "nobody listens to double") and nt_count(r, 0) == 2 and ok and nt_is("kept", str(nt_count(side, 0)), "300") and nt_order(side, 300) and nt_is("silence", quiet.err, "no answer from deaf within 200 ms") and nt_good(k1) and nt_good(k2) and nats_up(n))
+fn nt_puts(n, k, to) = if k > to then true else let r = nats_put(n, "jobs.a", str(k), "") in r.ok == 1 and r.seq == k and nt_puts(n, k + 1, to)
+fn nt_acks(n, ms) = match ms
+    Nil        => true
+    Cons(m, t) => let a = nats_ack(n, m) in a.ok == 1 and nt_acks(n, t)
+fn test_real_streams() = nt_real(nt_store(), fn(p) =>
+    let o = nt_until(nt_at(p), 100) in
+    let n = o.n in
+    let no = nats_put(n, "jobs.a", "x", "") in
+    let s = nats_stream(n, "JOBS", ["jobs.*"]) in
+    let again = nats_stream(n, "JOBS", ["jobs.*"]) in
+    let other = nats_stream(n, "JOBS", ["jobs.*", "more"]) in
+    let puts = nt_puts(n, 1, 20) in
+    let i1 = nats_put(n, "jobs.b", "same", "id-1") in
+    let i2 = nats_put(n, "jobs.b", "same", "id-1") in
+    let c = nats_consumer(n, "JOBS", "work", 1) in
+    let c2 = nats_consumer(n, "JOBS", "work", 1) in
+    let t = nats_take(n, "JOBS", "work", 15, 1000) in
+    let a = nt_acks(n, t.got) in
+    let t2 = nats_take(n, "JOBS", "work", 15, 1000) in
+    let last = (t2.got)[5] in
+    let a2 = nt_acks(n, slice_(t2.got, 5)) in
+    let empty = nats_take(n, "JOBS", "work", 5, 100) in
+    let w = os_sleep_ms(1200) in
+    let t3 = nats_take(n, "JOBS", "work", 5, 2000) in
+    let m3 = (t3.got)[0] in
+    let nk = nats_nak(n, m3, 0) in
+    let t4 = nats_take(n, "JOBS", "work", 5, 2000) in
+    let m4 = (t4.got)[0] in
+    let z = nats_term(n, m4) in
+    let w2 = os_sleep_ms(1200) in
+    let t5 = nats_take(n, "JOBS", "work", 5, 100) in
+    let ghost = nats_take(n, "JOBS", "nobody", 5, 100) in
+    let bad = nats_stream(n, "A B", ["x"]) in
+    nt_is("no stream", no.err, "no stream takes jobs.a") and nt_is("stream", s.err + again.err, "") and nt_is("other", other.err, "the stream JOBS is there and does not take more") and puts and i1.seq == 21 and i1.again == 0 and i2.seq == 21 and i2.again == 1 and nt_is("consumer", c.err + c2.err, "") and nt_is("took", t.err + str(nt_count(t.got, 0)), "15") and a and nt_is("then", str(nt_count(t2.got, 0)), "6") and last.data == "same" and a2 and nt_is("empty", empty.err + str(nt_count(empty.got, 0)), "0") and nt_is("again", nt_show(t3.got), "[jobs.b same]") and nats_tries(m3) == 2 and nats_seq(m3) == 21 and nk.ok == 1 and nats_tries(m4) == 3 and z.ok == 1 and nt_is("never", t5.err + str(nt_count(t5.got, 0)), "0") and ghost.ok == 0 and bad.ok == 0)
+fn slice_(xs, n) = if n == 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, slice_(t, n - 1))
+## a take that waits sees what is put while it waits; what was kept is there after the server is killed
+fn test_real_stream_waits_and_stays() = nt_real(nt_store(), fn(p) =>
+    let o = nt_until(nt_at(p), 100) in
+    let s = nats_stream(o.n, "S", ["s"]) in
+    let c = nats_consumer(o.n, "S", "c", 30) in
+    let k = nt_child(p, fn(n) => let z = os_sleep_ms(400) in (nats_put(n, "s", "late", "")).ok == 1) in
+    let t0 = os_monotonic_ns() in
+    let t = nats_take(o.n, "S", "c", 10, 5000) in
+    let took = (os_monotonic_ns() - t0) / 1000000 in
+    let a = nt_acks(o.n, t.got) in
+    let x = nats_put(o.n, "s", "stays", "") in
+    nt_is("late", nt_show(t.got), "[s late]") and a and nt_good(k) and took < 3000 and x.ok == 1)
+fn test_real_stream_after_a_kill() = if nt_prog() == "" then skip_test("LUME_TEST_NATS_SERVER is not set") else
+    let p = nt_free() in
+    let pid = nt_start(p, nt_store()) in
+    let o = nt_until(nt_at(p), 100) in
+    let s = nats_stream(o.n, "S", ["s"]) in
+    let x = nats_put(o.n, "s", "stays", "") in
+    let z = nt_end(pid) in
+    let gone = nats_put(o.n, "s", "no", "") in
+    let pid2 = nt_start(p, nt_store()) in
+    let b = nt_until(nt_at(p), 100) in
+    let r = nats_reopen(o.n) in
+    let c = nats_consumer(r.n, "S", "c", 30) in
+    let t = nats_take(r.n, "S", "c", 10, 1000) in
+    let z2 = nt_end(pid2) in
+    let d = hio_remove_tree(nt_dir()) in
+    x.ok == 1 and gone.ok == 0 and nt_is("stays", nt_show(t.got) + r.err + t.err, "[s stays]")
+fn test_real_passwords() = nt_real("authorization \{ users = [ \{user: \"ana\", password: \"p@ss\", permissions: \{publish: [\"ok\", \"_INBOX.>\"], subscribe: [\"ok\", \"_INBOX.>\"]} } ] }\n", fn(p) =>
+    let host = "127.0.0.1:" + str(p) in
+    let o = nt_until("nats://ana:p%40ss@" + host, 100) in
+    let bad = nats_open("nats://ana:other@" + host, 2000) in
+    let none = nats_open("nats://" + host, 2000) in
+    let x = nats_publish(o.n, "secret", "1") in
+    let f = nats_flush(o.n) in
+    let y = nats_publish(o.n, "ok", "1") in
+    let f2 = nats_flush(o.n) in
+    nt_is("open", o.err, "") and nt_is("bad", bad.err, "Authorization Violation") and none.ok == 0 and f.ok == 0 and nt_is("no right", slice(f.err, 0, 33), "Permissions Violation for Publish") and f2.ok == 1)
+fn test_real_tls() = nt_real("authorization \{ token: \"tok\" }\ntls \{ cert_file: \"" + nt_dir() + "/leaf.pem\", key_file: \"" + nt_dir() + "/key.pem\" }\n", fn(p) =>
+    let ca = nt_dir() + "/ca.pem" in
+    let at = "localhost:" + str(p) + "?roots=" + ca in
+    let o = nt_until("tls://tok@" + at, 100) in
+    let f = nats_publish(o.n, "x", nt_rep("y", 100000)) in
+    let g = nats_flush(o.n) in
+    let plain = nats_open("nats://tok@" + at, 2000) in
+    let stranger = nats_open("tls://tok@localhost:" + str(p), 2000) in
+    let bad = nats_open("tls://wrong@" + at, 2000) in
+    nt_is("tls", o.err + g.err, "") and nt_is("the server wants it", plain.err, "") and nt_is("unknown authority", slice(stranger.err, 0, 18), "TLS with localhost") and nt_is("token", bad.err, "Authorization Violation"))
+
+## --- keys: the server sends a text to sign ---
+fn nt_pub(kind, b) = na_key(kind, lcs_ed25519_public(b))
+fn nt_jwt(by, kind, sub, name, what) =
+    let h = base64url_encode("\{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}") in
+    let c = base64url_encode("\{\"jti\":\"" + name + "\",\"iat\":1700000000,\"iss\":\"" + nt_pub(kind, by) + "\",\"sub\":\"" + sub + "\",\"name\":\"" + name + "\",\"nats\":" + what + "}") in
+    h + "." + c + "." + base64url_encode(lcs_ed25519_sign(by, h + "." + c))
+fn nt_op() = nt_rep("O", 32)
+fn nt_ac() = nt_rep("A", 32)
+fn nt_us() = nt_rep("U", 32)
+fn nt_lim() = "\"subs\":-1,\"data\":-1,\"payload\":-1" 
+fn nt_cred(by) = "-----BEGIN NATS USER JWT-----\n" + nt_jwt(by, 0, nt_pub(160, nt_us()), "u", "\{" + nt_lim() + ",\"type\":\"user\",\"version\":2}") + "\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n" + nt_seed(nt_us()) + "\n------END USER NKEY SEED------\n"
+fn test_real_user_of_an_account() = nt_real("operator: " + nt_jwt(nt_op(), 112, nt_pub(112, nt_op()), "o", "\{\"type\":\"operator\",\"version\":2}") + "\nresolver: MEMORY\nresolver_preload: \{ " + nt_pub(0, nt_ac()) + ": " + nt_jwt(nt_op(), 112, nt_pub(0, nt_ac()), "a", "\{\"limits\":\{" + nt_lim() + ",\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"type\":\"account\",\"version\":2}") + " }\n", fn(p) =>
+    let d = nt_dir() in
+    let z = fs_write_sync(d + "/u.creds", nt_cred(nt_ac())) in
+    let z2 = fs_write_sync(d + "/x.creds", nt_cred(nt_op())) in
+    let o = nt_until(nt_at(p) + "?creds=" + d + "/u.creds", 100) in
+    let x = nats_open(nt_at(p) + "?creds=" + d + "/x.creds", 2000) in
+    let none = nats_open(nt_at(p), 2000) in
+    let lost = nats_open(nt_at(p) + "?creds=" + d + "/no.creds", 2000) in
+    nt_is("jwt", o.err, "") and nt_is("of another", x.err, "Authorization Violation") and none.ok == 0 and nt_is("no file", lost.err, d + "/no.creds: it has no key of a user"))
+fn test_real_key_alone() = nt_real("authorization \{ users = [ \{nkey: " + nt_pub(160, nt_us()) + "} ] }\n", fn(p) =>
+    let d = nt_dir() in
+    let z = fs_write_sync(d + "/k", nt_seed(nt_us()) + "\n") in
+    let z2 = fs_write_sync(d + "/k2", nt_seed(nt_ac()) + "\n") in
+    let o = nt_until(nt_at(p) + "?creds=" + d + "/k", 100) in
+    let x = nats_open(nt_at(p) + "?creds=" + d + "/k2", 2000) in
+    nt_is("key", o.err, "") and nt_is("another", x.err, "Authorization Violation"))

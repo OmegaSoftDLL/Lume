@@ -224,7 +224,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `mem_pack(s)` / `mem_unpack(b)`   Compress cold data (LZ4 block format, corrupt input stops)
   - `arena_freeze(a)` / `arena_thaw(a)`   Compress an arena; a frozen page returns on first touch
   - `arena_mark_secret(a)`, `@secret fn`   Secrets never reach the compactor ([C0009])
-  - `arena_reset(a)` / `arena_destroy(a)`
+  - `arena_reset(a)` / `arena_destroy(own a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
 
@@ -314,7 +314,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
                        prologue (`addq`/`xorq`/`subq` in `lprotect.src`), & `[W0002]` secret scanner
 - `use lgenesis`       Full-stack application & 8-target autonomous synthesizer
 - `use lsentience`     Wave 9-10 Quantum, DNA, HDC, DEQ, LLM-Forge, Triad & Multimodal engine
-- `use lume_llm_core`  Sovereign 1-Bit/Ternary LLM Core & 3-Tier Hybrid Router (`21/21` `QF_LIA` proofs):
+- `use lume_llm_core`  Sovereign 1-Bit/Ternary LLM Core & 3-Tier Hybrid Router (`31/31` `QF_LIA` proofs):
                        PrismML `Bonsai` 1-bit (`{-1, +1}`) & `BitNet b1.58` ternary (`{-1, 0, +1}`)
                        zero-float integer MAC + 5-trit byte packing (`3^5 = 243 <= 255`), Liquid AI
                        `LFM3` $O(1)$ state-space recurrence + `LiquidCodec` 24 kHz audio frame math
@@ -495,7 +495,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `omniroute_guard` (`8/8` `QF_LIA` proofs): Quota-aware multi-provider LLM & payment failover router.
 - `brasil_public_id` (`9/9` `QF_LIA` proofs): CPF, PIS/PASEP, Titulo Eleitoral & RFB/SERPRO July 2026 Alphanumeric CNPJ (`ord(ch) - 48`).
 - `zero_breach_forensics` (`8/8` `QF_LIA` proofs): Pegasus/Predator/Candiru forensic scanner & STIX 2.1 IOC verifier.
-- `sovereign_llm_router` (`20/20` `QF_LIA` proofs): 1-Bit/Ternary MAC, `LFM3` LiquidCodec 24 kHz audio, `Colibri` MoE SSD guard & 3-tier hybrid router.
+- `sovereign_llm_router` (`25/25` `QF_LIA` proofs): 1-Bit/Ternary MAC, `LFM3` LiquidCodec 24 kHz audio, `Colibri` MoE SSD guard & 3-tier hybrid router.
 
 ## 6.4 IDE Integrations (`editors/`)
 - `editors/vscode-lume/`: VS Code extension (`extension.js` + `lsp_bridge.src` with `7/7` `QF_LIA` proofs)
@@ -526,6 +526,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   `"verified-core-subset"`).
 - `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`.
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
+- `lume new app <directory>`                        A new small program from examples/apps/app, with tests that look at what it did.
+- `lume new saas <directory>`                       A new multi-tenant service from examples/apps/saas (its README deploys it).
+- `lume new client <openapi file> <client.src>`     A typed client of a service from its OpenAPI 3 or Swagger 2 description, over std/apiclient.
+- `lume package docker <src> -o <image.tar>`        A container image with the program for Linux, made without Docker (docs/51).
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.
 
@@ -591,8 +595,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   lume unified-field|ufe|subsea [target]             Unified Field & Subsea/Offshore Engine in `std.gfx` (`ufe_dls_lambda_sq_milli`..`ufe_latency_shedder_step`, `subsea_catenary_top_tension_n`, `subsea_viv_screening_ok`, `subsea_miner_fatigue_safe_ok`, `marine_dnv_daf_floor_milli`, `marine_heavy_lift_feasible_ok`, `subsea_hyperbaric_decompression_safe_ok`, `subsea_well_kill_icp_kpa`, `subsea_b31g_corroded_pipe_safe_ok`)
   lume singularity|ote|transition-engine [target]    2nd-Order Dynamical Transition Engine, Singularity Boundary Omega & Bayes-SPC/CPM/k-Anonymity in `lchameleon.src` (`ote_select_damping_regime`..`ote_diagnose_primary_code`, `spc_beta_binomial_posterior_num`, `spc_cusum_upper_step_milli`, `ops_cpm_total_float_hours`, `analytics_k_anonymity_release_ok`, `analytics_pava_monotonic_pair_hi`)
   lume net-sentinel|iec62443|conduite|omega-mesh [t] NetSentinel IEC 62443, Conduite HA & Sovereign Mesh/Raft/DHT/TOFU in `std.net` (`iec62443_purdue_conduit_ok`..`ot_finite_sentinel_clamp`, `conduit_admin_timeout_ok`, `conduit_ha_failover_parity_ok`, `ot_goose_state_transition_code`, `netsentinel_posture_traffic_confirmed`, `mesh_atomic_dual_rate_deduct`, `mesh_dht_healing_rank`, `mesh_raft_quorum_ok`, `mesh_tofu_verify_code`, `mesh_channel_mux_quota_ok`)
-  lume run compiler/stage1/lume_llm_core.src         Sovereign 1-Bit/Ternary LLM Core, Liquid LFM3 Audio, Colibri MoE Guard & 3-Tier Router (`21/21` proofs)
-  lume run examples/apps/sovereign_llm_router/main.src Sovereign Edge/Local/Cloud LLM Router & Anti-Hallucination Price Oracle (`20/20` proofs)
+  lume run compiler/stage1/lume_llm_core.src         Sovereign 1-Bit/Ternary LLM Core, Liquid LFM3 Audio, Colibri MoE Guard & 3-Tier Router (`31/31` proofs)
+  lume run examples/apps/sovereign_llm_router/main.src Sovereign Edge/Local/Cloud LLM Router & Anti-Hallucination Price Oracle (`25/25` proofs)
   lume os-control / bios-core / web-research / crypto-engine
   lume sensory-cortex / multimodal / file-indexer / interface / self-build
   lume wireshark / switch-fabric / scada-ics / modbus / dnp3 / iec104 / iec61850

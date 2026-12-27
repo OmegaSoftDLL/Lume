@@ -7,6 +7,9 @@
 ##                              alphabet; the unused bits of the last character must be zero
 ##   base64url_decode(t)        -> {ok, bytes}: section 5, padding optional
 ##   base64_decode_mime(t)      -> {ok, bytes}: section 4 with line breaks and other white space ignored (PEM, MIME)
+##   base32_encode(s)           RFC 4648 section 6 (A-Z 2-7, padded with =); base32_encode_nopad(s) without the =
+##   base32_decode(t)           -> {ok, bytes}: section 6, upper or lower case, padding optional (whole when there is any); the unused
+##                              bits of the last character must be zero
 
 fn en_isnil(xs) = match xs
     Nil        => true
@@ -17,13 +20,15 @@ fn en_rev(xs, acc) = match xs
 
 ## --- hex ------------------------------------------------------------------------------------------------------------------
 fn hex_encode(s) = let n = count(s) in let b = buf_new(n * 2) in buf_to_str(en_hexgo(s, b, 0, n), 0, n * 2)
+## the digit by arithmetic: the time is the same for every text of one length, so a secret may be written with it ([C0009])
+fn en_hexc(d) = 48 + d + bit_and(bit_shr(9 - d, 8), 39)
 fn en_hexgo(s, b, i, n) =
     if i >= n then
         b
     else
         let v = ord_at(s, i) in
-        let a = buf_set(b, 2 * i, ord_at("0123456789abcdef", v / 16)) in
-        let c = buf_set(b, 2 * i + 1, ord_at("0123456789abcdef", v % 16)) in
+        let a = buf_set(b, 2 * i, en_hexc(bit_shr(v, 4))) in
+        let c = buf_set(b, 2 * i + 1, en_hexc(bit_and(v, 15))) in
         en_hexgo(s, b, i + 1, n)
 fn en_hexv(c) =
     if c >= 48 and c <= 57 then
@@ -57,8 +62,13 @@ fn en_unhex(h, b, i, m) =
             en_unhex(h, b, i + 1, m)
 
 ## --- base64 -------------------------------------------------------------------------------------------------------------
-fn en_std() = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-fn en_url() = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+## the character of six bits by arithmetic, no table: which part of a table was read is seen from outside by the cache, and a secret may be written
+## with it ([C0009]). en_b64m(v, 128 - t) is 1 when v is t or more and 0 below: each one puts right the start of a row of
+## the alphabet; plus (taken away) and slash (added) are what each alphabet has of its own for its last two characters. First the groups of six bits are
+## written one to a byte, then each byte is turned where it is: two plain loops, which the compiler keeps in registers
+fn en_std() = {plus: 15, slash: 3}
+fn en_url() = {plus: 13, slash: 49}
+fn en_b64m(v, k) = bit_shr(v + k, 7)
 fn base64_encode(s) = en_b64(s, en_std(), true)
 fn base64url_encode(s) = en_b64(s, en_url(), false)
 fn en_b64(s, al, pad) =
@@ -67,36 +77,45 @@ fn en_b64(s, al, pad) =
     let rest = n - full * 3 in
     let m = full * 4 + (if rest == 0 then 0 else if pad then 4 else rest + 1) in
     let b = buf_new(m) in
-    let a = en_b64go(s, al, b, 0, full) in
-    let z = en_b64tail(s, al, b, full, rest, pad) in
+    let t = buf_from_str(s) in
+    let a = en_b64six(t, b, 0, 0, full * 3) in
+    let c = en_b64tail(t, b, full, rest) in
+    let y = buf_wipe(t) in
+    let d = en_b64turn(b, 0, full * 4 + (if rest == 0 then 0 else rest + 1), al.plus, al.slash) in
+    let e = if pad and rest > 0 then buf_set(b, m - 1, 61) else b in
+    let g = if pad and rest == 1 then buf_set(b, m - 2, 61) else b in
     buf_to_str(b, 0, m)
-fn en_put4(b, o, al, v, k) =
-    let a = buf_set(b, o, ord_at(al, bit_and(bit_shr(v, 18), 63))) in
-    let c = buf_set(b, o + 1, ord_at(al, bit_and(bit_shr(v, 12), 63))) in
-    let d = if k >= 3 then buf_set(b, o + 2, ord_at(al, bit_and(bit_shr(v, 6), 63))) else b in
-    if k >= 4 then
-        buf_set(b, o + 3, ord_at(al, bit_and(v, 63)))
-    else
-        b
-fn en_b64go(s, al, b, i, full) =
-    if i >= full then
+fn en_b64six(s, b, i, o, m) =
+    if i >= m then
         b
     else
-        let v = ord_at(s, 3 * i) * 65536 + ord_at(s, 3 * i + 1) * 256 + ord_at(s, 3 * i + 2) in
-        let w = en_put4(b, 4 * i, al, v, 4) in
-        en_b64go(s, al, b, i + 1, full)
-fn en_b64tail(s, al, b, full, rest, pad) =
+        let p = buf_get(s, i) in
+        let q = buf_get(s, i + 1) in
+        let r = buf_get(s, i + 2) in
+        let c = buf_set(b, o, bit_shr(p, 2)) in
+        let d = buf_set(b, o + 1, bit_or(bit_shl(bit_and(p, 3), 4), bit_shr(q, 4))) in
+        let e = buf_set(b, o + 2, bit_or(bit_shl(bit_and(q, 15), 2), bit_shr(r, 6))) in
+        let f = buf_set(b, o + 3, bit_and(r, 63)) in
+        en_b64six(s, b, i + 3, o + 4, m)
+fn en_b64tail(s, b, full, rest) =
     if rest == 0 then
         b
     else
-        let v = ord_at(s, 3 * full) * 65536 + (if rest == 2 then ord_at(s, 3 * full + 1) * 256 else 0) in
-        let w = en_put4(b, 4 * full, al, v, rest + 1) in
-        if not pad then
-            b
-        else if rest == 1 then
-            (let x = buf_set(b, 4 * full + 2, 61) in buf_set(b, 4 * full + 3, 61))
+        let p = buf_get(s, 3 * full) in
+        let q = if rest == 2 then buf_get(s, 3 * full + 1) else 0 in
+        let c = buf_set(b, 4 * full, bit_shr(p, 2)) in
+        let d = buf_set(b, 4 * full + 1, bit_or(bit_shl(bit_and(p, 3), 4), bit_shr(q, 4))) in
+        if rest == 2 then
+            buf_set(b, 4 * full + 2, bit_shl(bit_and(q, 15), 2))
         else
-            buf_set(b, 4 * full + 3, 61)
+            b
+fn en_b64turn(b, i, m, plus, slash) =
+    if i >= m then
+        b
+    else
+        let v = bit_and(buf_get(b, i), 63) in
+        let z = buf_set(b, i, bit_and(65 + v + 6 * en_b64m(v, 102) - 75 * en_b64m(v, 76) - bit_and(plus, 15) * en_b64m(v, 66) + bit_and(slash, 63) * en_b64m(v, 65), 255)) in
+        en_b64turn(b, i + 1, m, plus, slash)
 ## the 6-bit value of a character code in the alphabet, -1 otherwise
 fn en_val(c, url) =
     if c >= 65 and c <= 90 then
@@ -183,3 +202,54 @@ fn en_dectail(t, url, b, full, rest) =
             let x = buf_set(b, 3 * full, a * 4 + bit_shr(c, 4)) in
             let y = buf_set(b, 3 * full + 1, bit_and(c, 15) * 16 + bit_shr(d, 2)) in
             true
+
+## --- base32 -------------------------------------------------------------------------------------------------------------
+fn en_b32c(v) = 65 + v - bit_and(bit_shr(25 - v, 8), 41)
+fn base32_encode(s) = let m = (count(s) * 8 + 4) / 5 in en_b32put(s, m, (m + 7) / 8 * 8)
+fn base32_encode_nopad(s) = let m = (count(s) * 8 + 4) / 5 in en_b32put(s, m, m)
+fn en_b32put(s, m, all) = buf_to_str(en_b32go(s, buf_new(all), 0, m, all), 0, all)
+## the character j holds the five bits from bit 5 * j on, which lie in one byte or in two
+fn en_b32go(s, b, j, m, all) =
+    if j >= all then
+        b
+    else if j >= m then
+        (let z = buf_set(b, j, 61) in en_b32go(s, b, j + 1, m, all))
+    else
+        let i = 5 * j / 8 in
+        let v = ord_at(s, i) * 256 + (if i + 1 < count(s) then ord_at(s, i + 1) else 0) in
+        let z = buf_set(b, j, en_b32c(bit_and(bit_shr(v, 11 - 5 * j % 8), 31))) in
+        en_b32go(s, b, j + 1, m, all)
+fn en_v32(c) =
+    if c >= 65 and c <= 90 then
+        c - 65
+    else if c >= 97 and c <= 122 then
+        c - 97
+    else if c >= 50 and c <= 55 then
+        c - 24
+    else
+        0 - 1
+fn en_b32end(t, n) = if n > 0 and ord_at(t, n - 1) == 61 then en_b32end(t, n - 1) else n
+fn base32_decode(t) =
+    let n = count(t) in
+    let m = en_b32end(t, n) in
+    let r = m % 8 in
+    if n != m and (n % 8 != 0 or n - m > 6) or r == 1 or r == 3 or r == 6 then
+        en_bad()
+    else
+        let k = m * 5 / 8 in
+        let b = buf_new(k) in
+        if en_b32get(t, b, 0, m, 0, 0) then {ok: true, bytes: buf_to_str(b, 0, k)} else en_bad()
+## v holds the nb bits (0 to 7) that wait for the next character; o is found from j
+fn en_b32get(t, b, j, m, v, nb) =
+    if j >= m then
+        v == 0
+    else
+        let c = en_v32(ord_at(t, j)) in
+        if c < 0 then
+            false
+        else
+            let w = v * 32 + c in
+            if nb + 5 >= 8 then
+                (let z = buf_set(b, 5 * (j + 1) / 8 - 1, bit_shr(w, nb - 3)) in en_b32get(t, b, j + 1, m, bit_and(w, bit_shl(1, nb - 3) - 1), nb - 3))
+            else
+                en_b32get(t, b, j + 1, m, w, nb + 5)

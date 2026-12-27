@@ -16,7 +16,7 @@
 
 <img src="https://raw.githubusercontent.com/OmegaSoftDLL/lume/main/docs/assets/lume-mascot.jpg" alt="Lumi — Official Bioluminescent Chameleon Mascot" width="280" align="right" />
 
-[**LumeLabs (`LUMELABS.md`)**](https://github.com/OmegaSoftDLL/lume/blob/main/LUMELABS.md) is the applied research and systems incubation hub of the **Lume Programming Language (`v1.1.0`, Edition 2026)**, developed openly under the **Apache-2.0 License**.
+[**LumeLabs (`LUMELABS.md`)**](https://github.com/OmegaSoftDLL/lume/blob/main/LUMELABS.md) is the applied research and systems incubation hub of the **Lume Programming Language (`v1.1.0`, Edition 2026)**, developed openly under the **MIT or Apache-2.0 license, at your option**.
 
 Every LumeLabs module adheres to three engineering invariants:
 1. **100% Native Lume (`.src`) Implementation:** Zero Python glue, zero external compiler backends, and zero C seed expansion (`stage2 == stage3` Zero-C fixpoint preserved).

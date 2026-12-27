@@ -1,0 +1,147 @@
+## pq.src -- post-quantum cryptography (`use std/pq`): a key exchange and two signatures that a quantum computer does not break.
+##   ML-KEM (FIPS 203)   bits is 512, 768 or 1024
+##     mlkem_keygen(bits)            {ok, ek, dk}: ek is given to the other side, dk is kept
+##     mlkem_encaps(bits, ek)        {ok, key, ct}: a key of 32 bytes and the text ct that carries it. ok is false when ek is not a key (FIPS 203, 7.2)
+##     mlkem_decaps(bits, dk, ct)    {ok, key}: the same 32 bytes. A ct that was changed gives another key, not an error, as the standard says: what is
+##                                   sent under the key does not check then. ok is false when a length is wrong or dk is not a key (7.3)
+##   ML-DSA (FIPS 204)   p is 44, 65 or 87
+##     mldsa_keygen(p)               {ok, pk, sk, seed}: sk is the long form; the 32 bytes of the seed make it again (mldsa_from_seed)
+##     mldsa_sign(p, sk, msg, ctx)   the signature, "" when a length is wrong. ctx: up to 255 bytes that say what the signature is for ("" for none)
+##     mldsa_verify(p, pk, msg, ctx, sig)   true or false
+##   SLH-DSA (FIPS 205)   name is "SHA2-128s" 128f 192s 192f 256s 256f, or "SHAKE-128s" and so on: only hash functions, small keys, long signatures. The
+##                        sets of `s` sign in about a second or more and those of `f` are faster to sign and longer
+##     slhdsa_keygen(name)           {ok, pk, sk}
+##     slhdsa_sign(name, sk, msg, ctx), slhdsa_verify(name, pk, msg, ctx, sig)
+##   mlkem_sizes(bits)  {ek, dk, ct};  mldsa_sizes(p)  {pk, sk, sig};  slhdsa_sizes(name)  {pk, sk, sig}: lengths in bytes
+##   A signature takes fresh random bytes (the hedged form of the standards); mldsa_sign_with, slhdsa_sign_with, mlkem_keygen_from and mlkem_encaps_with take
+##   them from the caller, for the vectors of a test only.
+##   pq_kat()   checks the module on this machine: the key generation of every set against a vector of NIST, and each family used and refused what was changed:
+##              {pass, fail, failed}
+## Keys, signatures and texts are bytes. The work is done by routines of the runtime written in Lume (rt/rt_pq.src, rt/rt_slh.src) that take no branch and
+## read no address that depends on a secret, and that make their memory zero at the end. Wipe a key that is over with `buf_wipe` / `text_wipe`.
+
+use lcrypto_tls
+use text
+use encoding
+use seq
+
+## n random bytes of the system, "" when it gives none
+priv fn rand(n) = let r = lct_random_bytes_checked(n) in if r.ok == 0 then "" else lcs_l2s(r.bytes)
+
+## --- ML-KEM ------------------------------------------------------------------------------------------------------------------------
+priv fn kem_k(bits) =
+    if bits == 512 then
+        2
+    else if bits == 768 then
+        3
+    else if bits == 1024 then
+        4
+    else
+        ctfail("pq: ML-KEM has the sets 512, 768 and 1024, not " + str(bits) + "\n")
+fn mlkem_sizes(bits: int) = let k = kem_k(bits) in {ek: 384 * k + 32, dk: 768 * k + 96, ct: if k == 2 then 768 else if k == 3 then 1088 else 1568}
+fn mlkem_keygen_from(bits: int, dz: str) =
+    let z = mlkem_sizes(bits) in
+    let r = crypto_mlkem(0, kem_k(bits), dz) in
+    if r == "" then {ok: false, ek: "", dk: ""} else {ok: true, ek: slice(r, 0, z.ek), dk: slice(r, z.ek, z.ek + z.dk)}
+fn mlkem_keygen(bits: int) = mlkem_keygen_from(bits, rand(64))
+fn mlkem_encaps_with(bits: int, ek: str, m: str) =
+    let r = (if count(m) != 32 then "" else crypto_mlkem(1, kem_k(bits), ek + m)) in
+    if r == "" then {ok: false, key: "", ct: ""} else {ok: true, key: slice(r, 0, 32), ct: slice(r, 32, count(r))}
+fn mlkem_encaps(bits: int, ek: str) = mlkem_encaps_with(bits, ek, rand(32))
+fn mlkem_decaps(bits: int, dk: str, ct: str) =
+    let z = mlkem_sizes(bits) in
+    let r = (if count(dk) != z.dk or count(ct) != z.ct then "" else crypto_mlkem(2, kem_k(bits), dk + ct)) in
+    {ok: r != "", key: r}
+
+## --- ML-DSA ------------------------------------------------------------------------------------------------------------------------
+priv fn dsa_p(p) = if p == 44 or p == 65 or p == 87 then p else ctfail("pq: ML-DSA has the sets 44, 65 and 87, not " + str(p) + "\n")
+fn mldsa_sizes(p: int) =
+    let q = dsa_p(p) in
+    if q == 44 then {pk: 1312, sk: 2560, sig: 2420} else if q == 65 then {pk: 1952, sk: 4032, sig: 3309} else {pk: 2592, sk: 4896, sig: 4627}
+## what is signed: the context goes before the message (FIPS 204, 5.2; FIPS 205, 10.2)
+priv fn framed(msg, ctx) = chr(0) + chr(count(ctx)) + ctx + msg
+priv fn shake256(s, n) = crypto_shake(136, 31, s, n)
+fn mldsa_from_seed(p: int, seed: str) =
+    let z = mldsa_sizes(p) in
+    let r = crypto_mldsa(0, p, seed) in
+    if r == "" then {ok: false, pk: "", sk: "", seed: ""} else {ok: true, pk: slice(r, 0, z.pk), sk: slice(r, z.pk, z.pk + z.sk), seed: seed}
+fn mldsa_keygen(p: int) = mldsa_from_seed(p, rand(32))
+## the digest of the public key is in the secret key, at 64
+fn mldsa_sign_with(p: int, sk: str, msg: str, ctx: str, rnd: str) =
+    if count(sk) != (mldsa_sizes(p)).sk or count(ctx) > 255 or count(rnd) != 32 then
+        ""
+    else
+        crypto_mldsa(1, p, sk + shake256(slice(sk, 64, 128) + framed(msg, ctx), 64) + rnd)
+fn mldsa_sign(p: int, sk: str, msg: str, ctx: str) -> str = mldsa_sign_with(p, sk, msg, ctx, rand(32))
+fn mldsa_verify(p: int, pk: str, msg: str, ctx: str, sig: str) -> bool =
+    let z = mldsa_sizes(p) in
+    count(pk) == z.pk and count(sig) == z.sig and count(ctx) <= 255 and crypto_mldsa(2, p, pk + shake256(shake256(pk, 64) + framed(msg, ctx), 64) + sig) == "1"
+
+## --- SLH-DSA -----------------------------------------------------------------------------------------------------------------------
+priv fn slh_names() = ["SHA2-128s", "SHA2-128f", "SHA2-192s", "SHA2-192f", "SHA2-256s", "SHA2-256f", "SHAKE-128s", "SHAKE-128f", "SHAKE-192s", "SHAKE-192f", "SHAKE-256s", "SHAKE-256f"]
+priv fn slh_find(xs, name, i) = match xs
+    Nil        => ctfail("pq: SLH-DSA has the sets SHA2-128s, 128f, 192s, 192f, 256s, 256f and the same of SHAKE, not " + name + "\n")
+    Cons(h, t) => if h == name then i else slh_find(t, name, i + 1)
+priv fn slh_p(name) = slh_find(slh_names(), name, 0)
+priv fn slh_sig(p) = let i = p % 6 in if i == 0 then 7856 else if i == 1 then 17088 else if i == 2 then 16224 else if i == 3 then 35664 else if i == 4 then 29792 else 49856
+fn slhdsa_sizes(name: str) = let p = slh_p(name) in let n = 16 + 8 * (p % 6 / 2) in {pk: 2 * n, sk: 4 * n, sig: slh_sig(p)}
+fn slhdsa_keygen_from(name: str, seeds: str) =
+    let z = slhdsa_sizes(name) in
+    let r = crypto_slhdsa(0, slh_p(name), seeds) in
+    if r == "" then {ok: false, pk: "", sk: ""} else {ok: true, pk: slice(r, 0, z.pk), sk: slice(r, z.pk, z.pk + z.sk)}
+fn slhdsa_keygen(name: str) = slhdsa_keygen_from(name, rand((slhdsa_sizes(name)).sk / 4 * 3))
+fn slhdsa_sign_with(name: str, sk: str, msg: str, ctx: str, rnd: str) =
+    let z = slhdsa_sizes(name) in
+    if count(sk) != z.sk or count(ctx) > 255 or count(rnd) != z.sk / 4 then "" else crypto_slhdsa(1, slh_p(name), sk + rnd + framed(msg, ctx))
+fn slhdsa_sign(name: str, sk: str, msg: str, ctx: str) -> str = slhdsa_sign_with(name, sk, msg, ctx, rand((slhdsa_sizes(name)).sk / 4))
+fn slhdsa_verify(name: str, pk: str, msg: str, ctx: str, sig: str) -> bool =
+    let z = slhdsa_sizes(name) in
+    count(pk) == z.pk and count(sig) == z.sig and count(ctx) <= 255 and crypto_slhdsa(2, slh_p(name), pk + sig + framed(msg, ctx)) == "1"
+
+## --- known answers: the key generation of every set against a vector of NIST (the answer as its SHA-256), then each set used and a changed byte refused --------
+## (tests/fixtures/pq_vectors.txt has the vectors of the other operations; pq_ok.src runs them)
+priv fn kat_keys() = [
+    ["k", "2", "65c47c5081a788044013aebd3f969bb255f31333e028c5ea76aeb049ba086a67f79e9f443ea5c7a8e687ab79cf36ac521f40b777bb09730508baf649506e8cec", "60cf5d4dfd4d7bc9e6002f4d07ba92039a9490114099514494ee421322658e59"],
+    ["k", "3", "662f991d44c84d2580dd89393968ec2ddd33b905195c3596ec5293cd714f78cbc843f5583d31b7593c28859da3a127764d124352b6a7cc5b87d74ffc22894e05", "a0003cea7e8280e6e7624227f6a91545504f46f838324e675d2f5ee3690fe0ba"],
+    ["k", "4", "7c8871d318c2c067887104c7e51c86d10f91ce1ebbfdc1c05584468e878d1114ef0634e59c78932b723a17fd4053a08b61ceaa9abef3b2b16e0d4babee33a2a0", "f36d67922b3ded480a7600af714865b3ca65098dacca06a3a33757bc8027e0e6"],
+    ["d", "44", "0b12fa1c4d28bc2ee27d7973ae400991b26c7d97497b4f4eef66d2d945bdd22b", "f7a7ab2eb6c5bc0c6c728eb4f73ecf978e3ded8ad94716a538f19c07db2d2229"],
+    ["d", "65", "89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7", "67bcba5890c06b5463c45e01268600874e7d50237fb85658ddf355c67e2545ab"],
+    ["d", "87", "8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8", "a687a8aaba2a0aa374ea6eecc9049aea0e82fb986f6235e08c67424ceeacd2ce"],
+    ["l", "0", "1010a04fbdbbe331ef54e52b4e58bcb00a7334ac5998af386cd155d989d6246c50db57e8f03f02b7c670e4611f07c8cf", "d92bba117539d8b95823cac30994862b38a6b9a63711ee919ec3f74b8f073a0b"],
+    ["l", "6", "c13b555bad20c172b8702e3089583b24be3132e870df144768c86f9cf7c0300554196874e067b61054299203378df038", "1303797c39748cbd1a6d7d07a257caab25e707adb714c6adbaf7bab6a67f889f"],
+    ["l", "1", "e5a7e79dc46b94bde6cbffc93ecad53c2598a43798e5e2b37ce6554ee2e0b94a0fe9f62e3bfe273ba8e205bf8b4d8e24", "a32d9b697e7376becc02bd5bf0e2351db12f7b0330109c9d92c726396ac75de5"],
+    ["l", "7", "f90d489f34b126b49fa16c118464c33a59bb92c38104a17ec8a779a284f1c8814da13165d75c1ab54de5ef827cd52e57", "d4176061c692bc756ee39af100b588d926701a227853b2586fac4e24c5b580e6"],
+    ["l", "2", "d08bb6f89d7de5cd278a63db307e7b1e03b451581f4c96d2fc2a0a9952b69f67b0d6f36f9ffb7b187b5950b1a717c96cdab8eb6860170221ce520c3a8eb37b0b1c5a2dc4af309f50", "2d6e00f87ea6ceec3bcf22b45a52d54ae656e7f33755570ecf20f9978ff87a62"],
+    ["l", "8", "4714a7bfa4ddbcf724a11b7cd6006b664b9e9f533a487115e5f3a9ea93b669d91175fcb484f614893b5e8ac276aa9a76fb6f1c24674cc50cdb8827f5b9c4005c6ef76358d2d8e1b8", "60369f3fd170bef9a3bb19090196af0bedd06964b91dd8da6c9f8cd0eb4b37ec"],
+    ["l", "3", "b27ae7a63b7a295414c67ed07a71de294ca8b787ab3e7296faef2a73b959ddd85927461b7d55139cdb371fb2392bed800df84829bdde95a709996f8c9a2a8cf7af25b8380426cf4a", "8acd74cb143473f7f1dd3b8dbaa964c809238521334504792a171c1c9dda4c72"],
+    ["l", "9", "34ce82763faca5c55561f7c757403f752965b3de6a244299d376fcb8fa65f0c8191c7a9b0d16f468a0b84f34503c9c744bba54e1d3ef9f8725f5147641f6ef7417b8969c3a42e82f", "21ea1521e7dc06eac1246a0c7ba52f497a74e1b45e6daa0ec003fa17e5cb9638"],
+    ["l", "4", "d4466e3880072adab7912c3f611586dfab5a1eb795ac29346dbb3ebc78a99886c5353a37929df10759c1563b51f6b220d9181f9fd048247038059561ec0b2c79350173f770e5b16b2399f47885602d12ba18c1e41af0dc814a496e128b1cd7e2", "b79d83d18acb7a9232acab6f99440c8e22b9a163302b21316b6b6d13029166ee"],
+    ["l", "10", "ff5f8fb96649e664d83377719c089390af3372b8ce8fb1cdb5bc309ffa4c5b9c3efb56e7b995742825b3e54f49c262beea0e448d0acd9c583895a7d43f73d7550251db115f174d2470af15cc57a75ed71f4a28a9d544cffee9dbf3ffe1788f52", "fb6565d11b2a6514bbf405823188cbfd70078d779e5d9ed10777e7515ee6e543"],
+    ["l", "5", "c4711bde138615ea3fb84b813eef63b512f375956fac116688f95331282325644ba9e6cd1b3ee36c195b76bd61bfaee3a40d9fce630adb99a08306984c59b3f9b3d367c8b4df405782060f5b302fe1074a715540a5a44ee0af79a71ce176e7a0", "c30d1152d537619a44f1a20ac68603a39353fbb0f7db36c0082a9c2670b2ec85"],
+    ["l", "11", "8d2961b709d8e78fc87292d681889c88b3a641ff2b8b7d478fd80c09560a838be6d7ce3422c74210f9aa6d694b4e02543f8fcd664094bea369e0fc8d7cfbc538d435bd344b6c021bcb24de12b5b59857c26132fd17dd1fbc8b252a453af3fd53", "f910a51e2b23506142a4bc7b8a9d00c090236d39a250a21ff96e83b218f870a7"]
+]
+priv fn kat_one(v) =
+    let x = (hex_decode(v[2])).bytes in
+    let r = (if v[0] == "k" then crypto_mlkem(0, toint(v[1]), x) else if v[0] == "d" then crypto_mldsa(0, toint(v[1]), x) else crypto_slhdsa(0, toint(v[1]), x)) in
+    hex_encode(crypto_sha2(256, r)) == v[3]
+priv fn flip(s) = let n = count(s) / 2 in slice(s, 0, n) + chr(bit_xor(ord_at(s, n), 1)) + slice(s, n + 1, count(s))
+priv fn kat_kem(bits) =
+    let k = mlkem_keygen(bits) in
+    let e = mlkem_encaps(bits, k.ek) in
+    let d = mlkem_decaps(bits, k.dk, e.ct) in
+    let w = mlkem_decaps(bits, k.dk, flip(e.ct)) in
+    k.ok and e.ok and d.ok and d.key == e.key and count(e.key) == 32 and w.ok and w.key != e.key
+priv fn kat_dsa(p) =
+    let k = mldsa_keygen(p) in
+    let s = mldsa_sign(p, k.sk, "a message", "ctx") in
+    k.ok and mldsa_verify(p, k.pk, "a message", "ctx", s) and not mldsa_verify(p, k.pk, "a messagf", "ctx", s) and not mldsa_verify(p, k.pk, "a message", "", s) and not mldsa_verify(p, k.pk, "a message", "ctx", flip(s))
+priv fn kat_slh(name) =
+    let k = slhdsa_keygen(name) in
+    let s = slhdsa_sign(name, k.sk, "a message", "ctx") in
+    k.ok and slhdsa_verify(name, k.pk, "a message", "ctx", s) and not slhdsa_verify(name, k.pk, "a messagf", "ctx", s) and not slhdsa_verify(name, k.pk, "a message", "ctx", flip(s))
+priv fn kat_add(a, name, ok) = if ok then {a with pass: a.pass + 1} else {pass: a.pass, fail: a.fail + 1, failed: seq_concat(a.failed, [name])}
+fn pq_kat() =
+    let a = seq_fold(kat_keys(), {pass: 0, fail: 0, failed: []}, fn(a, v) => kat_add(a, v[0] + v[1], kat_one(v))) in
+    let b = seq_fold([512, 768, 1024], a, fn(a, n) => kat_add(a, "ML-KEM-" + str(n), kat_kem(n))) in
+    let c = seq_fold([44, 65, 87], b, fn(a, n) => kat_add(a, "ML-DSA-" + str(n), kat_dsa(n))) in
+    seq_fold(["SHA2-128f", "SHAKE-128f"], c, fn(a, n) => kat_add(a, "SLH-DSA-" + n, kat_slh(n)))

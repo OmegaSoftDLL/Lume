@@ -1,0 +1,130 @@
+# observe_selftest.src -- a 100% Lume self-test: what a server in production tells about itself.
+#   Usage:  lume run scripts/observe_selftest.src     (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+#   It builds two programs: a server of three processes with `obs: [otlp(obs_new(..))]`, and the collector it sends to, a server too, which
+#   refuses the first message (503) as a busy one does. Then it looks at the page of Prometheus, the log, the traces and the metrics that
+#   came, and that no secret is in any of them. Where SIGTERM exists the server is asked to stop: /ready says so while it still answers,
+#   and what was not sent yet comes before it ends.
+use std/netctl
+use std/http
+use std/json
+use std/text
+use std/sysinfo
+
+fn bt_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn bt_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "lume_observe_selftest" else e
+fn bt_path(name) = bt_work() + "/" + name
+fn bt_exe(name) = bt_path(name) + (if os_platform() == "windows" then ".exe" else "")
+fn bt_mark(name, ok, why) = (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + slice(why, 0, 1500)) + "\n"
+fn bt_server() =
+    "use std/httpd\nuse std/otlp\nuse std/observe\n" +
+    "fn buy(q) =\n    let o = httpd_obs(q) in\n" +
+    "    let n = obs_span(o, \"db.insert\", [obs_s(\"db.system.name\", \"postgresql\"), obs_s(\"db.password\", \"hunter2\")], fn(o2) => let z = os_sleep_ms(3) in httpd_int(q, \"id\")) in\n" +
+    "    let c = obs_count(o, \"orders.made\", [obs_s(\"kind\", \"new\")], 1) in\n" +
+    "    let l = obs_log(o, \"info\", \"order made with token=hunter2\", [obs_n(\"id\", n), obs_s(\"paid\", \"4242 4242 4242 4242\")]) in\n" +
+    "    httpd_text(200, ((obs_header(o))[0]).v)\n" +
+    "fn routes() = [httpd_route(\"GET\", \"/orders/<id:int>\", buy), httpd_route(\"GET\", \"/bad\", fn(q) => ctfail(\"no answer from postgres://app:hunter2@db/x\")), httpd_health(\"/healthz\"), httpd_ready(\"/readyz\", fn(q) => \"\"), httpd_metrics(\"/metrics\", \"k1\")]\n" +
+    "print httpd_run(\{httpd_options(\"127.0.0.1\", toint(os_getenv(\"BT_PORT\"))) with workers: 3, log: 2, linger: 1500, obs: [otlp(obs_help(obs_new(\"shop\"), \"orders.made\", \"Orders that were made\"))]\}, httpd_app(routes(), Nil))\n"
+fn bt_collector() =
+    "use std/httpd\n" +
+    "fn take(q) = let n = fs_append_sync(os_getenv(\"BT_DIR\") + \"/\" + httpd_param(q, \"kind\") + \".jsonl\", q.body + \"\\n\") in httpd_json(200, \"\{\}\")\n" +
+    "fn busy(q) = if fs_path_exists(os_getenv(\"BT_DIR\") + \"/busy\") == 1 then (let z = fs_remove(os_getenv(\"BT_DIR\") + \"/busy\") in true) else false\n" +
+    "fn got(q) = if httpd_header(q, \"x-key\") != \"a b\" then httpd_text(401, \"\") else if busy(q) then httpd_text(503, \"\") else take(q)\n" +
+    "print httpd_run(\{httpd_options(\"127.0.0.1\", toint(os_getenv(\"BT_TO\"))) with workers: 1, log: 0\}, httpd_app([httpd_route(\"POST\", \"/v1/<kind:str>\", got), httpd_health(\"/healthz\")], Nil))\n"
+fn bt_port() = let l = net_tcp_listen_addr("127.0.0.1", 0) in let p = net_local_port(l) in let z = net_close(l) in p
+fn bt_get(port, path, hs) = http_request("GET", "http://127.0.0.1:" + str(port) + path, hs, "", 3000)
+fn bt_up(port, n) = if (bt_get(port, "/healthz", Nil)).status == 200 then true else if n == 0 then false else let z = os_sleep_ms(50) in bt_up(port, n - 1)
+fn bt_rm(fs) = match fs
+    Nil        => 0
+    Cons(h, t) => let z = (if fs_path_exists(bt_path(h)) == 1 then fs_remove(bt_path(h)) else 0) in bt_rm(t)
+fn bt_set(vs) = match vs
+    Nil        => 0
+    Cons(h, t) => let z = os_setenv(h.k, h.v) in bt_set(t)
+fn bt_build(name, text) = let w = fs_write_sync(bt_path(name + ".src"), text) in let r = os_run_capture(bt_bin(), ["build", bt_path(name + ".src"), "-o", bt_exe(name)], bt_path("b.out"), bt_path("b.err")) in if r == 0 then "" else fs_read_file(bt_path("b.out")) + fs_read_file(bt_path("b.err"))
+fn bt_parent() = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+fn bt_orders(port, n, acc) = if n == 0 then acc else bt_orders(port, n - 1, Cons((bt_get(port, "/orders/" + str(n), [{k: "traceparent", v: bt_parent()}])).body, acc))
+## the messages of a kind that came, read as JSON; Nil and a word on the error output for one that is not
+fn bt_msgs(kind) = if fs_path_exists(bt_path(kind + ".jsonl")) == 0 then Nil else bt_parse(str_lines(fs_read_file(bt_path(kind + ".jsonl"))))
+fn bt_parse(ls) = match ls
+    Nil        => Nil
+    Cons(h, t) => if h == "" then bt_parse(t) else let p = json_parse(h) in if p.ok then Cons(p.value, bt_parse(t)) else let z = os_fd_write(2, "not JSON: " + slice(h, 0, 300) + "\n") in Nil
+fn bt_items(v, i, acc) = let x = json_at(v, i) in if json_kind(x) == "none" then acc else bt_items(v, i + 1, Cons(x, acc))
+fn bt_all(ms, ptr, acc) = match ms
+    Nil        => acc
+    Cons(h, t) => bt_all(t, ptr, bt_items(json_pointer(h, ptr), 0, acc))
+fn bt_spans() = bt_all(bt_msgs("traces"), "/resourceSpans/0/scopeSpans/0/spans", Nil)
+fn bt_named(xs, name) = match xs
+    Nil        => Nil
+    Cons(h, t) => if json_str(json_get(h, "name")) == name then Cons(h, bt_named(t, name)) else bt_named(t, name)
+fn bt_wait(f, n) = if f(0) then true else if n == 0 then false else let z = os_sleep_ms(100) in bt_wait(f, n - 1)
+fn bt_kids(xs, parents) = match xs
+    Nil        => 0
+    Cons(h, t) => (if bt_isin(json_str(json_get(h, "parentSpanId")), parents) then 1 else 0) + bt_kids(t, parents)
+fn bt_isin(id, xs) = match xs
+    Nil        => false
+    Cons(h, t) => json_str(json_get(h, "spanId")) == id or bt_isin(id, t)
+fn bt_from(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => (if json_str(json_get(h, "parentSpanId")) == "00f067aa0ba902b7" and json_str(json_get(h, "traceId")) == "4bf92f3577b34da6a3ce929d0e0e4736" then 1 else 0) + bt_from(t)
+fn bt_logs_ok(ls) = match ls
+    Nil        => true
+    Cons(h, t) => (h == "" or h == "stopped" or json_valid(h)) and bt_logs_ok(t)
+## whole values only: a timestamp in nanoseconds or an id in hexadecimal may hold "4242" or "abc9" by chance
+fn bt_clean(s) = str_contains(s, "hunter2") == 0 and str_contains(s, "4242 4242") == 0 and str_contains(s, "=abc9") == 0
+fn bt_last(xs) = match xs
+    Nil        => json_at(jv_arr(Nil), 0)
+    Cons(h, t) => if t == Nil then h else bt_last(t)
+## the count the collector was told last for a counter
+fn bt_counter() = let m = bt_named(bt_items(json_pointer(bt_last(bt_msgs("metrics")), "/resourceMetrics/0/scopeMetrics/0/metrics"), 0, Nil), "orders.made") in if m == Nil then "" else json_str(json_pointer(m[0], "/sum/dataPoints/0/asInt"))
+
+fn bt_main() =
+    let d = fs_mkdir(bt_work()) + bt_rm(["traces.jsonl", "metrics.jsonl", "logs.jsonl", "s.out", "s.err", "busy"]) in
+    let b = bt_build("collector", bt_collector()) + bt_build("server", bt_server()) in
+    if b != "" then
+        bt_mark("the programs are built", false, b)
+    else
+        bt_run(bt_port(), bt_port())
+fn bt_run(port, to) =
+    let e = bt_set([{k: "BT_DIR", v: bt_work()}, {k: "BT_PORT", v: str(port)}, {k: "BT_TO", v: str(to)}, {k: "OTEL_EXPORTER_OTLP_ENDPOINT", v: "http://127.0.0.1:" + str(to) + "/"}, {k: "OTEL_EXPORTER_OTLP_HEADERS", v: "x-key=a%20b"}, {k: "OTEL_METRIC_EXPORT_INTERVAL", v: "1000"}, {k: "OTEL_LOGS_EXPORTER", v: "otlp"}, {k: "OTEL_RESOURCE_ATTRIBUTES", v: "deployment.environment.name=test"}]) in
+    let y = fs_write_sync(bt_path("busy"), "1") in
+    let c = os_spawn_capture(bt_exe("collector"), Nil, bt_path("c.out"), bt_path("c.err")) in
+    let s = os_spawn_capture(bt_exe("server"), Nil, bt_path("s.out"), bt_path("s.err")) in
+    let up = bt_up(to, 100) and bt_up(port, 100) in
+    let heads = bt_orders(port, 8, Nil) in
+    let bad = bt_get(port, "/bad?code=abc9&token=abc9&page=2", Nil) in
+    let ready = bt_get(port, "/readyz", Nil) in
+    let no = bt_get(port, "/metrics", Nil) in
+    let page = bt_get(port, "/metrics", [{k: "Authorization", v: "Bearer k1"}]) in
+    let w = bt_wait(fn(u) => count(bt_named(bt_spans(), "db.insert")) == 8 and bt_counter() == "8", 80) in
+    let told = bt_counter() in
+    let spans = bt_spans() in
+    let root = bt_named(spans, "GET /orders/<id:int>") in
+    let kid = bt_named(spans, "db.insert") in
+    let err = bt_named(spans, "GET /bad") in
+    let end = (if os_platform() == "windows" then (let k = os_kill(s, 9) + os_waitpid(s) in "") else bt_stop(port, s)) in
+    let z = os_kill(c, 9) + os_waitpid(c) in
+    let out = fs_read_file(bt_path("s.out")) in
+    let all = out + fs_read_file(bt_path("s.err")) + fs_read_file(bt_path("traces.jsonl")) + fs_read_file(bt_path("logs.jsonl")) in
+    bt_mark("the servers start", up, fs_read_file(bt_path("s.err"))) +
+    bt_mark("one page for the three processes, with its key only", no.status == 401 and page.status == 200 and str_contains(page.body, "# HELP orders_made_total Orders that were made\n# TYPE orders_made_total counter\norders_made_total\{kind=\"new\"} 8\n") == 1 and str_contains(page.body, "http_server_request_duration_seconds_count\{http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/orders/<id:int>\"} 8\n") == 1 and str_contains(page.body, "http_response_status_code=\"500\",http_route=\"/bad\"} 1\n") == 1, page.body) +
+    bt_mark("the spans go on with the trace of who called", w and count(root) == 8 and bt_from(root) == 8 and count(kid) == 8 and bt_kids(kid, root) == 8, str(count(root)) + " " + str(count(kid)) + " " + fs_read_file(bt_path("s.err"))) +
+    bt_mark("a failure is one in its span", count(err) == 1 and bad.status == 500 and json_int(json_pointer(err[0], "/status/code")) == 2, bad.body) +
+    bt_mark("the metrics come to the collector", told == "8", told) +
+    bt_mark("the log is JSON, a line for each, with the trace", bt_logs_ok(str_lines(out)) and str_contains(out, "\"msg\":\"order made with token=[redacted]\",\"service\":\"shop\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"") == 1 and str_contains(out, "healthz") == 0, out) +
+    bt_mark("the logs come to the collector too", str_contains(fs_read_file(bt_path("logs.jsonl")), "4bf92f3577b34da6a3ce929d0e0e4736") == 1, "nothing came") +
+    bt_mark("no secret is in any of them", count(all) > 5000 and bt_clean(all), all) +
+    bt_mark("it is ready", ready.status == 200, ready.body) + end
+fn bt_stop(port, s) =
+    let last = bt_get(port, "/orders/9", Nil) in
+    let k = os_kill(s, 15) + os_sleep_ms(400) in
+    let r = bt_get(port, "/readyz", Nil) in
+    let h = bt_get(port, "/healthz", Nil) in
+    let o = bt_get(port, "/orders/10", Nil) in
+    let st = os_waitpid_status(s) in
+    bt_mark("asked to stop it says it is not ready, and still answers", r.status == 503 and h.status == 200 and o.status == 200, str(r.status) + " " + str(h.status) + " " + str(o.status)) +
+    bt_mark("it ends with everything sent", st == 0 and count(bt_named(bt_spans(), "db.insert")) == 10 and bt_counter() == "10", str(st) + " " + str(count(bt_named(bt_spans(), "db.insert"))) + " " + bt_counter() + " " + fs_read_file(bt_path("s.err")))
+
+## a report with a line that failed ends with the status 1: who runs it from a script reads the status, not the text
+fn report_failed(s, i) = i + 6 <= count(s) and (slice(s, i, i + 6) == "FAILED" or report_failed(s, i + 1))
+let report = bt_main()
+print report
+let ended = if report_failed(report, 0) then os_exit(1) else 0

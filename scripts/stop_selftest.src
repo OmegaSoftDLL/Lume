@@ -1,0 +1,70 @@
+# stop_selftest.src -- a 100% Lume self-test: a server of `use std/httpd` that is asked to stop gives the open request its answer.
+#   Usage:  lume run scripts/stop_selftest.src     (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+#   It builds a small server and asks it to stop in every way of this system while an answer takes 1.5 s: SIGTERM to its first process,
+#   Ctrl-C in its terminal (all its processes have it), the end of the window (Windows), and SIGTERM to it as process 1 of a
+#   container (Linux, as root, with `unshare`), where the end of the first process is the end of all.
+use std/netctl
+use std/pty
+use std/hostio
+use std/text
+
+fn ss_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn ss_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "build/tmp_stop_selftest" else e
+fn ss_path(name) = ss_work() + "/" + name
+fn ss_win() = os_platform() == "windows"
+fn ss_mark(name, ok, why) = (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + why) + "\n"
+fn ss_source() =
+    "use std/httpd\nfn routes() = [httpd_route(\"GET\", \"/slow\", fn(q) => let z = os_sleep_ms(1500) in httpd_text(200, \"whole\"))]\n" +
+    "fn opts() = \{httpd_options(\"127.0.0.1\", 0) with workers: 2, log: 0, ready: fn(p) => fs_write_sync(os_arg_at(1), str(p))\}\n" +
+    "print str(fs_write_sync(os_arg_at(2), httpd_run(opts(), httpd_app(routes(), Nil))))\n"
+fn ss_exe() = ss_path(if ss_win() then "srv.exe" else "srv")
+fn ss_build() =
+    let d = fs_mkdir(ss_work()) in
+    let w = fs_write_sync(ss_path("srv.src"), ss_source()) in
+    let r = os_run_capture(ss_bin(), ["build", ss_path("srv.src"), "-o", ss_exe()], ss_path("b.out"), ss_path("b.err")) in
+    if r == 0 then "" else fs_read_file(ss_path("b.out")) + fs_read_file(ss_path("b.err"))
+## the text of a file once it is there
+fn ss_text(f, left) = let s = fs_read_file(f) in if s != "" or left <= 0 then s else let z = os_sleep_ms(50) in ss_text(f, left - 1)
+fn ss_open(port, left) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 1000) in if fd >= 0 or left <= 0 then fd else let z = os_sleep_ms(50) in ss_open(port, left - 1)
+fn ss_all(fd, acc) = let s = net_recv_str(fd, 4096) in if s == "" then acc else ss_all(fd, acc + s)
+## start() -> what stop(that) needs; the answer to a request that was open when it was asked to stop, and what the server said at the end
+fn ss_case(name, start, stop) =
+    let a = fs_remove(ss_path("port")) + fs_remove(ss_path("end")) in
+    let h = start() in
+    let p = toint("0" + ss_text(ss_path("port"), 600)) in
+    let fd = (if p == 0 then 0 - 1 else ss_open(p, 40)) in
+    if fd < 0 then
+        ss_mark(name, false, "the server did not start")
+    else
+        let s = net_send_str(fd, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") + os_sleep_ms(400) in
+        let t0 = os_monotonic_ns() in
+        let k = stop(h) in
+        let r = ss_all(fd, "") in
+        let e = ss_text(ss_path("end"), 100) in
+        let ms = (os_monotonic_ns() - t0) / 1000000 in
+        let z = net_close(fd) + os_sleep_ms(100) in
+        let again = net_tcp_connect_addr_timeout("127.0.0.1", p, 300) in
+        let z2 = (if again >= 0 then net_close(again) else 0) in
+        ss_mark(name, str_after(r, "\r\n\r\n") == "whole" and e == "stopped" and again < 0 and ms < 6000, "the answer \"" + r + "\", the server said \"" + e + "\" after " + str(ms) + " ms, " + (if again < 0 then "gone" else "and it still listens"))
+## Windows takes a program of a command line only with its own separator
+fn ss_cmd() = (if ss_win() then str_replace(ss_exe(), "/", "\\") else ss_exe()) + " " + ss_path("port") + " " + ss_path("end")
+fn ss_spawn(prog, args) = os_spawn_capture(prog, args, ss_path("s.out"), ss_path("s.err"))
+fn ss_term() = ss_case("SIGTERM to the first process", fn() => ss_spawn(ss_exe(), [ss_path("port"), ss_path("end")]), fn(pid) => os_kill(pid, 15))
+fn ss_ctrl_c() = ss_case("Ctrl-C in the terminal", fn() => pty_run(ss_cmd(), 80, 24), fn(p) => pty_write(p, chr(3)))
+fn ss_window() = ss_case("the end of the window", fn() => pty_run(ss_cmd(), 80, 24), fn(p) => pty_close(p))
+fn ss_first_child(pid) = toint("0" + str_trim(fs_read_file("/proc/" + str(pid) + "/task/" + str(pid) + "/children")))
+fn ss_container() = ss_case("SIGTERM to process 1 of a container", fn() => ss_spawn(hio_which("unshare"), ["--pid", "--fork", "--mount-proc", ss_exe(), ss_path("port"), ss_path("end")]), fn(pid) => os_kill(ss_first_child(pid), 15))
+fn ss_main() =
+    let b = ss_build() in
+    if b != "" then
+        "the server was not built:\n" + b
+    else
+        ss_ctrl_c() +
+        (if ss_win() then ss_window() else ss_term()) +
+        (if os_platform() == "linux" and (unsafe sys_call(107, 0, 0, 0, 0, 0)) == 0 and hio_which("unshare") != "" then ss_container() else "")
+
+## a report with a line that failed ends with the status 1: who runs it from a script reads the status, not the text
+fn report_failed(s, i) = i + 6 <= count(s) and (slice(s, i, i + 6) == "FAILED" or report_failed(s, i + 1))
+let report = ss_main()
+print report
+let ended = if report_failed(report, 0) then os_exit(1) else 0

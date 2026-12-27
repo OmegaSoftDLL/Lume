@@ -1,0 +1,83 @@
+## unwind_region_ok.src -- `defer`, `errdefer` and `drop` inside `with alloc = arena in body` when a failure caught by a `try` leaves the body: they
+## run once, the last one first, and what they hold of the body is still whole when they run (the memory of the body is given back after the failure).
+## Run: `lume test tests/runtime/unwind_region_ok.src`
+use std/arena
+
+type Res = record
+    name: str
+    log: any
+impl Drop for Res
+    fn drop(self)
+        self.log.set(self.log.get() + "-" + self.name)
+
+fn say(log, s) -> int = let z = log.set(log.get() + s) in 0
+fn told(work) = let log = cell("") in let r = (if (unsafe __lume_try_begin()) == 0 then (let v = work(log) in let e = __lume_try_end() in "ended " + str(v)) else __lume_try_msg()) in log.get() + "|" + r
+fn boom(n) -> int = if n > 0 then ctfail("boom") else n
+## a text made at run time, so that it is memory of the body
+fn made(k, n) = if n <= 0 then "" else chr(65 + (k * 7 + n * 3) % 26) + made(k, n - 1)
+fn churn(n) = if n <= 0 then 0 else let s = made(n, 50) in count(s) - 50 + churn(n - 1)
+
+fn deferred(log, a, n) -> int = with alloc = a in (defer say(log, "a") in defer say(log, "b") in boom(n))
+fn test_defers_of_the_body() =
+    let a = arena_new(4000000) in
+    let x = told(fn(log) => deferred(log, a, 1)) in
+    let y = told(fn(log) => deferred(log, a, 0)) in
+    let d = arena_destroy(own a) in
+    x == "ba|boom" and y == "ba|ended 0"
+
+fn holds(log, a, n) -> int = with alloc = a in (let s = made(3, 40) in defer say(log, s) in let c = churn(200) in boom(n + c))
+fn test_what_a_cleanup_holds_is_whole() =
+    let a = arena_new(8000000) in
+    let sec_a = arena_mark_secret(a) in
+    let x = told(fn(log) => holds(log, a, 1)) in
+    let g = churn(400) in
+    let y = told(fn(log) => holds(log, a, 0)) in
+    let d = arena_destroy(own a) in
+    x == made(3, 40) + "|boom" and y == made(3, 40) + "|ended 0" and g == 0
+
+fn dropped(log, n) -> int
+    let r = Res(name: made(5, 12), log: log)
+    let s = Res(name: "s", log: log)
+    boom(n + churn(100))
+fn drops(log, a, n) -> int = with alloc = a in dropped(log, n)
+fn test_drop_in_the_body() =
+    let a = arena_new(8000000) in
+    let x = told(fn(log) => drops(log, a, 1)) in
+    let y = told(fn(log) => drops(log, a, 0)) in
+    let d = arena_destroy(own a) in
+    x == "-s-" + made(5, 12) + "|boom" and y == "-s-" + made(5, 12) + "|ended 0"
+
+## the arena itself is given back by a cleanup outside the body: it runs after the ones of the body
+fn owns(log, n) -> int =
+    let a = arena_new(4000000) in
+    defer (let d = arena_destroy(own a) in say(log, "A")) in
+    (with alloc = a in (errdefer say(log, "e") in defer say(log, made(2, 5)) in boom(n + churn(50))))
+fn test_the_arena_goes_last() = told(fn(log) => owns(log, 1)) == made(2, 5) + "eA|boom" and told(fn(log) => owns(log, 0)) == made(2, 5) + "A|ended 0"
+
+fn inner(log, a, b, n) -> int = with alloc = a in (defer say(log, made(1, 6)) in (with alloc = b in (defer say(log, made(4, 6)) in boom(n + churn(50)))))
+fn test_a_body_in_a_body() =
+    let a = arena_new(4000000) in
+    let b = arena_new(4000000) in
+    let sec_b = arena_mark_secret(b) in
+    let x = told(fn(log) => inner(log, a, b, 1)) in
+    let d = arena_destroy(own b) in
+    let e = arena_destroy(own a) in
+    x == made(4, 6) + made(1, 6) + "|boom"
+
+## the try is inside the body: the body goes on, and what it answers was made after the failure
+fn inside(log, a) -> str = with alloc = a in (let m = (if (unsafe __lume_try_begin()) == 0 then (let v = (defer say(log, made(6, 8)) in boom(1)) in let e = __lume_try_end() in "no") else __lume_try_msg()) in let c = churn(100) in m + made(9, 9))
+fn test_a_try_in_the_body() =
+    let a = arena_new(8000000) in
+    let log = cell("") in
+    let r = inside(log, a) in
+    let g = churn(300) in
+    let d = arena_destroy(own a) in
+    r == "boom" + made(9, 9) and log.get() == made(6, 8)
+
+fn many(log, a, i) -> int = if i <= 0 then 0 else let r = told(fn(l) => holds(l, a, 1)) in let z = say(log, if r == made(3, 40) + "|boom" then "" else "x") in many(log, a, i - 1)
+fn test_again_and_again() =
+    let a = arena_new(16000000) in
+    let log = cell("") in
+    let z = many(log, a, 40) in
+    let d = arena_destroy(own a) in
+    log.get() == ""

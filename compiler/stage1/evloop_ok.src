@@ -1,0 +1,289 @@
+## evloop_ok.src -- std/evloop running: streams from a server made here, child processes with their three pipes, a terminal, timers, a lane, a door and a
+## process aside, all at once; what is cancelled in the middle, what fails, what breaks off.
+## A child is this same program started again, or a program of the system; the server is a process of its own, with a task for each connection.
+use evloop
+use http
+use sse
+use netctl
+use lane
+use process
+use text
+use sysinfo
+use winsys
+
+fn lk_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+fn lk_win() = os_platform() == "windows"
+fn lk_ms() = os_monotonic_ns() / 1000000
+
+## --- the server ---------------------------------------------------------------------------------------------------------------------------
+fn lk_out(c, s) = ht_sendall(c, s, 5000, 0)
+fn lk_event(n) = "id: " + str(n) + "\ndata: " + str(n) + "\n\n"
+fn lk_ticks(c, i, n, ms) =
+    if i > n then
+        0
+    else if lk_out(c, lk_event(i)) != 1 then
+        1
+    else
+        let z = os_sleep_ms(ms) in
+        lk_ticks(c, i + 1, n, ms)
+fn lk_bytes(c, s, i) = if i >= count(s) then 0 else let z = lk_out(c, at(s, i)) in lk_bytes(c, s, i + 1)
+fn lk_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + lk_rep(s, n - 1) else let h = lk_rep(s, n / 2) in h + h
+fn lk_flood(c, n) = if n == 0 or lk_out(c, lk_rep("0123456789abcdef", 4096)) != 1 then 0 else lk_flood(c, n - 1)
+fn lk_sse() = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+fn lk_page(c, p) =
+    if p == "/ticks" then (let a = lk_out(c, lk_sse()) in lk_ticks(c, 1, 60, 15))
+    else if p == "/ever" then (let a = lk_out(c, lk_sse()) in lk_ticks(c, 1, 100000, 5))
+    else if p == "/bytes" then (let a = lk_out(c, lk_sse()) in lk_bytes(c, lk_event(1) + "data: ol" + chr(195) + chr(161) + "\r\n\r\n", 0))
+    else if p == "/break" then (let a = lk_out(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc") in 0)
+    else if p == "/flood" then (let a = lk_out(c, "HTTP/1.1 200 OK\r\nContent-Length: 6553600\r\n\r\n") in lk_flood(c, 100))
+    else if p == "/silent" then os_sleep_ms(20000)
+    else lk_out(c, "HTTP/1.1 404 No\r\nContent-Length: 4\r\n\r\nnone")
+fn lk_head(c, acc) = if str_find(acc, "\r\n\r\n", 0) >= 0 then acc else let d = net_recv_str(c, 4096) in if d == "" then "" else lk_head(c, acc + d)
+fn lk_one(c) =
+    let h = lk_head(c, "") in
+    let a = str_find(h, " ", 0) in
+    let z = (if a < 0 then 0 else lk_page(c, slice(h, a + 1, str_find(h, " ", a + 1)))) in
+    net_close(c)
+fn lk_serve(l) =
+    scope s
+        while true
+            let c = net_tcp_accept(l)
+            if c >= 0
+                s.spawn lk_one(c)
+## the server is made before the loop, so it has nothing of it
+fn lk_with(test) =
+    let ls = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(ls) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let z = lk_serve(ls) in os_exit(0))
+    else
+        let z = net_close(ls) in
+        let l = loop_new() in
+        let ok = test(l, "http://127.0.0.1:" + str(port)) in
+        let y = loop_close(l) + os_kill(pid, 9) + os_waitpid(pid) in
+        ok
+fn lk_alone(test) = let l = loop_new_with({loop_options() with net: 0, run: 0}) in let ok = test(l) in let z = loop_close(l) in ok
+
+## --- a child: a shell of the system -------------------------------------------------------------------------------------------------------
+fn lk_cmd() = os_getenv("SystemRoot") + "\\System32\\cmd.exe"
+## says what it is told until its input ends (findstr keeps it until then)
+fn lk_cat(l, f) = if lk_win() then loop_child(l, os_getenv("SystemRoot") + "\\System32\\findstr.exe", ["^"], f) else loop_child(l, "/bin/cat", Nil, f)
+## a shell that reads its orders from its input and answers each at once
+fn lk_shell(l, f) = if lk_win() then loop_child(l, lk_cmd(), ["/d", "/q", "/k", "rem"], f) else loop_child(l, "/bin/sh", Nil, f)
+fn lk_sh(l, win, unix, f) = if lk_win() then loop_child(l, lk_cmd(), ["/d", "/c", win], f) else loop_child(l, "/bin/sh", ["-c", unix], f)
+
+## --- everything at once -------------------------------------------------------------------------------------------------------------------
+## the state: got (what each source gave, as {id, s}), frames, worst (us between two frames), last, ends
+fn lk_st() = {got: Nil, frames: 0, worst: 0, late: 0, last: 0, ends: 0}
+fn lk_put(xs, id, s) = match xs
+    Nil        => [{id: id, s: s}]
+    Cons(h, t) => if h.id == id then Cons({h with s: h.s + s}, t) else Cons(h, lk_put(t, id, s))
+fn lk_of(xs, id) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.id == id then h.s else lk_of(t, id)
+fn lk_add(st, ev, s) = {st with got: lk_put(st.got, ev.id, s)}
+fn lk_frame(st, ev) =
+    let now = os_monotonic_ns() in
+    let d = (if st.last == 0 then 0 else (now - st.last) / 1000) in
+    {st with frames: st.frames + 1, worst: if d > st.worst then d else st.worst, late: if d > 33000 then st.late + 1 else st.late, last: now}
+fn lk_more(l, st, all) = let n = st.ends + 1 in let z = (if n == all then loop_stop(l) else 0) in {st with ends: n}
+fn lk_on_sse(l, all, st, ev) = if ev.k == "event" then lk_add(st, ev, ev.data + ",") else if ev.k == "open" then st else lk_more(l, lk_add(st, ev, ev.k), all)
+## a child is asked again each time it answered, ten times, then its input ends
+fn lk_on_child(l, all, st, ev) =
+    if ev.k == "out" then
+        let b = lk_told(lk_of(st.got, ev.id), 0) in
+        let a = lk_add(st, ev, ev.data) in
+        let n = lk_told(lk_of(a.got, ev.id), 0) in
+        let z = (if n == b then 0 else if n < 10 then loop_write(l, ev.id, "echo line " + str(n) + "\n") else loop_shut(l, ev.id)) in
+        a
+    else if ev.k == "exit" then
+        lk_more(l, lk_add(st, ev, "exit " + str(ev.code)), all)
+    else
+        lk_add(st, ev, "?" + ev.k + ev.err)
+## how many of the answers "line 0", "line 1", .. are there, whole and in their order (cmd writes its prompt between them)
+fn lk_told(s, i) = let w = "line " + str(i) + "\n" in let k = str_find(lk_plain(s), w, 0) in if k < 0 then i else lk_told(slice(lk_plain(s), k + count(w), count(lk_plain(s))), i + 1)
+fn lk_plain(s) = str_replace(s, "\r", "")
+fn lk_nums(i, n) = if i > n then "" else str(i) + "," + lk_nums(i + 1, n)
+fn lk_talks(xs, got) = match xs
+    Nil        => true
+    Cons(h, t) => let s = lk_of(got, h) in (if lk_told(s, 0) == 10 and str_contains(s, "exit 0") == 1 then true else lk_is("child " + str(h), s, "ten lines, exit 0")) and lk_talks(t, got)
+fn lk_sses(l, u, n, all) = if n == 0 then Nil else Cons(loop_sse(l, "GET", u + "/ticks", Nil, "", sse_options(), |st, ev| lk_on_sse(l, all, st, ev)), lk_sses(l, u, n - 1, all))
+fn lk_cats(l, n, all) = if n == 0 then Nil else let id = lk_shell(l, |st, ev| lk_on_child(l, all, st, ev)) in let z = loop_write(l, id, "echo line 0\n") in Cons(id, lk_cats(l, n - 1, all))
+fn lk_each(xs, got, want) = match xs
+    Nil        => true
+    Cons(h, t) => lk_is("source " + str(h), lk_plain(lk_of(got, h)), want) and lk_each(t, got, want)
+fn test_streams_children_a_terminal_and_frames_at_once() = lk_with(|l, u|
+    let all = 13 in
+    let t = loop_every(l, 16, lk_frame) in
+    let t0 = lk_ms() in
+    let ss = lk_sses(l, u, 8, all) in
+    let cs = lk_cats(l, 4, all) in
+    let p = loop_pty(l, (if lk_win() then "cmd /d /c echo lume-pty-ok" else "echo lume-pty-ok"), 80, 24, |st, ev| if ev.k == "exit" then lk_more(l, lk_add(st, ev, "exit " + str(ev.code)), all) else lk_add(st, ev, ev.data)) in
+    let begun = lk_ms() - t0 in
+    let guard = loop_after(l, 60000, |st, ev| let z = loop_stop(l) in st) in
+    let r = loop_run(l, lk_st()) in
+    let ms = lk_ms() - t0 in
+    let z = os_fd_write(2, "  8 streams, 4 children, 1 terminal: asked for in " + str(begun) + " ms, done in " + str(ms) + " ms, " + str(r.frames) + " frames of 16 ms, longest time between two " + str(r.worst) + " us, over 33 ms: " + str(r.late) + "\n") in
+    let term = lk_of(r.got, p) in
+    lk_each(ss, r.got, lk_nums(1, 60) + "end") and lk_talks(cs, r.got) and str_contains(term, "lume-pty-ok") == 1 and str_contains(term, "exit 0") == 1 and r.frames > ms / 16 / 2 and loop_errors(l) == Nil)
+
+## --- streams ------------------------------------------------------------------------------------------------------------------------------
+fn lk_show(st, ev) = if ev.k == "open" then st + "(" + str(ev.code) + ")" else if ev.k == "event" or ev.k == "data" then st + "[" + ev.data + "]" else st + ev.k + ":" + ev.why
+fn test_what_a_stream_says() = lk_with(|l, u|
+    let o = http_options() in
+    let a = loop_sse(l, "GET", u + "/bytes", Nil, "", sse_options(), |st, ev| {st with a: lk_show(st.a, ev)}) in
+    let b = loop_http(l, "GET", u + "/break", Nil, "", o, |st, ev| {st with b: lk_show(st.b, ev)}) in
+    let c = loop_http(l, "GET", "http://127.0.0.1:1/", Nil, "", o, |st, ev| {st with c: lk_show(st.c, ev)}) in
+    let d = loop_sse(l, "GET", u + "/none", Nil, "", sse_options(), |st, ev| {st with d: lk_show(st.d, ev) + ev.data + str(ev.code)}) in
+    let e = loop_http(l, "GET", u + "/silent", Nil, "", {o with ms: 300}, |st, ev| {st with e: lk_show(st.e, ev)}) in
+    let r = loop_run(l, {a: "", b: "", c: "", d: "", e: ""}) in
+    lk_is("bytes", r.a, "(200)[1][ol" + chr(195) + chr(161) + "]end:") and lk_is("break", r.b, "(200)[abc]error:cut") and lk_is("refused", r.c, "error:connect") and lk_is("status", r.d, "error:statusnone404") and lk_is("silent", r.e, "error:time") and loop_count(l) == 0)
+## 6.5 MB come in pieces no larger than 16 KB, and the frames go on
+fn test_a_flood_does_not_stop_the_frames() = lk_with(|l, u|
+    let a = loop_http(l, "GET", u + "/flood", Nil, "", http_options(), |st, ev| if ev.k == "data" then {st with n: st.n + count(ev.data), big: if count(ev.data) > st.big then count(ev.data) else st.big} else if ev.k == "open" then st else let z = loop_stop(l) in {st with k: ev.k}) in
+    let t = loop_every(l, 16, |st, ev| {st with f: lk_frame(st.f, ev)}) in
+    let t0 = lk_ms() in
+    let r = loop_run(l, {n: 0, big: 0, k: "", f: lk_st()}) in
+    let z = os_fd_write(2, "  6.5 MB in " + str(lk_ms() - t0) + " ms, " + str(r.f.frames) + " frames, longest time between two " + str(r.f.worst) + " us\n") in
+    r.n == 6553600 and r.big <= 16384 and r.k == "end")
+## one is given up in the middle, and nothing of it comes after that; the other goes to its end
+fn test_cancel_in_the_middle() = lk_with(|l, u|
+    let a = loop_sse(l, "GET", u + "/ever", Nil, "", sse_options(), |st, ev| let n = (if ev.k == "event" then st.n + 1 else st.n) in let z = (if n == 5 then loop_cancel(l, ev.id) else 0) in {st with n: n}) in
+    let b = loop_sse(l, "GET", u + "/ticks", Nil, "", sse_options(), |st, ev| {st with b: st.b + (if ev.k == "event" then "" else ev.k)}) in
+    let r = loop_run(l, {n: 0, b: ""}) in
+    r.n == 5 and r.b == "openend" and not loop_live(l, a) and loop_cancel(l, a) == 0)
+## the process for the network is killed: the streams have their error, and the next one gets another process
+fn test_the_process_for_the_network_may_die() = lk_with(|l, u|
+    let a = loop_sse(l, "GET", u + "/ever", Nil, "", sse_options(), |st, ev| let z = (if ev.k == "event" and st == "" then os_kill((l.chan.get())[0].pid, 9) else 0) in if ev.k == "event" then "e" else if ev.k == "error" then st + ev.why else st) in
+    let r = loop_run(l, "") in
+    let b = loop_http(l, "GET", u + "/none", Nil, "", http_options(), lk_show) in
+    let q = loop_run(l, "") in
+    lk_is("killed", r, "ecut") and lk_is("again", q, "(404)[none]end:"))
+
+## --- children -----------------------------------------------------------------------------------------------------------------------------
+fn lk_kid(st, ev) = if ev.k == "out" then {st with out: st.out + ev.data} else if ev.k == "err" then {st with err: st.err + ev.data} else if ev.k == "exit" then {st with end: "exit " + str(ev.code)} else {st with end: ev.why}
+fn lk_k0() = {out: "", err: "", end: ""}
+fn test_a_child_and_its_end() = lk_alone(|l|
+    let a = lk_sh(l, "echo out& echo err 1>&2& exit 5", "echo out; echo err 1>&2; exit 5", lk_kid) in
+    let r = loop_run(l, lk_k0()) in
+    let b = loop_child(l, "there-is-no-such-program", Nil, lk_kid) in
+    let q = loop_run(l, lk_k0()) in
+    lk_is("child", str_replace(lk_plain(r.out + r.err + r.end), " \n", "\n"), "out\nerr\nexit 5") and lk_is("none", q.end, "start"))
+## 3 MB go in and come back while the child reads and writes at its own pace
+fn test_much_through_the_pipes_of_a_child() = lk_alone(|l|
+    let text = lk_rep("0123456789 0123456789 0123456789\n", 90000) in
+    let a = lk_cat(l, |st, ev| if ev.k == "out" then {st with n: st.n + count(lk_plain(ev.data))} else if ev.k == "exit" then {st with end: ev.code} else st) in
+    let w = loop_write(l, a, text) in
+    let kept = loop_write(l, a, "") in
+    let s = loop_shut(l, a) in
+    let late = loop_write(l, a, "x") in
+    let r = loop_run(l, {n: 0, end: 9}) in
+    r.n == count(text) and r.end == 0 and kept > 0 and late == 0 - 1)
+fn test_folder_and_environment_of_a_child() = lk_alone(|l|
+    let d = "evloop_ok_" + str(os_getpid()) in
+    let m = fs_mkdir(d) + fs_write_sync(d + "/here.txt", "in the folder") + os_setenv("EVLOOP_OK_B", "of the program") in
+    let o = {child_options() with cwd: d, env: [{k: "EVLOOP_OK_A", v: "a b"}, {k: "EVLOOP_OK_B", v: "ol" + chr(195) + chr(161)}]} in
+    let a = (if lk_win() then loop_child_with(l, o, lk_cmd(), ["/d", "/u", "/c", "echo %EVLOOP_OK_A%&type here.txt"], lk_kid) else loop_child_with(l, o, "/bin/sh", ["-c", "echo \"$EVLOOP_OK_A\" \"$EVLOOP_OK_B\"; cat here.txt"], lk_kid)) in
+    let r = loop_run(l, lk_k0()) in
+    let z = fs_remove(d + "/here.txt") + fs_rmdir(d) + os_unsetenv("EVLOOP_OK_B") in
+    let got = str_replace(r.out, chr(0), "") in
+    str_contains(got, "a b") == 1 and str_contains(got, "in the folder") == 1 and (lk_win() or str_contains(got, "ol" + chr(195) + chr(161)) == 1) and r.end == "exit 0")
+## killed in the middle, with what it started: the loop goes on, and no event comes
+fn test_a_child_is_cancelled() = lk_alone(|l|
+    let a = lk_sh(l, "ping -n 60 127.0.0.1", "sleep 60 & sleep 60", |st, ev| st + ev.k) in
+    let pid = cell(0) in
+    let t = loop_after(l, 3000, |st, ev| let y = pid.set(loop_pid(l, a)) in let z = loop_cancel(l, a) in "") in
+    let t0 = lk_ms() in
+    let r = loop_run(l, "") in
+    r == "" and lk_ms() - t0 < 10000 and pid.get() > 0 and loop_count(l) == 0 and os_child_exited(pid.get()) == 0 - 1)
+
+## --- the terminal -------------------------------------------------------------------------------------------------------------------------
+fn test_a_terminal_is_written_to_and_closed() = lk_alone(|l|
+    let p = loop_pty(l, (if lk_win() then "cmd /d /q" else "/bin/sh"), 80, 24, |st, ev| if ev.k == "out" then st + ev.data else st + "<" + ev.k + ">") in
+    let w = loop_write(l, p, if lk_win() then "set /a 1200+34\r" else "echo $((1200+34))\n") in
+    let s = loop_resize(l, p, 100, 30) in
+    let t = loop_every(l, 50, |st, ev| let z = (if str_contains(st, "1234") == 1 then loop_stop(l) else 0) in st) in
+    let g = loop_after(l, 15000, |st, ev| let z = loop_stop(l) in st + "<late>") in
+    let r = loop_run(l, "") in
+    let t0 = lk_ms() in
+    let c = loop_cancel(l, p) in
+    str_contains(r, "1234") == 1 and str_contains(r, "<late>") == 0 and s == 1 and c == 1 and lk_ms() - t0 < 5000)
+
+## --- timers, failures, sockets, lanes, doors ------------------------------------------------------------------------------------------------
+fn test_timers_and_posts() = lk_alone(|l|
+    let a = loop_after(l, 60, |st, ev| st + "c") in
+    let b = loop_after(l, 20, |st, ev| let z = loop_post(l, |s, e| s + "p") in st + "b") in
+    let c = loop_post(l, |st, ev| st + "a") in
+    let r = loop_run(l, "") in
+    let n = loop_every(l, 5, |st, ev| let z = (if st == 9 then loop_cancel(l, ev.id) else 0) in st + 1) in
+    let t0 = lk_ms() in
+    let q = loop_run(l, 0) in
+    lk_is("order", r, "abpc") and q == 10 and lk_ms() - t0 >= 45)
+## f stops with an error: its source goes, the state stays, the others go on, and it is told
+fn test_a_failure_is_of_one_source() = lk_alone(|l|
+    let a = loop_every(l, 5, |st, ev| if st > 2 then ctfail("no more\n") else st + 1) in
+    let b = loop_after(l, 100, |st, ev| st + 100) in
+    let r = loop_run(l, 0) in
+    let e = loop_errors(l) in
+    r == 103 and count(e) == 1 and str_contains(e[0], "no more") == 1 and not loop_live(l, a))
+fn test_sockets() = lk_alone(|l|
+    let a = loop_listen(l, "127.0.0.1", 0, |st, ev| let id = loop_conn(l, ev.code, |s, e| if e.k == "data" then let w = loop_write(l, e.id, "<" + e.data + ">") in let z = loop_shut(l, e.id) in s else s + e.k) in st) in
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", loop_port(l, a), 2000) in
+    let c = loop_conn(l, fd, |st, ev| if ev.k == "data" then st + ev.data else let z = loop_cancel(l, a) in st + ev.k) in
+    let w = loop_write(l, c, "hello") in
+    let g = loop_after(l, 5000, |st, ev| let z = loop_stop(l) in st + "late") in
+    let t = loop_every(l, 10, |st, ev| let z = (if loop_count(l) == 2 then loop_stop(l) else 0) in st) in
+    let r = loop_run(l, "") in
+    lk_is("echo", r, "<hello>endend"))
+## work of 3 times 40 ms goes to a lane, and the frames do not wait for it
+fn lk_burn(until, n) = if os_monotonic_ns() > until then n else lk_burn(until, n + 1)
+fn lk_send(ln, job) = let s = lane_slot(ln) in lane_send(ln, own s, job)
+fn lk_take(ln, st) = let d = lane_next(ln, 0) in let k = d.k in let r = d.r in let z = lane_free(ln, own d) in if k < 0 then st else st + r
+fn test_the_work_of_the_processor_goes_to_a_lane() =
+    let ln = lane_open(lane_options(8), fn(job, a, b) => let n = lk_burn(os_monotonic_ns() + 40000000, 0) in job * 2) in
+    let l = loop_new_with({loop_options() with net: 0}) in
+    let z = lk_send(ln, 1) + lk_send(ln, 2) + lk_send(ln, 3) in
+    let a = loop_lane(l, ln, |st, ev| let n = lk_take(ln, st.n) in let y = (if n == 12 then loop_stop(l) else 0) in {st with n: n}) in
+    let t = loop_every(l, 16, |st, ev| {st with f: lk_frame(st.f, ev)}) in
+    let g = loop_after(l, 10000, |st, ev| let y = loop_stop(l) in st) in
+    let r = loop_run(l, {n: 0, f: lk_st()}) in
+    let y = os_fd_write(2, "  a lane of 3 x 40 ms: " + str(r.f.frames) + " frames, longest time between two " + str(r.f.worst) + " us\n") in
+    let x = loop_close(l) + lane_close(ln) in
+    r.n == 12 and r.f.frames >= 3
+## another process asks and is answered; one with another key is not heard
+fn test_a_door_for_other_processes() = lk_alone(|l|
+    let f = "evloop_ok_" + str(os_getpid()) + ".txt" in
+    let d = loop_door(l, |st, ev| let z = (if ev.data == "later" then loop_after(l, 50, |s, e| let y = loop_answer(l, ev, "at last") in s) else loop_answer(l, ev, "<" + ev.data + str(st) + ">")) in st + 1) in
+    let bad = slice(d.at, 0, count(d.at) - 1) + (if at(d.at, count(d.at) - 1) == "0" then "1" else "0") in
+    let p = loop_aside(l, |u| let a = loop_ask(d.at, "one", 5000) in let b = loop_ask(bad, "two", 5000) in let c = loop_ask(d.at, "later", 5000) in fs_write_sync(f, a.text + str(a.ok) + str(b.ok) + c.text + str(c.ok)), |st, ev| let z = loop_stop(l) in st * 10) in
+    let g = loop_after(l, 15000, |st, ev| let z = loop_stop(l) in st) in
+    let r = loop_run(l, 0) in
+    let t = fs_read_file(f) in
+    let z = fs_remove(f) in
+    lk_is("door", t, "<one0>10at last1") and r == 20)
+## the queue of a window, here a list: its events come before what the sources bring, and a turn does not wait for them
+fn test_a_window_and_single_turns() = lk_alone(|l|
+    let q = cell(["a", "b"]) in
+    let w = loop_window(l, |u| let e = q.get() in let z = q.set(Nil) in e, Nil, |st, e| st + e) in
+    let p = loop_after(l, 0, |st, ev| st + "t") in
+    let a = loop_turn(l, "", 0) in
+    let b = loop_turn(l, a, 20) in
+    (a == "ab" or a == "tab") and (b == "abt" or b == "tab") and count(loop_handles(l)) > 0 and loop_due(l) <= 8)
+## a real window (Windows, LUME_TEST_GUI=1): another process posts a key to it while the loop has nothing else to wait for, waits 500 ms and then knocks
+## on a door. If the one wait woke only for sockets, the key would come with the knock; it must come about 500 ms before it
+fn lk_post(hwnd, at) = let z = os_sleep_ms(300) in let r = (unsafe ws_call("user32.dll", "PostMessageW", ws_l4(hwnd, 256, 65, 1))) in let y = os_sleep_ms(500) in loop_ask(at, str(r), 5000)
+fn test_a_window_wakes_the_wait() =
+    if not lk_win() or os_getenv("LUME_TEST_GUI") != "1" then
+        true
+    else
+        let w = win_window_open("evloop", 200, 100) in
+        let l = loop_new_with({loop_options() with net: 0, run: 0}) in
+        let a = loop_window(l, |u| win_window_events(w), Nil, |st, e| if e.kind == "key_down" and e.key == 65 then {st with key: os_monotonic_ns()} else st) in
+        let d = loop_door(l, |st, ev| let z = loop_answer(l, ev, "") + loop_stop(l) in {st with knock: os_monotonic_ns(), posted: ev.data}) in
+        let p = loop_aside(l, |u| lk_post(w, d.at), |st, ev| st) in
+        let g = loop_after(l, 20000, |st, ev| let z = loop_stop(l) in st) in
+        let r = loop_run(l, {key: 0, knock: 0, posted: ""}) in
+        let z = loop_close(l) + win_window_destroy(w) in
+        let y = os_fd_write(2, "  a key posted by another process came " + str((r.knock - r.key) / 1000) + " us before its knock, which came 500 ms after the key\n") in
+        w != 0 and r.posted == "1" and r.key > 0 and r.knock - r.key > 400000000

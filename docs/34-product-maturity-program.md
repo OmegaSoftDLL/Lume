@@ -32,8 +32,7 @@ silently weaken memory ownership, provenance, capability, or evidence requiremen
 - Track L acceptance remains open in **#257**. TLS, complete TCP behavior, multi-worker async,
   native windowing, durable ACID storage, binary ML formats, and the remaining domain scope need real
   acceptance evidence.
-- `wasm32-web-dom` currently proves a minimal DOM host ABI. Full browser applications require the
-  larger browser and application platform in **#333**.
+- `wasm32-web-dom` compiles the whole language and has an application library (`use std/web`, doc 48).
 - `std.wasm` is a reference model, not real module isolation. Production interop and real WASM hosting
   are tracked in **#334**.
 - `lume adapt c` / `lume agent bind` has a fail-closed scalar/borrowed-string/sized-read-only-buffer

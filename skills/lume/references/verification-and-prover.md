@@ -81,7 +81,7 @@ fn ring0_align_page_4k(addr: Int) -> Int =
 
 ## 5. Standalone Proof Certificates (`lcert`) & Portable Evidence (`levidence`)
 
-Every proven obligation emits a machine-checkable proof certificate verified by the standalone micro-kernel (`compiler/stage1/lcert.src`, mechanized in `formal/lean/LumeCore.lean`).
+Every proven obligation emits a machine-checkable proof certificate verified by the standalone micro-kernel (`compiler/stage1/lcert.src`). The rules it uses are proven right in Lean 4 (`formal/lean/LumeRules.lean`), the core of the language is mechanized in `formal/lean/LumeCore.lean`, and `formal/lean/LumeCert.lean` proves every term of a certificate again with nothing of Lume running.
 
 ```bash
 # Bundle portable cryptographic evidence for a module

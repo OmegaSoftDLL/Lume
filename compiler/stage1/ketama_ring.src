@@ -1,0 +1,118 @@
+## ketama_ring.src -- REAL Ketama consistent-hash ring (depth-hardening docs/45 P2.2, domain 10 Pingora_TinyUFO: M -> R).
+## The sovereign model (lume_pingora_proxy_engine.src ketama_select_upstream / ketama_best_two_lp) was a toy: ONE virtual
+## point per upstream (the "#0" point), a linear scan keeping the two nearest ring distances, then P2C by inflight load.
+## That is not consistent hashing at all -- there is no ring of virtual nodes, no sorted ring-walk, and no minimal-disruption
+## guarantee. This module is the real Ketama ring: every node is placed at many virtual points (replicas) spread around a
+## ring of size pmod(); a key is hashed into the ring and owned by the first virtual point at or after it (wrapping past
+## the top back to the smallest point), exactly as Ketama / libketama does.
+##
+## Oracle (self-verifiable, no constant table): the defining property of consistent hashing -- MINIMAL DISRUPTION, checked
+## exactly. When a node is removed, every key that did NOT belong to the removed node keeps the same owner (only the removed
+## node's keys are reassigned); symmetrically, adding a node only steals keys for the new node and moves no others. Plus
+## COVERAGE (every node owns at least one key -- the ring is balanced) and DETERMINISM (an independently rebuilt ring gives
+## identical owners). The two-nearest/P2C stub satisfies none of these: it has no ring to add to or remove from.
+
+## ring modulus: a Mersenne prime 2^31 - 1, so every intermediate product below stays < 2^62 and never traps on overflow
+fn pmod() = 2147483647
+
+## --- a deterministic, well-spread hash into [0, pmod()) -----------------------------------------------------------------
+## virtual point of replica `rep` of node `node`: two large odd multipliers keep nodes disjoint and replicas spread around
+fn ring_point(node, rep) = (node * 2654435761 + rep * 2246822519 + 12345) % pmod()
+## hash of sample key `k` into the same ring space (a different offset so keys do not coincide with node points)
+fn key_hash(k) = (k * 2654435761 + 98765) % pmod()
+
+## --- build the ring: a list of {point, node}, sorted ascending by point -------------------------------------------------
+fn rev_acc(xs, acc) = match xs
+    Nil        => acc
+    Cons(x, t) => rev_acc(t, Cons(x, acc))
+fn append(a, b) = match a
+    Nil        => b
+    Cons(x, t) => Cons(x, append(t, b))
+
+## all virtual points of one node (rep = 0 .. replicas - 1)
+fn node_points(node, rep, acc) =
+    if rep <= 0 then acc
+    else node_points(node, rep - 1, Cons({point: ring_point(node, rep - 1), node: node}, acc))
+fn build_points(nodes, replicas) = match nodes
+    Nil        => Nil
+    Cons(n, t) => append(node_points(n, replicas, Nil), build_points(t, replicas))
+
+## insertion sort by point (ties keep insertion order: deterministic)
+fn ins_point(x, sorted) = match sorted
+    Nil        => Cons(x, Nil)
+    Cons(h, t) => if x.point <= h.point then Cons(x, sorted) else Cons(h, ins_point(x, t))
+fn sort_ring(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => ins_point(h, sort_ring(t))
+fn build_ring(nodes, replicas) = sort_ring(build_points(nodes, replicas))
+
+## --- lookup: owner of a key is the first virtual point at or after its hash, wrapping to the smallest point --------------
+fn ring_head(ring) = match ring
+    Nil        => {point: 0 - 1, node: 0 - 1}
+    Cons(h, t) => h
+fn ring_first_ge(ring, kh) = match ring
+    Nil        => {point: 0 - 1, node: 0 - 1}
+    Cons(h, t) => if h.point >= kh then h else ring_first_ge(t, kh)
+fn owner(ring, kh) =
+    let g = ring_first_ge(ring, kh) in
+    if g.node >= 0 then g.node else ring_head(ring).node
+
+## --- oracle helpers -----------------------------------------------------------------------------------------------------
+## minimal disruption on REMOVAL: no key whose owner was not the removed node changes owner
+fn md_remove_ok(full, minus, removed, k, n) =
+    if k >= n then 1
+    else
+        let o1 = owner(full, key_hash(k)) in
+        let o2 = owner(minus, key_hash(k)) in
+        let good = if o1 == removed then 1 else (if o1 == o2 then 1 else 0) in
+        if good == 1 then md_remove_ok(full, minus, removed, k + 1, n) else 0
+## minimal disruption on ADDITION: a key only moves if it now belongs to the added node
+fn md_add_ok(base, plus, added, k, n) =
+    if k >= n then 1
+    else
+        let o1 = owner(base, key_hash(k)) in
+        let o2 = owner(plus, key_hash(k)) in
+        let good = if o2 == added then 1 else (if o1 == o2 then 1 else 0) in
+        if good == 1 then md_add_ok(base, plus, added, k + 1, n) else 0
+## how many of the first n sample keys actually move when going from ring a to ring b
+fn moved_count(a, b, k, n) =
+    if k >= n then 0
+    else (if owner(a, key_hash(k)) == owner(b, key_hash(k)) then 0 else 1) + moved_count(a, b, k + 1, n)
+## coverage: node owns at least one of the first n sample keys
+fn owns_any(ring, node, k, n) =
+    if k >= n then 0
+    else if owner(ring, key_hash(k)) == node then 1 else owns_any(ring, node, k + 1, n)
+fn all_covered(ring, nodes, n) = match nodes
+    Nil        => 1
+    Cons(nd, t) => if owns_any(ring, nd, 0, n) == 1 then all_covered(ring, t, n) else 0
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## removing node 3 from {1,2,3,4}: every key not owned by 3 keeps its owner (the two-nearest stub cannot express this)
+fn test_ketama_removal_minimal_disruption() =
+    let full = build_ring([1, 2, 3, 4], 100) in
+    let minus = build_ring([1, 2, 4], 100) in
+    md_remove_ok(full, minus, 3, 0, 40) == 1
+## adding node 5 to {1,2,3}: only keys that move go to node 5, no others are disturbed
+fn test_ketama_addition_minimal_disruption() =
+    let base = build_ring([1, 2, 3], 100) in
+    let plus = build_ring([1, 2, 3, 5], 100) in
+    md_add_ok(base, plus, 5, 0, 40) == 1
+## some keys DO move on removal (otherwise the test would be vacuous) but strictly fewer than the whole sample
+fn test_ketama_removal_moves_some_not_all() =
+    let full = build_ring([1, 2, 3, 4], 100) in
+    let minus = build_ring([1, 2, 4], 100) in
+    let m = moved_count(full, minus, 0, 40) in
+    m >= 1 and m < 40
+## every node owns at least one key: the ring is balanced, not collapsed onto one node
+fn test_ketama_coverage() =
+    let full = build_ring([1, 2, 3, 4], 100) in
+    all_covered(full, [1, 2, 3, 4], 40) == 1
+## determinism: an independently rebuilt ring yields the identical structure (structural ==) and identical owners
+fn test_ketama_deterministic() =
+    build_ring([1, 2, 3, 4], 100) == build_ring([1, 2, 3, 4], 100)
+## wrap-around: a key hashing past the top-most point is owned by the smallest point (ring closure)
+fn test_ketama_wraparound() =
+    let r = sort_ring([{point: 10, node: 1}, {point: 20, node: 2}, {point: 30, node: 3}]) in
+    owner(r, 25) == 3 and owner(r, 35) == 1 and owner(r, 5) == 1
+
+print "ketama_ring ready"

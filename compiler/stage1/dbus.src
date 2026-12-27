@@ -1,0 +1,332 @@
+## dbus.src -- D-Bus spoken on its socket (`use std/dbus`): the wire format, the beginning of a connection and a client that also answers calls, with no
+## library of the system. Linux only: on another system db_connect answers a connection that is not open, and err says so.
+##
+##   let c = db_session() in                       the bus of the session (DBUS_SESSION_BUS_ADDRESS), or db_connect("unix:path=/run/user/1000/bus")
+##   let m = db_ask(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId", "", db_w(), 2000) in
+##   if m.ty == 2 then db_rs(db_body(m)) else m.err
+##
+## A body is written with a writer (db_w, then db_w8 db_wb db_w16 db_w32 db_w64 db_ws db_wo db_wg; db_wst before the fields of a struct or of a dict entry;
+## let k = db_wa(w, 8) .. db_wae(w, k) around the elements of an array, the number is what the elements are aligned to; db_wv(w, "s") before the value of a
+## variant), each answers the writer. It is read with a reader (db_body, then db_r8 db_r16 db_r32 db_ri32 db_r64 db_rs db_rg; db_rst; let e = db_ra(r, 8),
+## elements while db_rat(r) < e; db_rg then the value for a variant; db_skip(r, "a\{sv}") passes over whole values). A reader never reads outside its message:
+## past the end it answers 0 or "".
+##
+## A message is {ty: 0 none, 1 call, 2 reply, 3 error, 4 signal; fl, serial, rs: the serial it answers, path, iface, member, err, dest, sender, sig, b, o, e}.
+## db_take(c) gives the next message that came (calls and signals; never waits), db_ask sends a call and waits for its answer (the others that come are kept
+## for db_take), db_reply / db_fail answer a call, db_emit sends a signal. Little endian only: a message of a big endian program is passed over.
+## Every address given to the system is that of a buffer whose length was looked at in the same function.
+use netctl
+
+fn db_min(a, b) = if a < b then a else b
+fn db_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => db_rev(t, Cons(h, acc))
+fn db_find(s, p, i) = if i + count(p) > count(s) then 0 - 1 else if slice(s, i, i + count(p)) == p then i else db_find(s, p, i + 1)
+fn db_padto(n, a) = (n + a - 1) / a * a
+
+## --- the writer ---------------------------------------------------------------------------------------------------------------------------------
+fn db_w() = {b: cell(buf_new(256)), s: buf_new(8)}
+fn db_wn(w) = buf_get_u64le(w.s, 0)
+## the buffer with room for k bytes more
+fn db_room(w, k) =
+    let b = w.b.get() in
+    let n = db_wn(w) in
+    if n + k <= buf_len(b) then b
+    else let g = buf_copy(buf_new(2 * (n + k) + 64), 0, b, 0, n) in let z = w.b.set(g) in g
+## the bytes that fill up to a multiple of a are zero (a bus refuses anything else), also where a longer text was written before and taken back
+fn db_wpad(w, a) = let n = db_wn(w) in let m = db_padto(n, a) in let b = db_room(w, m - n) in let c = db_wzero(b, n, m) in let z = buf_set_u64le(w.s, 0, m) in w
+fn db_wzero(b, i, e) = if i >= e then 0 else let z = buf_set(b, i, 0) in db_wzero(b, i + 1, e)
+fn db_w8(w, v) = let b = db_room(w, 1) in let n = db_wn(w) in let z = buf_set(b, n, bit_and(v, 255)) in let y = buf_set_u64le(w.s, 0, n + 1) in w
+fn db_w16(w, v) = let p = db_wpad(w, 2) in db_w8(db_w8(w, v), bit_shr(bit_and(v, 65535), 8))
+fn db_w32(w, v) = let p = db_wpad(w, 4) in let u = bit_and(v, 4294967295) in db_w8(db_w8(db_w8(db_w8(w, u), bit_shr(u, 8)), bit_shr(u, 16)), bit_shr(u, 24))
+fn db_wb(w, on) = db_w32(w, if on then 1 else 0)
+fn db_w64(w, v) = let p = db_wpad(w, 8) in let b = db_room(w, 8) in let n = db_wn(w) in let z = buf_set_u64le(b, n, v) in let y = buf_set_u64le(w.s, 0, n + 8) in w
+fn db_wbytes(w, s) = let k = count(s) in let b = db_room(w, k + 1) in let n = db_wn(w) in let z = (if k == 0 then b else buf_copy(b, n, s, 0, k)) in let q = buf_set(b, n + k, 0) in let y = buf_set_u64le(w.s, 0, n + k + 1) in w
+fn db_ws(w, s) = db_wbytes(db_w32(w, count(s)), s)
+fn db_wo(w, s) = db_ws(w, s)
+fn db_wg(w, s) = db_wbytes(db_w8(w, count(s)), s)
+fn db_wv(w, sig) = db_wg(w, sig)
+fn db_wst(w) = db_wpad(w, 8)
+## an array begins: its length is written when it ends. The answer is given to db_wae
+fn db_wa(w, a) = let p = db_w32(w, 0) in let at0 = db_wn(w) - 4 in let q = db_wpad(w, a) in at0 * 16 + a
+fn db_wae(w, k) =
+    let at0 = k / 16 in
+    let from = db_padto(at0 + 4, k % 16) in
+    let n = db_wn(w) - from in
+    let b = w.b.get() in
+    let z = buf_set(buf_set(buf_set(buf_set(b, at0, bit_and(n, 255)), at0 + 1, bit_and(bit_shr(n, 8), 255)), at0 + 2, bit_and(bit_shr(n, 16), 255)), at0 + 3, bit_and(bit_shr(n, 24), 255)) in
+    w
+## the bytes of another writer at the end of this one, as they are
+fn db_wcat(w, v) = let k = db_wn(v) in let b = db_room(w, k) in let n = db_wn(w) in let z = (if k == 0 then b else buf_copy(b, n, v.b.get(), 0, k)) in let y = buf_set_u64le(w.s, 0, n + k) in w
+## a list of texts as the array "as"
+fn db_was(w, xs) = let k = db_wa(w, 4) in let z = db_was_go(w, xs) in db_wae(w, k)
+fn db_was_go(w, xs) = match xs
+    Nil        => w
+    Cons(h, t) => db_was_go(db_ws(w, h), t)
+## the bits of a whole number as a double (IEEE 754), for the type d; under 2^53 it is exact
+fn db_dbits(v) =
+    if v == 0 then 0
+    else if v < 0 then 0 - 9223372036854775807 - 1 + db_dbits(0 - v)
+    else let e = db_top(v, 0) in (1023 + e) * 4503599627370496 + (if e <= 52 then (v - db_pow2(e)) * db_pow2(52 - e) else (v - db_pow2(e)) / db_pow2(e - 52))
+fn db_top(v, e) = if v < 2 then e else db_top(v / 2, e + 1)
+fn db_pow2(e) = if e <= 0 then 1 else 2 * db_pow2(e - 1)
+## the whole part of a double given by its bits; what does not fit 62 bits is the largest number that does
+fn db_dint(bits) =
+    let neg = bits < 0 in
+    let u = (if neg then bits + 9223372036854775807 + 1 else bits) in
+    let e = u / 4503599627370496 - 1023 in
+    let m = u % 4503599627370496 + 4503599627370496 in
+    let v = (if e < 0 then 0 else if e > 61 then 4611686018427387903 else if e >= 52 then m * db_pow2(e - 52) else m / db_pow2(52 - e)) in
+    if neg then 0 - v else v
+
+## --- the reader ---------------------------------------------------------------------------------------------------------------------------------
+fn db_r(b, o, e) = let s = buf_set_u64le(buf_new(8), 0, o) in {b: b, s: s, e: db_min(e, buf_len(b))}
+fn db_rat(r) = buf_get_u64le(r.s, 0)
+fn db_rto(r, p) = let z = buf_set_u64le(r.s, 0, if p < 0 or p > r.e then r.e else p) in r
+fn db_rpad(r, a) = db_rto(r, db_padto(db_rat(r), a))
+## n bytes are there from the place of the reader: their place, and the reader after them; -1 and the reader at its end when not
+fn db_rtake(r, n) = let p = db_rat(r) in if n < 0 or p + n > r.e then (let z = db_rto(r, r.e) in 0 - 1) else let z = db_rto(r, p + n) in p
+fn db_r8(r) = let p = db_rtake(r, 1) in if p < 0 then 0 else buf_get(r.b, p)
+fn db_r16(r) = let a = db_rpad(r, 2) in let p = db_rtake(r, 2) in if p < 0 then 0 else buf_get(r.b, p) + 256 * buf_get(r.b, p + 1)
+fn db_r32(r) = let a = db_rpad(r, 4) in let p = db_rtake(r, 4) in if p < 0 then 0 else buf_get(r.b, p) + 256 * buf_get(r.b, p + 1) + 65536 * buf_get(r.b, p + 2) + 16777216 * buf_get(r.b, p + 3)
+fn db_ri32(r) = let v = db_r32(r) in if v >= 2147483648 then v - 4294967296 else v
+fn db_r64(r) = let a = db_rpad(r, 8) in let p = db_rtake(r, 8) in if p < 0 then 0 else buf_get_u64le(r.b, p)
+fn db_rtext(r, n) = let p = db_rtake(r, n + 1) in if p < 0 then "" else if n == 0 then "" else buf_to_str(r.b, p, n)
+fn db_rs(r) = let n = db_r32(r) in db_rtext(r, n)
+fn db_rg(r) = let n = db_r8(r) in db_rtext(r, n)
+fn db_rst(r) = db_rpad(r, 8)
+## an array begins: where it ends. Its elements are read while db_rat(r) is under that
+fn db_ra(r, a) = let n = db_r32(r) in let p = db_rpad(r, a) in db_min(r.e, db_rat(r) + n)
+fn db_align(c) = if c == 121 or c == 103 or c == 118 then 1 else if c == 110 or c == 113 then 2 else if c == 120 or c == 116 or c == 100 or c == 40 or c == 123 then 8 else 4
+## where the type that begins at i of a signature ends
+fn db_sig_end(g, i) =
+    if i >= count(g) then count(g)
+    else let c = ord_at(g, i) in
+        if c == 97 then db_sig_end(g, i + 1)
+        else if c == 40 or c == 123 then db_sig_close(g, i + 1, if c == 40 then 41 else 125)
+        else i + 1
+fn db_sig_close(g, i, close) = if i >= count(g) then count(g) else if ord_at(g, i) == close then i + 1 else db_sig_close(g, db_sig_end(g, i), close)
+## passes over the values of a signature (all of it)
+fn db_skip(r, g) = db_skip_all(r, g, 0, count(g), 0)
+fn db_skip_all(r, g, i, e, depth) = if i >= e or db_rat(r) >= r.e then r else db_skip_all(r, g, db_skip1(r, g, i, depth), e, depth)
+## one value of the type at i; answers where the next type begins
+fn db_skip1(r, g, i, depth) =
+    let c = ord_at(g, i) in
+    let e = db_sig_end(g, i) in
+    if depth > 64 then (let z = db_rto(r, r.e) in e)
+    else if c == 121 then (let z = db_r8(r) in e)
+    else if c == 110 or c == 113 then (let z = db_r16(r) in e)
+    else if c == 120 or c == 116 or c == 100 then (let z = db_r64(r) in e)
+    else if c == 115 or c == 111 then (let z = db_rs(r) in e)
+    else if c == 103 then (let z = db_rg(r) in e)
+    else if c == 118 then (let s = db_rg(r) in let z = db_skip_all(r, s, 0, count(s), depth + 1) in e)
+    else if c == 97 then (let stop = db_ra(r, if i + 1 < count(g) then db_align(ord_at(g, i + 1)) else 1) in let z = db_rto(r, stop) in e)
+    else if c == 40 or c == 123 then (let p = db_rst(r) in let z = db_skip_all(r, g, i + 1, e - 1, depth + 1) in e)
+    else (let z = db_r32(r) in e)
+
+## --- the socket ---------------------------------------------------------------------------------------------------------------------------------
+## c: n = numbers: 0 the socket + 1 (0 = none), 1 the last serial, 2 bytes waiting in inb, 3 the connection was lost
+fn db_new() = {n: buf_new(64), inb: cell(buf_new(4096)), q: cell([]), name: cell(""), er: cell("")}
+fn db_g(c, i) = buf_get_u64le(c.n, 8 * i)
+fn db_s(c, i, v) = let z = buf_set_u64le(c.n, 8 * i, v) in v
+fn db_bad(c, why) = let z = c.er.set(why) in 0
+fn db_ok(c) = db_g(c, 0) != 0
+fn db_fd(c) = db_g(c, 0) - 1
+fn db_name(c) = c.name.get()
+fn db_err(c) = c.er.get()
+fn db_close(c) = if db_g(c, 0) == 0 then 0 else let z = net_close(db_g(c, 0) - 1) in let y = db_s(c, 0, 0) in 1
+fn db_lost(c) = if db_g(c, 0) == 0 then 0 else let z = db_close(c) in let l = db_s(c, 3, 1) in db_bad(c, "the connection to the bus was lost")
+## sleeps until the socket can be read (want = 1) or written (4), or ms; 1 when it can
+fn db_poll(c, want, ms) =
+    if db_g(c, 0) == 0 then 0
+    else
+        let b = buf_new(8) in
+        let fd = db_g(c, 0) - 1 in
+        let z = buf_set(buf_set(buf_set(buf_set(buf_set(b, 0, bit_and(fd, 255)), 1, bit_and(bit_shr(fd, 8), 255)), 2, bit_and(bit_shr(fd, 16), 255)), 3, bit_and(bit_shr(fd, 24), 255)), 4, want) in
+        let ba = buf_addr(b) in
+        let r = (unsafe sys_call(7, ba, 1, ms, 0, 0)) in
+        if r <= 0 or buf_len(b) != 8 then 0 else if buf_get(b, 6) != 0 or buf_get(b, 7) != 0 then 1 else 0
+## every byte of b from o to e; 0 when the bus is gone
+fn db_out(c, b, o, e) =
+    if o >= e then 1
+    else if o < 0 or e > buf_len(b) or db_g(c, 0) == 0 then 0
+    else
+        let ba = buf_addr(b) in
+        let r = (unsafe sys_call(44, db_g(c, 0) - 1, ba + o, db_min(1048576, e - o), 16384, 0)) in
+        if r > 0 then db_out(c, b, o + r, e)
+        else if r == 0 - 4 then db_out(c, b, o, e)
+        else if r == 0 - 11 then (if db_poll(c, 4, 10000) == 0 then db_lost(c) else db_out(c, b, o, e))
+        else db_lost(c)
+## what the socket has now is added to inb, never waiting: 1 something came, 0 nothing (or the bus is gone)
+fn db_fill(c) =
+    if db_g(c, 0) == 0 then 0
+    else
+        let t = buf_new(65536) in
+        let ta = buf_addr(t) in
+        let r = (unsafe sys_call(45, db_g(c, 0) - 1, ta, 65536, 64, 0)) in
+        if r == 0 - 4 then db_fill(c)
+        else if r == 0 - 11 then 0
+        else if r <= 0 or r > buf_len(t) then db_lost(c)
+        else
+            let n = db_g(c, 2) in
+            let b = c.inb.get() in
+            let g = (if n + r <= buf_len(b) then b else let h = buf_copy(buf_new(2 * (n + r)), 0, b, 0, n) in let z = c.inb.set(h) in h) in
+            let z = buf_copy(g, n, t, 0, r) in
+            let y = db_s(c, 2, n + r) in
+            if r == 65536 then 1 + 0 * db_fill(c) else 1
+## takes the first k bytes of inb away
+fn db_eat(c, k) = let n = db_g(c, 2) in let b = c.inb.get() in let z = (if k >= n then b else buf_copy(b, 0, b, k, n - k)) in db_s(c, 2, if k >= n then 0 else n - k)
+
+## --- the beginning ------------------------------------------------------------------------------------------------------------------------------
+fn db_hexv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
+fn db_unq(s, i, acc) =
+    if i >= count(s) then str_join(db_rev(acc, Nil), "")
+    else if ord_at(s, i) == 37 and i + 2 < count(s) + 0 and db_hexv(ord_at(s, i + 1)) >= 0 and db_hexv(ord_at(s, i + 2)) >= 0 then db_unq(s, i + 3, Cons(chr(16 * db_hexv(ord_at(s, i + 1)) + db_hexv(ord_at(s, i + 2))), acc))
+    else db_unq(s, i + 1, Cons(at(s, i), acc))
+fn db_upto(s, c, i) = if i >= count(s) then i else if ord_at(s, i) == c then i else db_upto(s, c, i + 1)
+## the value of a key of one address ("unix:path=/run/x,guid=1"), "" when it has none
+fn db_key(a, k) =
+    let colon = db_upto(a, 58, 0) in
+    db_key_go(a, k + "=", colon + 1)
+fn db_key_go(a, k, i) =
+    if i >= count(a) then ""
+    else let e = db_upto(a, 44, i) in if e - i >= count(k) and slice(a, i, i + count(k)) == k then db_unq(slice(a, i + count(k), e), 0, Nil) else db_key_go(a, k, e + 1)
+## the socket of the first address of a list (separated by ;) that opens; -1 when none does
+fn db_sock(addr, i) =
+    if i >= count(addr) then 0 - 1
+    else
+        let e = db_upto(addr, 59, i) in
+        let a = slice(addr, i, e) in
+        let unix = count(a) > 5 and slice(a, 0, 5) == "unix:" in
+        let p = db_key(a, "path") in
+        let ab = db_key(a, "abstract") in
+        let fd = (if not unix then 0 - 1 else if p != "" then net_unix_connect(p) else if ab != "" then db_abstract(ab) else 0 - 1) in
+        if fd >= 0 then fd else db_sock(addr, e + 1)
+fn db_abstract(p) =
+    if count(p) > 100 then 0 - 1
+    else
+        let a = buf_copy(buf_set(buf_new(110), 0, 1), 3, p, 0, count(p)) in
+        let fd = (unsafe sys_call(41, 1, 524289, 0, 0, 0)) in
+        if fd < 0 then 0 - 1
+        else let aa = buf_addr(a) in if buf_len(a) >= 3 + count(p) and (unsafe sys_call(42, fd, aa, 3 + count(p), 0, 0)) == 0 then fd else let z = net_close(fd) in 0 - 1
+fn db_hex(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in db_hex(s, i + 1, acc + at("0123456789abcdef", c / 16) + at("0123456789abcdef", c % 16))
+## a line of the beginning (it ends with CR LF), waiting at most ms; "" when it did not come
+fn db_line(c, end_) =
+    let n = db_g(c, 2) in
+    let s = (if n == 0 then "" else buf_to_str(c.inb.get(), 0, n)) in
+    let e = db_find(s, chr(13) + chr(10), 0) in
+    if e >= 0 then (let z = db_eat(c, e + 2) in slice(s, 0, e))
+    else
+        let left = end_ - os_monotonic_ns() / 1000000 in
+        if left <= 0 or db_g(c, 0) == 0 then ""
+        else let p = db_poll(c, 1, left) in let f = db_fill(c) in if p == 0 and f == 0 then "" else db_line(c, end_)
+fn db_text_out(c, s) = let b = buf_from_str(s) in db_out(c, b, 0, buf_len(b))
+## a connection to the bus of an address: the socket, who the program is (EXTERNAL: the user of the process), Hello. db_ok(c) says whether it is open
+fn db_connect(addr) =
+    let c = db_new() in
+    if os_platform() != "linux" then (let z = db_bad(c, "std/dbus speaks to a bus on Linux only") in c)
+    else if addr == "" then (let z = db_bad(c, "there is no address of a bus") in c)
+    else
+        let fd = db_sock(addr, 0) in
+        if fd < 0 then (let z = db_bad(c, "the bus of " + addr + " does not answer") in c)
+        else
+            let z = db_s(c, 0, fd + 1) in
+            let uid = (unsafe sys_call(102, 0, 0, 0, 0, 0)) in
+            let a = db_text_out(c, chr(0) + "AUTH EXTERNAL " + db_hex(str(uid), 0, "") + chr(13) + chr(10)) in
+            let l = db_line(c, os_monotonic_ns() / 1000000 + 5000) in
+            if count(l) < 2 or slice(l, 0, 2) != "OK" then (let x = db_close(c) in let y = db_bad(c, "the bus refused the program" + (if l == "" then "" else ": " + l)) in c)
+            else
+                let b = db_text_out(c, "BEGIN" + chr(13) + chr(10)) in
+                let m = db_ask(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", db_w(), 5000) in
+                if m.ty != 2 then (let x = db_close(c) in let y = db_bad(c, "the bus did not say hello" + (if m.err == "" then "" else ": " + m.err)) in c)
+                else let nm = c.name.set(db_rs(db_body(m))) in c
+fn db_session_address() =
+    let a = os_getenv("DBUS_SESSION_BUS_ADDRESS") in
+    if a != "" then a
+    else if os_platform() != "linux" then ""
+    else let p = "/run/user/" + str(unsafe sys_call(102, 0, 0, 0, 0, 0)) + "/bus" in if fs_path_exists(p) == 1 then "unix:path=" + p else ""
+fn db_session() = db_connect(db_session_address())
+
+## --- messages -----------------------------------------------------------------------------------------------------------------------------------
+fn db_none() = {ty: 0, fl: 0, serial: 0, rs: 0, path: "", iface: "", member: "", err: "", dest: "", sender: "", sig: "", b: buf_new(0), o: 0, e: 0}
+fn db_body(m) = db_r(m.b, m.o, m.e)
+fn db_field(h, code, sig, v) = if v == "" then h else let a = db_w8(db_wst(h), code) in let g = db_wg(h, sig) in if sig == "g" then db_wg(h, v) else db_ws(h, v)
+## sends a message; f: {path, iface, member, err, rs, dest}. Answers its serial, 0 when it could not be sent
+fn db_msg(c, ty, fl, f, sig, body) =
+    if db_g(c, 0) == 0 then 0
+    else
+        let serial = db_s(c, 1, db_g(c, 1) % 4294967295 + 1) in
+        let h = db_w32(db_w32(db_w8(db_w8(db_w8(db_w8(db_w(), 108), ty), fl), 1), db_wn(body)), serial) in
+        let k = db_wa(h, 8) in
+        let f1 = db_field(db_field(db_field(db_field(h, 1, "o", f.path), 2, "s", f.iface), 3, "s", f.member), 4, "s", f.err) in
+        let f5 = (if f.rs == 0 then h else db_w32(db_wg(db_w8(db_wst(h), 5), "u"), f.rs)) in
+        let f6 = db_field(db_field(h, 6, "s", f.dest), 8, "g", sig) in
+        let e = db_wae(h, k) in
+        let all = db_wcat(db_wpad(h, 8), body) in
+        if db_wn(all) > 134217728 then 0 else if db_out(c, all.b.get(), 0, db_wn(all)) == 0 then 0 else serial
+fn db_call(c, dest, path, iface, member, sig, body) = db_msg(c, 1, 0, {path: path, iface: iface, member: member, err: "", rs: 0, dest: dest}, sig, body)
+## a call nobody answers
+fn db_tell(c, dest, path, iface, member, sig, body) = db_msg(c, 1, 1, {path: path, iface: iface, member: member, err: "", rs: 0, dest: dest}, sig, body)
+fn db_reply(c, m, sig, body) = if bit_and(m.fl, 1) != 0 then 0 else db_msg(c, 2, 1, {path: "", iface: "", member: "", err: "", rs: m.serial, dest: m.sender}, sig, body)
+fn db_fail(c, m, name, text) = if bit_and(m.fl, 1) != 0 then 0 else db_msg(c, 3, 1, {path: "", iface: "", member: "", err: name, rs: m.serial, dest: m.sender}, "s", db_ws(db_w(), text))
+## a signal; dest "" = to everybody who asked for it
+fn db_emit(c, dest, path, iface, member, sig, body) = db_msg(c, 4, 1, {path: path, iface: iface, member: member, err: "", rs: 0, dest: dest}, sig, body)
+fn db_be32(b, o) = ((buf_get(b, o) * 256 + buf_get(b, o + 1)) * 256 + buf_get(b, o + 2)) * 256 + buf_get(b, o + 3)
+fn db_le32(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+## the first whole message of inb, taken out of it; ty = 0 when there is none yet
+fn db_parse(c) =
+    let n = db_g(c, 2) in
+    let b = c.inb.get() in
+    if n < 16 then db_none()
+    else
+        let big = buf_get(b, 0) == 66 in
+        let blen = (if big then db_be32(b, 4) else db_le32(b, 4)) in
+        let flen = (if big then db_be32(b, 12) else db_le32(b, 12)) in
+        let total = 16 + db_padto(flen, 8) + blen in
+        if (buf_get(b, 0) != 108 and not big) or blen > 134217728 or flen > 67108864 then (let z = db_lost(c) in db_none())
+        else if n < total then db_none()
+        else if big then (let z = db_eat(c, total) in db_parse(c))
+        else
+            let m = buf_slice(b, 0, total) in
+            let z = db_eat(c, total) in
+            let r = db_r(m, 12, 16 + flen) in
+            let stop = db_ra(r, 8) in
+            db_fields(r, stop, {ty: buf_get(m, 1), fl: buf_get(m, 2), serial: db_le32(m, 8), rs: 0, path: "", iface: "", member: "", err: "", dest: "", sender: "", sig: "", b: m, o: 16 + db_padto(flen, 8), e: total})
+fn db_fields(r, stop, m) =
+    if db_rat(r) >= stop then m
+    else
+        let p = db_rst(r) in
+        let code = db_r8(r) in
+        let g = db_rg(r) in
+        let text = (if g == "s" or g == "o" then db_rs(r) else if g == "g" then db_rg(r) else "") in
+        let num = (if g == "u" then db_r32(r) else 0) in
+        let other = (if g == "s" or g == "o" or g == "g" or g == "u" then r else db_skip(r, g)) in
+        db_fields(r, stop, {ty: m.ty, fl: m.fl, serial: m.serial, rs: if code == 5 then num else m.rs, path: if code == 1 then text else m.path, iface: if code == 2 then text else m.iface, member: if code == 3 then text else m.member, err: if code == 4 then text else m.err, dest: if code == 6 then text else m.dest, sender: if code == 7 then text else m.sender, sig: if code == 8 then text else m.sig, b: m.b, o: m.o, e: m.e})
+## the next message that came, never waiting: first the ones kept while an answer was waited for
+fn db_take(c) = match c.q.get()
+    Cons(h, t) => let z = c.q.set(t) in h
+    Nil        => let m = db_parse(c) in if m.ty != 0 then m else if db_fill(c) == 0 then db_none() else db_parse(c)
+fn db_keep(c, m) = let z = c.q.set(db_rev(Cons(m, db_rev(c.q.get(), Nil)), Nil)) in 0
+## the answer (a reply or an error) to the call of a serial, waiting at most until end_; what else comes is kept for db_take
+fn db_answer(c, serial, end_) =
+    if serial == 0 then db_none()
+    else
+        let m = db_parse(c) in
+        if m.ty == 0 then
+            let left = end_ - os_monotonic_ns() / 1000000 in
+            if left <= 0 or db_g(c, 0) == 0 then db_none()
+            else let p = db_poll(c, 1, left) in let f = db_fill(c) in if p == 0 and f == 0 then db_none() else db_answer(c, serial, end_)
+        else if (m.ty == 2 or m.ty == 3) and m.rs == serial then (if m.ty == 3 and m.err == "" then {ty: 3, fl: m.fl, serial: m.serial, rs: m.rs, path: "", iface: "", member: "", err: "error", dest: m.dest, sender: m.sender, sig: m.sig, b: m.b, o: m.o, e: m.e} else m)
+        else let z = db_keep(c, m) in db_answer(c, serial, end_)
+fn db_ask(c, dest, path, iface, member, sig, body, ms) = db_answer(c, db_call(c, dest, path, iface, member, sig, body), os_monotonic_ns() / 1000000 + ms)
+## asks the bus for the signals of a rule ("type='signal',interface='a.b'"), and for a name; 1 when the bus agreed
+fn db_match(c, rule) = if (db_ask(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", db_ws(db_w(), rule), 5000)).ty == 2 then 1 else 0
+fn db_own(c, name) = let m = db_ask(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", db_w32(db_ws(db_w(), name), 4), 5000) in if m.ty == 2 and db_r32(db_body(m)) == 1 then 1 else 0
+## a whole message waits to be taken (db_take would give one without reading the socket)
+fn db_ready(c) = match c.q.get()
+    Cons(_, _) => true
+    Nil        =>
+        let n = db_g(c, 2) in
+        let b = c.inb.get() in
+        if n < 16 then false
+        else let big = buf_get(b, 0) == 66 in n >= 16 + db_padto(if big then db_be32(b, 12) else db_le32(b, 12), 8) + (if big then db_be32(b, 4) else db_le32(b, 4))

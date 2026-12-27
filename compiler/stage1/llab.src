@@ -1,0 +1,205 @@
+## llab.src -- the tool of the driver behind `lume debug --replay FILE` (a debugger that goes back in time, replay.src) and
+## `lume build FILE --fn=NAME -o NAME.v` (a function as a circuit, hdl.src).
+##   llab replay FILE [COMMANDS]      commands from the text COMMANDS (one per line, or with `;`), else from the standard input
+##   llab verilog FILE NAME OUT
+use replay
+use hdl
+use std/io
+
+fn llb_usage() = "commands\n  step [N]      N statements forward (1)     back [N]    N statements back (1)\n  run           to a breakpoint or the end   goto N      the beginning of the statement N\n" +
+    "  break LINE    stop there in `run`          breaks      none any more: `clear`\n  vars          the names and their values   print NAME  one of them\n" +
+    "  where         the line and who called      output      what the program wrote so far\n  change NAME   back to the statement that gave NAME its value\n  quit\n"
+fn llb_trim(s: str) -> str
+    var i = 0
+    var n = count(s)
+    while i < n and ord_at(s, i) <= 32
+        i += 1
+    while n > i and ord_at(s, n - 1) <= 32
+        n -= 1
+    slice(s, i, n)
+## the word before the first space, and what is after it
+fn llb_cut(s: str) -> any
+    var i = 0
+    while i < count(s) and ord_at(s, i) > 32
+        i += 1
+    {w: slice(s, 0, i), r: llb_trim(slice(s, i, count(s)))}
+fn llb_int(s: str, other: int) -> int
+    var i = 0
+    while i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57
+        i += 1
+    if s == "" then other else if i < count(s) or i > 15 then -1 else toint(s)
+fn llb_line(text: str, n: int) -> str
+    var i = 0
+    var at_ = 1
+    while at_ < n and i < count(text)
+        if ord_at(text, i) == 10
+            at_ += 1
+        i += 1
+    var e = i
+    while e < count(text) and ord_at(text, e) != 10 and ord_at(text, e) != 13
+        e += 1
+    llb_trim(slice(text, i, e))
+## a loop becomes a function of its own (__fn_NAME_1__w4_0): the name that is in the source
+fn llb_fname(n: str) -> str
+    let a = (if slice(n, 0, 5) == "__fn_" then slice(n, 5, count(n)) else n)
+    if slice(a, 0, 8) == "__script"
+        return "<top level>"
+    var i = 1
+    while i + 3 < count(a)
+        if slice(a, i, i + 3) == "__w" or slice(a, i, i + 3) == "__f"
+            var e = i - 1
+            while e > 0 and ord_at(a, e) >= 48 and ord_at(a, e) <= 57
+                e -= 1
+            return slice(a, 0, e)
+        i += 1
+    a
+## what stopped the program, without the place of the first line that the evaluator puts before it
+fn llb_err(m: str) -> str
+    var i = 0
+    while i + 7 < count(m)
+        if slice(m, i, i + 7) == ": lume:"
+            return llb_trim(slice(m, i + 7, count(m)))
+        i += 1
+    llb_trim(m)
+## where the program is: the step, the line and its text
+fn llb_at(s: any) -> str
+    let w = rpl_where(s)
+    let end_ = if w.status == "done" then ", the program ended" else if w.status == "failed" then ", it stopped: " + llb_err(w.error) else ""
+    "statement " + str(rpl_count(s.marks, w.step, 0)) + ", " + llb_fname(w.fn_name) + " (" + w.file + ":" + str(w.line) + ")" + end_ + "\n" + (if w.status == "done" then "" else "    " + llb_line(s.src, w.line) + "\n")
+fn llb_steps(s: any, n: int) -> any = if n <= 0 then s else llb_steps(rpl_next(s), n - 1)
+fn llb_backs(s: any, n: int) -> any = if n <= 0 then s else llb_backs(rpl_prev(s), n - 1)
+fn llb_goto(s: any, n: int) -> any = llb_steps(rpl_goto(s, 0), n)
+## a loop hands its values over when it ends: that is not where they were made
+fn llb_change(s: any, name: str) -> any
+    let z = rpl_back_to_change(s, name)
+    if z.found_change == false
+        return z
+    let q = rpl_goto(z, rpl_before(z.marks, z.ms.step))
+    if rpl_var_repr(q, name).found and rpl_var_repr(q, name).repr == rpl_var_repr(z, name).repr and q.ms.step > 0
+        let y = llb_change(q, name)
+        if y.found_change
+            return y
+    z
+fn llb_vars(vs: any, only: str, acc: str) -> str = match vs
+    Nil        => if acc == "" then (if only == "" then "no names here\n" else "'" + only + "' has no value here\n") else acc
+    Cons(v, t) => if only == "" and (at(v.name, 0) == "_" or v.name == "") then llb_vars(t, only, acc) else if only != "" and v.name != only then llb_vars(t, only, acc) else if only != "" then v.name + " = " + v.repr + "\n" else llb_vars(t, only, acc + v.name + " = " + v.repr + "\n")
+fn llb_calls(fs: any, last: str, acc: str) -> str = match fs
+    Nil        => acc
+    Cons(f, t) => let n = llb_fname(f.fn_name) in if n == last then llb_calls(t, last, acc) else llb_calls(t, n, acc + "  in " + n + "\n")
+## one command: {s, out, quit}
+fn llb_do(s: any, line: str) -> any
+    let c = llb_cut(llb_trim(line))
+    let n = llb_int(c.r, 1)
+    if c.w == ""
+        return {s: s, out: "", quit: false}
+    if c.w == "quit" or c.w == "q"
+        return {s: s, out: "", quit: true}
+    if (c.w == "step" or c.w == "back" or c.w == "goto" or c.w == "break") and (n < 0 or c.r == "" and (c.w == "goto" or c.w == "break"))
+        return {s: s, out: c.w + " needs a number\n", quit: false}
+    if c.w == "break"
+        return {s: rpl_break(s, n), out: "stops at the line " + str(n) + ": " + llb_line(s.src, n) + "\n", quit: false}
+    if c.w == "clear"
+        return {s: rpl_clear_breaks(s), out: "no breakpoints\n", quit: false}
+    if c.w == "vars"
+        return {s: s, out: llb_vars(rpl_vars(s), "", ""), quit: false}
+    if c.w == "print"
+        return {s: s, out: llb_vars(rpl_vars(s), c.r, ""), quit: false}
+    if c.w == "where"
+        return {s: s, out: llb_at(s) + llb_calls(s.ms.stack, "", ""), quit: false}
+    if c.w == "output"
+        return {s: s, out: rpl_output(s), quit: false}
+    if c.w == "change"
+        let z = llb_change(s, c.r)
+        let q = (if z.found_change then rpl_goto(z, rpl_before(z.marks, z.ms.step)) else s)
+        return {s: q, out: if z.found_change then llb_at(q) + "then " + llb_vars(rpl_vars(z), c.r, "") else "'" + c.r + "' did not change before this step\n", quit: false}
+    let z = (if c.w == "step" then llb_steps(s, n) else if c.w == "back" then llb_backs(s, n) else if c.w == "goto" then llb_goto(s, n) else if c.w == "run" then rpl_run(s) else s)
+    if c.w == "step" or c.w == "back" or c.w == "goto" or c.w == "run"
+        return {s: z, out: llb_at(z), quit: false}
+    {s: s, out: (if c.w == "help" then "" else "no command '" + c.w + "'\n") + llb_usage(), quit: false}
+## the lines of a text of commands, `;` as the end of one too
+fn llb_split(s: str) -> any
+    var out = []
+    var a = 0
+    for i in 0..count(s)
+        if ord_at(s, i) == 59 or ord_at(s, i) == 10
+            out.push(slice(s, a, i))
+            a = i + 1
+    out.push(slice(s, a, count(s)))
+    out
+fn llb_script(s0: any, cmds: any) -> int / {io, fs}
+    var s = s0
+    for c in cmds
+        if llb_trim(c) != ""
+            print "(replay) " + llb_trim(c)
+        let r = llb_do(s, c)
+        emit(r.out)
+        s = r.s
+        if r.quit
+            return 0
+    0
+fn llb_console(s0: any) -> int / {io, fs}
+    var s = s0
+    var blank = 0
+    while true
+        emit("(replay) ")
+        let z = flush()
+        let l = read()
+        blank = if l == "" then blank + 1 else 0
+        if blank >= 3
+            emit("\n")
+            return 0
+        let r = llb_do(s, l)
+        emit(r.out)
+        s = r.s
+        if r.quit
+            return 0
+    0
+## a program with `use` comes as its bundle: the program is the end of it, so its lines are those of the bundle less what comes before
+fn llb_nl(t: str) -> int = count(t.split("\n"))
+fn llb_load(file: str, bundle: str) -> any
+    let text = fs_read_file(file)
+    if bundle == ""
+        return rpl_load(file, text)
+    let b = fs_read_file(bundle)
+    let s = rpl_load(file, b)
+    let lm = rpl_build_linemap(text)
+    {s with offset: s.offset + llb_nl(b) - llb_nl(text), src: text, linemap: {fn_lines: lm.fn_lines, let_lines: Nil, print_lines: lm.print_lines, assign_lines: Nil}}
+fn llb_replay(file: str, cmds: str, bundle: str) -> int / {io, fs}
+    let s = llb_load(file, bundle)
+    if s.ok == false
+        eprintln(llb_trim(s.error))
+        return 1
+    emit(llb_at(s))
+    if cmds != "" then llb_script(s, llb_split(cmds)) else llb_console(s)
+fn llb_verilog(file: str, name: str, out: str) -> int / {io, fs}
+    let r = hl_to_verilog(fs_read_file(file), name)
+    if r.ok == false
+        eprintln("lume build: '" + name + "' has no circuit: " + llb_trim(r.error))
+        return 1
+    if fs_write_sync(out, r.verilog) != 1
+        eprintln("lume build: cannot write " + out)
+        return 1
+    print "wrote " + out + ": module hl_" + name + ", " + str(r.width) + " bits, " + (if r.mode == "seq" then "one step of the loop at each clock (start, done)" else "combinational")
+    0
+
+fn llb_sample() = "var x = 1\nvar i = 0\nwhile i < 3\n    x = x * 2\n    i = i + 1\nprint x\n"
+fn test_llb_back_and_change() =
+    let s = rpl_run(rpl_load("a.src", llb_sample())) in
+    let c = llb_do(s, "change x") in
+    let b = llb_do(c.s, "back 2") in
+    let d = llb_do(c.s, "goto 4") in
+    llb_do(s, "output").out == "8\n" and c.out == "statement 9, <top level> (a.src:4)\n    x = x * 2\nthen x = 8\n" and llb_do(c.s, "print x").out == "x = 4\n" and llb_do(b.s, "print x").out == "x = 2\n"
+        and llb_do(d.s, "print x").out == "x = 1\n" and llb_do(llb_do(s, "goto 10").s, "output").out == ""
+fn test_llb_commands_that_are_wrong() =
+    let s = rpl_load("a.src", llb_sample()) in
+    llb_do(s, "goto").out == "goto needs a number\n" and llb_do(s, "step x").out == "step needs a number\n" and llb_do(s, "print q").out == "'q' has no value here\n"
+        and slice(llb_do(s, "jump").out, 0, 17) == "no command 'jump'" and llb_do(s, "q").quit
+
+## `llab replay FILE COMMANDS BUNDLE words..`: the words are the arguments of the program
+fn llb_words(i) = if i >= os_arg_count() then Nil else Cons(os_arg_at(i), llb_words(i + 1))
+fn main() / {io, fs, env, sys, panic}
+    let k = os_arg_at(1)
+    let za = (if k == "replay" then rpl_args_set(os_arg_at(2), llb_words(5)) else 0)
+    let rc = (if k == "replay" then llb_replay(os_arg_at(2), os_arg_at(3), os_arg_at(4)) else if k == "verilog" then llb_verilog(os_arg_at(2), os_arg_at(3), os_arg_at(4)) else 2)
+    if rc != 0
+        os_exit(rc)

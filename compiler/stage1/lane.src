@@ -1,0 +1,162 @@
+## lane.src - `use std/lane`: work on other processors while this program goes on. A lane is a worker (or several) that waits with everything the
+## program had when it was opened; what is worked on lies in memory both see, so a picture of 8 MB changes hands without a copy.
+##
+##   let l = lane_open({lane_options(8294400) with out: 2000000}, fn(job, a, b) => encode(a, b, job)) in
+##   let s = lane_slot(l) in                          a free place, this program's while it holds it
+##   let z = capture(lane_in(l, s)) in                write in it
+##   let y = lane_send(l, own s, 7) in                it is the worker's now: the compiler refuses to touch s after this ([O0001]), and
+##   ..                                               to forget it before ([O0004]). This program goes on at once
+##   let d = lane_next(l, 10) in                      what is ready, waiting at most 10 ms: d.job, d.r (what the work answered), d.ok
+##   let n = send(lane_out(l, d), d.r) in
+##   let x = lane_free(l, own d) in ..                and the place is free again
+##
+##   lane_options(size) -> {size, out, slots, workers}     size and out: bytes of the two buffers of each place (out 0: none); slots 3; workers 1
+##   lane_open(o, work) -> lane        work(job, a, b) -> int runs in the worker: a is what was sent, b where the result goes
+##   lane_slot(l) -> slot              s.k is -1 when every place is in use (a picture to leave out)
+##   lane_send(l, own s, job)          job: any number >= 0. With one worker the work is done in the order it was sent
+##   lane_next(l, ms) -> slot          s.k is -1 when nothing was ready in that time. s.ok 0: the work failed and the worker that did it ended (its
+##                                     message is on the standard error); another is there already. lane_send may take the same place again
+##   lane_free(l, own s)               also for a slot with k -1
+##   lane_busy(l) -> int               how many were sent and did not come back
+##   lane_close(l)                     the workers end what they have and are waited for
+##   lane_all([fn() => text, ..]) -> [{ok, v}]     every function at the same time, each in a process of its own; the texts in the same order
+##
+## A worker is a process (os_fork): it has a copy of what the program held, and what it changes outside the two buffers stays its own. Open
+## lanes early, before windows and connections, and once: opening costs a fork, sending a few microseconds.
+use netctl
+
+## held: 1 while its owner has neither sent nor freed it; back: the places that the lane takes back, a list in a cell of the lane
+resource type LaneSlot = record k: int, job: int, r: int, ok: int, held: any, back: any
+## A place whose owner is left by a failure (a `try` took it, or the program ends) goes back to the lane, which frees it the next time a place is
+## asked for: the lane does not lose it. On the ways without a failure the compiler asks for lane_send or lane_free ([O0004]).
+impl Drop for LaneSlot
+    fn drop(self)
+        if self.k >= 0 and self.held.get() == 1
+            self.held.set(0)
+            self.back.set(Cons(self.k, self.back.get()))
+
+fn lane_options(size) = {size: size, out: 0, slots: 3, workers: 1}
+## unsafe: ordinary buffers, so that a picture changes hands without a copy. A place has one owner at a time, and the number that goes through a pipe hands
+## it over with all that was written before. The compiler refuses the slot after lane_send, but not a buffer that lane_in gave before and was kept: do
+## not keep one
+fn lane_bufs(n, size, acc) = if n == 0 then acc else lane_bufs(n - 1, size, Cons((unsafe buf_shared(if size < 1 then 1 else size)), acc))
+## w: 12 bytes for each worker, where its jobs go, where its answers come from, its process; st: for each place 0 free, 1 here, 2 sent, 3 lost with its
+## worker, then the worker that has it; hd: job and answer of each place, shared (unsafe: they change hands with the place)
+fn lane_open(o, work) =
+    let l = {o: o, work: __lume_p_cross(work), a: lane_bufs(o.slots, o.size, Nil), b: lane_bufs(o.slots, o.out, Nil), w: buf_new(o.workers * 12), st: buf_new(o.slots * 4), hd: (unsafe buf_shared(o.slots * 16)), ep: epoll_create_fd(), back: cell(Nil)} in
+    let z = lane_start(l, 0) in
+    l
+fn lane_start(l, i) = if i == l.o.workers then 0 else let z = lane_fork(l, i, i) in lane_start(l, i + 1)
+fn lane_get(b, o) = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) * 65536 + buf_get(b, o + 3) * 16777216
+fn lane_put(b, o, v) = let a = buf_set(b, o, v % 256) in let c = buf_set(b, o + 1, v / 256 % 256) in let d = buf_set(b, o + 2, v / 65536 % 256) in buf_len(buf_set(b, o + 3, v / 16777216))
+## the ends of the others are closed in the new worker: each sees its end when this program is gone
+fn lane_shut(l, i, n, me) = if i == n then 0 else let z = (if i == me then 0 else net_close(lane_get(l.w, i * 12)) + net_close(lane_get(l.w, i * 12 + 4))) in lane_shut(l, i + 1, n, me)
+fn lane_fork(l, i, n) =
+    let jobs = os_pipe_new() in
+    let says = os_pipe_new() in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        let g = (if os_platform() == "linux" then (unsafe sys_call(157, 1, 9, 0, 0, 0)) else 0) in
+        let c = net_close(jobs % 10000) + net_close(says / 10000) + net_close(l.ep) + lane_shut(l, 0, n, i) in
+        lane_work(l, jobs / 10000, says % 10000)
+    else
+        let c = net_close(jobs / 10000) + net_close(says % 10000) in
+        let a = lane_put(l.w, i * 12, jobs % 10000) + lane_put(l.w, i * 12 + 4, says / 10000) + lane_put(l.w, i * 12 + 8, pid) in
+        epoll_add(l.ep, says / 10000, i, 1)
+fn lane_work(l, from, to) =
+    let k = os_pipe_read_int(from) in
+    if k < 0 or k >= l.o.slots then
+        os_exit(0)
+    else
+        let r = (l.work)(buf_get_u64le(l.hd, k * 16), l.a[k], l.b[k]) in
+        let z = buf_set_u64le(l.hd, k * 16 + 8, r) in
+        let w = os_pipe_write_int(to, k) in
+        lane_work(l, from, to)
+## the cell is no resource of the lane: a place only names it (what a function answers has no owner among its parameters)
+fn lane_bk(l) = l.back
+fn lane_none(l) -> LaneSlot = LaneSlot{k: 0 - 1, job: 0, r: 0, ok: 0, held: cell(0), back: lane_bk(l)}
+## the places that a failure took from their owners are free again
+fn lane_reap(l, ks) = match ks
+    Nil        => 0
+    Cons(k, t) => let z = (if buf_get(l.st, k * 4) == 1 then buf_len(buf_set(l.st, k * 4, 0)) else 0) in lane_reap(l, t)
+fn lane_took(l) = let ks = l.back.get() in match ks
+    Nil        => 0
+    Cons(k, t) => let z = l.back.set(Nil) in lane_reap(l, ks)
+fn lane_find(l, what, i) = if i == l.o.slots then 0 - 1 else if buf_get(l.st, i * 4) == what then i else lane_find(l, what, i + 1)
+fn lane_slot(l) -> LaneSlot =
+    let t = lane_took(l) in
+    let k = lane_find(l, 0, 0) in
+    if k < 0 then lane_none(l) else let z = buf_set(l.st, k * 4, 1) in LaneSlot{k: k, job: 0, r: 0, ok: 1, held: cell(1), back: lane_bk(l)}
+fn lane_in(l, s: LaneSlot) = l.a[s.k]
+fn lane_out(l, s: LaneSlot) = l.b[s.k]
+fn lane_load(l, i, w, n) = if i == l.o.slots then n else lane_load(l, i + 1, w, if buf_get(l.st, i * 4) == 2 and buf_get(l.st, i * 4 + 1) == w then n + 1 else n)
+fn lane_least(l, w, best, n) = if w == l.o.workers then best else let m = lane_load(l, 0, w, 0) in if m < n then lane_least(l, w + 1, w, m) else lane_least(l, w + 1, best, n)
+fn lane_send(l, own s: LaneSlot, job) =
+    if s.k < 0 then
+        0
+    else
+        let h = s.held.set(0) in
+        let w = lane_least(l, 0, 0, 1000000) in
+        let a = buf_set(l.st, s.k * 4, 2) in
+        let b = buf_set(l.st, s.k * 4 + 1, w) in
+        let z = buf_set_u64le(l.hd, s.k * 16, job) in
+        let x = os_pipe_write_int(lane_get(l.w, w * 12), s.k) in
+        1
+fn lane_free(l, own s: LaneSlot) = if s.k < 0 then 0 else let h = s.held.set(0) in let a = buf_set(l.st, s.k * 4, 0) in 1
+fn lane_busy(l) = lane_busy2(l, 0, 0)
+fn lane_busy2(l, i, n) = if i == l.o.slots then n else lane_busy2(l, i + 1, if buf_get(l.st, i * 4) >= 2 then n + 1 else n)
+fn lane_back(l: any, i: int, ok: int) -> LaneSlot = let z = buf_set(l.st, i * 4, 1) in LaneSlot{k: i, job: buf_get_u64le(l.hd, i * 16), r: if ok == 1 then buf_get_u64le(l.hd, i * 16 + 8) else 0, ok: ok, held: cell(1), back: lane_bk(l)}
+fn lane_next(l, ms) -> LaneSlot =
+    let lost = lane_find(l, 3, 0) in
+    if lost >= 0 then
+        lane_back(l, lost, 0)
+    else
+        let e = epoll_wait_ev(l.ep, if lane_busy(l) == 0 then 0 else ms) in
+        if e.tag < 0 or e.tag >= l.o.workers then
+            lane_none(l)
+        else
+            let k = os_pipe_read_int(lane_get(l.w, e.tag * 12 + 4)) in
+            if k >= 0 then
+                lane_back(l, k, 1)
+            else
+                let z = lane_again(l, e.tag) in
+                lane_next(l, ms)
+## a worker is gone: what it had comes back as failed, and another takes its place
+fn lane_again(l, w) =
+    let d = epoll_del(l.ep, lane_get(l.w, w * 12 + 4)) in
+    let c = net_close(lane_get(l.w, w * 12)) + net_close(lane_get(l.w, w * 12 + 4)) + os_waitpid(lane_get(l.w, w * 12 + 8)) in
+    let m = lane_lose(l, w, 0) in
+    lane_fork(l, w, l.o.workers)
+fn lane_lose(l, w, i) =
+    if i == l.o.slots then
+        0
+    else
+        let z = (if buf_get(l.st, i * 4) == 2 and buf_get(l.st, i * 4 + 1) == w then buf_len(buf_set(l.st, i * 4, 3)) else 0) in
+        lane_lose(l, w, i + 1)
+fn lane_close(l) = let a = lane_stop(l, 0) in lane_wait(l, 0) + net_close(l.ep)
+fn lane_stop(l, i) = if i == l.o.workers then 0 else let z = net_close(lane_get(l.w, i * 12)) in lane_stop(l, i + 1)
+fn lane_wait(l, i) = if i == l.o.workers then 0 else let z = os_waitpid(lane_get(l.w, i * 12 + 8)) + net_close(lane_get(l.w, i * 12 + 4)) in lane_wait(l, i + 1)
+
+## --- several computations at once ---
+fn lane_all(fs) = lane_got(lane_each(__lume_p_cross(fs), Nil), Nil)
+fn lane_each(fs, acc) = match fs
+    Nil        => acc
+    Cons(f, t) =>
+        let p = os_pipe_new() in
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            let c = net_close(p / 10000) in
+            let w = os_fd_write(p % 10000, f()) in
+            os_exit(0)
+        else
+            let c = net_close(p % 10000) in
+            lane_each(t, Cons({fd: p / 10000, pid: pid}, acc))
+fn lane_got(ps, acc) = match ps
+    Nil        => acc
+    Cons(h, t) => let v = lane_read(h.fd, buf_new(65536), Nil) in let c = net_close(h.fd) in let s = os_waitpid_status(h.pid) in lane_got(t, Cons({ok: if s == 0 then 1 else 0, v: v}, acc))
+fn lane_read(fd, b, acc) =
+    let n = (unsafe sys_call(0, fd, buf_addr(b), 65536, 0, 0)) in
+    if n == 0 - 4 then lane_read(fd, b, acc) else if n <= 0 then lane_join(acc, "") else lane_read(fd, b, Cons(buf_to_str(b, 0, n), acc))
+fn lane_join(xs, s) = match xs
+    Nil        => s
+    Cons(h, t) => lane_join(t, h + s)

@@ -1,0 +1,55 @@
+## npu_vx.src -- REAL LumePU VX NPU: vector dot + quantized matrix-vector (depth-hardening docs/45 P2.2, domain 35
+## LumePU_VX_NPU: M -> R). The sovereign model (lchameleon.src lumepu_vdot_int8_int4_mac = acc + act0*w0 + act1*w1,
+## lumepu_vx_vmat_row_mac_exact = acc + dot64*scale) was a 2-tap MAC and a scalar scale of an ALREADY-computed dot --
+## it never reduced a vector or multiplied a matrix. This module is the real VX engine: VDOT over arbitrary-length
+## vectors, a VMAT matrix-vector product whose each output row is a dot product scaled by a per-row quantization factor
+## with a rounding right-shift, and INT8 quantize/dequantize.
+##
+## Oracle (self-verifiable, no constant table): VDOT equals the independent term-by-term sum and generalizes the 2-tap
+## model exactly on length-2 inputs; each VMAT row equals the dot of that row with the vector, scaled; the rounding
+## right-shift returns the nearest integer of v / 2^shift (locked on round-up, round-down and half cases); and INT8
+## quantize->dequantize stays within half a scale of the original. A 2-tap accumulator can do none of this.
+
+fn bit_round_shift(v, shift) = bit_shr(v + bit_shl(1, shift - 1), shift)
+fn q8_clamp(v) = if v > 127 then 127 else if v < 0 - 127 then 0 - 127 else v
+fn qdiv(x, s) = (x + s / 2) / s
+fn iabs(x) = if x < 0 then 0 - x else x
+
+## --- VDOT: dot product over arbitrary-length vectors --------------------------------------------------------------------
+fn vdot(a, b) = match a
+    Nil        => 0
+    Cons(x, xs) => match b
+        Nil         => 0
+        Cons(y, ys) => x * y + vdot(xs, ys)
+
+## --- VMAT: matrix-vector product, each row dotted then scaled by a per-row quantization factor --------------------------
+fn vmat_row(row, x, scale, shift) = bit_round_shift(vdot(row, x) * scale, shift)
+fn vmat(rows, x, scale, shift) = match rows
+    Nil        => Nil
+    Cons(r, t) => Cons(vmat_row(r, x, scale, shift), vmat(t, x, scale, shift))
+
+## --- INT8 quantization --------------------------------------------------------------------------------------------------
+fn quantize(real, scale) = q8_clamp(qdiv(real, scale))
+fn dequant(q, scale) = q * scale
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## VDOT equals the explicit term sum, over a length-4 vector
+fn test_vx_vdot_known() = vdot([1, 2, 3, 4], [5, 6, 7, 8]) == 5 + 12 + 21 + 32
+## VDOT generalizes the model's 2-tap MAC exactly (acc + a0*w0 + a1*w1 with acc baked as a third term)
+fn test_vx_vdot_generalizes_2tap() = vdot([3, 4], [5, 6]) == 3 * 5 + 4 * 6
+## each VMAT row equals the dot of that row with x, scaled by the rounding shift
+fn test_vx_vmat_row_consistency() =
+    vmat_row([1, 2, 3], [7, 8, 9], 3, 2) == bit_round_shift(vdot([1, 2, 3], [7, 8, 9]) * 3, 2)
+## full VMAT of a 2x3 matrix with scale 3, shift 2: rows dot to 50 and 122 -> *3 /4 round -> 38 and 92
+fn test_vx_vmat_full() =
+    vmat([[1, 2, 3], [4, 5, 6]], [7, 8, 9], 3, 2) == [38, 92]
+## the rounding right-shift returns the nearest integer of v/2^shift (half rounds up, others to nearest)
+fn test_vx_round_shift() =
+    bit_round_shift(150, 2) == 38 and bit_round_shift(149, 2) == 37 and bit_round_shift(146, 2) == 37
+## INT8 quantize then dequantize stays within half a scale of the original
+fn test_vx_quant_bounded() =
+    iabs(dequant(quantize(1003, 8), 8) - 1003) <= 4 and iabs(dequant(quantize(1004, 8), 8) - 1004) <= 4
+## INT8 quantization clamps into [-127, 127]
+fn test_vx_quant_clamps() = quantize(100000, 8) == 127 and quantize(0 - 100000, 8) == (0 - 127)
+
+print "npu_vx ready"

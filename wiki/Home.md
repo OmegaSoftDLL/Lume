@@ -66,7 +66,7 @@
 | **[Memory Saga &amp; Atomic Compactor](Memory-Saga-and-Atomic-Compactor)** | 4-Tier runtime, Perceus cell reuse &amp; demand-paged `LZ1` | **`31.8×` faster** `b_loop`, **`2,733×` less RAM** `b_str`, 63b unboxed int + 7B inline UTF-8, `24 B` `Cons`, 43-class GC |
 | **[Universal Chameleon Engine](Universal-Chameleon-Polyglot-Engine)** | 9-ecosystem `[I0003]` FFI, `LumePuter` VM &amp; Singularity $\Omega$ | `256/256` proofs, `160/160` `ltv`, `0/2,392` MC/DC, C `--preprocess`, DLPack zero-copy, epoch guards, Bayesian SPC/CUSUM/PAVA |
 | **[27 Compilation Targets](27-Universal-Compilation-Targets)** | Native OS binaries, Win64 GUI, GPU, RTL, neural &amp; quantum | ELF64, PE32+, `33,792` B Win64 GUI, Mach-O, ARM64, RV64/RV32, WASM, `.safetensors`, PTX, SPIR-V, Verilog/VHDL, QASM3, APK/IPA/ISO/UEFI |
-| **[LumeLabs &amp; Community Hub](LumeLabs-and-Community-Hub)** | 7 research divisions, `v1.2.0` hardware horizon &amp; governance | Silicon `2oo2D` lockstep, HSM signing, Lean 4 metatheory, multi-node Omega-Mesh, EN/PT-BR community RFCs |
+| **[LumeLabs &amp; Community Hub](LumeLabs-and-Community-Hub)** | 7 research divisions, `v1.3.0` hardware horizon &amp; governance | Silicon `2oo2D` lockstep, HSM signing, Lean 4 metatheory, multi-node Omega-Mesh, EN/PT-BR community RFCs |
 | **[Guia Completo (PT-BR)](Guia-Completo-PT-BR)** | Manual institucional completo em Português do Brasil | Instalação, sintaxe, `OmniProof-v4`, garantia binária `ltv`/`lmcdc`, `118` kernels CT, `2oo2D`, memória 4-Tier, Camaleão e 27 alvos |
 
 ---

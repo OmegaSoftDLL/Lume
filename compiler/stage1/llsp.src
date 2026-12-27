@@ -1,0 +1,1350 @@
+# llsp.src -- the language server: `lume lsp --stdio`, for editors (Language Server Protocol 3.17).
+#
+# What it knows comes from three places: the text of the files (read here: functions, constants, types, laws, what each name of a body is
+# bound to, the modules a file uses), the table of builtins of the reference, and `lume check`, which runs beside it as another
+# process and gives the errors and warnings, also for text that is not saved yet.
+#
+# Requests: hover, definition, references, documentHighlight, rename (with prepareRename), completion, signatureHelp, documentSymbol,
+# workspace/symbol, foldingRange, formatting, codeAction (a missing `use`). Columns are counted in UTF-16, as the protocol asks.
+#
+# The driver gives what it knows better: env = {root, cwd, find(dir, name) -> path or "", who(name) -> text that names the library modules with
+# that function, ref: the lines of the reference, tmp: a folder for the text that is not saved}.
+use linteractive
+use hostio
+use sysinfo
+use text
+use map
+
+## --- words of a text ---------------------------------------------------------------------------------------------------
+## A token is {t, k, o, l, c}: text, kind (0 a name, 1 a sign, 2 a text, 3 a number), offset, line and column in bytes from 0. The names in
+## the holes of a text ("{x}") are tokens too.
+fn lls_low(c) = c >= 97 and c <= 122
+fn lls_cap(c) = c >= 65 and c <= 90
+fn lls_id0(c) = lls_low(c) or lls_cap(c) or c == 95
+fn lls_dig(c) = c >= 48 and c <= 57
+fn lls_idc(c) = lls_id0(c) or lls_dig(c)
+fn lls_ide(s, n, i) = if i < n and lls_idc(ord_at(s, i)) then lls_ide(s, n, i + 1) else i
+fn lls_eol(s, n, i) = if i >= n or ord_at(s, i) == 10 then i else lls_eol(s, n, i + 1)
+fn lls_c(s, n, i) = if i >= 0 and i < n then ord_at(s, i) else 0
+fn lls_isnil(xs) = match xs
+    Nil        => true
+    Cons(h, t) => false
+fn lls_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lls_rev(t, Cons(h, acc))
+fn lls_cat(xs, ys) = lls_rev(lls_rev(xs, Nil), ys)
+fn lls_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => lls_len(t, n + 1)
+## two signs that are one
+fn lls_two(a, b) = b == 61 and (a == 61 or a == 33 or a == 60 or a == 62) or b == 62 and (a == 61 or a == 45 or a == 124) or a == 46 and b == 46
+fn lls_tok(s, k, i, e, p) = {t: slice(s, i, e), k: k, o: i, l: p.l, c: i - p.b}
+fn lls_scan(s, n, i, p, acc) =
+    if i >= n then
+        {acc: acc, p: p}
+    else
+        let c = ord_at(s, i) in
+        if c == 10 then
+            lls_scan(s, n, i + 1, {l: p.l + 1, b: i + 1}, acc)
+        else if c == 32 or c == 9 or c == 13 then
+            lls_scan(s, n, i + 1, p, acc)
+        else if c == 35 then
+            (if lls_c(s, n, i + 1) == 91 then let q = lls_block(s, n, i + 2, p, 1) in lls_scan(s, n, q.i, q.p, acc) else lls_scan(s, n, lls_eol(s, n, i), p, acc))
+        else if lls_id0(c) then
+            let e = lls_ide(s, n, i) in
+            lls_scan(s, n, e, p, if c == 102 and e == i + 1 and lls_c(s, n, e) == 34 then acc else Cons(lls_tok(s, 0, i, e, p), acc))
+        else if lls_dig(c) then
+            let e = lls_ide(s, n, i) in
+            lls_scan(s, n, e, p, Cons(lls_tok(s, 3, i, e, p), acc))
+        else if c == 34 then
+            let q = if lls_c(s, n, i + 1) == 34 and lls_c(s, n, i + 2) == 34 then 3 else 1 in
+            let r = lls_text(s, n, i + q, q, p, Cons({t: "", k: 2, o: i, l: p.l, c: i - p.b}, acc)) in
+            lls_scan(s, n, r.i, r.p, r.acc)
+        else
+            let e = if lls_two(c, lls_c(s, n, i + 1)) then i + 2 else i + 1 in
+            lls_scan(s, n, e, p, Cons(lls_tok(s, 1, i, e, p), acc))
+## `#[ .. ]#`, one may be inside of another
+fn lls_block(s, n, i, p, d) =
+    if i >= n then
+        {i: n, p: p}
+    else
+        let c = ord_at(s, i) in
+        if c == 10 then
+            lls_block(s, n, i + 1, {l: p.l + 1, b: i + 1}, d)
+        else if c == 35 and lls_c(s, n, i + 1) == 91 then
+            lls_block(s, n, i + 2, p, d + 1)
+        else if c == 93 and lls_c(s, n, i + 1) == 35 then
+            (if d == 1 then {i: i + 2, p: p} else lls_block(s, n, i + 2, p, d - 1))
+        else
+            lls_block(s, n, i + 1, p, d)
+fn lls_text(s, n, i, q, p, acc) =
+    if i >= n then
+        {i: n, p: p, acc: acc}
+    else
+        let c = ord_at(s, i) in
+        if c == 34 and (q == 1 or lls_c(s, n, i + 1) == 34 and lls_c(s, n, i + 2) == 34) then
+            {i: i + q, p: p, acc: acc}
+        else if c == 10 then
+            (if q == 1 then {i: i, p: p, acc: acc} else lls_text(s, n, i + 1, q, {l: p.l + 1, b: i + 1}, acc))
+        else if c == 92 then
+            lls_text(s, n, i + 2, q, p, acc)
+        else if c == 123 then
+            (if lls_c(s, n, i + 1) == 123 then lls_text(s, n, i + 2, q, p, acc) else let e = lls_hole(s, n, i + 1, i + 1) in if e < 0 then lls_text(s, n, i + 1, q, p, acc) else let r = lls_scan(s, e, i + 1, p, acc) in lls_text(s, n, e, q, p, r.acc))
+        else
+            lls_text(s, n, i + 1, q, p, acc)
+## the end of the expression of a hole that begins at b (its `}` or the `:` of its format), -1 when it is not one
+fn lls_hole(s, n, b, i) =
+    let c = lls_c(s, n, i) in
+    if i == b and not(lls_idc(c) or c == 40) then
+        0 - 1
+    else if c == 125 then
+        (if i > b then i else 0 - 1)
+    else if c == 58 then
+        let d = lls_c(s, n, i + 1) in
+        if d == 62 or d == 60 or d == 94 or d == 46 or lls_idc(d) then
+            i
+        else
+            0 - 1
+    else if c == 0 or c == 10 or c == 34 or c == 123 or c == 92 or c == 59 or c == 39 or c == 35 or c == 36 or c == 64 or c == 96 then
+        0 - 1
+    else
+        lls_hole(s, n, b, i + 1)
+fn lls_toks(s) = lls_rev((lls_scan(s, count(s), 0, {l: 0, b: 0}, Nil)).acc, Nil)
+
+## --- a file: its declarations and the modules it uses ------------------------------------------------------------------
+## A segment is what goes from one word of a declaration in the first column to the next: {o, e, ts}
+fn lls_head(t) = t.c == 0 and (t.k == 1 and t.t == "@" or t.k == 0 and (t.t == "fn" or t.t == "pub" or t.t == "priv" or t.t == "const" or t.t == "type" or t.t == "law" or t.t == "use" or t.t == "extern" or t.t == "unsafe" or t.t == "total" or t.t == "async" or t.t == "effect" or t.t == "print" or t.t == "let" or t.t == "persist" or t.t == "enum"))
+fn lls_segs(ts, n, o, cur, acc) = match ts
+    Nil        => lls_rev(if o < 0 then acc else Cons({o: o, e: n, ts: lls_rev(cur, Nil)}, acc), Nil)
+    Cons(h, t) => if lls_head(h) then
+            lls_segs(t, n, h.o, Cons(h, Nil), if o < 0 then acc else Cons({o: o, e: h.o, ts: lls_rev(cur, Nil)}, acc))
+        else
+            lls_segs(t, n, o, Cons(h, cur), acc)
+fn lls_tk0() = {t: "", k: 9, o: 0 - 1, l: 0, c: 0}
+fn lls_hd(ts) = match ts
+    Nil        => lls_tk0()
+    Cons(h, t) => h
+fn lls_tl(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => t
+## the offset where the body begins: the first `=` outside of brackets
+fn lls_sigend(ts, d, e) = match ts
+    Nil        => e
+    Cons(h, t) => if h.k != 1 then
+            lls_sigend(t, d, e)
+        else if h.t == "=" and d == 0 then
+            h.o
+        else
+            lls_sigend(t, if h.t == "(" or h.t == "[" or h.t == "{" then d + 1 else if h.t == ")" or h.t == "]" or h.t == "}" then d - 1 else d, e)
+## one space where there were several, or a new line
+fn lls_flat(s, n, i, sp, b) =
+    if i >= n then
+        strb_text(b)
+    else
+        let c = ord_at(s, i) in
+        if c == 32 or c == 10 or c == 13 or c == 9 then
+            lls_flat(s, n, i + 1, 1, b)
+        else
+            let e = lls_word(s, n, i) in
+            lls_flat(s, n, e, 0, strb_add(if sp == 1 and strb_len(b) > 0 then strb_add(b, " ") else b, slice(s, i, e)))
+fn lls_word(s, n, i) =
+    if i >= n then
+        i
+    else
+        let c = ord_at(s, i) in
+        if c == 32 or c == 10 or c == 13 or c == 9 then
+            i
+        else
+            lls_word(s, n, i + 1)
+fn lls_clip(s, k) = if count(s) <= k then s else slice(s, 0, k - 2) + ".."
+fn lls_sig(s, o, e) = lls_clip(lls_flat(slice(s, o, e), e - o, 0, 0, strb_new()), 700)
+## the comment right above offset o (the begin of a line): its lines without the `#`
+fn lls_bol(s, i) = if i <= 0 then 0 else if ord_at(s, i - 1) == 10 then i else lls_bol(s, i - 1)
+fn lls_doc(s, o, acc) =
+    if o <= 0 then
+        acc
+    else
+        let b = lls_bol(s, o - 1) in
+        if ord_at(s, b) != 35 then
+            (if ord_at(s, b) == 64 then lls_doc(s, b, acc) else acc)
+        else
+            lls_doc(s, b, str_trim(lls_nohash(slice(s, b, o - 1), 0)) + (if acc == "" then "" else "\n" + acc))
+fn lls_nohash(l, i) = if i < count(l) and ord_at(l, i) == 35 then lls_nohash(l, i + 1) else slice(l, i, count(l))
+fn lls_decl(n, k, w, o, e, pv, sig, doc) = {n: n, k: k, l: w.l, c: w.c, at: w.o, o: o, e: e, pv: pv, sig: sig, doc: doc, p: ""}
+fn lls_nodecl() = lls_decl("", "", lls_tk0(), 0, 0, 0, "", "")
+## the declarations of a segment
+fn lls_mods(ts) = let h = lls_hd(ts) in if h.t == "priv" or h.t == "pub" or h.t == "unsafe" or h.t == "total" or h.t == "async" then lls_mods(lls_tl(ts)) else ts
+fn lls_unsf(ts) = let h = lls_hd(ts) in h.t == "unsafe" or (h.t == "pub" or h.t == "priv") and (lls_hd(lls_tl(ts))).t == "unsafe"
+fn lls_dseg(s, g) =
+    let a = lls_skipat(g.ts) in
+    let h = lls_hd(a) in
+    let pv = if h.t == "priv" or h.t == "unsafe" and (lls_hd(lls_tl(a))).t == "priv" then 1 else 0 in
+    let ts = lls_mods(a) in
+    let ts2 = if (lls_hd(ts)).t == "extern" then lls_skiptext(lls_tl(ts)) else ts in
+    let w = lls_hd(ts2) in
+    let nm = lls_hd(lls_tl(ts2)) in
+    if nm.k != 0 or w.k != 0 then
+        Nil
+    else if w.t == "fn" or w.t == "law" then
+        Cons(lls_decl(nm.t, w.t, nm, g.o, g.e, pv, (if lls_unsf(a) then "unsafe " else "") + lls_sig(s, w.o, lls_sigend(lls_tl(ts2), 0, g.e)), lls_doc(s, g.o, "")), Nil)
+    else if w.t == "const" or w.t == "let" and w.c == 0 then
+        Cons(lls_decl(nm.t, w.t, nm, g.o, g.e, pv, lls_sig(s, w.o, lls_declend(s, g.e, w.o)), lls_doc(s, g.o, "")), Nil)
+    else if w.t == "type" or w.t == "enum" or w.t == "effect" or w.t == "persist" then
+        let sg = lls_sig(s, w.o, lls_declend(s, g.e, w.o)) in
+        Cons(lls_decl(nm.t, "type", nm, g.o, g.e, pv, sg, lls_doc(s, g.o, "")), lls_variants(s, lls_tl(lls_tl(ts2)), g, pv, sg, 0))
+    else
+        Nil
+fn lls_skipat(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h.k == 0 and (h.t == "fn" or h.t == "pub" or h.t == "priv" or h.t == "unsafe" or h.t == "total" or h.t == "async" or h.t == "extern" or h.t == "type" or h.t == "const" or h.t == "law" or h.t == "use" or h.t == "let" or h.t == "enum" or h.t == "effect" or h.t == "persist") then
+            ts
+        else if h.t == "@" or h.l == (lls_hd(t)).l then
+            lls_skipat(t)
+        else
+            ts
+fn lls_skiptext(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h.k == 2 then t else ts
+## the constructors: a capital name after `enum`, `=` or `|`, outside of brackets
+fn lls_variants(s, ts, g, pv, sg, on) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h.k == 1 then
+            lls_variants(s, if h.t == "(" or h.t == "{" then lls_over(t, 1) else t, g, pv, sg, if h.t == "=" or h.t == "|" then 1 else 0)
+        else if h.k == 0 and h.t == "enum" then
+            lls_variants(s, t, g, pv, sg, 1)
+        else if h.k == 0 and on == 1 and lls_cap(ord_at(h.t, 0)) then
+            Cons(lls_decl(h.t, "variant", h, g.o, g.e, pv, sg, ""), lls_variants(s, t, g, pv, sg, 0))
+        else
+            lls_variants(s, t, g, pv, sg, 0)
+fn lls_over(ts, d) = match ts
+    Nil        => Nil
+    Cons(h, t) => if d == 0 then
+            ts
+        else if h.k != 1 then
+            lls_over(t, d)
+        else
+            lls_over(t, if h.t == "(" or h.t == "{" or h.t == "[" then d + 1 else if h.t == ")" or h.t == "}" or h.t == "]" then d - 1 else d)
+fn lls_decls(s, gs, acc) = match gs
+    Nil        => lls_rev(acc, Nil)
+    Cons(g, t) => lls_decls(s, t, lls_rev(lls_dseg(s, g), acc))
+## a `use` line: {name, as, only, o, e, p}; only: Nil when every name is seen
+fn lls_uses(s, gs, acc) = match gs
+    Nil        => lls_rev(acc, Nil)
+    Cons(g, t) => if (lls_hd(g.ts)).t != "use" then
+            lls_uses(s, t, acc)
+        else
+            let l = slice(s, g.o, lls_eol(s, count(s), g.o)) in
+            let e = lls_modend(l, count(l), 4) in
+            let nm = slice(l, 4, e) in
+            if nm == "" then
+                lls_uses(s, t, acc)
+            else
+                lls_uses(s, t, Cons({name: nm, as: lls_alias(g.ts, lls_seg(nm)), only: lls_only(g.ts, 0, Nil), o: g.o, e: g.o + e, p: ""}, acc))
+fn lls_modend(l, n, i) =
+    if i >= n then
+        n
+    else
+        let c = ord_at(l, i) in
+        if c == 32 or c == 40 or c == 13 or c == 9 or c == 35 then
+            i
+        else
+            lls_modend(l, n, i + 1)
+fn lls_seg(p) = let i = str_find_last(p, "/") in slice(p, i + 1, count(p))
+fn lls_alias(ts, dflt) = match ts
+    Nil        => dflt
+    Cons(h, t) => if h.k == 0 and h.t == "as" then (lls_hd(t)).t else lls_alias(t, dflt)
+fn lls_only(ts, on, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h.t == "(" then
+            lls_only(t, 1, acc)
+        else
+            lls_only(t, on, if on == 1 and h.k == 0 then Cons(h.t, acc) else acc)
+fn lls_has(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or lls_has(t, x)
+fn lls_file(path, s) =
+    let gs = lls_segs(lls_toks(s), count(s), 0 - 1, Nil, Nil) in
+    {path: path, text: s, segs: gs, decls: lls_decls(s, gs, Nil), uses: lls_uses(s, gs, Nil), m: 0}
+
+## --- what a name of a body is bound to --------------------------------------------------------------------------------
+## the tokens that bind a name in a segment: parameters, let, for, the patterns of match
+fn lls_bind(ts, pv, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => let np = Cons(h, pv) in
+        if h.k == 0 and (lls_hd(pv)).t != "." then
+            (if h.t == "let" or h.t == "var" then lls_bind(t, np, lls_b_let(lls_nomod(t), acc)) else if h.t == "for" then lls_bind(t, np, lls_b_let(t, acc)) else if h.t == "with" then lls_bind(t, np, if (lls_hd(t)).t == "(" or (lls_hd(lls_tl(t))).t == "=" then lls_b_let(t, acc) else acc) else if h.t == "fn" or h.t == "law" then lls_bind(t, np, lls_b_pars(lls_paren(t, 3), 0, "", acc)) else lls_bind(t, np, acc))
+        else if h.k == 1 and h.t == "=>" then
+            lls_bind(t, np, lls_b_arm(pv, acc))
+        else
+            lls_bind(t, np, acc)
+fn lls_nomod(ts) = let h = lls_hd(ts) in if h.t == "mut" or h.t == "own" then lls_tl(ts) else ts
+## from the `(` that comes within n tokens
+fn lls_paren(ts, n) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h.t == "(" and h.k == 1 then ts else if n == 0 then Nil else lls_paren(t, n - 1)
+fn lls_isvar(h) = h.k == 0 and h.t != "_" and not lls_cap(ord_at(h.t, 0)) and h.t != "mut" and h.t != "own" and h.t != "true" and h.t != "false"
+fn lls_b_let(ts, acc) =
+    let h = lls_hd(ts) in
+    if h.k == 0 and not lls_cap(ord_at(h.t, 0)) then
+        (if lls_isvar(h) then Cons(h, acc) else acc)
+    else
+        lls_b_upto(ts, acc)
+fn lls_b_upto(ts, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h.k == 1 and h.t == "=" then acc else lls_b_upto(t, if lls_isvar(h) then Cons(h, acc) else acc)
+fn lls_b_pars(ts, d, before, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h.k == 1 then
+            let e = if h.t == "(" or h.t == "[" or h.t == "{" then d + 1 else if h.t == ")" or h.t == "]" or h.t == "}" then d - 1 else d in
+            if e == 0 then
+                acc
+            else
+                lls_b_pars(t, e, if h.t == "&" then before else h.t, acc)
+        else if h.t == "mut" or h.t == "own" then
+            lls_b_pars(t, d, before, acc)
+        else
+            lls_b_pars(t, d, "", if d == 1 and (before == "(" or before == ",") and lls_isvar(h) then Cons(h, acc) else acc)
+## the pattern before `=>`, read backwards
+fn lls_b_arm(pv, acc) =
+    let h = lls_hd(pv) in
+    if h.k == 1 and (h.t == ")" or h.t == "}") then
+        let r = lls_b_back(lls_tl(pv), 1, Nil) in
+        (let c = lls_hd(r.ts) in if h.t == ")" and (c.k != 0 or not lls_cap(ord_at(c.t, 0))) and lls_islam(c) then acc else lls_cat(r.vs, acc))
+    else if lls_isvar(h) then
+        (if (lls_hd(lls_tl(pv))).t == "->" then acc else Cons(h, acc))
+    else
+        acc
+fn lls_islam(c) = c.k == 0
+fn lls_b_back(ts, d, vs) = match ts
+    Nil        => {ts: Nil, vs: vs}
+    Cons(h, t) => if h.k == 1 then
+            let e = if h.t == ")" or h.t == "}" or h.t == "]" then d + 1 else if h.t == "(" or h.t == "{" or h.t == "[" then d - 1 else d in
+            if e == 0 then
+                {ts: t, vs: vs}
+            else
+                lls_b_back(t, e, vs)
+        else
+            lls_b_back(t, d, if lls_isvar(h) then Cons(h, vs) else vs)
+fn lls_binds(g) =
+    let h = (lls_hd(g.ts)).t in
+    if h == "use" or h == "type" then
+        Nil
+    else
+        lls_bind(lls_nolet(g), Nil, Nil)
+## a `let` of the first column is a declaration of the file, no name of a body
+fn lls_nolet(g) = if (lls_hd(g.ts)).t == "let" then lls_tl(g.ts) else g.ts
+## the binding that offset o sees: the last one before it, or the one at it
+fn lls_b_find(bs, nm, o, best) = match bs
+    Nil        => best
+    Cons(h, t) => lls_b_find(t, nm, o, if h.t == nm and h.o <= o and h.o > best.o then h else best)
+fn lls_b_count(bs, nm, n) = match bs
+    Nil        => n
+    Cons(h, t) => lls_b_count(t, nm, if h.t == nm then n + 1 else n)
+
+## --- places and paths --------------------------------------------------------------------------------------------------
+fn lls_win() = os_platform() == "windows"
+fn lls_lower(s, i, n, acc) =
+    if i >= n then
+        strb_text(acc)
+    else
+        let e = lls_nocap(s, n, i) in
+        if e > i then
+            lls_lower(s, e, n, strb_add(acc, slice(s, i, e)))
+        else
+            lls_lower(s, i + 1, n, strb_add(acc, chr(ord_at(s, i) + 32)))
+fn lls_nocap(s, n, i) = if i < n and not lls_cap(ord_at(s, i)) then lls_nocap(s, n, i + 1) else i
+## one spelling of a path: `/`, no `.` and no `..`
+fn lls_parts(xs, acc) = match xs
+    Nil        => lls_rev(acc, Nil)
+    Cons(h, t) => if h == "." or (h == "" and not lls_isnil(acc)) then
+            lls_parts(t, acc)
+        else if h == ".." and not lls_isnil(acc) and lls_hd1(acc) != "" and lls_hd1(acc) != ".." then
+            lls_parts(t, lls_tl(acc))
+        else
+            lls_parts(t, Cons(h, acc))
+fn lls_hd1(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h
+fn lls_split(s, sep, i, b, acc) =
+    if i >= count(s) then
+        lls_rev(Cons(slice(s, b, count(s)), acc), Nil)
+    else if ord_at(s, i) == sep then
+        lls_split(s, sep, i + 1, i + 1, Cons(slice(s, b, i), acc))
+    else
+        lls_split(s, sep, i + 1, b, acc)
+fn lls_isabs(p) = lls_c(p, count(p), 0) == 47 or lls_c(p, count(p), 1) == 58
+fn lls_abs(cwd, p0) =
+    let p = str_replace(p0, "\\", "/") in
+    str_join(lls_parts(lls_split(if lls_isabs(p) then p else cwd + "/" + p, 47, 0, 0, Nil), Nil), "/")
+fn lls_key(p) = if lls_win() then lls_lower(p, 0, count(p), strb_new()) else p
+fn lls_dir(p) = let i = str_find_last(p, "/") in if i < 0 then "." else if i == 0 then "/" else slice(p, 0, i)
+fn lls_hexv(c) =
+    if lls_dig(c) then
+        c - 48
+    else if c >= 97 and c <= 102 then
+        c - 87
+    else if c >= 65 and c <= 70 then
+        c - 55
+    else
+        0 - 1
+fn lls_unpct(s, n, i, b) =
+    if i >= n then
+        strb_text(b)
+    else if ord_at(s, i) == 37 and i + 2 < n and lls_hexv(ord_at(s, i + 1)) >= 0 and lls_hexv(ord_at(s, i + 2)) >= 0 then
+        lls_unpct(s, n, i + 3, strb_add(b, chr(16 * lls_hexv(ord_at(s, i + 1)) + lls_hexv(ord_at(s, i + 2)))))
+    else
+        lls_unpct(s, n, i + 1, strb_add(b, slice(s, i, i + 1)))
+fn lls_path(uri) =
+    if slice(uri, 0, 7) != "file://" then
+        ""
+    else
+        let p = lls_unpct(uri, count(uri), 7, strb_new()) in
+        if lls_c(p, count(p), 0) == 47 and lls_c(p, count(p), 2) == 58 then
+            slice(p, 1, count(p))
+        else
+            p
+fn lls_hexu(d) = slice("0123456789ABCDEF", d, d + 1)
+fn lls_pct(s, n, i, b) =
+    if i >= n then
+        strb_text(b)
+    else
+        let c = ord_at(s, i) in
+        lls_pct(s, n, i + 1, strb_add(b, if lls_idc(c) or c == 47 or c == 46 or c == 45 or c == 126 then slice(s, i, i + 1) else "%" + lls_hexu(c / 16) + lls_hexu(c % 16)))
+fn lls_uri(p) = "file://" + (if lls_c(p, count(p), 0) == 47 then "" else "/") + lls_pct(p, count(p), 0, strb_new())
+## the columns of the protocol are UTF-16: a letter of four bytes counts two
+fn lls_u16(s, i, e, n) =
+    if i >= e then
+        n
+    else
+        let c = ord_at(s, i) in
+        lls_u16(s, i + 1, e, if c >= 240 then n + 2 else if c >= 128 and c < 192 then n else n + 1)
+fn lls_u8(s, n, i, left) =
+    if left <= 0 or i >= n or ord_at(s, i) == 10 then
+        i
+    else
+        let c = ord_at(s, i) in
+        if c >= 240 then
+            lls_u8(s, n, i + 4, left - 2)
+        else if c >= 224 then
+            lls_u8(s, n, i + 3, left - 1)
+        else if c >= 192 then
+            lls_u8(s, n, i + 2, left - 1)
+        else
+            lls_u8(s, n, i + 1, left - 1)
+fn lls_line(s, n, i, l) =
+    if l <= 0 then
+        i
+    else
+        let e = lls_eol(s, n, i) in
+        if e >= n then
+            n
+        else
+            lls_line(s, n, e + 1, l - 1)
+fn lls_off(s, pos) =
+    let n = count(s) in
+    lls_u8(s, n, lls_line(s, n, 0, (lj_get(pos, "line")).num), (lj_get(pos, "character")).num)
+fn lls_pos(l, ch) = "{\"line\":" + str(l) + ",\"character\":" + str(ch) + "}"
+fn lls_range(s, t) =
+    let b = t.o - t.c in
+    let a = lls_u16(s, b, t.o, 0) in
+    "{\"start\":" + lls_pos(t.l, a) + ",\"end\":" + lls_pos(t.l, a + count(t.t)) + "}"
+fn lls_countnl(s, i, e, n) = if i >= e then n else lls_countnl(s, i + 1, e, if ord_at(s, i) == 10 then n + 1 else n)
+fn lls_place(s, o) = let b = lls_bol(s, o) in lls_pos(lls_countnl(s, 0, b, 0), lls_u16(s, b, o, 0))
+fn lls_q(s) = "\"" + lj_escape_text(s, 0) + "\""
+fn lls_loc(st, f, t) = "{\"uri\":" + lls_q(lls_uriof(st, f.path)) + ",\"range\":" + lls_range(f.text, t) + "}"
+fn lls_dtok(d) = {t: d.n, k: 0, o: d.at, l: d.l, c: d.c}
+## as the editor wrote it, when the file is open there
+fn lls_uriof(st, path) =
+    let d = map_get_or(st.docs, lls_key(path), lls_nodoc()) in
+    if d.uri != "" then
+        d.uri
+    else
+        lls_uri(path)
+
+## --- the files that were read -------------------------------------------------------------------------------------------
+## st: {env, ws, docs, idx, stale, framed, down, ep, chk, want, pub, proofs}. proofs: key -> what the last check of the file proved. docs: key of the path -> {uri, path, text, ver, save}; idx: key -> a file
+fn lls_nodoc() = {uri: "", path: "", text: "", ver: 0, save: 1}
+fn lls_nofile() = {path: "", text: "", segs: Nil, decls: Nil, uses: Nil, m: 0}
+fn lls_get(st, path) = map_get_or(st.idx, lls_key(path), lls_nofile())
+fn lls_mtime(p) = if fs_path_exists(p) == 1 then fs_mtime_ns(p) else 0
+## the file in the index, read again when it changed (looked at only when st.stale says so)
+fn lls_fetch(st, path) =
+    let k = lls_key(path) in
+    let f = map_get_or(st.idx, k, lls_nofile()) in
+    let d = map_get_or(st.docs, k, lls_nodoc()) in
+    if d.uri != "" then
+        (if f.path != "" and f.m == 0 - 1 - d.ver then st else lls_keep(st, k, path, d.text, 0 - 1 - d.ver))
+    else if f.path != "" and f.m > 0 and st.stale == 0 then
+        st
+    else
+        let m = lls_mtime(path) in
+        if m == 0 then
+            {st with idx: map_remove(st.idx, k)}
+        else if f.path != "" and f.m == m then
+            st
+        else
+            lls_keep(st, k, path, fs_read_file(path), m)
+fn lls_keep(st, k, path, text, m) = let f = lls_file(path, text) in let f2 = {{f with m: m} with uses: lls_resolve(st, lls_dir(path), f.uses)} in {st with idx: map_put(st.idx, k, f2)}
+fn lls_resolve(st, dir, us) = match us
+    Nil        => Nil
+    Cons(u, t) => let p = lls_find(st, dir, u.name) in Cons({u with p: p}, lls_resolve(st, dir, t))
+fn lls_find(st, dir, name) =
+    let f = st.env.find in
+    let p = f(dir, name) in
+    if p != "" then
+        lls_abs(st.env.cwd, p)
+    else
+        lls_find_ws(st, st.ws, name)
+fn lls_find_ws(st, ws, name) = match ws
+    Nil        => ""
+    Cons(h, t) => let f = st.env.find in
+        let p = f(h, name) in
+        if p != "" then
+            lls_abs(st.env.cwd, p)
+        else
+            lls_find_ws(st, t, name)
+## the file and all that it uses are in the index
+fn lls_load(st, path) = lls_load_go(st, Cons(path, Nil), map_new())
+fn lls_load_go(st, todo, seen) = match todo
+    Nil        => {st with stale: 0}
+    Cons(p, t) => let k = lls_key(p) in
+        if p == "" or map_has(seen, k) == 1 then
+            lls_load_go(st, t, seen)
+        else
+            let s2 = lls_fetch(st, p) in
+            lls_load_go(s2, lls_upaths((lls_get(s2, p)).uses, t), map_put(seen, k, 1))
+fn lls_upaths(us, acc) = match us
+    Nil        => acc
+    Cons(u, t) => Cons(u.p, lls_upaths(t, acc))
+
+## --- what a name means -------------------------------------------------------------------------------------------------
+fn lls_dfind(ds, nm, priv_too) = match ds
+    Nil        => lls_nodecl()
+    Cons(h, t) => if h.n == nm and (priv_too == 1 or h.pv == 0) then h else lls_dfind(t, nm, priv_too)
+fn lls_dpath(d, p) = if d.n == "" then d else {d with p: p}
+## a declaration of a file that another one uses
+fn lls_dof(st, path, nm) = lls_dpath(lls_dfind((lls_get(st, path)).decls, nm, 0), path)
+fn lls_top(st, f, nm) =
+    let d = lls_dpath(lls_dfind(f.decls, nm, 1), f.path) in
+    if d.n != "" then
+        d
+    else
+        let e = lls_direct(st, f.uses, nm) in
+        if e.n != "" then
+            e
+        else
+            lls_far(st, lls_upaths(f.uses, Nil), map_new(), nm)
+fn lls_direct(st, us, nm) = match us
+    Nil        => lls_nodecl()
+    Cons(u, t) => let d = if lls_isnil(u.only) or lls_has(u.only, nm) then lls_dof(st, u.p, nm) else lls_nodecl() in
+        if d.n != "" then
+            d
+        else
+            lls_direct(st, t, nm)
+fn lls_far(st, todo, seen, nm) = match todo
+    Nil        => lls_nodecl()
+    Cons(p, t) => let k = lls_key(p) in
+        if p == "" or map_has(seen, k) == 1 then
+            lls_far(st, t, seen, nm)
+        else
+            let d = lls_dof(st, p, nm) in
+            if d.n != "" then
+                d
+            else
+                lls_far(st, lls_cat(t, lls_upaths((lls_get(st, p)).uses, Nil)), map_put(seen, k, 1), nm)
+fn lls_useas(us, nm) = match us
+    Nil        => {name: "", as: "", only: Nil, o: 0, e: 0, p: ""}
+    Cons(u, t) => if u.as == nm or lls_seg(u.name) == nm then u else lls_useas(t, nm)
+fn lls_segat(gs, o) = match gs
+    Nil        => {o: 0, e: 0, ts: Nil}
+    Cons(g, t) => if o >= g.o and o < g.e then
+            g
+        else if lls_isnil(t) and o >= g.o and o <= g.e then
+            g
+        else
+            lls_segat(t, o)
+## the name at offset o: {t, p1, p2, nx} with the two tokens before it and the one after
+fn lls_at(ts, o, p1, p2) = match ts
+    Nil        => {t: lls_tk0(), p1: p1, p2: p2, nx: lls_tk0()}
+    Cons(h, t) => if h.k == 0 and o >= h.o and o <= h.o + count(h.t) then
+            {t: h, p1: p1, p2: p2, nx: lls_hd(t)}
+        else if h.o > o then
+            {t: lls_tk0(), p1: p1, p2: p2, nx: h}
+        else
+            lls_at(t, o, h, p1)
+fn lls_no() = {k: "", d: lls_nodecl(), b: lls_tk0(), u: lls_useas(Nil, ""), t: lls_tk0(), bs: Nil, g: {o: 0, e: 0, ts: Nil}}
+## what the name at offset o is: k = local (b: where it is bound), decl (d), module (u), builtin, field, or ""
+fn lls_what(st, f, o) =
+    let g = lls_segat(f.segs, o) in
+    let h = lls_at(g.ts, o, lls_tk0(), lls_tk0()) in
+    if h.t.k == 9 then
+        (if (lls_hd(g.ts)).t == "use" then lls_inuse(st, f, g, h, o) else lls_no())
+    else if (lls_hd(g.ts)).t == "use" then
+        lls_inuse(st, f, g, h, o)
+    else
+        lls_of(st, f, g, lls_binds(g), h)
+fn lls_inuse(st, f, g, h, o) = let u = lls_useof(f.uses, g.o) in if o > u.e and lls_has(u.only, h.t.t) then (let d = lls_dof(st, u.p, h.t.t) in {{{lls_no() with k: "decl"} with d: d} with t: h.t}) else if o < g.o + 4 then lls_no() else {{{lls_no() with k: "module"} with u: u} with t: {{lls_tk0() with o: g.o + 4} with t: u.name}}
+fn lls_useof(us, o) = match us
+    Nil        => lls_useas(Nil, "")
+    Cons(u, t) => if u.o == o then u else lls_useof(t, o)
+fn lls_keyword(w) = str_find(" if then else let in var mut match not own with spawn do defer errdefer comptime quote splice scope shard fn and or true false for while ", " " + w + " ", 0) >= 0
+fn lls_of(st, f, g, bs, h) =
+    let nm = h.t.t in
+    let r = {{{lls_no() with t: h.t} with bs: bs} with g: g} in
+    let b = lls_b_find(bs, nm, h.t.o, lls_tk0()) in
+    if h.p1.t == "." and h.p1.k == 1 then
+        (let u = lls_useas(f.uses, h.p2.t) in
+        if h.p2.k != 0 or u.name == "" or (lls_b_find(bs, h.p2.t, h.p2.o, lls_tk0())).k == 0 then
+            {r with k: "field"}
+        else
+            let d = lls_dof(st, u.p, nm) in if d.n == "" then r else {{r with k: "decl"} with d: d})
+    else if b.o == h.t.o then
+        {{r with k: "local"} with b: b}
+    else if lls_label(h) then
+        {r with k: "field"}
+    else if lls_keyword(nm) then
+        {r with k: "word"}
+    else if b.k == 0 then
+        {{r with k: "local"} with b: b}
+    else
+        let d = lls_top(st, f, nm) in
+        if d.n != "" then {{r with k: "decl"} with d: d} else let u = lls_useas(f.uses, nm) in if u.name != "" and h.nx.t == "." then {{r with k: "module"} with u: u} else if (lls_ref(st.env.ref, nm)).n != "" then {r with k: "builtin"} else r
+## `{name: value}` and `with name: value`: the name of a field
+fn lls_label(h) = h.nx.t == ":" and h.nx.k == 1 and (h.p1.t == "{" or h.p1.t == "," or h.p1.t == "with")
+## the builtins: {n, sig, doc} of the rows `| `name(..)` | what | status |` of the reference
+fn lls_rows(ls, acc) = match ls
+    Nil        => lls_rev(acc, Nil)
+    Cons(l, t) => lls_rows(t, if slice(l, 0, 3) != "| `" then acc else lls_row(l, str_find(l, "`", 3), acc))
+fn lls_row(l, e, acc) =
+    let sig = slice(l, 3, if e < 0 then 3 else e) in
+    let p = str_find(sig, "(", 0) in
+    if p <= 0 or lls_ide(sig, p, 0) != p then
+        acc
+    else
+        let a = str_find(l, "|", e) in
+        let z = str_find(l, " |", a + 1) in
+        Cons({n: slice(sig, 0, p), sig: sig, doc: if a < 0 or z < 0 then "" else str_trim(slice(l, a + 1, z))}, acc)
+fn lls_ref(rs, nm) = match rs
+    Nil        => {n: "", sig: "", doc: ""}
+    Cons(h, t) => if h.n == nm then h else lls_ref(t, nm)
+
+## --- answers -----------------------------------------------------------------------------------------------------------
+fn lls_send(st, body) = let w = li_send(st.framed, body) in st
+fn lls_ok(st, q, result) = lls_send(st, li_lsp_response(q, result))
+fn lls_bad(st, q, msg) = lls_send(st, li_lsp_error(li_id(q), 0 - 32803, msg))
+fn lls_code(sig) = "```lume\n" + sig + "\n```"
+fn lls_md(text) = "{\"contents\":{\"kind\":\"markdown\",\"value\":" + lls_q(text) + "}"
+fn lls_doctext(d) = if d == "" then "" else "\n\n" + d
+## the state of each contract of a function, when the check that said it read the text as it is now
+fn lls_proofs(pr, ver, d) = if pr.ver != ver or d.k != "fn" and d.k != "law" then "" else lls_proof1(pr.xs, d.n, "")
+fn lls_proof1(xs, nm, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lls_proof1(t, nm, if (lj_get(h, "name")).text != nm then acc else let x = (lj_get(h, "counterexample")).text in acc + "\n\nProof status: `" + (lj_get(h, "status")).text + "`" + (if x == "" then "" else ", counterexample " + x))
+fn lls_param(f, w) =
+    let d = lls_dfind2(f.decls, w.g.o) in
+    let b = lls_bol(f.text, w.b.o) in
+    if (lls_hd(w.g.ts)).l == w.b.l and d.n != "" then
+        "(parameter of " + d.n + ") " + w.b.t
+    else
+        lls_clip(str_trim(slice(f.text, b, lls_eol(f.text, count(f.text), b))), 300)
+fn lls_dfind2(ds, o) = match ds
+    Nil        => lls_nodecl()
+    Cons(h, t) => if h.o == o then h else lls_dfind2(t, o)
+fn lls_hover(st, f, w) =
+    let body = if w.k == "decl" then lls_code(w.d.sig) + lls_doctext(w.d.doc) + lls_proofs(map_get_or(st.proofs, lls_key(f.path), {ver: 0, xs: Nil}), (map_get_or(st.docs, lls_key(f.path), lls_nodoc())).ver, w.d) + (if lls_key(w.d.p) == lls_key(f.path) then "" else "\n\n" + lls_modname(w.d.p)) else if w.k == "local" then lls_code(lls_param(f, w)) else if w.k == "builtin" then let r = lls_ref(st.env.ref, w.t.t) in lls_code(r.sig) + "\n\n" + r.doc + "\n\nbuiltin" else if w.k == "module" then (if w.u.p == "" then "" else lls_code("use " + w.u.name) + lls_doctext(lls_modtop((lls_get(st, w.u.p)).text)) + "\n\n" + w.u.p) else "" in
+    if body == "" then
+        "null"
+    else
+        lls_md(body) + (if w.t.l == 0 and w.t.k != 0 then "" else ",\"range\":" + lls_range(f.text, w.t)) + "}"
+fn lls_modname(p) = "module `" + lls_stem(p) + "`"
+fn lls_stem(p) = let b = lls_seg(p) in let i = str_find_last(b, ".") in if i > 0 then slice(b, 0, i) else b
+## the comment that begins the file
+fn lls_modtop(s) = lls_clip(lls_modtop1(s, count(s), 0, strb_new()), 1500)
+fn lls_modtop1(s, n, i, b) =
+    if i >= n or ord_at(s, i) != 35 then
+        strb_text(b)
+    else
+        let e = lls_eol(s, n, i) in
+        lls_modtop1(s, n, e + 1, strb_add(b, str_trim(lls_nohash(slice(s, i, e), 0)) + "\n"))
+fn lls_defn(st, f, w) =
+    if w.k == "local" then
+        lls_loc(st, f, w.b)
+    else if w.k == "decl" then
+        lls_loc(st, lls_get(st, w.d.p), lls_dtok(w.d))
+    else if w.k == "module" and w.u.p != "" then
+        "{\"uri\":" + lls_q(lls_uriof(st, w.u.p)) + ",\"range\":{\"start\":" + lls_pos(0, 0) + ",\"end\":" + lls_pos(0, 0) + "}" + "}"
+    else
+        "null"
+
+## --- every use of a name ------------------------------------------------------------------------------------------------
+## the tokens of the file that mean the local w.b
+fn lls_locals(w) = lls_loc_go(w.g.ts, w, lls_tk0(), lls_tk0(), Nil)
+fn lls_loc_go(ts, w, p1, p2, acc) = match ts
+    Nil        => lls_rev(acc, Nil)
+    Cons(h, t) => lls_loc_go(t, w, h, p1, if h.k != 0 or h.t != w.b.t or p1.k == 1 and p1.t == "." then acc else if (lls_b_find(w.bs, h.t, h.o, lls_tk0())).o != w.b.o then acc else if h.o != w.b.o and lls_label({t: h, p1: p1, p2: p2, nx: lls_hd(t)}) then acc else Cons(h, acc))
+## the tokens of file f that mean declaration d
+fn lls_same(a, b) = a.n == b.n and a.at == b.at and lls_key(a.p) == lls_key(b.p)
+fn lls_uses_of(st, f, d) =
+    if str_find(f.text, d.n, 0) < 0 then
+        Nil
+    else
+        lls_uo_segs(st, f, d, lls_same(lls_top(st, f, d.n), d), f.segs, Nil)
+fn lls_uo_segs(st, f, d, plain, gs, acc) = match gs
+    Nil        => lls_rev(acc, Nil)
+    Cons(g, t) => lls_uo_segs(st, f, d, plain, t, if not lls_named(g.ts, d.n) then acc else if (lls_hd(g.ts)).t == "use" then (if lls_same(lls_dof(st, (lls_useof(f.uses, g.o)).p, d.n), d) then lls_uo_use(g.ts, 0, d.n, acc) else acc) else lls_uo(st, f, d, plain, lls_binds(g), g.ts, lls_tk0(), lls_tk0(), acc))
+fn lls_named(ts, nm) = match ts
+    Nil        => false
+    Cons(h, t) => h.t == nm or lls_named(t, nm)
+fn lls_uo_use(ts, on, nm, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => lls_uo_use(t, if h.t == "(" then 1 else on, nm, if on == 1 and h.k == 0 and h.t == nm then Cons(h, acc) else acc)
+fn lls_uo(st, f, d, plain, bs, ts, p1, p2, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => let hit = h.k == 0 and h.t == d.n and lls_uo_hit(st, f, d, plain, bs, {t: h, p1: p1, p2: p2, nx: lls_hd(t)}) in
+        lls_uo(st, f, d, plain, bs, t, h, p1, if hit then Cons(h, acc) else acc)
+fn lls_uo_hit(st, f, d, plain, bs, h) =
+    if h.p1.t == "." and h.p1.k == 1 then
+        (let u = lls_useas(f.uses, h.p2.t) in u.name != "" and h.p2.k == 0 and (lls_b_find(bs, h.p2.t, h.p2.o, lls_tk0())).k != 0 and lls_same(lls_dof(st, u.p, d.n), d))
+    else
+        plain and not lls_label(h) and (h.t.o == d.at or (lls_b_find(bs, d.n, h.t.o, lls_tk0())).k != 0)
+## the sources of the folders that are open in the editor
+fn lls_walk(dir, names, depth, acc) = match names
+    Nil        => acc
+    Cons(h, t) => if h == "" or ord_at(h, 0) == 46 or h == "build" or h == "node_modules" then
+            lls_walk(dir, t, depth, acc)
+        else
+            let p = dir + "/" + h in
+            let a = if str_find(h, ".src", count(h) - 4) >= 0 or str_find(h, ".lume", count(h) - 5) >= 0 then (if str_find(h, ".bundled.src", 0) >= 0 then acc else Cons(p, acc)) else if depth < 16 and str_find(h, ".", 0) < 0 and fs_is_dir(p) == 1 then lls_walk(p, str_lines(fs_read_dir(p)), depth + 1, acc) else acc in
+            lls_walk(dir, t, depth, a)
+fn lls_wsfiles(st, ws, acc) = match ws
+    Nil        => acc
+    Cons(h, t) => lls_wsfiles(st, t, lls_walk(h, str_lines(fs_read_dir(h)), 0, acc))
+fn lls_docpaths(st) = map_fold(st.docs, Nil, fn(acc, k, v) => Cons(v.path, acc))
+## all the files that may name nm: those of the folders and those that are open
+fn lls_naming(st, ps, nm, seen, acc) = match ps
+    Nil        => {st: st, ps: acc}
+    Cons(p, t) => let k = lls_key(p) in
+        if map_has(seen, k) == 1 then
+            lls_naming(st, t, nm, seen, acc)
+        else
+            let f = lls_get(st, p) in
+            let d = map_get_or(st.docs, k, lls_nodoc()) in
+            let txt = if d.uri != "" then d.text else if f.path != "" and f.m == lls_mtime(p) then f.text else fs_read_file(p) in
+            if str_find(txt, nm, 0) < 0 then
+                lls_naming(st, t, nm, map_put(seen, k, 1), acc)
+            else
+                lls_naming(lls_load(st, p), t, nm, map_put(seen, k, 1), Cons(p, acc))
+fn lls_everywhere(st, f, w) =
+    if w.k == "local" then
+        {st: st, xs: Cons({f: f, ts: lls_locals(w)}, Nil)}
+    else if w.k != "decl" then
+        {st: st, xs: Nil}
+    else
+        let r = lls_naming(st, Cons(f.path, Cons(w.d.p, lls_cat(lls_docpaths(st), lls_wsfiles(st, st.ws, Nil)))), w.d.n, map_new(), Nil) in
+        {st: r.st, xs: lls_ev(r.st, lls_rev(r.ps, Nil), w.d, Nil)}
+fn lls_ev(st, ps, d, acc) = match ps
+    Nil        => lls_rev(acc, Nil)
+    Cons(p, t) => let f = lls_get(st, p) in
+        let ts = lls_uses_of(st, f, d) in
+        lls_ev(st, t, d, if lls_isnil(ts) then acc else Cons({f: f, ts: ts}, acc))
+fn lls_comma(xs) = str_join(lls_rev(xs, Nil), ",")
+fn lls_locs(st, xs, skip, acc) = match xs
+    Nil        => lls_comma(acc)
+    Cons(x, t) => lls_locs(st, t, skip, lls_locs1(st, x.f, x.ts, skip, acc))
+fn lls_locs1(st, f, ts, skip, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => lls_locs1(st, f, t, skip, if skip.o == h.o and lls_key(skip.p) == lls_key(f.path) then acc else Cons(lls_loc(st, f, h), acc))
+fn lls_refs(st, q, f, w) =
+    let r = lls_everywhere(st, f, w) in
+    let all = lj_path3(q, "params", "context", "includeDeclaration") in
+    let skip = if all.kind == "bool" and all.num == 0 then (if w.k == "local" then {p: f.path, o: w.b.o} else {p: w.d.p, o: w.d.at}) else {p: "", o: 0 - 1} in
+    lls_ok(r.st, q, "[" + lls_locs(r.st, r.xs, skip, Nil) + "]")
+fn lls_marks(f, ts, acc) = match ts
+    Nil        => lls_comma(acc)
+    Cons(h, t) => lls_marks(f, t, Cons("{\"range\":" + lls_range(f.text, h) + ",\"kind\":1}", acc))
+fn lls_highlight(st, f, w) = "[" + lls_marks(f, if w.k == "local" then lls_locals(w) else if w.k == "decl" then lls_uses_of(st, f, w.d) else Nil, Nil) + "]"
+
+## --- another name -------------------------------------------------------------------------------------------------------
+fn lls_goodname(old, nw) = count(nw) > 0 and lls_id0(ord_at(nw, 0)) and lls_ide(nw, count(nw), 0) == count(nw) and not lls_keyword(nw) and nw != "_" and lls_cap(ord_at(old, 0)) == lls_cap(ord_at(nw, 0))
+## a file of the edit that names the new name already
+fn lls_taken(xs, nw) = match xs
+    Nil        => ""
+    Cons(x, t) => if lls_takenin(x.f.segs, nw) then x.f.path else lls_taken(t, nw)
+fn lls_takenin(gs, nw) = match gs
+    Nil        => false
+    Cons(g, t) => lls_named(g.ts, nw) or lls_takenin(t, nw)
+fn lls_lib(st, p) =
+    let r = lls_key(lls_abs(st.env.cwd, st.env.root + "/compiler/stage1")) in
+    slice(lls_key(p), 0, count(r)) == r and not lls_inws(st, st.ws, p)
+fn lls_inws(st, ws, p) = match ws
+    Nil        => false
+    Cons(h, t) => slice(lls_key(p), 0, count(h) + 1) == lls_key(h) + "/" or lls_inws(st, t, p)
+fn lls_edits1(f, ts, nw, acc) = match ts
+    Nil        => lls_comma(acc)
+    Cons(h, t) => lls_edits1(f, t, nw, Cons("{\"range\":" + lls_range(f.text, h) + ",\"newText\":" + lls_q(nw) + "}", acc))
+fn lls_edits(st, xs, nw, acc) = match xs
+    Nil        => lls_comma(acc)
+    Cons(x, t) => lls_edits(st, t, nw, Cons(lls_q(lls_uriof(st, x.f.path)) + ":[" + lls_edits1(x.f, x.ts, nw, Nil) + "]", acc))
+fn lls_rename(st, q, f, w) =
+    let nw = (lj_path2(q, "params", "newName")).text in
+    if w.k != "local" and w.k != "decl" then
+        lls_bad(st, q, "there is no name of yours here")
+    else if not lls_goodname(w.t.t, nw) then
+        lls_bad(st, q, "'" + nw + "' cannot be the new name: a name has letters, digits and _, is no word of the language, and keeps its first letter small or capital")
+    else if w.k == "local" and lls_b_count(w.bs, w.b.t, 0) > 1 then
+        lls_bad(st, q, "'" + w.b.t + "' is given more than once in this function: which of them is meant in each place is not certain enough to change them")
+    else if w.k == "decl" and lls_lib(st, w.d.p) then
+        lls_bad(st, q, "'" + w.d.n + "' belongs to the standard library")
+    else
+        let r = lls_everywhere(st, f, w) in
+        let k = (if w.k == "local" then (if lls_named(w.g.ts, nw) then f.path else "") else lls_taken(r.xs, nw)) in
+        if k != "" then lls_bad(r.st, q, "'" + nw + "' is already a name in " + k) else lls_ok(r.st, q, "{\"changes\":{" + lls_edits(r.st, r.xs, nw, Nil) + "}" + "}")
+fn lls_canrename(st, f, w) =
+    if w.k == "local" or (w.k == "decl" and not lls_lib(st, w.d.p)) then
+        "{\"range\":" + lls_range(f.text, w.t) + ",\"placeholder\":" + lls_q(w.t.t) + "}"
+    else
+        "null"
+
+## --- completion and the signature of a call -----------------------------------------------------------------------------
+fn lls_back(s, i) = if i > 0 and lls_idc(ord_at(s, i - 1)) then lls_back(s, i - 1) else i
+fn lls_item(n, kind, sig, doc) = {n: n, j: "{\"label\":" + lls_q(n) + ",\"kind\":" + str(kind) + (if sig == "" then "" else ",\"detail\":" + lls_q(lls_clip(sig, 300))) + (if doc == "" then "" else ",\"documentation\":{\"kind\":\"markdown\",\"value\":" + lls_q(lls_clip(doc, 1000)) + "}") + "}"}
+fn lls_kind(k) =
+    if k == "fn" or k == "law" then
+        3
+    else if k == "const" then
+        21
+    else if k == "type" then
+        22
+    else if k == "variant" then
+        20
+    else
+        6
+## r: {seen, xs, n}: one item per name, those that begin with pre
+fn lls_put(r, pre, it) =
+    if slice(it.n, 0, count(pre)) != pre or r.n >= 400 or map_has(r.seen, it.n) == 1 then
+        r
+    else
+        {seen: map_put(r.seen, it.n, 1), xs: Cons(it.j, r.xs), n: r.n + 1}
+fn lls_c_decls(ds, priv_too, pre, r) = match ds
+    Nil        => r
+    Cons(d, t) => lls_c_decls(t, priv_too, pre, if slice(d.n, 0, count(pre)) != pre or d.pv == 1 and priv_too == 0 or priv_too == 0 and slice(d.n, 0, 5) == "test_" then r else lls_put(r, pre, lls_item(d.n, lls_kind(d.k), d.sig, d.doc)))
+fn lls_c_binds(bs, o, pre, r) = match bs
+    Nil        => r
+    Cons(b, t) => lls_c_binds(t, o, pre, if b.o >= o then r else lls_put(r, pre, lls_item(b.t, 6, "", "")))
+fn lls_c_uses(st, us, pre, r) = match us
+    Nil        => r
+    Cons(u, t) => lls_c_uses(st, t, pre, lls_put(lls_c_decls(lls_onlyof((lls_get(st, u.p)).decls, u.only), 0, pre, r), pre, lls_item(u.as, 9, "use " + u.name, "")))
+fn lls_onlyof(ds, only) = if lls_isnil(only) then ds else lls_onlyof1(ds, only)
+fn lls_onlyof1(ds, only) = match ds
+    Nil        => Nil
+    Cons(d, t) => if lls_has(only, d.n) then Cons(d, lls_onlyof1(t, only)) else lls_onlyof1(t, only)
+fn lls_c_ref(rs, pre, r) = match rs
+    Nil        => r
+    Cons(h, t) => lls_c_ref(t, pre, if slice(h.n, 0, count(pre)) != pre then r else lls_put(r, pre, lls_item(h.n, 3, h.sig, h.doc)))
+fn lls_c_words(ws, pre, r) = match ws
+    Nil        => r
+    Cons(h, t) => lls_c_words(t, pre, if h == "" then r else lls_put(r, pre, lls_item(h, 14, "", "")))
+## the fields that the records of this file have
+fn lls_c_fields(ts, p1, pre, r) = match ts
+    Nil        => r
+    Cons(h, t) => lls_c_fields(t, h, pre, if h.k == 0 and lls_label({t: h, p1: p1, p2: p1, nx: lls_hd(t)}) then lls_put(r, pre, lls_item(h.t, 5, "", "")) else r)
+fn lls_c_fsegs(gs, pre, r) = match gs
+    Nil        => r
+    Cons(g, t) => lls_c_fsegs(t, pre, lls_c_fields(g.ts, lls_tk0(), pre, r))
+fn lls_c_mods(names, lib, pre, r) = match names
+    Nil        => r
+    Cons(h, t) => lls_c_mods(t, lib, pre, if str_find(h, ".src", count(h) - 4) < 0 and str_find(h, ".lume", count(h) - 5) < 0 then r else lls_put(r, pre, lls_item(lib + lls_stem(h), 9, "", "")))
+fn lls_complete(st, f, o) =
+    let s = f.text in
+    let b = lls_bol(s, o) in
+    let i = lls_back(s, o) in
+    let pre = slice(s, i, o) in
+    let r0 = {seen: map_new(), xs: Nil, n: 0} in
+    let r = if slice(s, b, b + 4) == "use " and str_find(slice(s, b, o), "(", 0) < 0 then let typed = slice(s, b + 4, o) in let near = lls_c_mods(str_lines(fs_read_dir(lls_dir(f.path))), "", typed, r0) in lls_c_mods(str_lines(fs_read_dir(st.env.root + "/compiler/stage1")), "std/", typed, near) else if i > b and ord_at(s, i - 1) == 46 then let a = lls_back(s, i - 1) in let u = lls_useas(f.uses, slice(s, a, i - 1)) in if u.name != "" then lls_c_decls((lls_get(st, u.p)).decls, 0, pre, r0) else lls_c_fsegs(f.segs, pre, r0) else let g = lls_segat(f.segs, o) in let r1 = lls_c_decls(f.decls, 1, pre, lls_c_binds(lls_binds(g), i, pre, r0)) in let r2 = lls_c_ref(st.env.ref, pre, lls_c_uses(st, f.uses, pre, r1)) in lls_c_words(lls_split("if then else let in var mut match not own with spawn do defer comptime fn pub priv use type const law print requires ensures and or true false for enum extern", 32, 0, 0, Nil), pre, r2) in
+    "{\"isIncomplete\":" + (if r.n >= 400 then "true" else "false") + ",\"items\":[" + lls_comma(r.xs) + "]}"
+## the call around offset o: {h, n}: its name as lls_at gives it, and how many commas were met; stack of the open brackets
+fn lls_call(ts, o, p1, p2, stk) = match ts
+    Nil        => stk
+    Cons(h, t) => if h.o >= o then
+            stk
+        else if h.k != 1 then
+            lls_call(t, o, h, p1, stk)
+        else if h.t == "(" or h.t == "[" or h.t == "{" then
+            lls_call(t, o, h, p1, Cons({f: if h.t == "(" and p1.k == 0 then p1.o else 0 - 1, n: 0}, stk))
+        else if h.t == ")" or h.t == "]" or h.t == "}" then
+            lls_call(t, o, h, p1, lls_tl(stk))
+        else if h.t == "," then
+            lls_call(t, o, h, p1, lls_bump(stk))
+        else
+            lls_call(t, o, h, p1, stk)
+fn lls_bump(stk) = match stk
+    Nil        => Nil
+    Cons(h, t) => Cons({h with n: h.n + 1}, t)
+fn lls_incall(stk) = match stk
+    Nil        => {f: 0 - 1, n: 0}
+    Cons(h, t) => if h.f >= 0 then h else lls_incall(t)
+## the parameters as written in a signature, one label each
+fn lls_pars(ts, d, b, s, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h.k != 1 then
+            lls_pars(t, d, if b < 0 then h.o else b, s, acc)
+        else
+            let e = if h.t == "(" or h.t == "[" or h.t == "{" then d + 1 else if h.t == ")" or h.t == "]" or h.t == "}" then d - 1 else d in
+            if h.t == "," and d == 1 or e == 0 then
+                let a = if b < 0 then acc else Cons("{\"label\":" + lls_q(str_trim(slice(s, b, h.o))) + "}", acc) in
+                if e == 0 then
+                    a
+                else
+                    lls_pars(t, e, 0 - 1, s, a)
+            else
+                lls_pars(t, e, if b < 0 and d > 0 then h.o else b, s, acc)
+fn lls_sighelp(st, f, o) =
+    let g = lls_segat(f.segs, o) in
+    let c = lls_incall(lls_call(g.ts, o, lls_tk0(), lls_tk0(), Nil)) in
+    if c.f < 0 then
+        "null"
+    else
+        let w = lls_what(st, f, c.f) in
+        let sig = if w.k == "decl" then w.d.sig else if w.k == "builtin" then (lls_ref(st.env.ref, w.t.t)).sig else "" in
+        let doc = if w.k == "decl" then w.d.doc else if w.k == "builtin" then (lls_ref(st.env.ref, w.t.t)).doc else "" in
+        if sig == "" or str_find(sig, "(", 0) < 0 then
+            "null"
+        else
+            "{\"signatures\":[{\"label\":" + lls_q(sig) + ",\"documentation\":" + lls_q(lls_clip(doc, 1000)) + ",\"parameters\":[" + lls_comma(lls_pars(lls_paren(lls_toks(sig), 3), 0, 0 - 1, sig, Nil)) + "]}],\"activeSignature\":0,\"activeParameter\":" + str(c.n) + "}"
+
+## --- the names of a file and of the folders -----------------------------------------------------------------------------
+fn lls_symkind(k) =
+    if k == "fn" or k == "law" then
+        12
+    else if k == "const" then
+        14
+    else if k == "type" then
+        23
+    else if k == "variant" then
+        22
+    else
+        13
+fn lls_trimend(s, e) = if e > 0 and ord_at(s, e - 1) <= 32 then lls_trimend(s, e - 1) else e
+fn lls_symbols(s, ds, acc) = match ds
+    Nil        => lls_comma(acc)
+    Cons(d, t) => lls_symbols(s, t, if d.k == "variant" then acc else Cons("{\"name\":" + lls_q(d.n) + ",\"detail\":" + lls_q(lls_clip(d.sig, 120)) + ",\"kind\":" + str(lls_symkind(d.k)) + ",\"range\":{\"start\":" + lls_pos(lls_lineof(s, d), 0) + ",\"end\":" + lls_place(s, lls_declend(s, d.e, d.at)) + "},\"selectionRange\":" + lls_range(s, lls_dtok(d)) + (if d.k != "type" then "" else ",\"children\":[" + lls_kids(s, t, d, Nil) + "]") + "}", acc))
+fn lls_kids(s, ds, p, acc) = match ds
+    Nil        => lls_comma(acc)
+    Cons(d, t) => if d.k != "variant" or d.o != p.o then
+            lls_comma(acc)
+        else
+            let r = lls_range(s, lls_dtok(d)) in
+            lls_kids(s, t, p, Cons("{\"name\":" + lls_q(d.n) + ",\"kind\":22,\"range\":" + r + ",\"selectionRange\":" + r + "}", acc))
+fn lls_lineof(s, d) = d.l - lls_countnl(s, d.o, d.at, 0)
+## the end of a declaration: the comments after it belong to the next one
+fn lls_declend(s, e0, lo) =
+    let e = lls_trimend(s, e0) in
+    let b = lls_bol(s, e) in
+    if b > lo and ord_at(s, b) == 35 then
+        lls_declend(s, b, lo)
+    else
+        e
+fn lls_folds(s, gs, acc) = match gs
+    Nil        => lls_comma(acc)
+    Cons(g, t) => let a = (lls_hd(g.ts)).l in
+        let z = a + lls_countnl(s, g.o, lls_declend(s, g.e, g.o), 0) in
+        lls_folds(s, t, if z > a then Cons("{\"startLine\":" + str(a) + ",\"endLine\":" + str(z) + "}", acc) else acc)
+fn lls_fetchall(st, ps) = match ps
+    Nil        => st
+    Cons(p, t) => lls_fetchall(lls_fetch(st, p), t)
+fn lls_wssym(st, ps, want, acc) = match ps
+    Nil        => acc
+    Cons(p, t) => let f = lls_get(st, p) in lls_wssym(st, t, want, lls_wssym1(st, f, f.decls, want, acc))
+fn lls_wssym1(st, f, ds, want, acc) = match ds
+    Nil        => acc
+    Cons(d, t) => lls_wssym1(st, f, t, want, if acc.n >= 500 or str_find(lls_lower(d.n, 0, count(d.n), strb_new()), want, 0) < 0 then acc else {n: acc.n + 1, xs: Cons("{\"name\":" + lls_q(d.n) + ",\"kind\":" + str(lls_symkind(d.k)) + ",\"containerName\":" + lls_q(lls_stem(f.path)) + ",\"location\":" + lls_loc(st, f, lls_dtok(d)) + "}", acc.xs)})
+fn lls_workspace(st, q) =
+    let w = (lj_path2(q, "params", "query")).text in
+    let ps = lls_cat(lls_docpaths(st), lls_wsfiles(st, st.ws, Nil)) in
+    let s2 = lls_fetchall({st with stale: 1}, ps) in
+    lls_ok({s2 with stale: 0}, q, "[" + lls_comma((lls_wssym(s2, lls_nodup(ps, map_new(), Nil), lls_lower(w, 0, count(w), strb_new()), {n: 0, xs: Nil})).xs) + "]")
+fn lls_nodup(ps, seen, acc) = match ps
+    Nil        => lls_rev(acc, Nil)
+    Cons(p, t) => if map_has(seen, lls_key(p)) == 1 then
+            lls_nodup(t, seen, acc)
+        else
+            lls_nodup(t, map_put(seen, lls_key(p), 1), Cons(p, acc))
+
+## --- formatting and actions ---------------------------------------------------------------------------------------------
+fn lls_tmpf(st, name) = st.env.tmp + "/" + name
+fn lls_format(st, q, f) =
+    let p = lls_tmpf(st, "format.src") in
+    let w = fs_write_sync(p, f.text) in
+    let rc = os_run_capture_timeout(os_arg_at(0), Cons("fmt", Cons("--stdout", Cons(p, Nil))), lls_tmpf(st, "format.out"), lls_tmpf(st, "format.err"), 120000) in
+    let nw = fs_read_file(lls_tmpf(st, "format.out")) in
+    if rc != 0 or nw == "" then
+        lls_bad(st, q, "the text cannot be read as Lume yet: see its errors")
+    else if nw == f.text then
+        lls_ok(st, q, "[]")
+    else
+        lls_ok(st, q, "[{\"range\":{\"start\":" + lls_pos(0, 0) + ",\"end\":" + lls_place(f.text, count(f.text)) + "},\"newText\":" + lls_q(nw) + "}]")
+## a function that is not there and that a module of the library has: the `use` that brings it
+fn lls_actions(st, f, ds, acc) = match ds
+    Nil        => lls_comma(acc)
+    Cons(d, t) => let nm = str_between((lj_get(d, "message")).text, "undefined function '", "'") in
+        lls_actions(st, f, t, if (lj_get(d, "code")).text != "R0200" or nm == "" then acc else let g = st.env.who in lls_act1(st, f, d, lls_whos(g(nm), 0, Nil), acc))
+fn lls_whos(s, i, acc) =
+    let a = str_find(s, "(use std/", i) in
+    if a < 0 then
+        lls_rev(acc, Nil)
+    else
+        let e = str_find(s, ")", a) in
+        if e < 0 then
+            lls_rev(acc, Nil)
+        else
+            lls_whos(s, e, Cons(slice(s, a + 5, e), acc))
+fn lls_act1(st, f, d, ms, acc) = match ms
+    Nil        => acc
+    Cons(m, t) => lls_act1(st, f, d, t, Cons("{\"title\":" + lls_q("Add `use " + m + "`") + ",\"kind\":\"quickfix\",\"diagnostics\":[" + lj_json(d) + "],\"edit\":{\"changes\":{" + lls_q(lls_uriof(st, f.path)) + ":[{\"range\":{\"start\":" + lls_pos(lls_useline(f), 0) + ",\"end\":" + lls_pos(lls_useline(f), 0) + "},\"newText\":" + lls_q("use " + m + "\n") + "}]" + "}" + "}" + "}", acc))
+## after the last `use`, or before the first declaration and its comment
+fn lls_useline(f) = let l = lls_lastuse(f.segs, 0 - 1) in if l >= 0 then l + 1 else match f.segs
+    Nil        => 0
+    Cons(g, t) => lls_countnl(f.text, 0, lls_upcom(f.text, g.o), 0)
+fn lls_upcom(s, o) =
+    if o <= 0 then
+        0
+    else
+        let b = lls_bol(s, o - 1) in
+        if ord_at(s, b) == 35 then
+            lls_upcom(s, b)
+        else
+            o
+fn lls_lastuse(gs, l) = match gs
+    Nil        => l
+    Cons(g, t) => let h = lls_hd(g.ts) in lls_lastuse(t, if h.t == "use" then h.l else l)
+
+## --- errors and warnings: `lume check` beside the server ----------------------------------------------------------------
+## want: the paths to check, each with the time from which it may begin; chk: the one that runs (pid 0: none)
+fn lls_nochk() = {pid: 0, path: "", ver: 0}
+fn lls_now() = os_monotonic_ns() / 1000000
+fn lls_want(st, path, ms) = {st with want: Cons({p: path, t: lls_now() + ms}, lls_unwant(st.want, path))}
+fn lls_unwant(xs, path) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.p == path then lls_unwant(t, path) else Cons(h, lls_unwant(t, path))
+fn lls_due(xs, now, best) = match xs
+    Nil        => best
+    Cons(h, t) => lls_due(t, now, if h.t <= now and (best.p == "" or h.t < best.t) then h else best)
+## the text that is not saved goes to files of the server; LUME_OVERLAY tells the check which text stands for which file
+fn lls_overlay(st, ds, i, acc) = match ds
+    Nil        => acc
+    Cons(d, t) => if d.save == 1 then
+            lls_overlay(st, t, i, acc)
+        else
+            let p = lls_tmpf(st, "open" + str(i) + ".src") in
+            let w = fs_write_sync(p, d.text) in
+            lls_overlay(st, t, i + 1, acc + d.path + "\t" + p + "\n")
+fn lls_start(st, path) =
+    let ds = map_fold(st.docs, Nil, fn(acc, k, v) => Cons(v, acc)) in
+    let e = os_setenv("LUME_OVERLAY", lls_overlay(st, ds, 0, "")) in
+    let pid = os_spawn_capture(os_arg_at(0), Cons("check", Cons("--diagnostics", Cons(path, Nil))), lls_tmpf(st, "check.out"), lls_tmpf(st, "check.err")) in
+    let e2 = os_setenv("LUME_OVERLAY", "") in
+    let d = map_get_or(st.docs, lls_key(path), lls_nodoc()) in
+    {{st with want: lls_unwant(st.want, path)} with chk: {pid: (if pid > 0 then pid else 0), path: path, ver: d.ver}}
+fn lls_ended(pid) = let b = buf_new(8) in let r = (unsafe sys_call(61, pid, buf_addr(b), 1, 0, 0)) in r != 0
+fn lls_tick(st) =
+    if st.chk.pid > 0 then
+        (if lls_ended(st.chk.pid) then lls_told({st with chk: lls_nochk()}, st.chk) else st)
+    else
+        let w = lls_due(st.want, lls_now(), {p: "", t: 0}) in
+        if w.p == "" then st else if (map_get_or(st.docs, lls_key(w.p), lls_nodoc())).uri == "" then {st with want: lls_unwant(st.want, w.p)} else lls_start(st, w.p)
+## one diagnostic of the protocol; the place of the compiler is a line and a byte column from 1
+## (an end one column after the start is a place and not a word: the word that is there is marked)
+fn lls_diag(s, l, c, el, ec, sev, code, msg) =
+    let n = count(s) in
+    let a = lls_line(s, n, 0, l - 1) in
+    let o = lls_least(a + c - 1, lls_eol(s, n, a)) in
+    let b = lls_line(s, n, 0, el - 1) in
+    let z = lls_least(b + ec - 1, lls_eol(s, n, b)) in
+    let e = if z > o + 1 then z else lls_grow(s, n, o) in
+    "{\"range\":{\"start\":" + lls_place(s, o) + ",\"end\":" + lls_place(s, e) + "},\"severity\":" + str(sev) + ",\"source\":\"lume\",\"code\":" + lls_q(code) + ",\"message\":" + lls_q(msg) + "}"
+fn lls_grow(s, n, o) =
+    let e = lls_ide(s, n, o) in
+    if e > o then
+        e
+    else if o < n and ord_at(s, o) != 10 then
+        o + 1
+    else
+        o
+fn lls_least(a, b) = if a < b then a else b
+fn lls_textof(st, path) =
+    let d = map_get_or(st.docs, lls_key(path), lls_nodoc()) in
+    if d.uri != "" then
+        d.text
+    else if fs_path_exists(path) == 1 then
+        fs_read_file(path)
+    else
+        ""
+fn lls_one(n) = if n < 1 then 1 else n
+fn lls_errs(st, path, ds, acc) = match ds
+    Nil        => acc
+    Cons(d, t) => let sp = lj_get(d, "span") in
+        let file = (lj_get(d, "file")).text in
+        let p = if file == "" then path else lls_abs(st.env.cwd, file) in
+        let l = lls_one((lj_get(d, "line")).num) in
+        let c = lls_one((lj_get(d, "col")).num) in
+        let el = (lj_get(sp, "end_line")).num in
+        let j = lls_diag(lls_textof(st, p), l, c, if el < l then l else el, lls_one((lj_get(sp, "end_col")).num), if (lj_get(d, "severity")).text == "warning" then 2 else 1, (lj_get(d, "code")).text, (lj_get(d, "message")).text) in
+        lls_errs(st, path, t, Cons({p: p, j: j}, acc))
+## a warning is a line "FILE:LINE:COL: lume: warning [CODE]: .." of the standard error
+fn lls_warns(st, ls, acc) = match ls
+    Nil        => acc
+    Cons(l, t) => let i = str_find(l, ": lume: warning [", 0) in
+        if i < 0 then
+            lls_warns(st, t, acc)
+        else
+            let h = slice(l, 0, i) in
+            let b = str_find_last(h, ":") in
+            let a = if b < 0 then 0 - 1 else str_find_last(slice(h, 0, b), ":") in
+            if a <= 0 then
+                lls_warns(st, t, acc)
+            else
+                let p = lls_abs(st.env.cwd, slice(h, 0, a)) in
+                let code = str_between(l, "warning [", "]") in
+                lls_warns(st, t, Cons({p: p, j: lls_diag(lls_textof(st, p), lls_one(toint(slice(h, a + 1, b))), lls_one(toint(slice(h, b + 1, count(h)))), 1, 1, 2, code, str_after(l, code + "]: "))}, acc))
+fn lls_files(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lls_files(t, if lls_hasp(acc, h.p) then acc else Cons(h.p, acc))
+fn lls_hasp(ps, p) = match ps
+    Nil        => false
+    Cons(h, t) => lls_key(h) == lls_key(p) or lls_hasp(t, p)
+fn lls_ofp(xs, p, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lls_ofp(t, p, if lls_key(h.p) == lls_key(p) then Cons(h.j, acc) else acc)
+fn lls_publish(st, ps, xs) = match ps
+    Nil        => st
+    Cons(p, t) => let s2 = lls_send(st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + lls_q(lls_uriof(st, p)) + ",\"diagnostics\":[" + str_join(lls_ofp(xs, p, Nil), ",") + "]}" + "}") in
+        lls_publish(s2, t, xs)
+## what the last check of this file said of others and no longer says is taken back
+fn lls_old(xs, path, now) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.from == path and not lls_hasp(now, h.p) then
+            Cons(h.p, lls_old(t, path, now))
+        else
+            lls_old(t, path, now)
+fn lls_pubs(xs, path, now) = match now
+    Nil        => lls_pubs0(xs, path)
+    Cons(h, t) => Cons({from: path, p: h}, lls_pubs(xs, path, t))
+fn lls_pubs0(xs, path) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.from == path then lls_pubs0(t, path) else Cons(h, lls_pubs0(t, path))
+fn lls_told(st, c) =
+    let d = map_get_or(st.docs, lls_key(c.path), lls_nodoc()) in
+    if d.uri == "" or d.ver != c.ver then
+        st
+    else
+        let o = fs_read_file(lls_tmpf(st, "check.out")) in
+        let er = fs_read_file(lls_tmpf(st, "check.err")) in
+        let r = lj_parse(str_trim(o)) in
+        let xs0 = lls_warns(st, str_lines(er), Nil) in
+        let xs = (if r.ok == 1 then lls_errs(st, c.path, (lj_get(r, "diagnostics")).items, xs0) else Cons({p: c.path, j: lls_diag(d.text, 1, 1, 1, 1, 1, "", str_trim(if str_trim(er) == "" then "lume check gave no answer" else er))}, xs0)) in
+        let fs = lls_files(xs, Cons(c.path, Nil)) in
+        let s2 = lls_publish(st, lls_cat(fs, lls_old(st.pub, c.path, fs)), xs) in
+        {{s2 with pub: lls_pubs(st.pub, c.path, fs)} with proofs: map_put(st.proofs, lls_key(c.path), {ver: c.ver, xs: (lj_get(r, "proofs")).items})}
+## a server whose input is a file answers one request after the other: the check is waited for
+fn lls_drain(st) =
+    if st.chk.pid == 0 and lls_isnil(st.want) then
+        st
+    else
+        let z = os_sleep_ms(10) in
+        lls_drain(lls_tick(st))
+
+## --- the messages --------------------------------------------------------------------------------------------------------
+fn lls_caps() = "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"documentFormattingProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}},\"serverInfo\":{\"name\":\"lume-lsp\"}}"
+fn lls_roots(st, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lls_roots(st, t, Cons(lls_abs(st.env.cwd, lls_path((lj_get(h, "uri")).text)), acc))
+fn lls_init(st, q) =
+    let fo = lj_path2(q, "params", "workspaceFolders") in
+    let ru = (lj_path2(q, "params", "rootUri")).text in
+    let ws = (if not lls_isnil(fo.items) then lls_roots(st, fo.items, Nil) else if ru != "" then Cons(lls_abs(st.env.cwd, lls_path(ru)), Nil) else Nil) in
+    lls_ok({st with ws: ws}, q, lls_caps())
+fn lls_edit(s, cs) = match cs
+    Nil        => s
+    Cons(c, t) => let r = lj_get(c, "range") in
+        let nw = (lj_get(c, "text")).text in
+        lls_edit(if r.kind != "object" then nw else slice(s, 0, lls_off(s, lj_get(r, "start"))) + nw + slice(s, lls_off(s, lj_get(r, "end")), count(s)), t)
+fn lls_ver(st) = map_fold(st.docs, 0, fn(acc, k, v) => if v.ver > acc then v.ver else acc) + 1
+fn lls_setdoc(st, d) = {st with docs: map_put(st.docs, lls_key(d.path), d)}
+fn lls_nosaved(p, s) = if fs_path_exists(p) == 1 and fs_read_file(p) == s then 1 else 0
+fn lls_opened(st, q) = let td = lj_path2(q, "params", "textDocument") in let u = (lj_get(td, "uri")).text in let p0 = lls_path(u) in if p0 == "" then st else let p = lls_abs(st.env.cwd, p0) in let s = (lj_get(td, "text")).text in lls_want({lls_setdoc(st, {uri: u, path: p, text: s, ver: lls_ver(st), save: lls_nosaved(p, s)}) with stale: 1}, p, 0)
+fn lls_docof(st, q) =
+    let p = lls_path((lj_path3(q, "params", "textDocument", "uri")).text) in
+    if p == "" then
+        lls_nodoc()
+    else
+        map_get_or(st.docs, lls_key(lls_abs(st.env.cwd, p)), lls_nodoc())
+fn lls_changed(st, q) = let d = lls_docof(st, q) in if d.uri == "" then st else let s = lls_edit(d.text, (lj_path2(q, "params", "contentChanges")).items) in lls_want(lls_setdoc(st, {{{d with text: s} with ver: lls_ver(st)} with save: 0}), d.path, 400)
+fn lls_saved(st, q) = let d = lls_docof(st, q) in if d.uri == "" then st else lls_want({lls_setdoc(st, {d with save: lls_nosaved(d.path, d.text)}) with stale: 1}, d.path, 0)
+fn lls_closed(st, q) = let d = lls_docof(st, q) in if d.uri == "" then st else let s2 = lls_publish(st, Cons(d.path, Nil), Nil) in {{s2 with docs: map_remove(s2.docs, lls_key(d.path))} with stale: 1}
+## a question about a place of an open file
+fn lls_ask(st0, q, m) =
+    let d = lls_docof(st0, q) in
+    if d.uri == "" then
+        lls_ok(st0, q, "null")
+    else
+        let st = lls_load(st0, d.path) in
+        let f = lls_get(st, d.path) in
+        if m == "documentSymbol" then
+            lls_ok(st, q, "[" + lls_symbols(f.text, f.decls, Nil) + "]")
+        else if m == "foldingRange" then
+            lls_ok(st, q, "[" + lls_folds(f.text, f.segs, Nil) + "]")
+        else if m == "formatting" then
+            lls_format(st, q, f)
+        else if m == "codeAction" then
+            lls_ok(st, q, "[" + lls_actions(st, f, (lj_path3(q, "params", "context", "diagnostics")).items, Nil) + "]")
+        else
+            let o = lls_off(f.text, lj_path2(q, "params", "position")) in
+            lls_ask2(st, q, m, f, o)
+fn lls_ask2(st, q, m, f, o) =
+    if m == "completion" then
+        lls_ok(st, q, lls_complete(st, f, o))
+    else if m == "signatureHelp" then
+        lls_ok(st, q, lls_sighelp(st, f, o))
+    else
+        let w = lls_what(st, f, o) in
+        if m == "hover" then
+            lls_ok(st, q, lls_hover(st, f, w))
+        else if m == "definition" then
+            lls_ok(st, q, lls_defn(st, f, w))
+        else if m == "references" then
+            lls_refs(st, q, f, w)
+        else if m == "documentHighlight" then
+            lls_ok(st, q, lls_highlight(st, f, w))
+        else if m == "prepareRename" then
+            lls_ok(st, q, lls_canrename(st, f, w))
+        else if m == "rename" then
+            lls_rename(st, q, f, w)
+        else
+            lls_unknown(st, q, "textDocument/" + m)
+fn lls_unknown(st, q, m) =
+    if (lj_get(q, "id")).kind == "missing" then
+        st
+    else
+        lls_send(st, li_lsp_error(li_id(q), 0 - 32601, "method not found: " + m))
+fn lls_handle(st, q) =
+    let m = (lj_get(q, "method")).text in
+    if m == "initialize" then
+        lls_init(st, q)
+    else if m == "textDocument/didOpen" then
+        lls_opened(st, q)
+    else if m == "textDocument/didChange" then
+        lls_changed(st, q)
+    else if m == "textDocument/didSave" then
+        lls_saved(st, q)
+    else if m == "textDocument/didClose" then
+        lls_closed(st, q)
+    else if m == "workspace/didChangeWatchedFiles" then
+        {st with stale: 1}
+    else if m == "workspace/symbol" then
+        lls_workspace(st, q)
+    else if m == "shutdown" then
+        {lls_ok(st, q, "null") with down: 1}
+    else if slice(m, 0, 13) == "textDocument/" then
+        lls_ask(st, q, slice(m, 13, count(m)))
+    else if m == "" then
+        st
+    else
+        lls_unknown(st, q, m)
+## 1 when a message waits on the standard input
+## the standard input is a file: it has a position (lseek), a pipe and a terminal have none
+fn lls_isfile() = (unsafe sys_call(8, 0, 0, 1, 0, 0)) >= 0
+fn lls_epoll() = if lls_isfile() then 0 - 1 else lls_epoll1()
+fn lls_epoll1() =
+    let ep = (unsafe sys_call(291, 0, 0, 0, 0, 0)) in
+    let b = buf_new(12) in
+    let z = buf_set(b, 0, 1) in
+    let r = (unsafe sys_call(233, ep, 1, 0, buf_addr(b), 0)) in
+    if ep < 0 or r != 0 then
+        0 - 1
+    else
+        ep
+fn lls_input(st, ms) = let b = buf_new(12) in (unsafe sys_call(232, st.ep, buf_addr(b), 1, ms, 0)) > 0
+fn lls_loop(st) =
+    if st.ep < 0 then
+        lls_read(lls_drain(st))
+    else if st.chk.pid == 0 and lls_isnil(st.want) then
+        lls_read(st)
+    else if lls_input(st, 20) then
+        lls_read(st)
+    else
+        lls_loop(lls_tick(st))
+fn lls_read(st) =
+    let m = li_read_message() in
+    if m.eof == 1 then
+        lls_quit(st, 0)
+    else if m.ok == 0 then
+        let w = os_fd_write(2, "lume lsp: " + m.error + "\n") in lls_quit(st, 1)
+    else
+        let s1 = {st with framed: m.framed} in
+        let q = lj_parse(m.text) in
+        if q.ok == 0 then
+            lls_loop(lls_send(s1, li_lsp_error("null", 0 - 32700, q.text)))
+        else if (lj_get(q, "method")).text == "exit" then
+            lls_quit(s1, if s1.down == 1 then 0 else 1)
+        else
+            lls_loop(lls_handle(s1, q))
+fn lls_quit(st, code) =
+    let k = if st.chk.pid > 0 then os_kill(st.chk.pid, 9) else 0 in
+    let z = hio_remove_tree(st.env.tmp) in
+    code
+## env.ref comes as the text of the reference
+fn lls_serve(env) =
+    let m = hio_mkdir_p(env.tmp) in
+    let e = {env with ref: lls_rows(env.ref, Nil)} in
+    lls_loop({env: e, ws: Nil, docs: map_new(), idx: map_new(), stale: 0, framed: 0, down: 0, ep: lls_epoll(), chk: lls_nochk(), want: Nil, pub: Nil, proofs: map_new()})
+
+## --- tests ----------------------------------------------------------------------------------------------------------------
+fn lls_t_env() = {root: "/r", cwd: "/w", find: fn(d, n) => "", who: fn(n) => "", ref: lls_rows(Cons("| `count(xs)` | how many | stable |", Nil), Nil), tmp: ""}
+fn lls_t_st(path, s) =
+    let st = {env: lls_t_env(), ws: Nil, docs: map_new(), idx: map_new(), stale: 0, framed: 0, down: 0, ep: 0 - 1, chk: lls_nochk(), want: Nil, pub: Nil, proofs: map_new()} in
+    lls_load(lls_setdoc(st, {uri: lls_uri(path), path: path, text: s, ver: 1, save: 1}), path)
+fn lls_t_src() = "## adds\nfn add(a: int, b: int) -> int = a + b\ntype Shape = enum Dot | Box(int, int)\nfn area(s, scale) =\n    let k = scale * 2 in\n    match s\n        Dot       => 0\n        Box(w, h) => add(w * h, k)\nfn show(n) = \"area \{area(Box(n, 2), n)}, {{{{n}}}}\"\nprint show(3)\n"
+fn lls_t_what(s, word, nth) =
+    let st = lls_t_st("/w/a.src", s) in
+    let f = lls_get(st, "/w/a.src") in
+    lls_what(st, f, lls_t_nth(s, word, nth, 0))
+fn lls_t_nth(s, word, nth, i) =
+    let p = str_find(s, word, i) in
+    if nth == 0 then
+        p
+    else
+        lls_t_nth(s, word, nth - 1, p + 1)
+fn test_lls_names_are_bound() =
+    let s = lls_t_src() in
+    let a = lls_t_what(s, "k)", 0) in
+    let b = lls_t_what(s, "w * h", 0) in
+    let c = lls_t_what(s, "n, 2", 0) in
+    a.k == "local" and a.b.l == 4 and b.k == "local" and b.b.l == 7 and c.k == "local" and c.b.l == 8
+fn test_lls_declarations_are_found() =
+    let s = lls_t_src() in
+    let a = lls_t_what(s, "add(w", 0) in
+    let b = lls_t_what(s, "Box(n", 0) in
+    let c = lls_t_what(s, "area(Box", 0) in
+    a.k == "decl" and a.d.l == 1 and a.d.doc == "adds" and a.d.sig == "fn add(a: int, b: int) -> int" and b.d.k == "variant" and b.d.l == 2 and c.d.l == 3
+fn test_lls_unsafe_functions_are_declarations() =
+    let s = "fn one(a) = a\npub unsafe fn peek(at: int) -> int = at\nunsafe fn poke(b) = b\nfn go() = one(peek(1)) + poke(2)\n" in
+    let a = lls_t_what(s, "peek(1", 0) in
+    let b = lls_t_what(s, "poke(2", 0) in
+    let c = lls_t_what(s, "one(peek", 0) in
+    a.k == "decl" and a.d.l == 1 and a.d.sig == "unsafe fn peek(at: int) -> int" and b.k == "decl" and b.d.l == 2 and c.k == "decl" and c.d.l == 0
+fn test_lls_a_text_with_braces_is_no_hole() =
+    let st = lls_t_st("/w/a.src", lls_t_src()) in
+    let f = lls_get(st, "/w/a.src") in
+    let w = lls_what(st, f, lls_t_nth(f.text, "n) = ", 0, 0)) in
+    w.k == "local" and lls_len(lls_locals(w), 0) == 3
+fn test_lls_uses_are_counted() =
+    let st = lls_t_st("/w/a.src", lls_t_src()) in
+    let f = lls_get(st, "/w/a.src") in
+    lls_len(lls_uses_of(st, f, lls_top(st, f, "Box")), 0) == 3 and lls_len(lls_uses_of(st, f, lls_top(st, f, "add")), 0) == 2
+fn test_lls_paths_and_places() = lls_abs("/w", "a/./b/../c.src") == "/w/a/c.src" and lls_path("file:///c%3A/x%20y.src") == "c:/x y.src" and lls_uri("C:/x y.src") == "file:///C%3A/x%20y.src" and lls_path(lls_uri("/a b/c.src")) == "/a b/c.src" and lls_u16("aé😀b", 0, 8, 0) == 5 and lls_u8("aé😀b", 8, 0, 4) == 7
+fn test_lls_the_call_around_a_place() =
+    let s = lls_t_src() in
+    let st = lls_t_st("/w/a.src", s) in
+    let f = lls_get(st, "/w/a.src") in
+    let r = lls_sighelp(st, f, str_find(s, "k)", 0)) in
+    str_contains(r, "\"activeParameter\":1") == 1 and str_contains(r, "\{\"label\":\"b: int\"}") == 1

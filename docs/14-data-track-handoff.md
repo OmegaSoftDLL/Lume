@@ -49,7 +49,7 @@ merged. Work after D3 has not been defined; follow Ricardo's direction on what c
   field names, comparison types, join key compatibility, join output fields/types, and group
   output fields/types. Query result expressions are known as table[Row] or table[Out] by the
   gradual checker.
-- Tests: compiler/stage1/query_test.src, tests/conformance/stage1/query_native.expected,
+- Tests: tests/conformance/stage1/query_test.src, tests/conformance/stage1/query_native.expected,
   and added coverage in bootstrap/lume0/tests/run.sh. Coverage runs interpreter and native
   assembly, validates query results, accepts valid typed query calls, and rejects unknown fields,
   incompatible comparison types, and incompatible join-key types.

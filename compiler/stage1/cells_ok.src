@@ -1,0 +1,186 @@
+## cells_ok.src -- the tests of std/cells: cells that are killed, that fail, that hang, that lie, that say too much. The box has its own: scripts/cells_selftest.src
+use std/cells
+
+type Msg = enum Add(n: int) | Get | Slow(ms: int) | Die | Boom | Big(n: int) | Lie | Pid
+
+fn co_take(n, m) = match m
+    Add(d)   => cells_reply(n + d, n + d)
+    Get      => cells_reply(n, n)
+    Slow(ms) => let z = os_sleep_ms(ms) in cells_reply(n, 0 - ms)
+    Die      => let z = os_kill(os_getpid(), 9) in cells_reply(n, 0)
+    Boom     => ctfail("boom at " + str(n))
+    Big(k)   => cells_reply(n, buf_new(k))
+    Lie      => cells_reply(n, "a text")
+    Pid      => cells_reply(n, os_getpid())
+fn co_kind(name) = cells_kind(name, |z| 0, co_take)
+fn co_add(b, name, k) = if k == 0 then 0 else let r = cells_ask(b, name, Add(1), 10000) in co_add(b, name, k - 1)
+fn co_done(b, ok) = let z = cells_close(b) in ok
+
+fn test_cells_keep_their_own_state() =
+    let b = cells_open(cells_options(), [co_kind("a"), co_kind("b")]) in
+    let x = cells_ask(b, "a", Add(5), 10000) in
+    let y = cells_ask(b, "a", Add(2), 10000) in
+    let z = cells_ask(b, "b", Get, 10000) in
+    co_done(b, x.ok and x.v == 5 and y.v == 7 and z.ok and z.v == 0)
+fn test_cells_called_by_their_kind() =
+    let k = co_kind("a") in
+    let b = cells_open(cells_options(), [k]) in
+    let i = cells_tell(b, k, Add(3)) in
+    let r = cells_next(b, 10000) in
+    let s = cells_call(b, k, Add(4), 10000) in
+    co_done(b, r.id == i and r.v == 3 and s.ok and s.v == 7)
+fn test_cells_values_of_every_kind_come_back() =
+    let b = cells_open(cells_options(), [cells_kind("echo", |z| 0, |s, m| cells_reply(s, m))]) in
+    let v = {a: [1, 2, 3], t: "a longer text than seven bytes", big: 9000000000000000000, m: Add(4), f: f64("1.5")} in
+    let r = cells_ask(b, "echo", v, 10000) in
+    co_done(b, r.ok and r.v == v)
+fn test_cells_killed_in_the_middle_of_an_answer() =
+    let b = cells_open(cells_options(), [co_kind("a"), co_kind("b")]) in
+    let p = cells_ask(b, "a", Add(9), 10000) in
+    let q = cells_ask(b, "b", Add(3), 10000) in
+    let k = cells_look(b, "a").pid in
+    let id = cells_send(b, "a", Slow(5000)) in
+    let w = os_sleep_ms(200) in
+    let z = os_kill(k, 9) in
+    let r = cells_next(b, 10000) in
+    let again = cells_ask(b, "a", Get, 10000) in
+    let other = cells_ask(b, "b", Get, 10000) in
+    let l = cells_look(b, "a") in
+    co_done(b, r.id == id and not r.ok and r.err == "the cell ended" and again.ok and again.v == 0 and other.v == 3 and l.ends == 1 and l.pid != k and cells_look(b, "b").ends == 0)
+fn test_cells_a_failure_is_told_and_what_waited_is_done() =
+    let b = cells_open(cells_options(), [co_kind("a")]) in
+    let s = cells_ask(b, "a", Add(4), 10000) in
+    let i = cells_send(b, "a", Boom) in
+    let j = cells_send(b, "a", Add(1)) in
+    let r = cells_next(b, 10000) in
+    let t = cells_next(b, 10000) in
+    co_done(b, r.id == i and not r.ok and r.err == "boom at 4" and t.id == j and t.ok and t.v == 1)
+fn test_cells_a_late_answer_is_nobodys() =
+    let b = cells_open(cells_options(), [co_kind("a")]) in
+    let z = cells_ask(b, "a", Get, 10000) in
+    let r = cells_ask(b, "a", Slow(700), 100) in
+    let s = cells_ask(b, "a", Add(6), 10000) in
+    let n = cells_next(b, 300) in
+    co_done(b, not r.ok and r.err == "no answer in 100 ms" and s.ok and s.v == 6 and n.id == 0 and cells_look(b, "a").ends == 0)
+fn test_cells_one_that_hangs_is_ended() =
+    let b = cells_open(cells_options(), [{co_kind("a") with most: 300}]) in
+    let t = os_monotonic_ns() in
+    let r = cells_ask(b, "a", Slow(60000), 20000) in
+    let took = (os_monotonic_ns() - t) / 1000000 in
+    let s = cells_ask(b, "a", Get, 10000) in
+    co_done(b, not r.ok and r.err == "the message took more than 300 ms" and took < 15000 and s.ok)
+fn test_cells_too_much_is_refused_on_both_sides() =
+    let b = cells_open({cells_options() with size: 100000}, [co_kind("a"), cells_kind("e", |z| 0, |s, m| cells_reply(s, 0))]) in
+    let i = cells_ask(b, "e", buf_new(200000), 10000) in
+    let o = cells_ask(b, "a", Big(200000), 10000) in
+    let s = cells_ask(b, "a", Get, 10000) in
+    co_done(b, not i.ok and str_find(i.err, "the most is 100000", 0) > 0 and not o.ok and str_find(o.err, "the most is 100000", 0) > 0 and s.ok and cells_look(b, "e").ends == 0)
+fn test_cells_large_both_ways() =
+    let b = cells_open(cells_options(), [cells_kind("echo", |z| 0, |s, m| cells_reply(s, m))]) in
+    let v = buf_set(buf_set(buf_new(6000000), 5999999, 77), 0, 5) in
+    let i = cells_send(b, "echo", v) in
+    let j = cells_send(b, "echo", v) in
+    let r = cells_next(b, 60000) in
+    let s = cells_next(b, 60000) in
+    co_done(b, r.id == i and s.id == j and r.ok and s.ok and buf_len(s.v) == 6000000 and buf_get(s.v, 5999999) == 77 and buf_get(s.v, 0) == 5)
+fn test_cells_contracts() =
+    let k = {co_kind("a") with takes: |m| m != Add(0 - 1), gives: |m, a| a != "a text"} in
+    let b = cells_open(cells_options(), [k]) in
+    let r = cells_ask(b, "a", Add(0 - 1), 10000) in
+    let s = cells_ask(b, "a", Lie, 10000) in
+    let t = cells_ask(b, "a", Get, 10000) in
+    co_done(b, r.err == "the message breaks the contract of the cell" and s.err == "the answer breaks the contract of the cell" and t.ok and t.v == 0)
+fn test_cells_that_ends_too_often_stays_down() =
+    let b = cells_open({cells_options() with tries: 3}, [co_kind("a"), co_kind("b")]) in
+    let x = cells_ask(b, "a", Die, 10000) in
+    let y = cells_ask(b, "a", Die, 10000) in
+    let z = cells_ask(b, "a", Die, 10000) in
+    let r = cells_ask(b, "a", Get, 10000) in
+    let s = cells_ask(b, "b", Get, 10000) in
+    co_done(b, x.err == "the cell ended" and not cells_look(b, "a").up and not r.ok and str_find(r.err, "stays down", 0) > 0 and s.ok)
+fn test_cells_init_that_fails() =
+    let b = cells_open({cells_options() with tries: 2}, [cells_kind("a", |z| ctfail("no disc"), |s, m| cells_reply(s, m))]) in
+    let r = cells_ask(b, "a", 1, 20000) in
+    co_done(b, not r.ok and str_find(r.err, "init: no disc", 0) >= 0)
+## the program changes what init holds after cells_open: a new cell sees it as it was
+fn test_cells_start_again_from_init() =
+    let mem = buf_set(buf_new(4), 0, 3) in
+    let b = cells_open(cells_options(), [cells_kind("a", |z| buf_get(mem, 0), co_take)]) in
+    let z = co_add(b, "a", 20) in
+    let x = cells_ask(b, "a", Get, 10000) in
+    let c = buf_set(mem, 0, 42) in
+    let y = cells_ask(b, "a", Die, 10000) in
+    let w = cells_ask(b, "a", Get, 10000) in
+    co_done(b, x.v == 23 and w.v == 3 and buf_get(mem, 0) == 42)
+fn test_cells_close_ends_them() =
+    let b = cells_open(cells_options(), [co_kind("a")]) in
+    let p = cells_ask(b, "a", Pid, 10000).v in
+    let z = cells_close(b) in
+    let r = cells_ask(b, "a", Get, 1000) in
+    p > 0 and os_kill(p, 0) != 0 and r.err == "the cells were closed"
+## another child of the program: the cells wait only for their own
+fn test_cells_leave_other_children_alone() =
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        let z = os_exit(7) in false
+    else
+        let b = cells_open(cells_options(), [co_kind("a")]) in
+        let x = cells_ask(b, "a", Die, 10000) in
+        let y = cells_ask(b, "a", Get, 10000) in
+        let z = cells_close(b) in
+        y.ok and os_waitpid(pid) == pid
+
+## --- another version of a cell while it works ---
+type Till = enum Put(n: int) | Sum | Odd
+fn cv_one(s, m) = match m
+    Put(n) => cells_reply(s + n, s + n)
+    Sum    => cells_reply(s, s)
+    Odd    => cells_reply(s, 1)
+## the second version keeps a record, and counts the messages too
+fn cv_two(s, m) = match m
+    Put(n) => cells_reply({sum: s.sum + n, times: s.times + 1}, s.sum + n)
+    Sum    => cells_reply(s, s.sum)
+    Odd    => cells_reply(s, s.times)
+fn cv_kind(take, first) = {cells_kind("till", first, take) with gives: |m, a| a >= 0}
+fn cv_old() = cv_kind(cv_one, |z| 0)
+fn cv_new() = cv_kind(cv_two, |z| {sum: 0, times: 0})
+fn cv_o() = {cells_replace_options() with moves: |s| {sum: s, times: 0}, ms: 20000}
+fn cv_ask(b, m) = let r = cells_ask(b, "till", m, 20000) in if r.ok then r.v else 0 - 1
+fn cv_with(f) = let b = cells_open(cells_options(), [cv_old(), cells_kind("other", |z| 7, |s, m| cells_reply(s, m + s))]) in let v = f(b) in let z = cells_close(b) in v
+fn test_cells_replaced_with_its_state() = cv_with(|b|
+    let a = cv_ask(b, Put(5)) in
+    let i = cells_send(b, "till", Put(1)) in
+    let o = cells_send(b, "other", 1) in
+    let r = cells_replace(b, cv_new(), cv_o()) in
+    let c = cv_ask(b, Put(2)) in
+    a == 5 and r.ok and c == 8 and cv_ask(b, Odd) >= 1 and cells_look(b, "till").watched and cells_look(b, "till").ends == 0)
+fn test_cells_a_version_that_promises_less_is_refused() = cv_with(|b|
+    let a = cv_ask(b, Put(5)) in
+    let r = cells_replace(b, {cv_new() with gives: |m, a| true}, cv_o()) in
+    let s = cells_replace(b, {cv_new() with takes: |m| m != Put(5)}, cv_o()) in
+    not r.ok and str_find(r.err, "the new version promises less: to ", 0) == 0 and not s.ok and str_find(s.err, "the new version asks for more: it refuses the message ", 0) == 0 and cv_ask(b, Sum) == 5)
+## it dies at the third message: nobody sees it, and the old one has the sum of all
+fn cv_dies(s, m) = match m
+    Put(n) => if n == 100 then ctfail("no\n") else cells_reply(s + n, s + n)
+    Sum    => cells_reply(s, s)
+    Odd    => cells_reply(s, 1)
+fn test_cells_a_version_that_fails_goes_back() = cv_with(|b|
+    let a = cv_ask(b, Put(5)) in
+    let r = cells_replace(b, cv_kind(cv_dies, |z| 0), cells_replace_options()) in
+    let c = cv_ask(b, Put(1)) in
+    let d = cv_ask(b, Put(100)) in
+    let l = cells_look(b, "till") in
+    r.ok and c == 6 and d == 106 and cv_ask(b, Sum) == 106 and not l.watched and str_find(l.back, "no", 0) >= 0 and l.up)
+fn test_cells_a_version_that_lies_goes_back() = cv_with(|b|
+    let r = cells_replace(b, cv_kind(|s, m| cells_reply(s, 0 - 1), |z| 0), cells_replace_options()) in
+    r.ok and cv_ask(b, Put(3)) == 3 and cells_look(b, "till").back != "")
+fn test_cells_a_version_that_does_not_begin_changes_nothing() = cv_with(|b|
+    let a = cv_ask(b, Put(5)) in
+    let r = cells_replace(b, cv_kind(cv_one, |z| ctfail("no first state\n")), cells_replace_options()) in
+    let s = cells_replace(b, cv_new(), {cv_o() with moves: |s| ctfail("no way\n")}) in
+    not r.ok and str_find(r.err, "no first state", 0) > 0 and not s.ok and str_find(s.err, "no way", 0) > 0 and cv_ask(b, Sum) == 5)
+fn cv_many(b, n) = if n <= 0 then 0 else let z = cv_ask(b, Put(1)) in cv_many(b, n - 1)
+fn test_cells_after_the_watch_the_old_one_ends() = cv_with(|b|
+    let r = cells_replace(b, cv_new(), {cv_o() with watch: 3}) in
+    let z = cv_many(b, 4) in
+    r.ok and not cells_look(b, "till").watched and cv_ask(b, Sum) == 4 and cells_replace(b, cv_old(), {cells_replace_options() with moves: |s| s.sum}).ok and cv_ask(b, Sum) == 4)

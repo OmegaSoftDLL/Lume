@@ -1,0 +1,168 @@
+## crl.src -- lists of revoked certificates (CRL, RFC 5280 section 5) in Lume (`use std/crl`): whether an authority took back a certificate
+## before its end. std/tls (the client) and std/tlsd (the server) ask here when they are given lists.
+##   crl_read(texts)                    -> {ok, err, lists}: a list of texts, each a PEM file with one or more "X509 CRL", or the DER of one.
+##                                      A text that holds none is an error: a file that could not be read is not "nothing was revoked"
+##   crl_verify(chain, anchors, host, now, purpose, lists)
+##                                      -> "" when the chain is good (x509_verify_for of std/tlspki) and no certificate of it was
+##                                      revoked, else the reason. Every certificate below the anchor needs a current list of its own
+##                                      authority: with none the answer is a refusal, as what is not known is not good
+##   crl_serial(der)                    the serial number of a certificate, in hexadecimal
+##   crl_count(l)                       how many certificates one of the lists names
+## A list counts when its authority signed it (and may sign lists, when its key usage is written), its first day came and its next
+## update did not pass. Not here: lists of a part of the certificates or of another authority (a critical issuingDistributionPoint,
+## certificateIssuer), lists of differences (delta), and fetching a list from the address a certificate names: the program brings them.
+use tlspki
+use lcrypto_tls
+
+fn crl_bad(err) = {ok: 0, err: err, lists: Nil}
+fn crl_read(texts) = crl_texts(texts, Nil)
+fn crl_texts(xs, acc) = match xs
+    Nil        => if acc == Nil then crl_bad("no list of revoked certificates was given") else {ok: 1, err: "", lists: acc}
+    Cons(h, t) =>
+        let ds = (if count(h) > 1 and ord_at(h, 0) == 48 then [h] else crl_pem(h, 0, Nil)) in
+        let r = (if ds == Nil then crl_bad("no list of revoked certificates in the text: a PEM file with X509 CRL is expected") else crl_ders(ds, acc)) in
+        if r.ok != 1 then r else crl_texts(t, r.lists)
+fn crl_ders(ds, acc) = match ds
+    Nil        => {ok: 1, err: "", lists: acc}
+    Cons(h, t) => let l = crl_one(h) in if l.err != "" then crl_bad(l.err) else crl_ders(t, Cons(l, acc))
+## a block that begins and does not end is given as "", which is no list
+fn crl_pem(t, i, acc) =
+    let a = pki_find(t, "-----BEGIN X509 CRL-----", i) in
+    if a < 0 then
+        acc
+    else
+        let b = pki_find(t, "-----END X509 CRL-----", a) in
+        if b < 0 then Cons("", acc) else crl_pem(t, b + 22, Cons(pki_b64(slice(t, a + 24, b)), acc))
+
+## --- one list: {err, tbs, sigalg, sig, issuer, from, until, der, a, b}; its entries are the bytes a to b of der
+fn crl_no(err) = {err: "a list of revoked certificates: " + err, tbs: "", sigalg: "", sig: "", issuer: "", from: 0, until: 0, der: "", a: 0, b: 0}
+fn crl_one(der) =
+    let c = der_at(der, 0) in
+    if c.tag != 48 or c.end != count(der) then
+        crl_no("it cannot be read")
+    else
+        let top = der_kids(der, c.start, c.end) in
+        let tbs = der_nth(top, 0) in
+        let sa = der_nth(top, 1) in
+        let sg = der_nth(top, 2) in
+        if der_len_list(top) != 3 or tbs.tag != 48 or sa.tag != 48 or sg.tag != 3 or sg.end <= sg.start or ord_at(der, sg.start) != 0 then
+            crl_no("it cannot be read")
+        else
+            crl_tbs(der, tbs, sa, slice(der, sg.start + 1, sg.end))
+fn crl_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+fn crl_istime(e) = e.tag == 23 or e.tag == 24
+fn crl_tbs(der, tbs, sa, sig) =
+    let k0 = der_kids(der, tbs.start, tbs.end) in
+    let k1 = (if (der_nth(k0, 0)).tag == 2 then crl_tail(k0) else k0) in
+    let al = der_nth(k1, 0) in
+    let iss = der_nth(k1, 1) in
+    let from = der_nth(k1, 2) in
+    let until = der_nth(k1, 3) in
+    let r = crl_tail(crl_tail(crl_tail(crl_tail(k1)))) in
+    let e = der_nth(r, 0) in
+    let r2 = (if e.tag == 48 then crl_tail(r) else r) in
+    let x = der_nth(r2, 0) in
+    if al.tag != 48 or iss.tag != 48 or not crl_istime(from) then
+        crl_no("it cannot be read")
+    else if not crl_istime(until) then
+        crl_no("it does not say when the next one comes (nextUpdate)")
+    else if slice(der, al.at, al.end) != slice(der, sa.at, sa.end) then
+        crl_no("signature algorithm mismatch")
+    else if r2 != Nil and (x.tag != 160 or crl_tail(r2) != Nil) then
+        crl_no("it cannot be read")
+    else
+        let t0 = x509_time(der, from) in
+        let t1 = x509_time(der, until) in
+        let a = (if e.tag == 48 then e.start else 0) in
+        let b = (if e.tag == 48 then e.end else 0) in
+        let why = (if r2 == Nil then "" else crl_exts(der, x)) in
+        let why2 = (if why != "" then why else crl_scan(der, a, b)) in
+        if t0 < 0 or t1 < 0 then
+            crl_no("a date that cannot be read")
+        else if why2 != "" then
+            crl_no(why2)
+        else
+            {err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(der_kids(der, sa.start, sa.end), 0))), sig: sig, issuer: slice(der, iss.at, iss.end), from: t0, until: t1, der: der, a: a, b: b}
+## the extensions of a list: one that is critical and not understood makes the list of no use (5.2)
+fn crl_exts(der, x) = let q = der_at(der, x.start) in if q.tag != 48 or q.end != x.end then "it cannot be read" else crl_ext(der, der_kids(der, q.start, q.end))
+fn crl_ext(der, xs) = match xs
+    Nil        => ""
+    Cons(h, t) =>
+        let ks = der_kids(der, h.start, h.end) in
+        let c = der_nth(ks, 1) in
+        let oid = oid_hex(der, der_nth(ks, 0)) in
+        if h.tag != 48 or (der_nth(ks, 0)).tag != 6 then
+            "it cannot be read"
+        else if oid == "551d1b" then
+            "it is a list of differences (delta), which is not supported"
+        else if c.tag == 1 and c.end > c.start and ord_at(der, c.start) != 0 then
+            (if oid == "551d1c" then "it is of a part of the certificates (issuingDistributionPoint), which is not supported" else "unsupported critical extension " + oid)
+        else
+            crl_ext(der, t)
+## the entries, looked at once: each a SEQUENCE {serial, date, extensions?}
+fn crl_scan(der, i, end) =
+    if i >= end then
+        ""
+    else
+        let e = der_at(der, i) in
+        let s = (if e.tag != 48 or e.end > end then e else der_at(der, e.start)) in
+        if e.tag != 48 or e.end > end or s.tag != 2 or s.end >= e.end or s.end <= s.start then
+            "it cannot be read"
+        else
+            let d = der_at(der, s.end) in
+            let why = (if not crl_istime(d) or d.end > e.end then "it cannot be read" else if d.end == e.end then "" else crl_eext(der, der_at(der, d.end), e.end)) in
+            if why != "" then why else crl_scan(der, e.end, end)
+fn crl_eext(der, q, end) = if q.tag != 48 or q.end != end then "it cannot be read" else crl_ext(der, der_kids(der, q.start, q.end))
+fn crl_count(l) = crl_countgo(l.der, l.a, l.b, 0)
+fn crl_countgo(der, i, end, n) = if i >= end then n else crl_countgo(der, (der_at(der, i)).end, end, n + 1)
+fn crl_named(der, i, end, want) =
+    if i >= end then
+        false
+    else
+        let e = der_at(der, i) in
+        pki_strip0(der_body(der, der_at(der, e.start))) == want or crl_named(der, e.end, end, want)
+
+## --- a certificate against the lists ------------------------------------------------------------------------------------
+## the elements of the certificate itself, from its serial number on
+fn crl_ckids(tbs) = let c = der_at(tbs, 0) in let ks = der_kids(tbs, c.start, c.end) in if (der_nth(ks, 0)).tag == 160 then crl_tail(ks) else ks
+fn crl_num(tbs) = pki_strip0(der_body(tbs, der_nth(crl_ckids(tbs), 0)))
+fn crl_serial(der) = let c = x509_parse(der) in if c.ok != 1 then "" else lcs_hex(crl_num(c.tbs))
+## may this authority sign lists: its key usage, when it is written, has the bit cRLSign (4.2.1.3)
+fn crl_maysign(tbs) = crl_ku(tbs, crl_ckids(tbs))
+fn crl_ku(s, ks) = match ks
+    Nil        => true
+    Cons(h, t) => if h.tag != 163 then crl_ku(s, t) else let q = der_at(s, h.start) in crl_kugo(s, der_kids(s, q.start, q.end))
+fn crl_kugo(s, xs) = match xs
+    Nil        => true
+    Cons(h, t) =>
+        let ks = der_kids(s, h.start, h.end) in
+        if oid_hex(s, der_nth(ks, 0)) != "551d0f" then
+            crl_kugo(s, t)
+        else
+            let b = der_at(s, (der_nth(ks, der_len_list(ks) - 1)).start) in
+            b.tag == 3 and b.end > b.start + 1 and bit_and(ord_at(s, b.start + 1), 2) != 0
+## "" when a current list of the authority i does not name c. why: what was wrong with the lists of that authority seen so far
+fn crl_look(lists, c, i, now) = crl_lookgo(lists, c, i, now, false, "there is no list of revoked certificates of its authority")
+fn crl_lookgo(lists, c, i, now, good, why) = match lists
+    Nil        => if good then "" else why
+    Cons(l, t) =>
+        if l.issuer != c.issuer then
+            crl_lookgo(t, c, i, now, good, why)
+        else if now < l.from then
+            crl_lookgo(t, c, i, now, good, "the list of revoked certificates of its authority is not valid yet")
+        else if now > l.until then
+            crl_lookgo(t, c, i, now, good, "the list of revoked certificates of its authority is out of date")
+        else if not crl_maysign(i.tbs) then
+            "its authority may not sign lists of revoked certificates (key usage)"
+        else if not pki_sigcheck(i.key, l.sigalg, l.tbs, l.sig) then
+            crl_lookgo(t, c, i, now, good, "the list of revoked certificates of its authority has a bad signature")
+        else if crl_named(l.der, l.a, l.b, crl_num(c.tbs)) then
+            "the certificate was revoked"
+        else
+            crl_lookgo(t, c, i, now, true, why)
+fn crl_verify(chain, anchors, host, now, purpose, lists) = let p = x509_verify_path(chain, anchors, host, now, purpose) in if p.err != "" then p.err else crl_links(lists, p.links, now)
+fn crl_links(lists, links, now) = match links
+    Nil        => ""
+    Cons(h, t) => let why = crl_look(lists, h.c, h.i, now) in if why != "" then why else crl_links(lists, t, now)

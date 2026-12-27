@@ -11,7 +11,18 @@
 ##   gunzip(b, n) / gzip(b, n) / gzip_level(b, n, level)   RFC 1952: FEXTRA, FNAME, FCOMMENT, FHCRC; CRC-32 and size
 ##                                                          (checked)
 ##   gunzip_str(s) / gzip_str(s)                    the same on strings (the bytes of s)
+##   inflate_buf_max(b, off, n, max_out) / zlib_decompress_max(b, n, max_out) / gunzip_max(b, n, max_out) /
+##   gunzip_str_max(s, max_out)   the same with a limit on the decompressed size: the result is ok 0, err "output larger
+##                             than the limit" as soon as the output would pass max_out bytes, and the output buffer never
+##                             grows past max_out + 259 bytes (a small input cannot make the program allocate without bound)
 ## Results that can fail are {ok, buf, n, err}: ok 0 and err the reason on corrupt input.
+## The same as the data comes (an answer of HTTP read by pieces, a file larger than memory):
+##   inflate_stream(kind) -> z             kind: "gzip", "zlib", "raw" (the blocks alone) or "deflate" (what Content-Encoding: deflate
+##                                         means: zlib, and the blocks alone from the servers that send them so)
+##   inflate_stream_step(z, data, max_out) -> {z, out, k, err}     data: the next bytes ("" to go on); out: what they gave, max_out bytes and at
+##                                         most 258 more; k: "need" (give more data), "more" (out is full: call again), "end", "error".
+##                                         z is used once: the next step takes the z of this answer
+##   inflate_stream_done(z)                true when the stream ended as its format says (CRC-32 and size of gzip, Adler-32 of zlib, checked)
 use hash
 
 ## --- 16-bit and 32-bit words in buffers (little endian) --------------------------------------------------------------
@@ -46,11 +57,11 @@ fn df_peek(b, p) =
 fn df_bits(b, p, k) = if k == 0 then 0 else bit_and(df_peek(b, p), bit_shl(1, k) - 1)
 
 ## --- length and distance codes (RFC 1951 3.2.5) --------------------------------------------------------------------------
-fn df_lbase(i) = if i < 8 then 3 + i else if i >= 28 then 258 else bit_shl(4 + i % 4, (i - 4) / 4) + 3
-fn df_lext(i) = if i < 8 or i >= 28 then 0 else (i - 4) / 4
-fn df_dbase(i) = if i < 4 then i + 1 else bit_shl(2 + i % 2, (i - 2) / 2) + 1
-fn df_dext(i) = if i < 4 then 0 else (i - 2) / 2
-fn df_clorder(i) = if i < 3 then 16 + i else if i == 3 then 0 else if i % 2 == 0 then 8 + (i - 4) / 2 else 7 - (i - 5) / 2
+fn df_lbase(i: int) -> int = if i < 8 then 3 + i else if i >= 28 then 258 else bit_shl(4 + i % 4, (i - 4) / 4) + 3
+fn df_lext(i: int) -> int = if i < 8 or i >= 28 then 0 else (i - 4) / 4
+fn df_dbase(i: int) -> int = if i < 4 then i + 1 else bit_shl(2 + i % 2, (i - 2) / 2) + 1
+fn df_dext(i: int) -> int = if i < 4 then 0 else (i - 2) / 2
+fn df_clorder(i: int) -> int = if i < 3 then 16 + i else if i == 3 then 0 else if i % 2 == 0 then 8 + (i - 4) / 2 else 7 - (i - 5) / 2
 
 ## --- canonical Huffman decoding tables ---------------------------------------------------------------------------------
 ## lens: 16-bit code lengths of n symbols -> {cnt, sym, fast, mask}: cnt[0..15], the symbols in code order, and a table of
@@ -89,7 +100,9 @@ fn ih_table(lens, n, fb) =
     let left = ih_left(t.cnt, 1, 1) in
     let next = buf_new(34) in
     let a = if left >= 0 then let z = ih_next(t.cnt, next, 1, 0) in ih_fill(lens, n, next, fast, fb, 0) else 0 in
-    {cnt: t.cnt, sym: t.sym, fast: fast, mask: bit_shl(1, fb) - 1, left: left, total: ih_total(t.cnt, 1, 0)}
+    {cnt: t.cnt, sym: t.sym, fast: fast, mask: bit_shl(1, fb) - 1, left: left, total: ih_total(t.cnt, 1, 0), cap: 0}
+## the literal/length table of a block also carries the output limit, read only when the output buffer has to grow
+fn ib_lim(t, cap) = {cnt: t.cnt, sym: t.sym, fast: t.fast, mask: t.mask, left: t.left, total: t.total, cap: cap}
 ## the unused part of the code space (Kraft): -1 over-subscribed, 0 complete, > 0 incomplete
 fn ih_left(cnt, l, left) =
     if l > 15 then
@@ -135,31 +148,55 @@ fn ih_slow(b, p, t, len, code, first, index) =
             ih_slow(b, p + 1, t, len + 1, c2 * 2, (first + count) * 2, index + count)
 
 ## --- inflate ----------------------------------------------------------------------------------------------------------
-fn inflate_buf(b, off, n) =
+## no limit: larger than any buffer
+fn df_nolimit() = 1152921504606846976
+fn df_over() = "output larger than the limit"
+fn inflate_buf(b, off, n) = ib_run(b, off, n, df_nolimit())
+## the limit holds: a result that is not a refusal has at most max_out bytes. Every result leaves through ib_within, and the contract of ib_fits, which it asks, is proven
+fn inflate_buf_max(b, off, n, max_out) = if max_out < 0 then df_bad("negative output limit") else ib_within(ib_run(b, off, n, max_out), max_out)
+## the limit looked at once more on the way out: whatever the decoder did, nothing longer leaves
+fn ib_fits(ok: int, n: int, max_out: int) -> int
+    ensures result == 0 or ok == 0 or n <= max_out
+= if ok == 0 or n <= max_out then 1 else 0
+fn ib_within(r, max_out) = if ib_fits(r.ok, r.n, max_out) == 1 then r else df_bad("output larger than the limit")
+## the output buffer holding n used bytes with room for need more, never longer than cap + 259 (asked only while
+## n + need <= cap + 259)
+fn ib_room(o, n, need, cap) =
+    if n + need <= buf_len(o) then
+        o
+    else
+        let want = (buf_len(o) + need) * 2 in
+        let nb = buf_new(if want > cap + 259 then cap + 259 else want) in
+        let c = buf_copy(nb, 0, o, 0, n) in
+        nb
+fn ib_run(b, off, n, cap) =
     let bp = buf_new(n + 16) in
     let c = buf_copy(bp, 0, b, off, n) in
-    let r = ib_blocks(bp, 0, n * 8, buf_new(if n < 2048 then 8192 else n * 4), 0) in
+    let first = if n < 2048 then 8192 else n * 4 in
+    let r = ib_blocks(bp, 0, n * 8, buf_new(if first > cap + 259 then cap + 259 else first), 0, cap) in
     if r.ok == 0 then
         df_bad(r.err)
     else
         {ok: 1, buf: r.o, n: r.n, err: "", next: off + (r.p + 7) / 8}
 fn ib_err(p, o, on, err) = {ok: 0, p: p, o: o, n: on, err: err}
-fn ib_blocks(bp, p, end, o, on) =
+fn ib_blocks(bp, p, end, o, on, cap) =
     if p + 3 > end then
         ib_err(p, o, on, "truncated data")
     else
         let final = df_bits(bp, p, 1) in
         let typ = df_bits(bp, p + 1, 2) in
-        let r = if typ == 0 then ib_stored(bp, p + 3, end, o, on) else if typ == 1 then ib_huff(bp, p + 3, end, o, on, ib_fixed_lit(), ib_fixed_dist()) else if typ == 2 then ib_dynamic(bp, p + 3, end, o, on) else ib_err(p, o, on, "reserved block type") in
+        let r = if typ == 0 then ib_stored(bp, p + 3, end, o, on, cap) else if typ == 1 then ib_huff(bp, p + 3, end, o, on, ib_lim(ib_fixed_lit(), cap), ib_fixed_dist()) else if typ == 2 then ib_dynamic(bp, p + 3, end, o, on, cap) else ib_err(p, o, on, "reserved block type") in
         if r.ok == 0 then
             r
+        else if r.n > cap then
+            ib_err(r.p, r.o, r.n, df_over())
         else if r.p > end then
             ib_err(p, o, on, "truncated data")
         else if final == 1 then
             r
         else
-            ib_blocks(bp, r.p, end, r.o, r.n)
-fn ib_stored(bp, p, end, o, on) =
+            ib_blocks(bp, r.p, end, r.o, r.n, cap)
+fn ib_stored(bp, p, end, o, on, cap) =
     let i = (p + 7) / 8 in
     if i * 8 + 32 > end then
         ib_err(p, o, on, "truncated stored block")
@@ -170,8 +207,10 @@ fn ib_stored(bp, p, end, o, on) =
             ib_err(p, o, on, "stored block length check")
         else if (i + 4 + len) * 8 > end then
             ib_err(p, o, on, "truncated stored block")
+        else if on + len > cap then
+            ib_err(p, o, on, df_over())
         else
-            let g = df_room(o, on, len) in
+            let g = ib_room(o, on, len, cap) in
             let c = buf_copy(g, on, bp, i + 4, len) in
             {ok: 1, p: (i + 4 + len) * 8, o: g, n: on + len, err: ""}
 fn ib_fixed_lit() =
@@ -187,8 +226,9 @@ fn df_fill(l, i, e, v) = if i >= e then 0 else let w = df_w16(l, i, v) in df_fil
 fn ib_huff(bp, p, end, o, on, lt, dt) =
     if p > end then
         ib_err(p, o, on, "truncated data")
+    else if on + 258 > buf_len(o) then
+        (if on > lt.cap then ib_err(p, o, on, df_over()) else ib_huff(bp, p, end, ib_room(o, on, 258, lt.cap), on, lt, dt))
     else
-        let o2 = if on + 258 > buf_len(o) then df_room(o, on, 258) else o in
         let q = p / 8 in
         let v = bit_shr(buf_get(bp, q) + buf_get(bp, q + 1) * 256 + buf_get(bp, q + 2) * 65536 + buf_get(bp, q + 3) * 16777216, p % 8) in
         let fast = lt.fast in
@@ -197,12 +237,12 @@ fn ib_huff(bp, p, end, o, on, lt, dt) =
         let r = if e > 0 then (p + e % 16) * 512 + e / 16 else ih_slow(bp, p, lt, 1, 0, 0, 0) in
         let s = r % 512 in
         if s < 256 then
-            let w = buf_set(o2, on, s) in
-            ib_huff(bp, r / 512, end, o2, on + 1, lt, dt)
+            let w = buf_set(o, on, s) in
+            ib_huff(bp, r / 512, end, o, on + 1, lt, dt)
         else if s == 256 then
-            {ok: 1, p: r / 512, o: o2, n: on, err: ""}
+            {ok: 1, p: r / 512, o: o, n: on, err: ""}
         else if s > 285 then
-            ib_err(p, o2, on, "bad literal/length code")
+            ib_err(p, o, on, "bad literal/length code")
         else
             let li = s - 257 in
             let p1 = r / 512 in
@@ -211,16 +251,16 @@ fn ib_huff(bp, p, end, o, on, lt, dt) =
             let rd = ih_dec(bp, p1 + le, dt) in
             let ds = rd % 512 in
             if ds > 29 then
-                ib_err(p, o2, on, "bad distance code")
+                ib_err(p, o, on, "bad distance code")
             else
                 let p2 = rd / 512 in
                 let de = df_dext(ds) in
                 let dist = df_dbase(ds) + df_bits(bp, p2, de) in
                 if dist > on then
-                    ib_err(p, o2, on, "distance too far back")
+                    ib_err(p, o, on, "distance too far back")
                 else
-                    let z = ib_copy(o2, on, dist, len) in
-                    ib_huff(bp, p2 + de, end, o2, on + len, lt, dt)
+                    let z = ib_copy(o, on, dist, len) in
+                    ib_huff(bp, p2 + de, end, o, on + len, lt, dt)
 ## copy len bytes from dist back; an overlapping copy repeats the period, which doubles with each chunk
 fn ib_copy(o, on, dist, len) =
     if dist >= len then
@@ -228,7 +268,7 @@ fn ib_copy(o, on, dist, len) =
     else
         let c = buf_copy(o, on, o, on - dist, dist) in
         ib_copy(o, on + dist, dist * 2, len - dist)
-fn ib_dynamic(bp, p, end, o, on) =
+fn ib_dynamic(bp, p, end, o, on, cap) =
     let hlit = df_bits(bp, p, 5) + 257 in
     let hdist = df_bits(bp, p + 5, 5) + 1 in
     let hclen = df_bits(bp, p + 10, 4) + 4 in
@@ -248,8 +288,8 @@ fn ib_dynamic(bp, p, end, o, on) =
             if q < 0 then
                 ib_err(p, o, on, if q == 0 - 2 then "repeat with no previous length" else if q == 0 - 3 then "code lengths overflow" else if q == 0 - 4 then "truncated data" else "bad code-length code")
             else
-                ib_dyn2(bp, q, end, o, on, lens, hlit, hdist)
-fn ib_dyn2(bp, q, end, o, on, lens, hlit, hdist) =
+                ib_dyn2(bp, q, end, o, on, lens, hlit, hdist, cap)
+fn ib_dyn2(bp, q, end, o, on, lens, hlit, hdist, cap) =
     let ll = buf_new(hlit * 2) in
     let c1 = buf_copy(ll, 0, lens, 0, hlit * 2) in
     let dl = buf_new(hdist * 2) in
@@ -264,7 +304,7 @@ fn ib_dyn2(bp, q, end, o, on, lens, hlit, hdist) =
         else if not (ih_ok(dt) or dt.total == 0) then
             ib_err(q, o, on, "bad distance code lengths")
         else
-            ib_huff(bp, q, end, o, on, lt, dt)
+            ib_huff(bp, q, end, o, on, ib_lim(lt, cap), dt)
 fn ib_cl(bp, p, cl, i, n) =
     if i >= n then
         0
@@ -298,6 +338,296 @@ fn ib_rep(bp, p, end, ct, lens, i, n, v, k) =
     else
         let z = df_fill(lens, i, i + k, v) in
         ib_lens(bp, p, end, ct, lens, i + k, n, v)
+
+## --- inflate as the data comes ----------------------------------------------------------------------------------------
+## z: {kind, ph, bp, n, p, o, h, final, left, lt, dt, fl, fd, tab, crc, tot, members, err, keep}
+##   ph: 0 the head of a gzip or zlib stream, 1 the head of a block, 2 a stored block (`left` bytes of it to copy), 3 the symbols of a block,
+##       4 the trailer, 5 the end, 6 broken
+##   bp: the input not used yet (n bytes, and 16 zero bytes after them); p: the bit where the reading is
+##   o:  the output: the h bytes written last (32768 at most: what a distance may reach), then what a step writes
+##   crc: the CRC-32 as it is before the last step of it (gzip) or the Adler-32 (zlib) of what was written; tot: how many bytes
+## A step reads symbol by symbol and stops before one that the input does not hold whole: nothing is decoded twice and nothing waits for the end of a
+## block, so what a server flushed is given at once.
+fn iz_kind(kind) = if kind == "gzip" or kind == "x-gzip" then "gzip" else if kind == "zlib" then "zlib" else if kind == "raw" then "raw" else if kind == "deflate" then "auto" else ""
+fn inflate_stream(kind) =
+    let k = iz_kind(kind) in
+    let fl = ib_fixed_lit() in
+    let fd = ib_fixed_dist() in
+    {kind: k, ph: if k == "" then 6 else if k == "raw" then 1 else 0, bp: buf_new(16), n: 0, p: 0, o: buf_new(32768 + 65536 + 259), h: 0, final: 0, left: 0, lt: fl, dt: fd, fl: fl, fd: fd, tab: hs_tab(), crc: 0, tot: 0, members: 0, err: if k == "" then "unknown encoding: " + kind else "", keep: buf_new(32768)}
+## true when the stream ended where its format says it ends (the trailer of gzip or zlib checked), and nothing of another one began
+fn inflate_stream_done(z) = z.ph == 5 or (z.ph == 0 and z.members > 0 and z.n * 8 <= z.p)
+fn iz_min(a, b) = if a < b then a else b
+fn iz_bad(z, err) = {z with ph: 6, err: err}
+## the input: what was not used, then data
+fn iz_in(z, data) =
+    if data == "" then
+        z
+    else
+        let q = z.p / 8 in
+        let rest = z.n - q in
+        let nb = buf_new(rest + count(data) + 16) in
+        let a = (if rest > 0 then buf_copy(nb, 0, z.bp, q, rest) else 0) in
+        let b = buf_copy(nb, rest, data, 0, count(data)) in
+        {z with bp: nb, n: rest + count(data), p: z.p % 8}
+fn iz_room(z, max_out) =
+    if z.h + max_out + 259 <= buf_len(z.o) then
+        z
+    else
+        let nb = buf_new(z.h + max_out + 259) in
+        let a = (if z.h > 0 then buf_copy(nb, 0, z.o, 0, z.h) else 0) in
+        {z with o: nb}
+## the last 32768 bytes of the output go to its start; through `keep` when the two places share bytes
+fn iz_slide(z, on) =
+    if on <= 32768 then
+        {z with h: on}
+    else if on >= 65536 then
+        (let a = buf_copy(z.o, 0, z.o, on - 32768, 32768) in {z with h: 32768})
+    else
+        let a = buf_copy(z.keep, 0, z.o, on - 32768, 32768) in
+        let b = buf_copy(z.o, 0, z.keep, 0, 32768) in
+        {z with h: 32768}
+fn iz_sum(z, on) =
+    if on == z.h then
+        z
+    else if z.kind == "gzip" then
+        {z with crc: hs_crc(z.tab, z.o, z.h, on, z.crc), tot: z.tot + on - z.h}
+    else if z.kind == "zlib" then
+        {z with crc: hs_adl(z.o, z.h, on, z.crc % 65536, z.crc / 65536), tot: z.tot + on - z.h}
+    else
+        {z with tot: z.tot + on - z.h}
+## One step: data ("" to go on with what is held) is added to the input and at most max_out bytes (and up to 258 more, one match) are written.
+## -> {z, out, k, err}: k "need" (all that could be read was read: give more input), "more" (out is full: call again, with "" or with more), "end" (the
+## stream is whole: inflate_stream_done), "error" (err says why; every later step says it again). The memory a step takes is the input held, 32 KiB
+## and max_out, whatever the stream would expand to.
+fn inflate_stream_step(z0, data, max_out) =
+    if z0.ph == 6 then
+        {z: z0, out: "", k: "error", err: z0.err}
+    else if z0.ph == 5 then
+        {z: z0, out: "", k: "end", err: ""}
+    else
+        let lim = (if max_out < 1 then 1 else max_out) in
+        let z1 = iz_room(iz_in(z0, data), lim) in
+        let r = iz_go(z1, z1.h, z1.h + lim) in
+        let out = (if r.n > z1.h then buf_to_str(z1.o, z1.h, r.n - z1.h) else "") in
+        let z2 = iz_slide(iz_sum(r.z, r.n), r.n) in
+        {z: z2, out: out, k: r.k, err: z2.err}
+fn iz_r(z, on, k) = {z: z, n: on, k: k}
+fn iz_go(z, on, lim) =
+    if z.ph == 0 then
+        iz_head(z, on, lim)
+    else if z.ph == 1 then
+        iz_block(z, on, lim)
+    else if z.ph == 2 then
+        iz_stored(z, on, lim)
+    else if z.ph == 3 then
+        iz_syms(z, on, lim)
+    else if z.ph == 4 then
+        iz_tail(z, on, lim)
+    else if z.ph == 5 then
+        iz_r(z, on, "end")
+    else
+        iz_r(z, on, "error")
+fn iz_skipz(b, i, n) = if i >= n then 0 - 1 else if buf_get(b, i) == 0 then i + 1 else iz_skipz(b, i + 1, n)
+## where the blocks of a gzip member begin: -1 when the head is not all there yet
+fn iz_gzhead(b, i, n) =
+    if i + 10 > n then
+        0 - 1
+    else
+        let flg = buf_get(b, i + 3) in
+        let i1 = (if bit_and(flg, 4) == 0 then i + 10 else if i + 12 > n then 0 - 1 else i + 12 + buf_get(b, i + 10) + buf_get(b, i + 11) * 256) in
+        let i2 = (if i1 < 0 or bit_and(flg, 8) == 0 then i1 else iz_skipz(b, i1, n)) in
+        let i3 = (if i2 < 0 or bit_and(flg, 16) == 0 then i2 else iz_skipz(b, i2, n)) in
+        let i4 = (if i3 < 0 or bit_and(flg, 2) == 0 then i3 else i3 + 2) in
+        if i4 > n then 0 - 1 else i4
+fn iz_head(z, on, lim) =
+    let i = (z.p + 7) / 8 in
+    let have = z.n - i in
+    if have <= 0 then
+        iz_r({z with p: i * 8}, on, if z.members > 0 then "end" else "need")
+    else if z.kind == "gzip" then
+        (if buf_get(z.bp, i) != 31 or (have > 1 and buf_get(z.bp, i + 1) != 139) or (have > 2 and buf_get(z.bp, i + 2) != 8) then
+            ## after a whole member, bytes that begin no other one are left where they are, as gzip does
+            (if z.members > 0 then iz_r({z with ph: 5, p: i * 8}, on, "end") else iz_r(iz_bad(z, "not gzip data"), on, "error"))
+        else
+            let s = iz_gzhead(z.bp, i, z.n) in
+            if s < 0 then
+                (if have > 200000 then iz_r(iz_bad(z, "the head of the gzip data is too long"), on, "error") else iz_r({z with p: i * 8}, on, "need"))
+            else
+                iz_go({z with ph: 1, p: s * 8, final: 0, crc: 4294967295, tot: 0}, on, lim))
+    else if have < 2 then
+        iz_r(z, on, "need")
+    else
+        let cmf = buf_get(z.bp, i) in
+        let flg = buf_get(z.bp, i + 1) in
+        let zl = cmf % 16 == 8 and cmf / 16 <= 7 and (cmf * 256 + flg) % 31 == 0 in
+        if zl and bit_and(flg, 32) != 0 then
+            iz_r(iz_bad(z, "zlib preset dictionary not supported"), on, "error")
+        else if zl then
+            iz_go({z with kind: "zlib", ph: 1, p: (i + 2) * 8, final: 0, crc: 1, tot: 0}, on, lim)
+        else if z.kind == "auto" then
+            ## Content-Encoding: deflate is zlib by the standard, and some servers send the blocks alone
+            iz_go({z with kind: "raw", ph: 1, final: 0}, on, lim)
+        else
+            iz_r(iz_bad(z, "not zlib data"), on, "error")
+fn iz_block(z, on, lim) =
+    let p = z.p in
+    let end = z.n * 8 in
+    if z.final == 1 then
+        iz_go({z with ph: 4}, on, lim)
+    else if p + 3 > end then
+        iz_r(z, on, "need")
+    else
+        let final = df_bits(z.bp, p, 1) in
+        let typ = df_bits(z.bp, p + 1, 2) in
+        if typ == 0 then
+            let i = (p + 3 + 7) / 8 in
+            if (i + 4) * 8 > end then
+                iz_r(z, on, "need")
+            else
+                let len = buf_get(z.bp, i) + buf_get(z.bp, i + 1) * 256 in
+                let nlen = buf_get(z.bp, i + 2) + buf_get(z.bp, i + 3) * 256 in
+                if len + nlen != 65535 then iz_r(iz_bad(z, "stored block length check"), on, "error") else iz_go({z with ph: 2, p: (i + 4) * 8, left: len, final: final}, on, lim)
+        else if typ == 1 then
+            iz_go({z with ph: 3, p: p + 3, lt: z.fl, dt: z.fd, final: final}, on, lim)
+        else if typ == 2 then
+            let d = iz_dyn(z.bp, p + 3, end, z.fd) in
+            if d.k == 0 then
+                iz_r(iz_bad(z, d.err), on, "error")
+            else if d.k == 2 then
+                iz_r(z, on, "need")
+            else
+                iz_go({z with ph: 3, p: d.p, lt: d.lt, dt: d.dt, final: final}, on, lim)
+        else
+            iz_r(iz_bad(z, "reserved block type"), on, "error")
+fn iz_stored(z, on, lim) =
+    let i = z.p / 8 in
+    let k = iz_min(z.left, iz_min(z.n - i, lim - on)) in
+    let c = (if k > 0 then buf_copy(z.o, on, z.bp, i, k) else 0) in
+    let z2 = {z with p: (i + k) * 8, left: z.left - k} in
+    if z2.left == 0 then
+        iz_go({z2 with ph: 1}, on + k, lim)
+    else
+        iz_r(z2, on + k, if on + k >= lim then "more" else "need")
+fn iz_syms(z, on, lim) =
+    let r = iz_huff(z.bp, z.p, {end: z.n * 8, lim: lim, o: z.o}, on, z.lt, z.dt) in
+    if r.k == 0 then
+        iz_r(iz_bad({z with p: r.p}, r.err), r.n, "error")
+    else if r.k == 1 then
+        iz_go({z with ph: 1, p: r.p}, r.n, lim)
+    else
+        iz_r({z with p: r.p}, r.n, if r.k == 2 then "more" else "need")
+fn iz_h(k, p, on, err) = {k: k, p: p, n: on, err: err}
+## the symbols of a block. k: 0 an error, 1 the end of the block, 2 the output is full, 3 the next symbol is not whole in the input
+fn iz_huff(bp, p, c, on, lt, dt) =
+    if on >= c.lim then
+        iz_h(2, p, on, "")
+    else
+        let q = p / 8 in
+        let v = bit_shr(buf_get(bp, q) + buf_get(bp, q + 1) * 256 + buf_get(bp, q + 2) * 65536 + buf_get(bp, q + 3) * 16777216, p % 8) in
+        let fi = bit_and(v, lt.mask) * 2 in
+        let e = buf_get(lt.fast, fi) + buf_get(lt.fast, fi + 1) * 256 in
+        let r = (if e > 0 then (p + e % 16) * 512 + e / 16 else ih_slow(bp, p, lt, 1, 0, 0, 0)) in
+        let s = r % 512 in
+        let p1 = r / 512 in
+        if p1 > c.end then
+            iz_h(3, p, on, "")
+        else if s < 256 then
+            let w = buf_set(c.o, on, s) in
+            iz_huff(bp, p1, c, on + 1, lt, dt)
+        else if s == 256 then
+            iz_h(1, p1, on, "")
+        else if s > 285 then
+            iz_h(0, p, on, "bad literal/length code")
+        else
+            let li = s - 257 in
+            let le = df_lext(li) in
+            let len = df_lbase(li) + df_bits(bp, p1, le) in
+            let rd = ih_dec(bp, p1 + le, dt) in
+            let ds = rd % 512 in
+            let p2 = rd / 512 in
+            if p2 > c.end then
+                iz_h(3, p, on, "")
+            else if ds > 29 then
+                iz_h(0, p, on, "bad distance code")
+            else
+                let de = df_dext(ds) in
+                let dist = df_dbase(ds) + df_bits(bp, p2, de) in
+                if p2 + de > c.end then
+                    iz_h(3, p, on, "")
+                else if dist > on then
+                    iz_h(0, p, on, "distance too far back")
+                else
+                    let y = ib_copy(c.o, on, dist, len) in
+                    iz_huff(bp, p2 + de, c, on + len, lt, dt)
+fn iz_d(k, p, lt, dt, err) = {k: k, p: p, lt: lt, dt: dt, err: err}
+## the two codes of a dynamic block. k: 0 an error, 1 they are lt and dt and the symbols begin at p, 2 the head is not whole in the input. The head
+## is 4495 bits at most (14, 19 lengths of 3 bits, 316 lengths of 7 bits and 7 more each): with less than that left, an error may be the missing end
+fn iz_dyn(bp, p, end, no) =
+    if p + 14 > end then
+        iz_d(2, p, no, no, "")
+    else
+        let hlit = df_bits(bp, p, 5) + 257 in
+        let hdist = df_bits(bp, p + 5, 5) + 1 in
+        let hclen = df_bits(bp, p + 10, 4) + 4 in
+        if hlit > 286 or hdist > 30 then
+            iz_d(0, p, no, no, "too many length or distance codes")
+        else if p + 14 + hclen * 3 > end then
+            iz_d(2, p, no, no, "")
+        else
+            let cl = buf_new(38) in
+            let a = ib_cl(bp, p + 14, cl, 0, hclen) in
+            let ct = ih_table(cl, 19, 7) in
+            if ct.left != 0 then
+                iz_d(0, p, no, no, "bad code-length code")
+            else
+                let lens = buf_new((hlit + hdist) * 2) in
+                let q = ib_lens(bp, p + 14 + hclen * 3, end, ct, lens, 0, hlit + hdist, 0) in
+                if (q < 0 or q > end) and end - p < 4600 then
+                    iz_d(2, p, no, no, "")
+                else if q < 0 or q > end then
+                    iz_d(0, p, no, no, if q == 0 - 2 then "repeat with no previous length" else if q == 0 - 3 then "code lengths overflow" else if q == 0 - 1 then "bad code-length code" else "truncated data")
+                else
+                    iz_dyn2(q, lens, hlit, hdist)
+fn iz_dyn2(q, lens, hlit, hdist) =
+    let ll = buf_new(hlit * 2) in
+    let c1 = buf_copy(ll, 0, lens, 0, hlit * 2) in
+    let dl = buf_new(hdist * 2) in
+    let c2 = buf_copy(dl, 0, lens, hlit * 2, hdist * 2) in
+    let lt = ih_table(ll, hlit, 10) in
+    let dt = ih_table(dl, hdist, 10) in
+    if df_r16(ll, 256) == 0 then
+        iz_d(0, q, lt, dt, "missing end-of-block code")
+    else if not ih_ok(lt) then
+        iz_d(0, q, lt, dt, "bad literal/length code lengths")
+    else if not (ih_ok(dt) or dt.total == 0) then
+        iz_d(0, q, lt, dt, "bad distance code lengths")
+    else
+        iz_d(1, q, lt, dt, "")
+## after the last block: the check of gzip (CRC-32 and the size, 8 bytes) or of zlib (Adler-32, 4 bytes), from the next whole byte
+fn iz_tail(z, on, lim) =
+    let i = (z.p + 7) / 8 in
+    if z.kind == "gzip" then
+        (if i + 8 > z.n then
+            iz_r(z, on, "need")
+        else
+            ## z.crc is the sum before this step: what the step wrote is added here
+            let crc = hs_not(hs_crc(z.tab, z.o, z.h, on, z.crc)) in
+            if df_le32(z.bp, i) != crc then
+                iz_r(iz_bad(z, "gzip CRC-32 mismatch"), on, "error")
+            else if df_le32(z.bp, i + 4) != (z.tot + on - z.h) % 4294967296 then
+                iz_r(iz_bad(z, "gzip size mismatch"), on, "error")
+            else
+                ## the step ends here: another member, when one follows, begins its sums in a step of its own
+                iz_r({z with ph: 0, p: (i + 8) * 8, members: z.members + 1}, on, if i + 8 < z.n then "more" else "end"))
+    else if z.kind == "zlib" then
+        (if i + 4 > z.n then
+            iz_r(z, on, "need")
+        else if df_be32(z.bp, i) != hs_adl(z.o, z.h, on, z.crc % 65536, z.crc / 65536) then
+            iz_r(iz_bad(z, "zlib Adler-32 mismatch"), on, "error")
+        else
+            iz_r({z with ph: 5, p: (i + 4) * 8}, on, "end"))
+    else
+        iz_r({z with ph: 5, p: i * 8}, on, "end")
 
 ## --- bit writer {o, n, acc, k}: n bytes written, k < 8 pending bits in acc between calls -----------------------------------
 fn dw_new(cap) = {o: buf_new(cap), n: 0, acc: 0, k: 0}
@@ -711,7 +1041,9 @@ fn deflate_buf(b, off, n) = deflate_level(b, off, n, 6)
 ## --- zlib and gzip wrappers -----------------------------------------------------------------------------------------
 fn df_be32(b, i) = buf_get(b, i) * 16777216 + buf_get(b, i + 1) * 65536 + buf_get(b, i + 2) * 256 + buf_get(b, i + 3)
 fn df_le32(b, i) = buf_get(b, i) + buf_get(b, i + 1) * 256 + buf_get(b, i + 2) * 65536 + buf_get(b, i + 3) * 16777216
-fn zlib_decompress(b, n) =
+fn zlib_decompress(b, n) = df_unzlib(b, n, df_nolimit())
+fn zlib_decompress_max(b, n, max_out) = if max_out < 0 then df_bad("negative output limit") else df_unzlib(b, n, max_out)
+fn df_unzlib(b, n, cap) =
     if n < 6 then
         df_bad("truncated zlib data")
     else
@@ -722,7 +1054,7 @@ fn zlib_decompress(b, n) =
         else if bit_and(flg, 32) != 0 then
             df_bad("zlib preset dictionary not supported")
         else
-            let r = inflate_buf(b, 2, n - 2) in
+            let r = ib_run(b, 2, n - 2, cap) in
             if r.ok == 0 then
                 r
             else if r.next + 4 > n then
@@ -742,7 +1074,9 @@ fn zlib_compress_level(b, n, level) =
     {buf: f.b, n: f.n}
 fn zlib_compress(b, n) = zlib_compress_level(b, n, 6)
 fn df_skipz(b, i, n) = if i >= n then n else if buf_get(b, i) == 0 then i + 1 else df_skipz(b, i + 1, n)
-fn gunzip(b, n) =
+fn gunzip(b, n) = df_ungzip(b, n, df_nolimit())
+fn gunzip_max(b, n, max_out) = if max_out < 0 then df_bad("negative output limit") else df_ungzip(b, n, max_out)
+fn df_ungzip(b, n, cap) =
     if n < 18 or buf_get(b, 0) != 31 or buf_get(b, 1) != 139 or buf_get(b, 2) != 8 then
         df_bad("not gzip data")
     else
@@ -754,7 +1088,7 @@ fn gunzip(b, n) =
         if i4 >= n then
             df_bad("truncated gzip header")
         else
-            let r = inflate_buf(b, i4, n - i4) in
+            let r = ib_run(b, i4, n - i4, cap) in
             if r.ok == 0 then
                 r
             else if r.next + 8 > n then
@@ -774,10 +1108,247 @@ fn gzip_level(b, n, level) =
     {buf: f.b, n: f.n}
 fn gzip(b, n) = gzip_level(b, n, 6)
 fn gzip_str(s) = let b = buf_from_str(s) in let g = gzip(b, buf_len(b)) in buf_to_str(g.buf, 0, g.n)
-fn gunzip_str(s) =
+fn gunzip_str(s) = gunzip_str_max(s, df_nolimit())
+fn gunzip_str_max(s, max_out) =
     let b = buf_from_str(s) in
-    let r = gunzip(b, buf_len(b)) in
+    let r = gunzip_max(b, buf_len(b), max_out) in
     if r.ok == 0 then
         ctfail("gunzip: " + r.err + "\n")
     else
         buf_to_str(r.buf, 0, r.n)
+
+## --- what a compressed stream stands for: the reference decoder -------------------------------------------------------
+## The value of a DEFLATE stream is the bytes it stands for. `rfd_inflate` is that value, written to be read against
+## RFC 1951 and not to be fast: one bit at a time, the canonical code found by counting, the output a list of bytes,
+## a copy one byte at a time. It shares nothing with the decoder above (no table, no peek, no buffer written), so that
+## the two agreeing says something. It is the `@model` of the type `Deflated`: laws and tests call it, a program does
+## not, and a build gives it no code.
+##   rfd_inflate(b, off, n) -> {ok, bytes, n, next, err}   bytes: the list of the bytes, in order; next: as inflate_buf
+type Deflated = {b: any, off: int, n: int}
+@model
+fn deflated_bytes(z: Deflated) -> any = rfd_inflate(z.b, z.off, z.n)
+
+fn rfd_nth(xs, i) = match xs
+    Nil        => 0
+    Cons(h, t) => if i <= 0 then h else rfd_nth(t, i - 1)
+fn rfd_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rfd_rev(t, Cons(h, acc))
+fn rfd_rep(k, v, rest) = if k <= 0 then rest else rfd_rep(k - 1, v, Cons(v, rest))
+fn rfd_first(xs, k) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k <= 0 then Nil else Cons(h, rfd_first(t, k - 1))
+fn rfd_drop(xs, k) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k <= 0 then xs else rfd_drop(t, k - 1)
+fn rfd_index(xs, v, i) = match xs
+    Nil        => i
+    Cons(h, t) => if h == v then i else rfd_index(t, v, i + 1)
+fn rfd_pow2(k) = if k <= 0 then 1 else 2 * rfd_pow2(k - 1)
+## bit p of the data (bit 0 of a byte is its least significant), and k bits as a number, the first bit the lowest
+fn rfd_bit(b, p) = (buf_get(b, p / 8) / rfd_pow2(p % 8)) % 2
+fn rfd_bits(b, p, k) = if k <= 0 then 0 else rfd_bit(b, p) + 2 * rfd_bits(b, p + 1, k - 1)
+fn rfd_s(ok, p, out, cnt, err) = {ok: ok, p: p, out: out, n: cnt, err: err}
+fn rfd_bad(err) = {ok: 0, bytes: Nil, n: 0, next: 0, err: err}
+fn rfd_inflate(b, off, n) = rfd_blocks(b, off * 8, (off + n) * 8, Nil, 0)
+## 3.2.3: a block is its last-block bit, two bits of kind, and its data; `out` is the output so far, the last byte first
+fn rfd_blocks(b, p, end, out, cnt) =
+    if p + 3 > end then
+        rfd_bad("truncated data")
+    else
+        let last = rfd_bit(b, p) in
+        let kind = rfd_bits(b, p + 1, 2) in
+        let r = if kind == 0 then rfd_stored(b, p + 3, end, out, cnt) else if kind == 1 then rfd_syms(b, p + 3, end, rfd_s(1, 0, out, cnt, ""), rfd_code(rfd_fixed_lit()), rfd_code(rfd_fixed_dist())) else if kind == 2 then rfd_dynamic(b, p + 3, end, out, cnt) else rfd_s(0, p, out, cnt, "reserved block type") in
+        if r.ok == 0 then
+            rfd_bad(r.err)
+        else if last == 1 then
+            {ok: 1, bytes: rfd_rev(r.out, Nil), n: r.n, next: (r.p + 7) / 8, err: ""}
+        else
+            rfd_blocks(b, r.p, end, r.out, r.n)
+## 3.2.4: from the next whole byte, LEN, its complement, LEN bytes
+fn rfd_stored(b, p, end, out, cnt) =
+    let i = (p + 7) / 8 in
+    if i * 8 + 32 > end then
+        rfd_s(0, p, out, cnt, "truncated stored block")
+    else
+        let len = buf_get(b, i) + 256 * buf_get(b, i + 1) in
+        let nlen = buf_get(b, i + 2) + 256 * buf_get(b, i + 3) in
+        if len + nlen != 65535 then
+            rfd_s(0, p, out, cnt, "stored block length check")
+        else if (i + 4 + len) * 8 > end then
+            rfd_s(0, p, out, cnt, "truncated stored block")
+        else
+            rfd_s(1, (i + 4 + len) * 8, rfd_take(b, i + 4, len, out), cnt + len, "")
+fn rfd_take(b, i, k, out) = if k <= 0 then out else rfd_take(b, i + 1, k - 1, Cons(buf_get(b, i), out))
+## 3.2.2: a code is the list of the lengths of its symbols; cnt is how many symbols have each length 0 .. 15
+fn rfd_code(lens) = {lens: lens, cnt: rfd_counts(lens, 0)}
+fn rfd_counts(lens, l) = if l > 15 then Nil else Cons(rfd_count(lens, l, 0), rfd_counts(lens, l + 1))
+fn rfd_count(lens, l, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_count(t, l, if h == l then acc + 1 else acc)
+## the k-th symbol, from 0 and in the order of the symbols, whose code has l bits
+fn rfd_kth(lens, l, k, s) = match lens
+    Nil        => 0 - 1
+    Cons(h, t) => if h != l then rfd_kth(t, l, k, s + 1) else if k == 0 then s else rfd_kth(t, l, k - 1, s + 1)
+## one symbol from bit p: {p, s}. The codes of one length are consecutive numbers given in the order of the symbols, and
+## the first of a length is twice (the first of the length before + how many it had). s: -1 no such code, -2 the data ended
+fn rfd_sym(b, p, end, c, len, code, first) =
+    if len > 15 then
+        {p: p, s: 0 - 1}
+    else if p >= end then
+        {p: p, s: 0 - 2}
+    else
+        let c2 = code * 2 + rfd_bit(b, p) in
+        let count = rfd_nth(c.cnt, len) in
+        if c2 - first < count then {p: p + 1, s: rfd_kth(c.lens, len, c2 - first, 0)} else rfd_sym(b, p + 1, end, c, len + 1, c2, (first + count) * 2)
+## how much of the code space the lengths use, in units of 2^-15: 32768 is a complete code
+fn rfd_kraft(lens, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_kraft(t, if h > 0 then acc + rfd_pow2(15 - h) else acc)
+fn rfd_used(lens, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_used(t, if h > 0 then acc + 1 else acc)
+## a complete code, or one code of one bit (accepted, as zlib does)
+fn rfd_ok_code(lens) = rfd_kraft(lens, 0) == 32768 or (rfd_used(lens, 0) == 1 and rfd_count(lens, 1, 0) == 1)
+## 3.2.5: the tables of the lengths and of the distances, as the RFC prints them
+fn rfd_lbase(i: int) -> int = if i == 0 then 3 else if i == 1 then 4 else if i == 2 then 5 else if i == 3 then 6 else if i == 4 then 7 else if i == 5 then 8 else if i == 6 then 9 else if i == 7 then 10 else if i == 8 then 11 else if i == 9 then 13 else if i == 10 then 15 else if i == 11 then 17 else if i == 12 then 19 else if i == 13 then 23 else if i == 14 then 27 else if i == 15 then 31 else if i == 16 then 35 else if i == 17 then 43 else if i == 18 then 51 else if i == 19 then 59 else if i == 20 then 67 else if i == 21 then 83 else if i == 22 then 99 else if i == 23 then 115 else if i == 24 then 131 else if i == 25 then 163 else if i == 26 then 195 else if i == 27 then 227 else 258
+fn rfd_lext(i: int) -> int = if i == 0 then 0 else if i == 1 then 0 else if i == 2 then 0 else if i == 3 then 0 else if i == 4 then 0 else if i == 5 then 0 else if i == 6 then 0 else if i == 7 then 0 else if i == 8 then 1 else if i == 9 then 1 else if i == 10 then 1 else if i == 11 then 1 else if i == 12 then 2 else if i == 13 then 2 else if i == 14 then 2 else if i == 15 then 2 else if i == 16 then 3 else if i == 17 then 3 else if i == 18 then 3 else if i == 19 then 3 else if i == 20 then 4 else if i == 21 then 4 else if i == 22 then 4 else if i == 23 then 4 else if i == 24 then 5 else if i == 25 then 5 else if i == 26 then 5 else if i == 27 then 5 else 0
+fn rfd_dbase(i: int) -> int = if i == 0 then 1 else if i == 1 then 2 else if i == 2 then 3 else if i == 3 then 4 else if i == 4 then 5 else if i == 5 then 7 else if i == 6 then 9 else if i == 7 then 13 else if i == 8 then 17 else if i == 9 then 25 else if i == 10 then 33 else if i == 11 then 49 else if i == 12 then 65 else if i == 13 then 97 else if i == 14 then 129 else if i == 15 then 193 else if i == 16 then 257 else if i == 17 then 385 else if i == 18 then 513 else if i == 19 then 769 else if i == 20 then 1025 else if i == 21 then 1537 else if i == 22 then 2049 else if i == 23 then 3073 else if i == 24 then 4097 else if i == 25 then 6145 else if i == 26 then 8193 else if i == 27 then 12289 else if i == 28 then 16385 else 24577
+fn rfd_dext(i: int) -> int = if i == 0 then 0 else if i == 1 then 0 else if i == 2 then 0 else if i == 3 then 0 else if i == 4 then 1 else if i == 5 then 1 else if i == 6 then 2 else if i == 7 then 2 else if i == 8 then 3 else if i == 9 then 3 else if i == 10 then 4 else if i == 11 then 4 else if i == 12 then 5 else if i == 13 then 5 else if i == 14 then 6 else if i == 15 then 6 else if i == 16 then 7 else if i == 17 then 7 else if i == 18 then 8 else if i == 19 then 8 else if i == 20 then 9 else if i == 21 then 9 else if i == 22 then 10 else if i == 23 then 10 else if i == 24 then 11 else if i == 25 then 11 else if i == 26 then 12 else if i == 27 then 12 else if i == 28 then 13 else 13
+## 3.2.6: the fixed codes
+fn rfd_fixed_lit() = rfd_rep(144, 8, rfd_rep(112, 9, rfd_rep(24, 7, rfd_rep(8, 8, Nil))))
+fn rfd_fixed_dist() = rfd_rep(30, 5, Nil)
+## the symbols of a block, to its end-of-block symbol; st = {ok, p, out, n, err} carries the output
+fn rfd_syms(b, p, end, st, lc, dc) =
+    let r = rfd_sym(b, p, end, lc, 1, 0, 0) in
+    let s = r.s in
+    if s == 0 - 2 then
+        rfd_s(0, p, st.out, st.n, "truncated data")
+    else if s < 0 or s > 285 then
+        rfd_s(0, p, st.out, st.n, "bad literal/length code")
+    else if s < 256 then
+        rfd_syms(b, r.p, end, rfd_s(1, 0, Cons(s, st.out), st.n + 1, ""), lc, dc)
+    else if s == 256 then
+        rfd_s(1, r.p, st.out, st.n, "")
+    else
+        rfd_match(b, r.p, end, st, {lc: lc, dc: dc, li: s - 257})
+## a length and a distance: len bytes, each the byte dist places back in the output
+fn rfd_match(b, p, end, st, c) =
+    let le = rfd_lext(c.li) in
+    if p + le > end then
+        rfd_s(0, p, st.out, st.n, "truncated data")
+    else
+        let len = rfd_lbase(c.li) + rfd_bits(b, p, le) in
+        let d = rfd_sym(b, p + le, end, c.dc, 1, 0, 0) in
+        if d.s == 0 - 2 then
+            rfd_s(0, p, st.out, st.n, "truncated data")
+        else if d.s < 0 or d.s > 29 then
+            rfd_s(0, p, st.out, st.n, "bad distance code")
+        else
+            let de = rfd_dext(d.s) in
+            if d.p + de > end then
+                rfd_s(0, p, st.out, st.n, "truncated data")
+            else
+                let dist = rfd_dbase(d.s) + rfd_bits(b, d.p, de) in
+                if dist > st.n then rfd_s(0, p, st.out, st.n, "distance too far back") else rfd_syms(b, d.p + de, end, rfd_s(1, 0, rfd_copy(st.out, dist, len), st.n + len, ""), c.lc, c.dc)
+fn rfd_copy(out, dist, len) = if len <= 0 then out else rfd_copy(Cons(rfd_nth(out, dist - 1), out), dist, len - 1)
+## 3.2.7: a block that brings its codes: how many, the lengths of the code of the lengths (in their odd order), the lengths
+fn rfd_dynamic(b, p, end, out, cnt) =
+    if p + 14 > end then
+        rfd_s(0, p, out, cnt, "truncated data")
+    else
+        let hlit = rfd_bits(b, p, 5) + 257 in
+        let hdist = rfd_bits(b, p + 5, 5) + 1 in
+        let hclen = rfd_bits(b, p + 10, 4) + 4 in
+        if hlit > 286 or hdist > 30 then
+            rfd_s(0, p, out, cnt, "too many length or distance codes")
+        else if p + 14 + hclen * 3 > end then
+            rfd_s(0, p, out, cnt, "truncated data")
+        else
+            let cl = rfd_cl(b, p + 14, hclen, 0) in
+            if rfd_kraft(cl, 0) != 32768 then
+                rfd_s(0, p, out, cnt, "bad code-length code")
+            else
+                let r = rfd_lens(b, p + 14 + hclen * 3, end, rfd_code(cl), {acc: Nil, i: 0, n: hlit + hdist}) in
+                if r.ok == 0 then rfd_s(0, p, out, cnt, r.err) else rfd_dyn2(b, r.p, end, rfd_s(1, 0, out, cnt, ""), rfd_first(rfd_rev(r.acc, Nil), hlit), rfd_drop(rfd_rev(r.acc, Nil), hlit))
+fn rfd_dyn2(b, p, end, st, ll, dl) =
+    if rfd_nth(rfd_drop(ll, 256), 0) == 0 then
+        rfd_s(0, p, st.out, st.n, "missing end-of-block code")
+    else if not rfd_ok_code(ll) then
+        rfd_s(0, p, st.out, st.n, "bad literal/length code lengths")
+    else if not (rfd_ok_code(dl) or rfd_used(dl, 0) == 0) then
+        rfd_s(0, p, st.out, st.n, "bad distance code lengths")
+    else
+        rfd_syms(b, p, end, st, rfd_code(ll), rfd_code(dl))
+## the length of symbol s of the code of the lengths: three bits at its place in the order of 3.2.7, 0 when not sent
+fn rfd_cl(b, p, hclen, s) =
+    if s > 18 then
+        Nil
+    else
+        let k = rfd_index([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15], s, 0) in
+        Cons(if k < hclen then rfd_bits(b, p + k * 3, 3) else 0, rfd_cl(b, p, hclen, s + 1))
+## the lengths of the two codes, one list (w.acc, the last first): 0 .. 15 a length, 16 the one before 3 .. 6 times,
+## 17 and 18 zero 3 .. 10 and 11 .. 138 times
+fn rfd_lens(b, p, end, c, w) =
+    if w.i >= w.n then
+        {ok: 1, p: p, acc: w.acc, err: ""}
+    else
+        let r = rfd_sym(b, p, end, c, 1, 0, 0) in
+        let s = r.s in
+        if s == 0 - 2 then
+            {ok: 0, p: p, acc: Nil, err: "truncated data"}
+        else if s < 0 or s > 18 then
+            {ok: 0, p: p, acc: Nil, err: "bad code-length code"}
+        else if s < 16 then
+            rfd_lens(b, r.p, end, c, {acc: Cons(s, w.acc), i: w.i + 1, n: w.n})
+        else if s == 16 and w.i == 0 then
+            {ok: 0, p: p, acc: Nil, err: "repeat with no previous length"}
+        else
+            let xb = if s == 16 then 2 else if s == 17 then 3 else 7 in
+            if r.p + xb > end then
+                {ok: 0, p: p, acc: Nil, err: "truncated data"}
+            else
+                let k = (if s == 18 then 11 else 3) + rfd_bits(b, r.p, xb) in
+                if w.i + k > w.n then {ok: 0, p: p, acc: Nil, err: "code lengths overflow"} else rfd_lens(b, r.p + xb, end, c, {acc: rfd_rep(k, if s == 16 then rfd_nth(w.acc, 0) else 0, w.acc), i: w.i + k, n: w.n})
+
+## --- what the decoder and the encoder promise ------------------------------------------------------------------------
+## the bytes of a result of inflate_buf are the list m, byte for byte
+fn df_same_bytes(buf, i, m) = match m
+    Nil        => 1
+    Cons(h, t) => if buf_get(buf, i) != h then 0 else df_same_bytes(buf, i + 1, t)
+## a result of inflate_buf says what the reference decoder says: both refuse, or the same bytes and the same end
+fn df_same(r, m) = if r.ok == 0 or m.ok == 0 then (if r.ok == m.ok then 1 else 0) else if r.n != m.n or r.next != m.next then 0 else df_same_bytes(r.buf, 0, m.bytes)
+## the bytes of two buffers are the same from 0 to n
+fn df_same_buf(a, b, i, n) = if i >= n then 1 else if buf_get(a, i) != buf_get(b, i) then 0 else df_same_buf(a, b, i + 1, n)
+## (1) the fast decoder gives the value of the stream, or refuses when the stream has none
+law inflate_gives_the_bytes_of_the_stream(z: Deflated) = df_same(inflate_buf(z.b, z.off, z.n), model(z)) == 1
+## (2) what deflate writes stands for the bytes it was given, at every level (0 is stored blocks only)
+law deflate_stands_for_its_input(z: Deflated, level: int) = level < 0 or level > 9 or df_round(z.b, z.off, z.n, deflate_level(z.b, z.off, z.n, level)) == 1
+fn df_round(b, off, n, d) = let r = inflate_buf(d.buf, 0, d.n) in if r.ok == 0 or r.n != n then 0 else df_same_buf(r.buf, buf_slice(b, off, n), 0, n)
+## (3) the tables written as arithmetic are the tables of the RFC, and their values stay in range
+law lbase_is_the_table(i: int) = i < 0 or i > 28 or df_lbase(i) == rfd_lbase(i)
+law lext_is_the_table(i: int) = i < 0 or i > 28 or df_lext(i) == rfd_lext(i)
+law dbase_is_the_table(i: int) = i < 0 or i > 29 or df_dbase(i) == rfd_dbase(i)
+law dext_is_the_table(i: int) = i < 0 or i > 29 or df_dext(i) == rfd_dext(i)
+law lext_in_range(i: int) = df_lext(i) >= 0 and df_lext(i) <= 5
+law dext_in_range(i: int) = i < 0 or i > 29 or (df_dext(i) >= 0 and df_dext(i) <= 13)
+law clorder_in_range(i: int) = i < 0 or i > 18 or (df_clorder(i) >= 0 and df_clorder(i) <= 18)
+law lbase_in_range(i: int) = i < 0 or i > 28 or (df_lbase(i) >= 3 and df_lbase(i) <= 258)
+law dbase_in_range(i: int) = i < 0 or i > 29 or (df_dbase(i) >= 1 and df_dbase(i) <= 24577)
+## (3) indexes: an entry of a first-level table of 5, 7, 9 or 10 bits is read inside the table (2^bits entries of two bytes)
+law fast_index_5(v: int) = bit_and(v, 31) * 2 >= 0 and bit_and(v, 31) * 2 + 1 < 64
+law fast_index_7(v: int) = bit_and(v, 127) * 2 >= 0 and bit_and(v, 127) * 2 + 1 < 256
+law fast_index_9(v: int) = bit_and(v, 511) * 2 >= 0 and bit_and(v, 511) * 2 + 1 < 1024
+law fast_index_10(v: int) = bit_and(v, 1023) * 2 >= 0 and bit_and(v, 1023) * 2 + 1 < 2048
+## a decoded word is (new position) * 512 + symbol: a length symbol 257 .. 285 gives an index 0 .. 28 of the length tables
+law length_index_in_range(s: int) = s < 257 or s > 285 or (s - 257 >= 0 and s - 257 <= 28)
+## the four bytes a peek reads at bit p are inside the input copy (n bytes and 16 of padding) while p is at most 48 bits past the end
+law peek_in_range(p: int, n: int) = p < 0 or n < 0 or p > n * 8 + 48 or (p / 8 >= 0 and p / 8 + 3 < n + 16)
+## the bytes of a stored block are read inside the input: its end was compared with the end of the data in bits
+law stored_read_in_range(i: int, len: int, n: int) = (i + 4 + len) * 8 > n * 8 or i + 4 + len <= n
+## a literal or a match is written inside the output: a block asks room for 258 bytes before each symbol, a match has at most 258
+law match_write_in_range(cnt: int, room: int, len: int) = cnt + 258 > room or len > 258 or cnt + len <= room
+## the output buffer that grows is never longer than the limit and 259 bytes
+law room_never_passes_the_limit(have: int, need: int, cap: int) = (if (have + need) * 2 > cap + 259 then cap + 259 else (have + need) * 2) <= cap + 259
+## a 16-bit word is written as two bytes
+law word_bytes_in_range(v: int) = v < 0 or v > 65535 or (v % 256 >= 0 and v % 256 <= 255 and v / 256 >= 0 and v / 256 <= 255)

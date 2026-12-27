@@ -1,0 +1,314 @@
+## httpd_ok.src -- std/httpd running: raw conversations (what must be refused, cut requests, several in one go), a handler that fails, a
+## process that dies, uploads, and the clients of Node, Python and curl when they are here.
+use httpd
+use http
+use lchameleon
+use netctl
+use json
+use deflate
+use fs_sha256_file
+use testing
+
+## --- the server of the tests --------------------------------------------------------------------------------------------------
+fn ho_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + ho_rep(s, n - 1) else let h = ho_rep(s, n / 2) in h + h
+fn ho_deep(n) = 1 + ho_deep(n + 1)
+fn ho_boom(s) = if s == "boom" then ctfail("a piece that cannot be\n") else count(s)
+fn ho_list(fs) = match fs
+    Nil        => "."
+    Cons(h, t) => " " + h.name + " " + h.filename + " " + str(h.size) + " " + slice(fs_sha256_file(h.file), 0, 8) + ho_list(t)
+fn ho_app() = httpd_app([
+    httpd_route("GET", "/hello", fn(q) => httpd_text(200, "hello " + httpd_query(q, "n"))),
+    httpd_route("GET", "/orders/<id:int>", fn(q) => httpd_text(200, str(httpd_int(q, "id") * 2))),
+    httpd_route("POST", "/orders", httpd_json_in("item:str qty:int note:str?", fn(q, v) => httpd_json(201, json_write(jv_int(json_int(json_get(v, "qty")) + 1))))),
+    httpd_route("DELETE", "/orders/<id:int>", fn(q) => httpd_answer(204, "", "")),
+    httpd_route("POST", "/echo", fn(q) => httpd_answer(200, "application/octet-stream", q.body)),
+    httpd_route("GET", "/trap", fn(q) => httpd_text(200, str(([1, 2])[count(q.path)]))),
+    httpd_route("GET", "/die", fn(q) => httpd_text(200, str(ho_deep(0)))),
+    httpd_route("GET", "/pid", fn(q) => httpd_text(200, str(os_getpid()) + " " + str(q.env))),
+    httpd_route("GET", "/big", fn(q) => httpd_text(200, ho_rep("0123456789abcde\n", 300000))),
+    httpd_route("GET", "/raw", fn(q) => httpd_answer(200, "application/octet-stream", ho_rep("0123456789abcde\n", 300000))),
+    httpd_route("GET", "/slow", fn(q) => let z = os_sleep_ms(700) in httpd_text(200, "slow")),
+    httpd_route("GET", "/private/a", fn(q) => httpd_text(200, "in, " + httpd_header(q, "x-who"))),
+    httpd_route("GET", "/inject", fn(q) => httpd_with(httpd_text(200, "x"), "X-A", httpd_query(q, "v"))),
+    httpd_route("GET", "/peer", fn(q) => httpd_text(200, httpd_peer(q))),
+    httpd_stream("POST", "/count", 100000000, {start: fn(q) => 0, piece: fn(n, s) => n + ho_boom(s), done: fn(q, n) => httpd_text(200, str(n)), drop: fn(n) => fs_append_sync("httpd_ok_drop.txt", str(n) + "\n")}),
+    httpd_form_upload("POST", "/form", 60000000, fn(q) => httpd_text(200, httpd_form(q, "note") + ho_list(q.files))),
+    httpd_upload("PUT", "/private/files/<name:str>", 60000000, fn(q) => let h = fs_sha256_file(q.file) in httpd_text(201, httpd_param(q, "name") + " " + str(q.size) + " " + h + " " + q.file))
+  ], [fn(q, next) => httpd_with(next(q), "X-Mw", "1"), fn(q, next) => if count(q.path) > 8 and slice(q.path, 0, 9) == "/private/" and httpd_header(q, "authorization") != "key" then httpd_text(401, "who are you?\n") else next(q)])
+fn ho_opts(f) = {httpd_options("127.0.0.1", 0) with workers: 2, log: 0, wait: 1500, drain: 3000, setup: fn(k) => k + 100, ready: fn(p) => fs_write_sync(f, str(p))}
+fn ho_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in ho_port(f, n - 1)
+fn ho_with(test) = ho_withn(2, test)
+fn ho_withn(workers, test) =
+    let f = "httpd_ok_" + str(os_getpid()) + ".port" in
+    let a = fs_remove(f) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = httpd_run({ho_opts(f) with workers: workers}, ho_app()) in let z = os_fd_write(2, r + "\n") in let e = os_exit(0) in false)
+    else
+        let p = ho_port(f, 200) in
+        let r = p > 0 and test(p) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + fs_remove(f) in
+        r and ho_silent(p, 100)
+## the processes end when the first one is no more: nobody answers at the port
+fn ho_silent(p, n) = let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 300) in if fd < 0 then true else let z = net_close(fd) + os_sleep_ms(50) in n > 0 and ho_silent(p, n - 1)
+
+## --- a raw client: what is sent, with pauses, and all that comes until the other side ends (or is silent for 3 seconds) --------------
+fn ho_sends(fd, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = net_send_str(fd, h) in let z = (if t == Nil then 0 else os_sleep_ms(60)) in ho_sends(fd, t)
+fn ho_all(ep, fd, acc) =
+    let e = epoll_wait_ev(ep, 3000) in
+    if e.tag < 0 then
+        acc + "<open>"
+    else
+        let r = net_recv_some(fd, 65536) in
+        if r.n == 0 - 2 then ho_all(ep, fd, acc) else if r.n <= 0 then acc else ho_all(ep, fd, acc + r.data)
+fn ho_raw(p, xs) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 1, 1) in
+    let s = ho_sends(fd, xs) in
+    let r = ho_all(ep, fd, "") in
+    let z = net_close(ep) + net_close(fd) in
+    r
+fn ho_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else ho_find(s, w, i + 1)
+fn ho_times(s, w, i) = let k = ho_find(s, w, i) in if k < 0 then 0 else 1 + ho_times(s, w, k + count(w))
+fn ho_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + slice(got, 0, 600) + "\nwant: " + slice(want, 0, 600) + "\n") in false
+## the status of each answer, "+" when the connection stayed open
+fn ho_codes(s, i) = let k = ho_find(s, "HTTP/1.1 ", i) in if k < 0 then (if count(s) >= 6 and slice(s, count(s) - 6, count(s)) == "<open>" then "+" else "") else slice(s, k + 9, k + 12) + " " + ho_codes(s, k + 12)
+fn ho_req(line, more) = line + " HTTP/1.1\r\nHost: t\r\n" + more + "\r\n"
+fn ho_end() = "Connection: close\r\n"
+fn ho_body(s) = let i = ho_find(s, "\r\n\r\n", 0) in slice(s, i + 4, count(s))
+fn ho_c(p, x, want) = let r = ho_raw(p, [x]) in ho_is(x + ho_codes(r, 0), x + want)
+
+fn ho_plain(p) =
+    let r = ho_raw(p, [ho_req("GET /hello?n=a%20b", ho_end())]) in
+    ho_is(ho_body(r), "hello a b") and ho_find(r, "X-Mw: 1\r\n", 0) > 0 and ho_find(r, "Content-Length: 9\r\n", 0) > 0 and ho_find(r, "\r\nDate: ", 0) > 0 and
+    ho_c(p, ho_req("GET /orders/21", ho_end()), "200 ") and ho_c(p, ho_req("GET /orders/x", ho_end()), "404 ") and ho_c(p, ho_req("GET /none", ho_end()), "404 ") and ho_c(p, "\r\n" + ho_req("GET /hello", ho_end()), "200 ") and ho_c(p, "GET http://t/hello HTTP/1.1\r\nHost: t\r\n" + ho_end() + "\r\n", "200 ") and
+    ho_c(p, "GET /hello HTTP/1.0\r\n\r\n", "200 ") and ho_c(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\n" + ho_end() + "\r\n", "204 ") and ho_allow(p) and ho_heads(p) and ho_is(ho_body(ho_raw(p, [ho_req("GET /peer", ho_end())])), "127.0.0.1")
+fn ho_allow(p) = let a = ho_raw(p, [ho_req("PATCH /orders", ho_end())]) in let b = ho_raw(p, [ho_req("OPTIONS /orders/4", ho_end())]) in ho_is(ho_codes(a, 0) + ho_codes(b, 0), "405 204 ") and ho_find(a, "Allow: POST, OPTIONS\r\n", 0) > 0 and ho_find(b, "Allow: GET, HEAD, DELETE, OPTIONS\r\n", 0) > 0
+fn ho_heads(p) = let a = ho_raw(p, [ho_req("HEAD /hello", ho_end())]) in ho_body(a) == "" and ho_find(a, "Content-Length: 6\r\n", 0) > 0
+fn test_httpd_answers() = ho_with(fn(p) => ho_plain(p))
+
+## one message, one meaning (RFC 9112 6.3 and 11): each of these ends the connection, and what follows is never a request
+fn ho_after() = ho_req("GET /hello", "")
+fn ho_smuggling(p) =
+    ho_c(p, ho_req("POST /echo", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n") + "0\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Content-Length: 5\r\nContent-Length: 6\r\n") + "abcde" + ho_after(), "400 ") and
+    ho_c(p, ho_req("POST /echo", "Transfer-Encoding : chunked\r\n") + "0\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked, gzip\r\n") + "0\r\n\r\n" + ho_after(), "501 ") and ho_c(p, ho_req("POST /echo", "A: b\r\n Transfer-Encoding: chunked\r\n") + ho_after(), "400 ") and
+    ho_c(p, "GET /hello HTTP/1.1\nHost: t\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "5\r\nabcdefg\r\n0\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "0x5\r\nabcde\r\n0\r\n\r\n" + ho_after(), "400 ") and
+    ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "5 \r\nabcde\r\n0\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "-5\r\nabcde\r\n0\r\n\r\n" + ho_after(), "400 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "ffffffffffffffff\r\nabcde\r\n0\r\n\r\n" + ho_after(), "400 ") and
+    ho_c(p, ho_req("POST /none", "Content-Length: 40\r\n") + ho_after(), "404 ") and ho_c(p, ho_req("POST /echo", "Content-Length: 2000000\r\n") + ho_after(), "413 ") and ho_c(p, ho_req("POST /echo", "Transfer-Encoding: chunked\r\n") + "200000\r\n" + ho_after(), "413 ") and ho_c(p, ho_req("GET /hello", "X: " + ho_rep("a", 40000) + "\r\n"), "431 ") and
+    ho_c(p, ho_req("GET /hello", "Expect: something\r\n"), "417 ") and ho_c(p, "GET /hello HTTP/3.0\r\nHost: t\r\n\r\n", "505 ") and ho_c(p, "\r\n\r\n" + ho_after(), "400 ")
+fn test_httpd_refuses_what_has_two_meanings() = ho_with(fn(p) => ho_smuggling(p))
+
+fn ho_pieces(p) =
+    let chunks = ho_raw(p, [ho_req("POST /echo", "Transfer-Encoding: chunked\r\n" + ho_end()), "5;x=\"y\"\r", "\nabc", "de\r\n00", "3\r\nfgh\r\n0\r\nT: 1\r\n", "\r\n"]) in
+    let cut = ho_raw(p, ["GET /hel", "lo HTTP/1.1\r", "\nHost: t\r\nConnection: close\r\n\r", "\n"]) in
+    let many = ho_raw(p, [ho_req("GET /hello?n=1", "") + ho_req("POST /echo", "Content-Length: 3\r\n") + "abc" + ho_req("GET /orders/4", "") + ho_req("GET /hello?n=2", ho_end())]) in
+    let go = ho_raw(p, [ho_req("POST /echo", "Expect: 100-continue\r\nContent-Length: 3\r\n" + ho_end()), "xyz"]) in
+    ho_is(ho_body(chunks), "abcdefgh") and ho_is(ho_body(cut), "hello ") and ho_is(ho_codes(many, 0), "200 200 200 200 ") and ho_find(many, "hello 1", 0) < ho_find(many, "abcHTTP", 0) and ho_find(many, "abcHTTP", 0) < ho_find(many, "8HTTP", 0) and ho_find(many, "8HTTP", 0) > 0 and ho_find(many, "hello 2", 0) > 0 and
+    ho_is(ho_codes(go, 0), "100 200 ") and ho_codes(ho_raw(p, [ho_rep(ho_req("GET /hello", ""), 3000) + ho_req("GET /hello", ho_end())]), 0) == ho_rep("200 ", 3001)
+fn test_httpd_pieces_and_several_in_one_go() = ho_with(fn(p) => ho_pieces(p))
+
+fn ho_in_time(ms, lo, hi) = if ms > lo and ms < hi then true else let z = os_fd_write(2, "time: " + str(ms) + " ms, wanted between " + str(lo) + " and " + str(hi) + "\n") in false
+## time: half a request, a body that stops, a silent connection is kept (idle), and the other connections go on meanwhile
+fn ho_times_out(p) =
+    let t0 = os_monotonic_ns() in
+    let a = ho_raw(p, ["GET /hello HTTP/1.1\r\nHo"]) in
+    let b = ho_raw(p, [ho_req("POST /echo", "Content-Length: 10\r\n") + "abc"]) in
+    let ms = (os_monotonic_ns() - t0) / 1000000 in
+    ho_is(ho_codes(a, 0) + ho_codes(b, 0) + ho_codes(ho_raw(p, [ho_req("GET /hello", "")]), 0), "408 408 200 +") and ho_in_time(ms, 2500, 7000)
+fn test_httpd_time_is_limited() = ho_with(fn(p) => ho_times_out(p))
+
+## an error of a handler is a 500 of its request; a process that dies is replaced; the program goes on answering
+fn ho_up(p, n) = let r = ho_raw(p, [ho_req("GET /hello", ho_end())]) in if ho_codes(r, 0) == "200 " then true else if n == 0 then false else let z = os_sleep_ms(200) in ho_up(p, n - 1)
+## a worker whose stack overflows: on Linux and Windows the runtime gets the stack back, the request is a 500 and the connection stays (+); on macOS the worker
+## ends and the connection with it. Both leave every other connection as it was (ho_up)
+fn ho_die_told(c) = c == "" or c == "500 " or c == "500 +"
+fn ho_fails(p) =
+    let a = ho_raw(p, [ho_req("GET /trap", "") + ho_req("GET /hello", ho_end())]) in
+    let d1 = ho_raw(p, [ho_req("GET /die", "")]) in
+    let d2 = ho_raw(p, [ho_req("GET /die", "")]) in
+    let d3 = ho_raw(p, [ho_req("GET /inject?v=a%0d%0aSet-Cookie:%20x", ho_end())]) in
+    ho_is(ho_codes(a, 0), "500 200 ") and ho_find(a, "index", 0) < 0 and ho_die_told(ho_codes(d1, 0)) and ho_up(p, 20) and ho_is(ho_codes(d3, 0), if d3 == "" then "" else "500 ") and ho_find(d3, "Set-Cookie", 0) < 0
+fn test_httpd_failures_stay_where_they_are() = ho_with(fn(p) => ho_fails(p))
+## a process of httpd that stops on a failure (here in its setup) is a process of its own: the cleanup that waited in the first process does
+## not run in it. The first process starts it again each time: "w" is written by each, "d" by nobody while the server runs
+fn ho_first(f, m) =
+    defer fs_append_sync(m, "d")
+    httpd_run({ho_opts(f) with setup: fn(k) => let w = fs_append_sync(m, "w") in ctfail("the process stops, as the test wants")}, ho_app())
+fn ho_marks(m, n) = let s = fs_read_file(m) in if count(s) >= 2 or n == 0 then s else let z = os_sleep_ms(50) in ho_marks(m, n - 1)
+fn test_httpd_a_process_that_fails_runs_nothing_of_the_first() =
+    let f = "httpd_ok_" + str(os_getpid()) + ".port2" in
+    let m = "httpd_ok_" + str(os_getpid()) + ".marks" in
+    let a = fs_remove(f) + fs_remove(m) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = ho_first(f, m) in let e = os_exit(0) in false)
+    else
+        let s0 = ho_marks(m, 200) in
+        let p = os_sleep_ms(300) in
+        let s = fs_read_file(m) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + fs_remove(f) + fs_remove(m) in
+        let q = os_sleep_ms(300) + fs_remove(m) in
+        if count(s) >= 2 and ho_find(s, "d", 0) < 0 then true else let y = os_fd_write(2, "marks: " + s + "\n") in false
+
+fn ho_json(p, kind, body) = let r = ho_raw(p, [ho_req("POST /orders", "Content-Type: " + kind + "\r\nContent-Length: " + str(count(body)) + "\r\n" + ho_end()) + body]) in ho_codes(r, 0) + ho_body(r)
+fn ho_jsons(p) =
+    ho_is(ho_json(p, "application/json; charset=utf-8", "\{\"item\": \"a\", \"qty\": 41}"), "201 42") and ho_is(ho_json(p, "text/plain", "\{}"), "415 \{\"error\": \"the body must be application/json\"}\n") and ho_is(ho_json(p, "application/json", "\{\"item\": \"a\", \"qty\": \"41\"}"), "422 \{\"error\": \"'qty' must be a whole number\"}\n") and
+    ho_is(slice(ho_json(p, "application/json", "\{\"item\": "), 0, 23), "400 \{\"error\": \"line 1, ") and ho_is(slice(ho_json(p, "application/json", "[1]"), 0, 4), "422 ")
+fn test_httpd_checked_json() = ho_with(fn(p) => ho_jsons(p))
+
+## the stream of a body: its pieces, its end, what is told when it is cut or a piece fails; the middleware answers before the body comes
+fn ho_streams(p) =
+    let z = fs_remove("httpd_ok_drop.txt") in
+    let a = ho_raw(p, [ho_req("POST /count", "Content-Length: 10\r\n" + ho_end()), "abcde", "fghij"]) in
+    let b = ho_raw(p, [ho_req("POST /count", "Transfer-Encoding: chunked\r\n"), "4\r\nboom\r\n0\r\n\r\n"]) in
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    let c = net_send_str(fd, ho_req("POST /count", "Content-Length: 10\r\n") + "abc") + os_sleep_ms(100) + net_close(fd) + os_sleep_ms(200) in
+    let d = ho_raw(p, [ho_req("PUT /private/files/a", "Content-Length: 50000000\r\nExpect: 100-continue\r\n")]) in
+    let t = fs_read_file("httpd_ok_drop.txt") in
+    let y = fs_remove("httpd_ok_drop.txt") in
+    ho_is(ho_codes(a, 0) + ho_body(a), "200 10") and ho_is(ho_codes(b, 0), "500 ") and ho_is(t, "0\n3\n") and ho_is(ho_codes(d, 0), "401 ")
+fn test_httpd_a_body_in_pieces() = ho_with(fn(p) => ho_streams(p))
+
+fn ho_word(s, n) = let i = ho_find(s, " ", 0) in if n == 0 then slice(s, 0, if i < 0 then count(s) else i) else ho_word(slice(s, i + 1, count(s)), n - 1)
+fn ho_uploads(p) =
+    let data = ho_rep("0123456789abcdef\n", 1000000) in
+    let r = http_request("PUT", "http://127.0.0.1:" + str(p) + "/private/files/big.bin", [{k: "Authorization", v: "key"}], data, 60000) in
+    ho_is(str(r.status) + " " + ho_word(r.body, 0) + " " + ho_word(r.body, 1) + " " + ho_word(r.body, 2), "201 big.bin 17000000 " + lc_sha256(data)) and fs_path_exists(ho_word(r.body, 3)) == 0 and ho_c(p, ho_req("PUT /private/files/x", "Authorization: key\r\nContent-Length: 70000000\r\n"), "413 ")
+fn test_httpd_an_upload_goes_to_a_file() = ho_with(fn(p) => ho_uploads(p))
+
+## gzip only when it is asked for and worth it; a large answer to a client that reads slowly does not hold the others
+fn ho_packs(p) =
+    let a = ho_raw(p, [ho_req("GET /big", "Accept-Encoding: gzip\r\n" + ho_end())]) in
+    let b = ho_body(a) in
+    let u = gunzip_max(buf_from_str(b), count(b), 10000000) in
+    let c = ho_raw(p, [ho_req("GET /big", ho_end())]) in
+    let d = ho_raw(p, [ho_req("GET /raw", "Accept-Encoding: gzip\r\n" + ho_end())]) in
+    ho_find(a, "Content-Encoding: gzip\r\n", 0) > 0 and count(b) < 100000 and u.n == 4800000 and ho_find(c, "Vary: Accept-Encoding\r\n", 0) > 0 and ho_find(slice(c, 0, 600), "Content-Encoding", 0) < 0 and count(ho_body(c)) == 4800000 and count(ho_body(d)) == 4800000 and ho_find(slice(d, 0, 600), "gzip", 0) < 0 and ho_slow(p, 8, Nil)
+fn ho_slow(p, n, fds) =
+    if n > 0 then
+        (let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in let s = net_send_str(fd, ho_req("GET /raw", "")) in ho_slow(p, n - 1, Cons(fd, fds)))
+    else
+        let t0 = os_monotonic_ns() in
+        let ok = ho_up(p, 0) and ho_up(p, 0) and ho_up(p, 0) and os_monotonic_ns() - t0 < 1000000000 in
+        ho_shut(fds) and ok
+fn ho_shut(fds) = match fds
+    Nil        => true
+    Cons(h, t) => let z = net_close(h) in ho_shut(t)
+fn test_httpd_compression_and_slow_readers() = ho_with(fn(p) => ho_packs(p))
+
+## one process at work for longer than a client is waited for (1500 ms): the rest of a body that came in that time is read before the client is
+## called late. It was answered 408
+fn ho_worked(p, n, fds) = if n == 0 then fds else let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in let s = net_send_str(fd, ho_req("GET /slow", "")) in ho_worked(p, n - 1, Cons(fd, fds))
+fn ho_intime(p) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 1, 1) + net_send_str(fd, ho_req("POST /count", "Content-Length: 10\r\n" + ho_end()) + "abc") + os_sleep_ms(50) in
+    let fds = ho_worked(p, 3, Nil) in
+    let b = os_sleep_ms(950) + net_send_str(fd, "defghij") in
+    let r = ho_all(ep, fd, "") in
+    let z = net_close(ep) + net_close(fd) in
+    ho_shut(fds) and ho_is(ho_codes(r, 0) + ho_body(r), "200 10")
+fn test_httpd_reads_what_came_before_it_calls_a_client_late() = ho_withn(1, fn(p) => ho_intime(p))
+
+## --- the clients of others ------------------------------------------------------------------------------------------------------
+fn ho_node() = """const http = require('http'), p = +process.argv[1], agent = new http.Agent({{ keepAlive: true, maxSockets: 20 }), out = [];
+const ask = (method, path, headers, chunks) => new Promise((ok, no) => {{ const r = http.request({{ port: p, host: '127.0.0.1', method, path, headers, agent }, a => {{ const b = []; a.on('data', d => b.push(d)); a.on('end', () => ok([a.statusCode, Buffer.concat(b), a.headers])); }); r.on('error', no); (chunks || []).forEach(c => r.write(c)); r.end(); });
+(async () => {{
+  const all = await Promise.all([...Array(2000).keys()].map(i => ask('GET', '/orders/' + i)));
+  out.push(all.every((a, i) => a[0] === 200 && a[1].toString() === String(i * 2)));
+  const big = Buffer.alloc(900000, 'xyz'); const e = await ask('POST', '/echo', {{}, [big.subarray(0, 10), big.subarray(10, 70000), big.subarray(70000)]); out.push(e[0] === 200 && e[1].equals(big));
+  const z = await ask('GET', '/big', {{ 'accept-encoding': 'gzip' }); out.push(require('zlib').gunzipSync(z[1]).length === 4800000);
+  const h = await ask('HEAD', '/hello'); out.push(h[0] === 200 && h[2]['content-length'] === '6' && h[1].length === 0); out.push((await ask('DELETE', '/orders/3'))[0]); out.push((await ask('GET', '/hello'))[1].toString());
+  const f = new FormData(); f.set('note', 'ol\\u00e1'); f.set('a', new Blob([big]), 'x y.bin'); f.set('b', new Blob(['']), 'none.txt');
+  out.push(await (await fetch('http://127.0.0.1:' + p + '/form', {{ method: 'POST', body: f })).text()); console.log(out.join(' ')); process.exit(0); })().catch(e => {{ console.log('failed ' + e); process.exit(1); });
+"""
+fn ho_py() = """import http.client, sys
+c = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=20); out = []
+for i in range(50):
+    c.request('GET', '/orders/%d' % i); r = c.getresponse(); b = r.read(); assert r.status == 200 and b == str(i * 2).encode() and not r.will_close
+c.request('POST', '/echo', body=iter([b'ab', b'cd' * 50000]), encode_chunked=True, headers={{'Transfer-Encoding': 'chunked'}); r = c.getresponse(); out.append(len(r.read()))
+c.request('DELETE', '/orders/9'); r = c.getresponse(); out.append(r.status); out.append(len(r.read()))
+c.request('GET', '/hello?n=%C3%A9'); out.append(c.getresponse().read().decode() == 'hello \\u00e9'); print(*out)
+"""
+fn ho_run(prog, args) = let f = "httpd_ok_" + str(os_getpid()) + ".out" in let r = os_run_capture_timeout(prog, args, f, f, 60000) in let o = fs_read_file(f) in let z = fs_remove(f) in o
+fn ho_clients(p) =
+    let node = chameleon_runtime("node") in
+    let py = chameleon_runtime("python") in
+    let curl = hio_which("curl") in
+    let a = (if node == "" then "" else ho_run(node, ["-e", ho_node(), str(p)])) in
+    let b = (if py == "" then "" else ho_run(py, ["-c", ho_py(), str(p)])) in
+    let c = (if curl == "" then "" else ho_run(curl, ["-s", "--compressed", "-d", "\{\"item\": \"a\", \"qty\": 1}", "-H", "Content-Type: application/json", "-w", " %\{http_code}", "http://127.0.0.1:" + str(p) + "/orders"])) in
+    let d = (if curl == "" then "" else ho_run(curl, ["-s", "-F", "note=n m", "-F", "a=@compiler/stage1/httpd.src;filename=h.src", "http://127.0.0.1:" + str(p) + "/form"])) in
+    let s = fs_read_file("compiler/stage1/httpd.src") in
+    (curl == "" or s == "" or ho_is(d, "n m a h.src " + str(count(s)) + " " + slice(lc_sha256(s), 0, 8) + ".")) and
+    (node == "" or ho_is(a, "true true true true 204 hello  ol" + chr(195) + chr(161) + " a x y.bin 900000 " + slice(lc_sha256(ho_rep("xyz", 300000)), 0, 8) + " b none.txt 0 e3b0c442.\n")) and (py == "" or ho_is(b, if os_platform() == "windows" then "100002 204 0 True\r\n" else "100002 204 0 True\n")) and (curl == "" or ho_is(c, "2 201"))
+fn test_httpd_the_clients_of_others() = ho_with(fn(p) => ho_clients(p))
+
+## asked to stop (its first process is gone), it finishes what it has: the answer that was being worked out still comes
+fn ho_drain(sig) =
+    let f = "httpd_ok_" + str(os_getpid()) + ".port" in
+    let a = fs_remove(f) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let r = httpd_run({ho_opts(f) with workers: 2}, ho_app()) in let e = os_exit(if r == "stopped" then 7 else 1) in false)
+    else
+        let p = ho_port(f, 200) in
+        let u = ho_up(p, 20) in
+        let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+        let ep = epoll_create_fd() in
+        let w = epoll_add(ep, fd, 1, 1) + net_send_str(fd, ho_req("GET /slow", "")) + os_sleep_ms(200) in
+        let k = os_kill(pid, sig) in
+        let e = (if sig == 9 then os_waitpid_status(pid) else 0) in
+        let r = ho_all(ep, fd, "") in
+        let e2 = (if sig == 9 then 1792 else os_waitpid_status(pid)) in
+        let z = net_close(ep) + net_close(fd) + fs_remove(f) in
+        ho_is(ho_body(r), "slow") and ho_find(r, "Connection: close", 0) < 0 and ho_is(str(e2), "1792") and ho_silent(p, if sig == 9 then 100 else 0)
+fn test_httpd_ends_without_cutting_an_answer() = ho_drain(9)
+## asked to stop: the open request has its answer, the first process ends after the others, with what its program says
+## a signal that came ignored stays so: a round of tests in the background of a script has SIGINT ignored
+fn ho_ignored(sig) = let b = buf_new(32) in let p = buf_addr(b) in let r = (unsafe sys_call(13, sig, 0, p, 8, 0)) in buf_get_u64le(b, 0) == 1
+fn test_httpd_stops_when_asked() = if os_platform() == "windows" then skip_test("not on Windows") else ho_drain(15) and (ho_ignored(2) or ho_drain(2))
+
+## --- the connections are shared out among the processes ---------------------------------------------------------------------------
+fn ho_ask(fd, path) = let s = net_send_str(fd, "GET " + path + " HTTP/1.1\r\nHost: t\r\n\r\n") in let r = net_recv_str(fd, 4000) in let e = str_find(r, "\r\n\r\n", 0) in if e < 0 then "" else slice(r, e + 4, count(r))
+fn ho_opens(p, n) = if n == 0 then Nil else let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 3000) in let a = ho_ask(fd, "/pid") in let e = str_find(a, " ", 0) in Cons({fd: fd, pid: if e < 0 then "" else slice(a, 0, e)}, ho_opens(p, n - 1))
+fn ho_has(cs, pid) = match cs
+    Nil        => 0
+    Cons(h, t) => (if h.pid == pid then 1 else 0) + ho_has(t, pid)
+fn ho_fullest(all, cs) = match cs
+    Nil        => 0
+    Cons(h, t) => let a = (if h.pid == "" then 1000 else ho_has(all, h.pid)) in let b = ho_fullest(all, t) in if a > b then a else b
+fn ho_aborts(cs) = match cs
+    Nil        => 0
+    Cons(h, t) => let z = net_tcp_abort(h.fd) in ho_aborts(t)
+## the server says that it is ready before its processes exist, and on Windows making one takes time: wait until n of them answer
+fn ho_allup(p, n, tries) =
+    let cs = ho_opens(p, 4 * n) in
+    let k = count(ho_others(cs, "", "")) in
+    let z = ho_aborts(cs) in
+    if k == n then true else if tries == 0 then (let w = os_fd_write(2, "only " + str(k) + " processes answer\n") in false) else let s = os_sleep_ms(100) in ho_allup(p, n, tries - 1)
+## 40 connections and 4 processes: 10 each; one that was busy for a moment may leave some to the others
+fn ho_shares(p) = let cs = ho_opens(p, 40) in let m = ho_fullest(cs, cs) in let z = ho_aborts(cs) in if m <= 14 then true else let w = os_fd_write(2, "one process has " + str(m) + " of 40 connections\n") in false
+fn test_httpd_connections_are_shared_out() = ho_withn(4, fn(p) => ho_allup(p, 4, 200) and ho_shares(p))
+## three processes at work in a request of 700 ms have fewer connections than the fourth, which must not wait for them to take the next ones
+fn ho_slows(cs, n) = match cs
+    Nil        => 0
+    Cons(h, t) => if n == 0 then 0 else let s = net_send_str(h.fd, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n") in ho_slows(t, n - 1)
+fn ho_others(cs, pid, seen) = match cs
+    Nil        => Nil
+    Cons(h, t) => if h.pid == pid or str_find(seen, " " + h.pid + " ", 0) >= 0 then ho_others(t, pid, seen) else Cons(h, ho_others(t, pid, seen + " " + h.pid + " "))
+fn ho_busy(p) =
+    let cs = ho_opens(p, 16) in
+    let os = ho_others(cs, (cs[0]).pid, "") in
+    let s = ho_slows(os, 3) in
+    let w = os_sleep_ms(50) in
+    let t = os_monotonic_ns() in
+    let more = ho_opens(p, 12) in
+    let ms = (os_monotonic_ns() - t) / 1000000 in
+    let z = ho_aborts(cs) + ho_aborts(more) in
+    let ok = count(os) == 3 and ho_has(more, (cs[0]).pid) == 12 and ms < 500 in
+    if ok then true else let u = os_fd_write(2, "others " + str(count(os)) + ", taken by the free one " + str(ho_has(more, (cs[0]).pid)) + " of 12, " + str(ms) + " ms\n") in false
+fn test_httpd_a_free_process_takes_what_the_busy_ones_leave() = ho_withn(4, fn(p) => ho_allup(p, 4, 200) and ho_busy(p))
