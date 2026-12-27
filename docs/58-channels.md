@@ -16,6 +16,10 @@ lume channel check stable              every file of it against its SHA-256
 
 ## What does not change
 
+A project names the version that builds it with a file `.lume-version` in its folder (or in one above): one line, the name of a version or of a
+channel. Every command run there goes to that version, as `lume +NAME` does; `lume +NAME`, `LUME_CHANNEL` and `lume channel` come before the file.
+So the next delivery does not change what builds a project until the project says so.
+
 A version is a folder of its own, `versions/<version>` beside the tools (or under `LUME_VERSIONS`), copied once and never written to again by an
 update. `lume channel add` refuses a version that exists: a correction of `2026.51` is `2026.51.1`. A channel is a file of one line, replaced in one
 step. A command that is running when the channel moves ends with the tools it began with; the next one takes the new version. The version of

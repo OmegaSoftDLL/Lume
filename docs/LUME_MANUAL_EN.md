@@ -2319,6 +2319,8 @@ of the class, then the methods by their place in the interface.
   lume +stable <command> ...             The command by the tools of the version that `stable` names (any channel or
                                          version; LUME_CHANNEL=stable does it for every command). A version is never
                                          written again, so a new one never changes the one in use.
+  .lume-version                          A file of one line in the folder of a project (or one above): the version or
+                                         channel that builds it (`2026.51.34`). Every command there runs by it.
   An installation never changes under a command that uses it: the installer says who does, waits up to 600 s
                                          (LUME_INSTALL_WAIT=<s>, or `no`), and a command started meanwhile waits too.
   lume channel add <version> [--from=DIR]   Copies an installation (this one by default) as a version, each file

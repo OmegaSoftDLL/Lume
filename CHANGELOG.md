@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A project names the version of Lume that builds it: a file `.lume-version` in its folder, one line, a version or a channel (ledger 1010).
+- The product of two decimals that does not fit says so, and how to write a floating number, in the place of "integer overflow" (ledger 1001).
+- `lume tv --json`: `finding` tells a function whose code differs from one the validator could not follow (ledger 995).
 - Each package of a release carries DELIVERY.txt, the commit it was made from: `lume --version` and `lume manual ai` name the delivery (ledger 974).
 - `lume manual --export` writes two Markdown comments around the text, so that a generator of sites (Jekyll) shows its double braces as they are (ledger 975).
 - A program of many modules is checked, built and proved in a fraction of the time: the functions and laws of the library that nothing in the program names are left out before any tool reads them (lmod `lp_recs`, ledger 982). A program with std/http, std/httpd, std/sqlite, std/uikit and std/arena: `lume build` 50 s to 11 s, `lume build --cert` 115 s to 14 s, `lume check` to 4.5 s. `LUME_PRUNE=off` keeps everything; tests/harness/prune_names_ok.src keeps the names the compiler calls by itself.

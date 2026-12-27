@@ -2313,6 +2313,8 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume +stable <comando> ...             O comando pelas ferramentas da versao que `stable` nomeia (qualquer canal ou
                                          versao; LUME_CHANNEL=stable faz isso em todo comando). Uma versao nunca e
                                          regravada: uma nova nunca muda a que esta em uso.
+  .lume-version                          Um arquivo de uma linha na pasta do projeto (ou numa acima): a versao ou o
+                                         canal que o compila (`2026.51.34`). Todo comando ali roda por ela.
   Uma instalacao nunca muda debaixo de um comando que a usa: o instalador diz quem usa, espera ate 600 s
                                          (LUME_INSTALL_WAIT=<s>, ou `no`), e um comando iniciado nesse tempo espera.
   lume channel add <versao> [--from=PASTA]  Copia uma instalacao (esta, se nada for dito) como versao, cada

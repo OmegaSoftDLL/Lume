@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.53
+
+Since 2026.52.
+
+- A file named `.lume-version` in the folder of a command, or in a folder above it, now chooses the version of Lume that runs the command. A project that had a file of that name for another use has to rename it.
+- The message of a product of two decimals that does not fit is "lume: decimal error: the product of two decimals does not fit .." (it was "lume: integer overflow"). The status is 3 as before.
+
 ## 2026.52
 
 Since 2026.51.35. The first delivery of the week.
