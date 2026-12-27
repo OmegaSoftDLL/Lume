@@ -635,6 +635,10 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   (`fs`, `net`, `io`, `sys` precisam ser pedidos; os outros sao livres); sem a linha, nada e limitado.
   `comptime embed("arquivo")` precisa de `@capability fs` no modulo que o escreve, ou no programa.
   Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
+- Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa estatico) grava no ELF uma nota com os
+  efeitos de tudo que o nivel de topo e o que ele entrega ao C alcancam, como esta verificacao os ve, e `lume effects <programa>` le de
+  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, quatro linhas de texto) antes de dar algo a ele.
+  `unsafe` e `asm` nao escondem nada ali: cada um e contado, e `checked` diz `no` quando ha algum, ou quando `sys` ou `ffi` e alcancado.
 - Funcoes marcadas com `/ pure` sao matematicamente puras: nao podem acessar disco,
   rede, processos ou mutar estado externo. Qualquer violacao gera `[E0200]`.
 - A lista de efeitos e opcional: sem `/ ...` os efeitos sao inferidos. Uma funcao que
@@ -2390,6 +2394,13 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          install` so roda os testes de um pacote com as permissoes concedidas. Nao coberto:
                                          codigo estrangeiro nomeado como valor (`let f = chameleon_run`); links para fora
                                          de `lume_modules` nao sao seguidos.
+  lume build <fonte> -o <saida> --effects x86_64-linux, programa estatico: uma nota no ELF (PT_NOTE, nome `Lume`,
+                                         tipo 1) com os efeitos de tudo que o programa alcanca. Quatro linhas:
+                                         `lume-effects 1`, `effects io fs net ..` (ordem fixa), `unsafe N` (as
+                                         palavras `unsafe` e `asm` do texto), `checked yes|no` (yes: sem `unsafe`,
+                                         sem `sys`, sem `ffi`). O kernel que carrega o programa le a nota ali.
+  lume effects <programa>                Essa nota, e depois `note-sha256` e `program-sha256`: a nota esta dentro
+                                         do programa, entao quem assina o digest do arquivo assina a nota.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -2909,6 +2920,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [tested]
   lume targets|--targets [--json]    [tested]
   lume exports <source.src>    [stable]
+  lume effects <program>    [tested]
   lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [tested]
   lume expand [--target] <source.src>    [tested]
   lume explain <name>    [stable]
@@ -2917,7 +2929,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [tested]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
