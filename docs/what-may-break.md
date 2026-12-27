@@ -6,6 +6,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.2
 
+- A file with `use ../protect/update` that writes `update.Hands(..)` is no longer refused with [W0003] when two other modules define a function `update`: the word names the module there. Nothing that compiled changes.
+
 Since 2026.52.1. Nothing known breaks.
 
 - `lume build --effects` and `lume effects` are new. A program built without the option is the same bytes as before.
