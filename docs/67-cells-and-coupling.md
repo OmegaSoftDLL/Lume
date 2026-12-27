@@ -100,7 +100,16 @@ in Lume, inside a cell. The price is time: the start of a module for each messag
 seen and values near them: a version that asks for more or promises less is refused, and nothing changes. The new one goes on from the state of the old one (`moves` changes its form), and
 what waited goes to it. For the first messages the old version stays asleep: when the new one ends or breaks a contract, the old one comes back and does those messages again.
 
-The comparison is made with examples. It finds a contract that differs on one of them; it is no proof that two contracts are the same.
+The comparison `cells_replace` makes uses examples: it finds a contract that differs on one of them. For every value there is the prover:
+write the four contracts as functions and ask
+
+```
+lume prove --replace=old_takes,old_gives,new_takes,new_gives cells.src
+```
+
+It answers `proven, for every value` for each of the two questions (the new version takes every message the old one takes; it promises no less of its
+answers), or the value for which it is not so, and ends with status 0 only when both are proven. What the prover does not decide (contracts over texts,
+products of two variables) is said so, and the examples stay the check.
 
 ## How it is tested
 

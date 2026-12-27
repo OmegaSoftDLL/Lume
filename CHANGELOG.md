@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A module for kernels is tested and verified on the host: a call of std/kernel there stops with its reason, where it did not link (ledger 1024).
 - The cut of the library keeps a function called as `unsafe M.name(..)` (ledger 1025).
 - `os_kill_tree(pid)` on Linux ends a shell before the line after its `sleep`: the child is stopped before what it started is ended (it woke up and went on; LumeDesk issue 154, ledger 1026).
+- `gc_headroom(bytes)` (std/arena): how far the heap grows past what is alive before the collector runs, set by the program itself. A program that runs for months in little memory calls `gc_headroom(65536)` once (LumeOS 34, ledger 1030).
+- `lume prove --replace=OLD_TAKES,OLD_GIVES,NEW_TAKES,NEW_GIVES FILE`: the contracts of a cell and of its next version compared for every value, not over examples (ledger 1028).
 - [W0018]: `toint` given a number says so at the build, with `f64_int` as the fix (ledger 1000).
 - std/uikit: a command given where a message is expected (`ui_run(fn() => ui_send(m))`) is done as the command; it stopped the program (ledger 1017).
 - `lume check --json`: the `edit` of an undefined function is the `use std/NAME` line, or the name Lume has for it (ledger 994).

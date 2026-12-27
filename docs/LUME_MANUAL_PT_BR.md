@@ -767,6 +767,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   grandes, valores com mais de 1000 filhos de profundidade e as funcoes com `try`, lambdas, segredos ou decimais.
   `heap_released()` (std/arena) conta os valores liberados assim. O passo vem desligado nesta versao: `LUME_VS=on` na compilacao o liga; os resultados sao
   os mesmos. Os executaveis ficam cerca de 7 % maiores. Desligado em kernels, WebAssembly e com LUME_DEBUG. Executado so no Windows.
+- Um programa que roda meses em pouca memoria: a primeira coleta vem quando 8 MiB foram criados, entao um laco que cria 800 bytes
+  por volta cresce por horas antes de devolver algo. `gc_headroom(65536)` de std/arena, uma vez no comeco, faz o coletor rodar a
+  cada 64 KiB criados alem do que esta vivo (o mesmo que `LUME_GC_HEADROOM`, para um programa sem ambiente); responde o valor
+  anterior, e `gc_headroom(0)` devolve a regra do coletor.
 - Pausas curtas. Por padrao uma coleta e uma pausa so. `LUME_GC_PAUSE_MS=5` (1 a 60000), ou `gc_pause_limit(5)` de std/arena,
   faz o coletor trabalhar em pedacos entre as alocacoes do programa, cada pedaco com cerca desse tempo; um pedaco nunca e
   cortado dentro de um passo, e o passo que le a pilha cresce com a profundidade das chamadas, entao o limite pode ser
@@ -2923,7 +2927,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [tested]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [tested]
-  lume prove [--json] [--strict] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume prove [--json] [--strict] [--lean] [--diff] [--share] [--compositional] [--replace <value>] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [tested]

@@ -786,6 +786,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     as do large objects, values more than 1000 children deep and the functions with `try`, lambdas, secrets or decimals.
     `heap_released()` (std/arena) counts the values released this way. The pass is off by default in this version: `LUME_VS=on` at build time turns it on; results are
     the same either way. Executables are about 7 % larger. Off in kernels, WebAssembly and under LUME_DEBUG. Run on Windows only.
+  - A program that runs for months in little memory: the first collection comes when 8 MiB were made, so a loop that makes 800 bytes
+    a turn grows for hours before anything is given back. `gc_headroom(65536)` from std/arena, once at the beginning, makes the
+    collector run each time 64 KiB were made past what is alive (the same as `LUME_GC_HEADROOM`, for a program with no environment);
+    it answers what there was, and `gc_headroom(0)` gives the rule of the collector back.
   - Short pauses. By default a collection is one pause. `LUME_GC_PAUSE_MS=5` (1 to 60000), or `gc_pause_limit(5)` from std/arena,
     makes the collector work in pieces between the allocations of the program, each piece about that long; a piece is never cut
     inside one step, and the step that reads the stack grows with the depth of the calls, so the limit can be passed.
@@ -2457,6 +2461,7 @@ of the class, then the methods by their place in the interface.
 
 ## 8.2 Formal Verification, AI Agent & Evolution Commands
   lume prove [--diff|--share] <src.src>  Run `QF_LIA` / Separation Logic theorem prover
+  lume prove --replace=OLD_TAKES,OLD_GIVES,NEW_TAKES,NEW_GIVES <src.src>  the contracts of a cell and of its next version, for every value
   lume prove --lean <src.src>            The verdict and the proofs only (no AST, no generated code). What
                                          `lume check` just proved for the same text is not proved again.
   lume prove --strict <src.src>          Fails (exit 1) when a contract or a law is left without a proof. Without
@@ -2930,7 +2935,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [tested]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [tested]
-  lume prove [--json] [--strict] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume prove [--json] [--strict] [--lean] [--diff] [--share] [--compositional] [--replace <value>] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [tested]
