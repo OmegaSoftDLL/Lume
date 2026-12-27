@@ -1,5 +1,7 @@
 # Lume — Project State & Rules (handoff for any agent)
 
+<!-- {% raw %} -->
+
 This document is the single source of truth for **how Lume is built, what exists, and
 the rules every contributor (human or AI agent) must follow**. Read it fully before
 changing anything. If you add a capability, update this file in the same change.
@@ -526,3 +528,5 @@ capstones gate start qemu and must not run under `ulimit -v`.
    `./lume cli-parity`).
 7. Never commit or push to Git/GitHub without explicit owner authorization; the private 24/7 Sanctuary evolver
    (outside this repository) stays **stopped (`0` processes)** unless explicitly requested by the owner.
+
+<!-- {% endraw %} -->

@@ -1,5 +1,7 @@
 # 12 — Phase 2 plan (self-evolving Lume: comptime, metaprogramming, data, tooling)
 
+<!-- {% raw %} -->
+
 Phase 1 is complete: the compiler (`compiler/stage1/lumec.src`) and the assembler + ELF
 writer (`compiler/stage1/lasm.src`) are written in Lume-Core and self-host — `make bootstrap`
 runs the staged build (GCC/Rust/Go model) and asserts **stage 2 == stage 3, bit for bit**, with
@@ -127,3 +129,5 @@ then C3✅ (needs F), M1/M2, D1 → D2 → D3, T1 → T3, E1 → E3.
 
 Each brick: a green PR, a regression test, the fixpoint intact, verified by running it — and
 **superior to the language it borrows from**.
+
+<!-- {% endraw %} -->

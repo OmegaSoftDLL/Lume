@@ -1,5 +1,7 @@
 # 03 — The Lume Language Specification, v0.1 (draft)
 
+<!-- {% raw %} -->
+
 Status: **draft**, edition `2026`. This document is normative for Stage 0/1 implementations.
 Sections marked **[Stage N]** describe features whose syntax is reserved now and implemented in that
 roadmap stage; Stage 0 implements §1–§9 (the "core subset"). Grammar: `grammar/lume.ebnf`.
@@ -940,3 +942,5 @@ structural cost model shared by `lumec` and `lcaas`: `V0002`) are unchanged. A p
 (`lume certify` / `lume verify-cert`) states (1) over the mathematical integers; only
 `lume verify-cert --check-source <file.src> <certificate.json>` binds a certificate to a source, and its kernel
 does not re-derive (2). Tests: `tests/harness/prover_fuzz.src` (`clause_*` cases), `tests/harness/realtime_gate.src`.
+
+<!-- {% endraw %} -->

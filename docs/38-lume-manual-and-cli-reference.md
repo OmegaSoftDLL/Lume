@@ -1,3 +1,5 @@
+<!-- {% raw %} -->
+
 # ============================================================================
 # LUME PROGRAMMING LANGUAGE — BUILT-IN HUMAN & AI MANUAL (v1.1.0 / Wave 10)
 # Edition 2026 | Zero-C Self-Hosted Steady State | "Lume builds Lume"
@@ -731,3 +733,5 @@ print run_chameleon_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
+
+<!-- {% endraw %} -->
