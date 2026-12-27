@@ -4,6 +4,15 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.3
+
+- A function marked secret (a name `secret_*`, `ct_*`, `@secret`) no longer wipes a value that it got from a function which also gave it away under another name (to a cell, a record): the value stays as it is. A program that read zeros there by mistake reads the value now.
+- The message of `lume fmt --check` and of `lume verify` for a file that is not in the canonical form is longer: it names the command that writes it. A script that compares the whole line has to change.
+- `lume certify --outside` writes one line on the standard error when the judges of `formal/lean` did not run. The exit status is the same.
+- `fn f(x) = print x` on one line is refused as before ([P0003]); the message says now that `print` is a statement and what to write.
+
+Since 2026.52.2. Nothing else known breaks.
+
 ## 2026.52.2
 
 - A file with `use ../protect/update` that writes `update.Hands(..)` is no longer refused with [W0003] when two other modules define a function `update`: the word names the module there. Nothing that compiled changes.
