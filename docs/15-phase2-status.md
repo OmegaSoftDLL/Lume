@@ -1,5 +1,7 @@
 # 15 — Phase 2 status: what shipped, and what is honestly still open
 
+<!-- {% raw %} -->
+
 Phase 2 grows Lume from the self-hosted Lume-Core into the AI-first language the pillars
 (`docs/02-principles.md`) promise. This note is the honest capstone: every pillar that is
 **done and proven in CI**, and the extensions that have since **shipped** (F4, and let-polymorphism in #239) — stated
@@ -47,3 +49,5 @@ stage-1 `SIGSEGV`.
 All six Phase 2 tracks (**C, M, D, T, E, F**) and the Stage 2 capstone (`examples/apps/inventory/`)
 are complete and proven in CI. Nothing is faked: the triple self-build fixpoint is green, and every
 claim above is backed by a CI check.
+
+<!-- {% endraw %} -->

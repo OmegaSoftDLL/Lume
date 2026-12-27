@@ -29,6 +29,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-26, morning (read this first; what is below is older)
 
+- PUBLISHED on 2026-12-26 at 23:57: Lume 1.3.0 (tag v1.3.0, commit a274eb91 of main; the same tree as f8b99e48, the delivery). `main` takes squash merges only and the branch of a merged pull request
+  is deleted by GitHub, so new work begins on a new branch made from origin/main. No new release without a new order.
 - 2026.51.35 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.34 = 603bd8f6 until the owner
   runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.34 --back`. NOT `stable`: no battery on it, on any system.
 - IN IT: LumeOS 23 to 29 (memory of a kernel with threads, `lume tv --image`, numbers of messages, std in a kernel), LumeSCADA 47 and after (TLS 1.2 when asked for, exceptions and tail calls of
