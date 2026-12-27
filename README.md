@@ -48,6 +48,21 @@ Unlike conventional toolchains that rely on external C/C++ compiler backends, th
 
 <br clear="right"/>
 
+### What `v1.3.0` Added
+
+| Area | What a program gets | Where |
+| :--- | :--- | :--- |
+| **A kernel written in Lume** | Threads, processors, programs of a user, `@exception`, the map of memory and the screen; the same source starts by BIOS and by UEFI; a disc with two slots that goes back by itself; `lume tv --image` judges the code inside the image | `std/kernel`, `lume package slots`, `docs/what-may-break.md` |
+| **Hardened executables** | No segment that can be written and run, addresses the system chooses (Linux x86-64 and AArch64 `ET_DYN`, Windows `.reloc` with `HIGH_ENTROPY_VA`), Control Flow Guard on Windows | `lasm.src`, the Windows layer |
+| **Post-quantum cryptography** | ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205), the hybrid key exchange `X25519MLKEM768` in TLS 1.3, revocation lists and OCSP, TLS 1.2 when asked for | `std/pq`, `std/tlskx`, `std/crl`, `std/ocsp` |
+| **Servers and protocols** | An HTTPS server with HTTP/2, HTTP/3 and WebSocket, gRPC, and clients for PostgreSQL, MySQL, Redis, NATS, AMQP and Kafka | `std/httpd`, `std/grpc`, `std/pgsql`, `std/mysql`, `std/redis`, `std/nats`, `std/amqp`, `std/kafka` |
+| **Login** | OIDC, SAML 2.0 with single logout, JWT, TOTP and QR codes | `std/oidc`, `std/saml`, `std/jwt`, `std/totp`, `std/qr` |
+| **Industry** | Serial ports, raw Ethernet frames, a WebAssembly machine inside a Lume program, Windows services with their own account | `std/serial`, `std/rawnet`, `std/wasmrun` |
+| **Desktop** | Windows, controls, drawing, a canvas, audio capture and OCR | `std/uikit`, `std/uidraw`, `std/uicanvas`, `std/winsys`, `std/audio`, `std/ocr` |
+| **Proof that travels with the binary** | `lume build --cert` writes the proofs beside the executable and `lume verify-binary` checks them against its exact bytes before it runs | `docs/46-proof-carrying-binaries.md` |
+| **Written for AI agents too** | `lume explain CODE` (the wrong and the right program of each diagnostic), `lume manual ai`, `lume adapt THING`, cells | `std/discover`, `std/cells`, `skills/lume/SKILL.md` |
+| **Deliveries** | Every delivery is kept and `lume channel` chooses one or goes back; packages for Linux (x86-64, AArch64, RISC-V 64), macOS (Intel, Apple Silicon) and Windows | `docs/58-channels.md`, the release page |
+
 ### Architectural Pillars at a Glance
 
 | Pillar | Core Implementation (`compiler/stage1/`) | Verified Technical Guarantee |
@@ -470,7 +485,7 @@ Lume includes self-hosted, mathematically verified domain engines across `compil
 
 ## 38 Universal Targets & System Packagers
 
-Lume compiles `.src` programs directly across **38 target triples** (`ISA × Container × OS/ABI`, including `9` embedded/experimental triples marked `"status":"model"` in `lume targets --json`) plus `--target safetensors` neural weight cartridges (`39` total) and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
+Lume compiles `.src` programs directly across **38 target triples** (`ISA × Container × OS/ABI`, including `9` embedded triples marked `"status":"model"` in `lume targets --json`) plus `--target safetensors` neural weight cartridges (`39` total) and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
 
 ```sh
 lume targets                                              # List all supported target triples

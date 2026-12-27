@@ -1,0 +1,215 @@
+## lkfront.src -- a program read by the front end of lumec, as the kernel IR of lkir.src.
+##
+## The certified triples read a kernel with a small reader of their own (lkir.src), on purpose: it shares nothing with lumec. A target that
+## only wants the program to do what it does on every other system must not have a second reader: what that one does not know it takes for
+## something else. Here the text goes through the parser, the checks and the lowering of the native compiler (`lumec_expand`), so constants,
+## `let` of the top level, `not`, `|>`, sized integers with their range checks, contracts and the holes of a text arrive already worked out,
+## and an error is the error of a native build. What is outside the fragment is refused by its name: nothing is left out in silence.
+##
+## The fragment: integers and booleans, + - * / % with their stops, comparisons, `and` / `or`, `if`, `let`, `match` on integers, `while` and
+## `for`, calls of functions of the program, pairs and records of integers that are taken apart where they arrive, `print` and `emit` of
+## numbers, booleans and texts with holes. Only what the statements of the top level reach is read. In every function `pg` is the program.
+use lumec
+use lkir
+
+fn kf_e(pg, e) = match e
+    Num(n)          => KNum(n)
+    Var(nm)         => if nm == "true" then KNum(1) else if nm == "false" then KNum(0) else KVar(nm)
+    Bin(op, l, r)   => kf_bin(pg, op, l, r)
+    If(c, t, f)     => KIf(kf_e(pg, c), kf_e(pg, t), kf_e(pg, f))
+    LetIn(nm, v, b) => kf_let(pg, nm, v, b)
+    Call(nm, args)  => kf_call(pg, nm, args)
+    Match(sc, arms) => KLet("%m", kf_e(pg, sc), kf_arms(pg, arms))
+    Field(o, f)     => kf_field(pg, o, f)
+    Rec(its)        => kf_fields(pg, "%r", its, kf_put(its, 0))
+    RecT(tn, its)   => kf_fields(pg, "%r", its, kf_put(its, 0))
+    Str(s)          => KBad("a text is outside the integer fragment, except in a `print`")
+    _               => KBad("a construct outside the integer fragment")
+fn kf_es(pg, xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(kf_e(pg, h), kf_es(pg, t))
+fn kf_first(xs) = match xs
+    Nil        => Str("")
+    Cons(h, t) => h
+fn kf_second(xs) = match xs
+    Nil        => Str("")
+    Cons(h, t) => kf_first(t)
+fn kf_num(e) = match e
+    Num(n) => n
+    _      => 0 - 1
+fn kf_call(pg, nm, args) = if nm == "ctfail" then KStop(kf_text(pg, kf_first(args))) else if nm == "emit" then KSay(kf_text1(pg, kf_first(args)), 1) else if nm == "__lume_global_get" then KGet(kf_num(kf_first(args))) else if nm == "__lume_global_set" then kf_gset(pg, kf_num(kf_first(args)), kf_e(pg, kf_second(args))) else KCall(nm, kf_es(pg, args))
+## the last 16 places of the program carry the fields of a record from a function to who calls it
+fn kf_gset(pg, i, v) = if i > 239 then KBad("more than 240 names given by `let` at the top level") else KSet(i, v)
+fn kf_bin(pg, op, l, r) = if op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "and" or op == "or" then KBin(op, kf_e(pg, l), kf_e(pg, r)) else KBad("the operator '" + op + "' is outside the integer fragment")
+fn kf_arms(pg, arms) = match arms
+    Nil        => KStop(Cons(KStr("lume: runtime error: no match arm\n"), Nil))
+    Cons(h, t) => kf_arm(pg, h.pat, h.body, t)
+fn kf_arm(pg, p, body, rest) = match p
+    PInt(n)       => KIf(KBin("==", KVar("%m"), KNum(n)), kf_e(pg, body), kf_arms(pg, rest))
+    PBind(nm)     => KLet(nm, KVar("%m"), kf_e(pg, body))
+    PWild         => kf_e(pg, body)
+    PCons(tag, q) => if tag == "true" or tag == "false" then KIf(KBin("==", KVar("%m"), KNum(if tag == "true" then 1 else 0)), kf_e(pg, body), kf_arms(pg, rest)) else KBad("the constructor '" + tag + "' is outside the integer fragment")
+    _             => KBad("a pattern outside the integer fragment")
+
+## --- records of integers ------------------------------------------------------------------------------------------------------------
+## Each field is a name of its own, `p.x`. A function whose value is a record leaves the fields in the last 16 places of the program and who
+## called it takes them from there at once.
+fn kf_let(pg, nm, v, b) = match v
+    Rec(its)      => kf_fields(pg, nm, its, kf_e(pg, b))
+    RecT(tn, its) => kf_fields(pg, nm, its, kf_e(pg, b))
+    _             => let ks = kf_shape(pg, v, 40) in if kf_none(ks) then KLet(nm, kf_e(pg, v), kf_e(pg, b)) else KLet("_", kf_e(pg, v), kf_take(nm, ks, 0, kf_e(pg, b)))
+fn kf_none(ks) = match ks
+    Nil        => true
+    Cons(h, t) => false
+fn kf_fields(pg, nm, its, b) = match its
+    Nil        => b
+    Cons(h, t) => KLet(nm + "." + h.key, kf_flat(pg, h.val), kf_fields(pg, nm, t, b))
+fn kf_flat(pg, e) = if kf_none(kf_shape(pg, e, 40)) then kf_e(pg, e) else KBad("a record inside a record is outside the integer fragment")
+fn kf_put(its, i) = match its
+    Nil        => KNum(0)
+    Cons(h, t) => if i > 15 then KBad("a record of more than 16 fields given back by a function is outside the integer fragment") else KLet("_", KSet(240 + i, KVar("%r." + h.key)), kf_put(t, i + 1))
+fn kf_take(nm, ks, i, b) = match ks
+    Nil        => b
+    Cons(h, t) => KLet(nm + "." + h, KGet(240 + i), kf_take(nm, t, i + 1, b))
+fn kf_keys(its) = match its
+    Nil        => Nil
+    Cons(h, t) => Cons(h.key, kf_keys(t))
+## the names of the fields of the record that e is; Nil for a number
+fn kf_shape(pg, e, fuel) = match e
+    Rec(its)        => kf_keys(its)
+    RecT(tn, its)   => kf_keys(its)
+    LetIn(nm, v, b) => kf_shape(pg, b, fuel)
+    If(c, t, f)     => let a = kf_shape(pg, t, fuel) in if kf_none(a) then kf_shape(pg, f, fuel) else a
+    Match(sc, arms) => kf_shape_arms(pg, arms, fuel)
+    Call(nm, args)  => if fuel <= 0 then Nil else kf_shape_fn(pg, pg, nm, fuel - 1)
+    _               => Nil
+fn kf_shape_arms(pg, arms, fuel) = match arms
+    Nil        => Nil
+    Cons(h, t) => let a = kf_shape(pg, h.body, fuel) in if kf_none(a) then kf_shape_arms(pg, t, fuel) else a
+fn kf_shape_fn(pg, prog, nm, fuel) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(n, ps, b) => if n == nm then kf_shape(pg, b, fuel) else kf_shape_fn(pg, t, nm, fuel)
+        _            => kf_shape_fn(pg, t, nm, fuel)
+fn kf_field(pg, o, f) = match o
+    Var(nm) => KVar(nm + "." + f)
+    _       => kf_let(pg, "%f", o, Field(Var("%f"), f))
+
+## --- texts ------------------------------------------------------------------------------------------------------------------------------
+## a text is a sum of pieces: written texts, numbers turned into text, booleans
+fn kf_text(pg, e) = match e
+    Str(s)         => Cons(KStr(s), Nil)
+    Bin(op, l, r)  => if op == "+" then kir_app(kf_text(pg, l), kf_text(pg, r)) else Cons(KInt(kf_e(pg, e)), Nil)
+    Call(nm, args) => if nm == "__lume_p_btext" then Cons(KBool(kf_e(pg, kf_first(args))), Nil) else if nm == "str" or nm == "__lume_text" then kf_text1(pg, kf_first(args)) else Cons(KInt(kf_e(pg, e)), Nil)
+    _              => Cons(KInt(kf_e(pg, e)), Nil)
+## the argument of str: a sum there is a sum of numbers unless a text is in it
+fn kf_text1(pg, e) = if kf_istext(e) then kf_text(pg, e) else Cons(KInt(kf_e(pg, e)), Nil)
+fn kf_istext(e) = match e
+    Str(s)         => true
+    Bin(op, l, r)  => op == "+" and (kf_istext(l) or kf_istext(r))
+    Call(nm, args) => nm == "str" or nm == "__lume_text" or nm == "__lume_p_btext"
+    _              => false
+fn kf_print(pg, e) = KSay(kir_app(kf_text1(pg, e), Cons(KStr("\n"), Nil)), 1)
+fn kf_items(pg, prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Print(e) => Cons(kf_print(pg, e), kf_items(pg, t))
+        ExprS(e) => Cons(kf_e(pg, e), kf_items(pg, t))
+        _        => kf_items(pg, t)
+
+## --- what is reached, and what is refused -------------------------------------------------------------------------------------------
+fn kf_find(pg, prog, nm) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(n, ps, b) => if n == nm then Cons({nm: n, ps: ps, reqs: Nil, enss: Nil, body: kf_e(pg, b)}, Nil) else kf_find(pg, t, nm)
+        _            => kf_find(pg, t, nm)
+fn kf_calls_l(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => kf_calls_l(t, kf_calls(h, acc))
+fn kf_calls_p(ps, acc) = match ps
+    Nil        => acc
+    Cons(h, t) => kf_calls_p(t, kf_calls(kir_piece(h), acc))
+fn kf_calls(e, acc) = match e
+    KBin(op, l, r)  => kf_calls(r, kf_calls(l, acc))
+    KIf(c, t, f)    => kf_calls(f, kf_calls(t, kf_calls(c, acc)))
+    KLet(nm, v, b)  => kf_calls(b, kf_calls(v, acc))
+    KCall(nm, args) => kf_calls_l(args, Cons(nm, acc))
+    KSay(ps, fd)    => kf_calls_p(ps, acc)
+    KStop(ps)       => kf_calls_p(ps, acc)
+    KSet(i, v)      => kf_calls(v, acc)
+    _               => acc
+fn kf_reach(pg, todo, seen, acc) = match todo
+    Nil        => kir_rev(acc, Nil)
+    Cons(h, t) => if kir_mem(h, seen) == 1 then kf_reach(pg, t, seen, acc) else kf_reach1(pg, t, Cons(h, seen), acc, kf_find(pg, pg, h))
+fn kf_reach1(pg, todo, seen, acc, f) = match f
+    Nil        => kf_reach(pg, todo, seen, acc)
+    Cons(h, t) => kf_reach(pg, kf_calls(h.body, todo), seen, Cons(h, acc))
+## `emit` gives its text and a record is not a number: here both are 0, so a value that may come from one of them is used by nobody.
+## kf_u(e) is 1 when the value of e may be one; `us` are the functions that give one
+fn kf_u(us, e) = match e
+    KSay(ps, fd)    => 1
+    KSet(i, v)      => 1
+    KIf(c, t, f)    => if kf_u(us, t) == 1 then 1 else kf_u(us, f)
+    KLet(nm, v, b)  => if nm == "_" and kf_u(us, v) == 1 and kf_isput(v) then 1 else kf_u(us, b)
+    KCall(nm, args) => kir_mem(nm, us)
+    _               => 0
+fn kf_isput(v) = match v
+    KSet(i, x) => i >= 240
+    _          => false
+fn kf_us(fns, us) = let n = kf_us1(fns, us) in if kir_len(n) == kir_len(us) then us else kf_us(fns, n)
+fn kf_us1(fns, us) = match fns
+    Nil        => us
+    Cons(h, t) => kf_us1(t, if kir_mem(h.nm, us) == 0 and kf_u(us, h.body) == 1 then Cons(h.nm, us) else us)
+fn kf_vu(us, e) = if kf_u(us, e) == 1 then "the value of an `emit` or of a record used as a number is outside the integer fragment" else kf_v(us, e)
+fn kf_vl(us, xs) = match xs
+    Nil        => ""
+    Cons(h, t) => kir_j(kf_vu(us, h), kf_vl(us, t))
+fn kf_vp(us, ps) = match ps
+    Nil        => ""
+    Cons(h, t) => kir_j(kf_vu(us, kir_piece(h)), kf_vp(us, t))
+fn kf_v(us, e) = match e
+    KBin(op, l, r)  => kir_j(kf_vu(us, l), kf_vu(us, r))
+    KIf(c, t, f)    => kir_j(kf_vu(us, c), kir_j(kf_v(us, t), kf_v(us, f)))
+    KLet(nm, v, b)  => kir_j(if nm == "_" then kf_v(us, v) else kf_vu(us, v), kf_v(us, b))
+    KCall(nm, args) => kf_vl(us, args)
+    KSay(ps, fd)    => kf_vp(us, ps)
+    KStop(ps)       => kf_vp(us, ps)
+    KSet(i, v)      => kf_vu(us, v)
+    _               => ""
+fn kf_vfns(us, fns) = match fns
+    Nil        => ""
+    Cons(h, t) => let e = kf_v(us, h.body) in if e != "" then "in '" + h.nm + "': " + e else kf_vfns(us, t)
+fn kf_vitems(us, xs) = match xs
+    Nil        => ""
+    Cons(h, t) => kir_j(kf_v(us, h), kf_vitems(us, t))
+
+## the functions with an `ensures` that is checked when they run: the compiler did not prove it
+fn kf_kept(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(n, ps, b) => if kf_vens(b) then Cons(n, kf_kept(t)) else kf_kept(t)
+        _            => kf_kept(t)
+fn kf_vens(e) = match e
+    LetIn(nm, v, b) => nm == "_vens_ok" or kf_vens(v) or kf_vens(b)
+    If(c, t, f)     => kf_vens(t) or kf_vens(f)
+    _               => false
+
+## {err, fns, prints, kept}: the program `src`; an error of the language is the message of lumec in err
+fn kf_parse(src) =
+    if (unsafe __lume_try_begin()) == 0 then
+        let r = kf_parse_in(src) in
+        let z = __lume_try_end() in
+        r
+    else
+        {err: kf_line(__lume_try_msg()), fns: Nil, prints: Nil, kept: Nil}
+fn kf_line(m) = if count(m) > 0 and ord_at(m, count(m) - 1) == 10 then kf_line(slice(m, 0, count(m) - 1)) else if slice(m, 0, 6) == "lume: " then slice(m, 6, count(m)) else m
+fn kf_parse_in(src) =
+    let prog = nf_late(lumec_expand(src)) in
+    let items = kf_items(prog, prog) in
+    let fns = kf_reach(prog, kf_calls_l(items, Nil), Nil, Nil) in
+    let us = kf_us(fns, Nil) in
+    let e = kir_j(kir_j(kir_chk_fns(fns, fns), kir_chk_l(items, Nil, fns)), kir_j(kf_vfns(us, fns), kf_vitems(us, items))) in
+    if e != "" then
+        {err: e, fns: Nil, prints: Nil, kept: Nil}
+    else
+        {err: "", fns: fns, prints: items, kept: kf_kept(prog)}

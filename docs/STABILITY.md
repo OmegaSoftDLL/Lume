@@ -14,7 +14,7 @@ Versions are `MAJOR.MINOR.PATCH` (`lume --version`).
 - **PATCH** (1.2.0 → 1.2.1) fixes defects and performance only.
 - **MAJOR** (2.0) is the only place a stable item may be removed or changed, and only after the deprecation period
   below.
-- Items marked **experimental** in the reference may change in a MINOR release; the change is listed in "Changed in
+- Items marked **tested** in the reference may change in a MINOR release; the change is listed in "Changed in
   this version".
 - A fix that changes an answer which was wrong (a result that contradicts the reference, the standard a builtin
   implements, or a documented contract) is a defect fix, not a break; it is listed under **Changed**.

@@ -2400,9 +2400,8 @@ EOF
         if [ "$_mac_out" = "55,42," ] && [ "$_mac_trap_rc" -eq 3 ] && printf '%s' "$_mac_x64_file" | grep -q "Mach-O 64-bit executable x86_64" && [ "$_mac_wasm_out" = "55,42," ] && [ "$_mac_wasm_trap_rc" -eq 3 ]; then ok "phase-5 T2 (#206, #262): native Apple Silicon Mach-O 64 (aarch64-macos-macho), x86_64-macos-macho & wasm32-wasi execution on Darwin (55,42 & exit-3 trap)"; else bad "phase-5 T2 (#206, #262): Mach-O 64 execution (out='$_mac_out'/$_mac_trap_rc x64='$_mac_x64_file' wasm='$_mac_wasm_out'/$_mac_wasm_trap_rc)"; fi
     fi
 
-    # Item C1 (docs/42 section 10): on an Intel Mac the x86_64-macos-macho image that ltarget writes runs as is: no cc
-    # re-link (the 16432-byte Lume layout with the code at file offset 1024 and LC_MAIN, not a 4 KiB clang output),
-    # Darwin write/exit syscalls, 55,42 on stdout and the contract trap's exit 3.
+    # Item C1 (docs/42 section 10): on an Intel Mac the x86_64-macos-macho program runs as is: no cc re-link, no library
+    # (LC_UNIXTHREAD, the system calls of Darwin), 55,42 on stdout and the contract trap's exit 3.
     if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "x86_64" ]; then
         _mx_d=$(mktemp -d)
         cat > "$_mx_d/ok.src" <<'EOF'
@@ -2424,9 +2423,9 @@ EOF
         "$_mx_d/trap" >/dev/null 2>&1 || _mx_trap_rc=$?
         _mx_size=$(wc -c < "$_mx_d/ok" 2>/dev/null | tr -d ' ' || echo 0)
         _mx_magic=$(od -An -tx1 -N4 "$_mx_d/ok" 2>/dev/null | tr -d ' \n')
-        _mx_main=$(otool -l "$_mx_d/ok" 2>/dev/null | grep -A2 'cmd LC_MAIN' | grep -c 'entryoff 1024' || true)
-        _mx_sys=$(otool -tv "$_mx_d/ok" 2>/dev/null | grep -c "\$0x200000[14], %eax" || true)
-        if [ "$_mx_out" = "55,42," ] && [ "$_mx_rc" -eq 0 ] && [ "$_mx_trap_rc" -eq 3 ] && [ "$_mx_size" = "16432" ] && [ "$_mx_magic" = "cffaedfe" ] && [ "$_mx_main" = "1" ] && [ "$_mx_sys" -ge 2 ]; then ok "item C1: x86_64-macos-macho written by ltarget runs natively on an Intel Mac, unsigned and without a cc re-link (55,42, exit 0, contract trap exit 3, LC_MAIN, Darwin syscalls)"; else bad "item C1: x86_64-macos-macho native run (out='$_mx_out'/$_mx_rc trap=$_mx_trap_rc size=$_mx_size magic=$_mx_magic main=$_mx_main sys=$_mx_sys)"; cat "$_mx_d/err" 2>/dev/null; fi
+        _mx_main=$(otool -l "$_mx_d/ok" 2>/dev/null | grep -c 'cmd LC_UNIXTHREAD' || true)
+        _mx_sys=$(otool -L "$_mx_d/ok" 2>/dev/null | grep -c 'dylib' || true)
+        if [ "$_mx_out" = "55,42," ] && [ "$_mx_rc" -eq 0 ] && [ "$_mx_trap_rc" -eq 3 ] && [ "$_mx_magic" = "cffaedfe" ] && [ "$_mx_main" = "1" ] && [ "$_mx_sys" -eq 0 ]; then ok "item C1: x86_64-macos-macho runs natively on an Intel Mac, unsigned and without a cc re-link (55,42, exit 0, contract trap exit 3, no library)"; else bad "item C1: x86_64-macos-macho native run (out='$_mx_out'/$_mx_rc trap=$_mx_trap_rc size=$_mx_size magic=$_mx_magic main=$_mx_main dylibs=$_mx_sys)"; cat "$_mx_d/err" 2>/dev/null; fi
         # Item C1 phase 2 / C4: the seed bridge to the native macOS toolchain (compiler/stage1/darwin_seed_bridge.lume).
         # A hosted program with the real runtime (GC, printval, argv, environment, os_platform) goes seed assembly ->
         # the --darwin form + __darwin_fixups + rt_darwin_layer -> lume0 asm -> the lasm --macho header page, and runs.

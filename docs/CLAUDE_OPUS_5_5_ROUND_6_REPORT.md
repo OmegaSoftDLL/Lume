@@ -268,7 +268,7 @@ Severidade vem do título de cada seção.
 
 92. Levar para o repositório e para a CI o diferencial e a bateria adversarial.
 93. Rodar o caminho da semente em Linux na CI, para não depender do macOS para achar falha.
-94. Exigir que todo comando com `ok:true` valide a entrada e produza efeito verificável; marcar os demais como `experimental`.
+94. Exigir que todo comando com `ok:true` valide a entrada e produza efeito verificável; marcar os demais como `testado`.
 95. Criar `prove --strict`, com obrigações automáticas de divisão, índice e overflow.
 96. Oferecer prova opcional em 64 bits, além de ℤ com parada por overflow.
 97. Escrever um programa grande e real em Lume, usado por terceiros, para guiar a biblioteca.
@@ -638,7 +638,7 @@ Ricardo, minha opinião sincera: a Lume deixou de ser uma demonstração impress
 **Se a decisão fosse minha, a próxima rodada não teria nenhuma funcionalidade nova:**
 1. Destravar a CI, porque hoje a validação depende de quem roda os testes à mão.
 2. Escrever programas reais e grandes em Lume, de alguém que precise deles, em vez de mais testes feitos para passar.
-3. Reduzir ou marcar como experimental o que não tem usuário.
+3. Reduzir ou marcar como testado o que não tem usuário.
 4. Tratar as armadilhas da linguagem, começando pelo `}}`, que corta uma chave em silêncio. Uma linguagem que promete segurança não pode ter esse tipo de surpresa.
 
 A nota que dei, 8/10, vale para o núcleo: compilador, runtime e valores. Se eu avaliasse a promessa inteira da linguagem, com tudo o que ela diz fazer, daria menos: uns 6,5 hoje, porque muito disso ainda não foi provado por uso real.

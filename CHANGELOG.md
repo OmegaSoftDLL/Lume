@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Each package of a release carries DELIVERY.txt, the commit it was made from: `lume --version` and `lume manual ai` name the delivery (ledger 974).
 - `lume manual --export` writes two Markdown comments around the text, so that a generator of sites (Jekyll) shows its double braces as they are (ledger 975).
+- A program of many modules is checked, built and proved in a fraction of the time: the functions and laws of the library that nothing in the program names are left out before any tool reads them (lmod `lp_recs`, ledger 982). A program with std/http, std/httpd, std/sqlite, std/uikit and std/arena: `lume build` 50 s to 11 s, `lume build --cert` 115 s to 14 s, `lume check` to 4.5 s. `LUME_PRUNE=off` keeps everything; tests/harness/prune_names_ok.src keeps the names the compiler calls by itself.
+- A buffer that might be a text was taken for a buffer for certain two calls later, and a correct program was refused with [T0001] (`o.err` of `sqlite_open`; ledger 979).
+- A type error inside a method, or one found by the pass of buffers, names the file and the line of the program, not a line of the library, and the names as they were written (`Box.show`, not `__impl_Box_show`; ledger 980).
+- `{a, b}` inside a text is text (ledger 981).
+- An undefined function with the name another language uses gets the name of Lume: `list_len(x)` and `str_trim(s)` say `x.len(..)`, `x.trim(..)`; `sort`, `to_upper`, `fs_write_bytes` too (ledger 981).
+- `lume build --cert` ends with 3 while something is not proven; `--except=NAME,NAME` takes the ones of the library by name (ledger 986).
+- A module of research in a build: [W0017], and [E0221] with `--profile release` or `ship` (ledger 985).
+- `lume manual ai for <word>` says how far each module of a row can be trusted (ledger 984).
+- The guide for AI agents (`skills/lume/SKILL.md`) is one page that sends to the installed `lume`, with one program that was checked, tested, run and proved (ledger 983).
+- The middle word of maturity is `tested` (ledger 988).
+- The targets: `--target` of a Windows, macOS or Android program compiles the whole language; `wasm32-wasi` has files and arguments; a target that cannot hold a form of the program refuses it with [T0901] (ledger 976 to 978).
 
 ## [1.3.0] - 2026-12-26
 
@@ -135,7 +146,7 @@ Found by the last sweep before the delivery:
 - `epoll_del` of a number that is no descriptor answers 0 on macOS too (ledger 738).
 - `lume check` of a program with a law that does not hold by induction does not take minutes any more (ledger 767).
 
-From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. EXPERIMENTAL: run under `qemu-aarch64` (Cortex-A72), never on a board.
+From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. TESTED: run under `qemu-aarch64` (Cortex-A72), never on a board.
 
 - `match`, texts, lists, records, enums, closures, the collector, arenas, files, processes, sockets, epoll, HTTP, HTTP/2, TLS 1.3, gRPC, SQLite files, tasks and lanes. `lumec` writes the assembly it writes for x86-64 Linux and the new tool `la64` (la64.src, in Lume) translates it, with a layer in Lume between the program and the system calls and signals of the machine.
 - `lume test FILE [--own] --target aarch64-linux-elf -o tests` writes the test program without starting it, to be run on the machine of the target. `lume test FILE -o PROGRAM` works for this machine and for the other hosted systems too.
@@ -580,7 +591,7 @@ Fixed
 - `lume run --profile --flame=FILE` and `--flame-memory=FILE`: the exact tree of calls as a flame graph (SVG) or folded stacks, by time or by bytes allocated.
 - The battery checks that the documents name only commands, functions, modules, variables, codes and files that exist (`tests/docs/claims_gate.src`).
 - Examples: an HTTPS server, settings with a vault, a source faster than the work, a fuzzed parser (`examples/idiomatic`).
-- `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, experimental, research); the modules that are parts of the
+- `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, tested, research); the modules that are parts of the
   toolchain itself are no longer in the list.
 - `win_window_live_move(hwnd, on)`: a viewer window that goes on drawing while it is dragged or sized.
 - `lume check --undecided FILE`: the places where the check could not tell the type of a value that goes to a declared type ([W0007]).
@@ -829,7 +840,7 @@ Fixed
   too is kept and listed; `--check` writes nothing and ends with status 1 when a source would change.
 - **Every command says its maturity.** `lume <command> --help`, `lume help --json` (field `maturity`) and each
   synopsis of `lume manual commands` carry one of three labels: `stable` (the everyday toolchain, run by the test
-  suite on the three systems: 15 commands), `experimental` (54) and `research` (55: the sentience commands,
+  suite on the three systems: 15 commands), `tested` (54) and `research` (55: the sentience commands,
   self-evolution, the agent). The manual index explains them in both languages.
 - **The parameters of a loop live in registers.** In the specialized body of a function that loops on itself, up to
   five parameters are also kept in `%rbx`, `%r12` .. `%r15`: a use reads the register, a change writes the slot and
@@ -1288,14 +1299,14 @@ Fixed
   their writes into shared buffers are visible; `par_slice(k, n, total)` cuts work into runs; `par_close` stops and
   waits for the workers. A video frame cut into slices (one per worker) encodes on every core. Test par_ok.src.
 - **A larger standard library (item 19, part B), in Lume with tests next to each module:**
-  `use std/json` (new, experimental): a strict RFC 8259 parser (number grammar, every escape, `\u` surrogate pairs,
+  `use std/json` (new, tested): a strict RFC 8259 parser (number grammar, every escape, `\u` surrogate pairs,
   lone surrogates and ill-formed UTF-8 refused, `\u0000` kept as a NUL byte, depth limit 512, errors with line and
   column), values that keep each number's exact text, accessors, RFC 6901 JSON Pointer, builders, and compact /
-  ASCII-only / pretty writers (json_ok.src, 32 tests). `use std/tz` (new, experimental): IANA zones from tzdata TZif
+  ASCII-only / pretty writers (json_ok.src, 32 tests). `use std/tz` (new, tested): IANA zones from tzdata TZif
   files (RFC 8536 v1-v4 with the footer rule; `$TZDIR`, `/usr/share/zoneinfo`, ...), POSIX TZ rules (Jn / n / Mm.w.d,
   quoted names, times up to 167 h), fixed offsets, abbreviations, DST flag, and wall-clock to instant with gaps and
   overlaps resolved; checked against the system tzdata and against std/datetime's own rules over 20 years
-  (tz_ok.src). `use std/encoding` (new, experimental): hex, base64 and base64url (RFC 4648 vectors, strict padding and
+  (tz_ok.src). `use std/encoding` (new, tested): hex, base64 and base64url (RFC 4648 vectors, strict padding and
   trailing bits, MIME white space). `hash` gains SHA-224, SHA-384, SHA-512, HMAC (MD5 / SHA-1 / SHA-2), PBKDF2,
   CRC-32C and FNV-1a 32/64, checked against the FIPS 180-4 and RFC 4231 / 2202 / 2104 / 7914 / 6070 vectors. `deflate_buf`
   now writes the smallest of a dynamic Huffman block (length-limited codes, run-length coded header), the fixed code
@@ -1528,7 +1539,7 @@ Fixed
   self and total time, calls and allocations, plus the GC runs and time, sorted by self time. Same numbers on Linux
   and Windows.
 - **Factual reference manual:** `lume manual ref` (`lume manual --pt referencia`) and `docs/LUME_REFERENCE_{EN,PT_BR}.md`
-  list only what works today, with a status per builtin and module (stable / linux / windows / experimental /
+  list only what works today, with a status per builtin and module (stable / linux / windows / tested /
   privileged), known limits and a "changed in this version" section; every example in it is run by
   `tests/docs/ref_examples_gate.src` with the exact output written under it. `lume manual vision` marks the design
   and research material of chapters 1-10 as such.

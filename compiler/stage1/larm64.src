@@ -96,8 +96,12 @@ fn la64_x(st, cx, env, d, e) = match e
     KLet(nm, v, b)  => la64_let(st, cx, env, d, nm, v, b)
     KCall(nm, args) => la64_call(st, cx, env, d, nm, args)
     KTrap(k)        => la64_trap(st, cx, k)
+    KSay(ps, fd)    => la64_say(st, cx, env, d, ps, fd)
+    KStop(ps)       => la64_exit(la64_say(st, cx, env, d, ps, 2), cx, 3)
+    KGet(i)         => kir_w(st, la64_ldr(0, 27, 8 * i))
+    KSet(i, v)      => kir_ws(la64_x(st, cx, env, d, v), Cons(la64_str(0, 27, 8 * i), Cons(la64_movz(0, 0, 0), Nil)))
     _               => kir_err(st, "expression outside the kernel fragment")
-fn la64_cx(tab, ar) = let nf = kir_len(tab) in {fns: tab, ar: ar, lc: nf, lo: nf + 1, ld: nf + 2, lp: nf + 3}
+fn la64_cx(tab, ar) = let nf = kir_len(tab) in {fns: tab, ar: ar, lc: nf, lo: nf + 1, ld: nf + 2, lp: nf + 3, os: "linux", self: "", top: 0}
 fn la64_fn(st, tab, f) = let cx = la64_cx(tab, kir_len(f.ps)) in let s1 = kir_ws(kir_def(st, kir_fn_id(tab, f.nm)), Cons(la64_stp_pre(29, 30, 31, 0 - 16), Cons(la64_add_imm(29, 31, 0), Nil))) in kir_ws(la64_x(s1, cx, kir_penv(f.ps, 0), 0, f.body), Cons(la64_ldp_post(29, 30, 31, 16), Cons(la64_ret(), Nil)))
 fn la64_fns(st, tab, fns) = match fns
     Nil        => st
@@ -130,6 +134,63 @@ fn la64_res_b(kind, c, tgt, i, rest) = if tgt < 0 then {err: "internal: undefine
 fn la64_res(items, defs, i) = match items
     Nil        => {err: "", ws: Nil}
     Cons(h, t) => let r = la64_res(t, defs, i + 1) in if r.err != "" then r else la64_res_item(h, defs, i, r.ws)
+
+## --- 2b. a program of an operating system (`la64_os_image`) ----------------------------------------------------------------
+## The same expressions as above, with what a program of a user needs: texts and `true` / `false` are written, a stop says why on the standard
+## error (the words of a native program) and ends with the status 3, the end of the program is the status 0, a call of a function by itself in
+## the last place is a jump, and the stack is a mapping of its own (X28 its lowest usable address; below it: "stack overflow", status 12).
+## os: "linux" (X8, SVC 0) or "darwin" (X16, SVC 0x80).
+fn la64_sys(st, cx, nl, nd) = if cx.os == "darwin" then kir_ws(st, Cons(la64_movz(16, nd, 0), Cons(la64_svc(128), Nil))) else kir_ws(st, Cons(la64_movz(8, nl, 0), Cons(la64_svc(0), Nil)))
+fn la64_exit(st, cx, code) = la64_sys(kir_w(st, la64_movz(0, code, 0)), cx, 93, 1)
+## eight bytes of a text as the number a store writes, the first byte lowest
+fn la64_oct(s, i, k) = if k > 7 or i + k >= count(s) then 0 else let b = ord_at(s, i + k) in (if k == 7 and b > 127 then b - 256 else b) * kir_p2(8 * k) + la64_oct(s, i, k + 1)
+fn la64_octs(st, s, i, off) = if i >= count(s) then st else la64_octs(kir_w(la64_li(st, 9, la64_oct(s, i, 0)), la64_str(9, 31, off)), s, i + 8, off + 8)
+fn la64_text(st, cx, s, fd) = if s == "" then st else if count(s) > 1024 then la64_text(la64_text(st, cx, slice(s, 0, 1024), fd), cx, slice(s, 1024, count(s)), fd) else let room = (count(s) + 15) / 16 * 16 in let s1 = la64_octs(kir_w(st, la64_sub_imm(31, 31, room)), s, 0, 0) in kir_w(la64_sys(kir_ws(s1, Cons(la64_movz(0, fd, 0), Cons(la64_add_imm(1, 31, 0), Cons(la64_movz(2, count(s), 0), Nil)))), cx, 64, 4), la64_add_imm(31, 31, room))
+## the values of the pieces go on the stack in order; then piece j of m is at [SP, #16 * (m - 1 - j)]
+fn la64_vals(st, cx, env, d, ps) = match ps
+    Nil        => st
+    Cons(h, t) => la64_vals(la64_val1(st, cx, env, d, h), cx, env, d + (if kir_isval(h) then 1 else 0), t)
+fn la64_val1(st, cx, env, d, p) = if kir_isval(p) then la64_push(la64_x(st, cx, env, d, kir_piece(p))) else st
+fn la64_pieces(st, cx, ps, left, fd) = match ps
+    Nil        => st
+    Cons(h, t) => la64_pieces(la64_piece(st, cx, h, left - 1, fd), cx, t, if kir_isval(h) then left - 1 else left, fd)
+fn la64_piece(st, cx, p, j, fd) = match p
+    KStr(s)  => la64_text(st, cx, s, fd)
+    KInt(e)  => kir_ref(kir_ws(st, Cons(la64_ldr(0, 31, 16 * j), Cons(la64_movz(7, fd, 0), Nil))), A64BL(cx.lp))
+    KBool(e) => la64_bool(kir_ws(kir_bump(st, 2), Cons(la64_ldr(0, 31, 16 * j), Cons(la64_cmp_imm(0, 0), Nil))), cx, st.lbl, fd)
+    _        => kir_err(st, "unknown piece of a text")
+fn la64_bool(st, cx, lb, fd) = kir_def(la64_text(kir_def(la64_jmp(la64_text(la64_bc(st, 0, lb), cx, "true", fd), lb + 1), lb), cx, "false", fd), lb + 1)
+fn la64_drop(st, bytes) = if bytes <= 0 then st else if bytes > 4080 then la64_drop(kir_w(st, la64_add_imm(31, 31, 4080)), bytes - 4080) else kir_w(st, la64_add_imm(31, 31, bytes))
+fn la64_say(st, cx, env, d, ps, fd) = let m = kir_nval(ps, 0) in if m > 2000 then kir_err(st, "more than 2000 values in one text") else kir_w(la64_drop(la64_pieces(la64_vals(st, cx, env, d, ps), cx, ps, m, fd), 16 * m), la64_movz(0, 0, 0))
+## the last place of a function: a call of itself writes its parameters again and jumps after the prologue
+fn la64_t(st, cx, env, d, e) = match e
+    KIf(c, t, f)    => la64_tif(st, cx, env, d, c, t, f)
+    KLet(nm, v, b)  => kir_w(la64_t(la64_push(la64_x(st, cx, env, d, v)), cx, Cons({name: nm, slot: d + 1}, env), d + 1, b), la64_add_imm(31, 31, 16))
+    KCall(nm, args) => if nm == cx.self and kir_len(args) == cx.ar then la64_again(la64_args(st, cx, env, d, args), cx, 0) else la64_x(st, cx, env, d, e)
+    _               => la64_x(st, cx, env, d, e)
+fn la64_tif(st, cx, env, d, c, t, f) = let lb = st.lbl in let s1 = la64_bc(kir_w(la64_x(kir_bump(st, 2), cx, env, d, c), la64_cmp_imm(0, 0)), 0, lb) in let s2 = la64_jmp(la64_t(s1, cx, env, d, t), lb + 1) in kir_def(la64_t(kir_def(s2, lb), cx, env, d, f), lb + 1)
+fn la64_again(st, cx, j) = if j >= cx.ar then la64_jmp(kir_w(st, la64_add_imm(31, 29, 0)), cx.top) else la64_again(kir_ws(st, Cons(la64_ldr(1, 31, 16 * j), Cons(la64_str(1, 29, 16 * (j + 1)), Nil))), cx, j + 1)
+## CMP SP, X28 (extended register form, UXTX), then B.LO to the stub
+fn la64_cmp_sp(rm) = 3944768511 + rm * 65536
+fn la64_ocx(tab, ar, os) = let c = la64_cx(tab, ar) in {fns: c.fns, ar: c.ar, lc: c.lc, lo: c.lo, ld: c.ld, lp: c.lp, os: os, self: "", top: 0}
+fn la64_ofn(st0, tab, os, f) = let c = la64_ocx(tab, kir_len(f.ps), os) in let top = st0.lbl in let cx = {fns: c.fns, ar: c.ar, lc: c.lc, lo: c.lo, ld: c.ld, lp: c.lp, os: os, self: f.nm, top: top} in let s1 = kir_ws(kir_def(kir_bump(st0, 1), kir_fn_id(tab, f.nm)), Cons(la64_stp_pre(29, 30, 31, 0 - 16), Cons(la64_add_imm(29, 31, 0), Cons(la64_cmp_sp(28), Nil)))) in let s2 = kir_def(la64_bc(s1, 3, c.lp + 1), top) in kir_ws(la64_t(s2, cx, kir_penv(f.ps, 0), 0, f.body), Cons(la64_ldp_post(29, 30, 31, 16), Cons(la64_ret(), Nil)))
+fn la64_ofns(st, tab, os, fns) = match fns
+    Nil        => st
+    Cons(h, t) => la64_ofns(la64_ofn(st, tab, os, h), tab, os, t)
+fn la64_items(st, cx, items) = match items
+    Nil        => st
+    Cons(h, t) => la64_items(la64_x(st, cx, Nil, 0, h), cx, t)
+fn la64_stop(st, cx, l, m, code) = la64_exit(la64_text(kir_def(st, l), cx, m, 2), cx, code)
+## the digits of X0 on the file of X7, no end of line (la64_print without its first byte)
+fn la64_print7(st, cx) = let l1 = st.lbl in let s0 = kir_bump(kir_def(st, cx.lp), 2) in let s1 = kir_ws(s0, Cons(la64_sub_imm(31, 31, 48), Cons(la64_add_imm(9, 0, 0), Cons(la64_add_imm(10, 31, 40), Cons(la64_movz(12, 10, 0), Cons(la64_add_imm(11, 9, 0), Cons(la64_cmp_imm(11, 0), Nil))))))) in let s2 = kir_def(kir_w(la64_bc(s1, 13, l1), la64_sub(11, 31, 11)), l1) in let s3 = kir_ws(s2, Cons(la64_sdiv(13, 11, 12), Cons(la64_msub(14, 13, 12, 11), Cons(la64_movz(15, 48, 0), Cons(la64_sub(14, 15, 14), Cons(la64_strb_pre(14, 10, 0 - 1), Cons(la64_add_imm(11, 13, 0), Cons(la64_cmp_imm(11, 0), Nil)))))))) in let s4 = la64_bc(kir_w(la64_bc(s3, 1, l1), la64_cmp_imm(9, 0)), 10, l1 + 1) in let s5 = kir_def(kir_ws(s4, Cons(la64_movz(14, 45, 0), Cons(la64_strb_pre(14, 10, 0 - 1), Nil))), l1 + 1) in kir_ws(la64_sys(kir_ws(s5, Cons(la64_add_imm(0, 7, 0), Cons(la64_add_imm(1, 10, 0), Cons(la64_add_imm(2, 31, 40), Cons(la64_sub(2, 2, 1), Nil))))), cx, 64, 4), Cons(la64_add_imm(31, 31, 48), Cons(la64_ret(), Nil)))
+## the kernel of Linux answers a small negative number when it cannot, Darwin sets the carry (B.HS)
+fn la64_chk_map(st, cx, lb, mb) = let s1 = if cx.os == "darwin" then la64_bc(st, 2, lb) else st in kir_w(la64_li(s1, 1, mb * 1048576), la64_cmp_imm(0, 0))
+## the stack: mb MiB of memory of its own, 64 KiB kept free below the limit; without it the program goes on with the one it has, 512 KiB of it
+fn la64_stack(st, cx, mb) = let lb = st.lbl in let s1 = la64_li(la64_li(kir_bump(st, 2), 0, 0), 1, mb * 1048576) in let s2 = la64_li(la64_li(la64_li(la64_li(s1, 2, 3), 3, if cx.os == "darwin" then 4098 else 16418), 4, 0 - 1), 5, 0) in let s3 = la64_sys(s2, cx, 222, 197) in let s4 = la64_chk_map(s3, cx, lb, mb) in let s5 = la64_bc(s4, 13, lb) in let s6 = la64_jmp(kir_ws(s5, Cons(la64_addsub_imm(0, 0, 28, 0, 16, 1), Cons(la64_add(0, 0, 1), Cons(la64_add_imm(31, 0, 0), Nil)))), lb + 1) in kir_def(kir_w(kir_def(s6, lb), la64_addsub_imm(1, 0, 28, 31, 128, 1)), lb + 1)
+## 256 places of eight bytes above the stack for the `let` of the top level, X27 the first
+fn la64_globs(st) = kir_ws(st, Cons(la64_sub_imm(31, 31, 2048), Cons(la64_add_imm(27, 31, 0), Nil)))
+## {err, words, syms}: p.prints are the statements of the top level in order
+fn la64_os_image(p, os, mb) = let tab = kir_fn_ids(p.fns, 0) in let cx = la64_ocx(tab, 0, os) in let s1 = la64_exit(la64_items(la64_globs(la64_stack(kir_st0(cx.lp + 2), cx, mb)), cx, p.prints), cx, 0) in let s2 = la64_stop(la64_stop(la64_stop(la64_stop(s1, cx, cx.lc, "lume: runtime contract violation\n", 3), cx, cx.lo, "lume: integer overflow\n", 3), cx, cx.ld, "lume: division by zero\n", 3), cx, cx.lp + 1, "lume: stack overflow (the recursion is too deep)\n", 12) in let s3 = la64_ofns(la64_print7(s2, cx), tab, os, p.fns) in if s3.err != "" then {err: s3.err, words: Nil, syms: Nil} else let r = la64_res(kir_rev(s3.code, Nil), s3.defs, 0) in {err: r.err, words: r.ws, syms: la64_syms(tab, cx, s3.defs)}
 
 ## --- 3. ELF64 writer ---------------------------------------------------------------------------------------------------
 fn la64_ehdr(entry, phnum) = kir_app(Cons(127, Cons(69, Cons(76, Cons(70, Cons(2, Cons(1, Cons(1, kir_zeros(9)))))))), kir_app(kir_le(2, 2), kir_app(kir_le(183, 2), kir_app(kir_le(1, 4), kir_app(kir_le(entry, 8), kir_app(kir_le(64, 8), kir_app(kir_le(0, 8), kir_app(kir_le(0, 4), kir_app(kir_le(64, 2), kir_app(kir_le(56, 2), kir_app(kir_le(phnum, 2), kir_app(kir_le(64, 2), kir_app(kir_le(0, 2), kir_le(0, 2))))))))))))))

@@ -106,8 +106,12 @@ fn lrv_x(st, cx, env, d, e) = match e
     KLet(nm, v, b)  => lrv_let(st, cx, env, d, nm, v, b)
     KCall(nm, args) => lrv_call(st, cx, env, d, nm, args)
     KTrap(k)        => lrv_j(st, 0, if k == 1 then cx.lc else if k == 2 then cx.lo else cx.ld)
+    KSay(ps, fd)    => lrv_say(st, cx, env, d, ps, fd)
+    KStop(ps)       => lrv_exit(lrv_say(st, cx, env, d, ps, 2), 3)
+    KGet(i)         => kir_w(st, lrv_ld(10, 26, 8 * i - 1024))
+    KSet(i, v)      => kir_ws(lrv_x(st, cx, env, d, v), Cons(lrv_sd(10, 26, 8 * i - 1024), Cons(lrv_addi(10, 0, 0), Nil)))
     _               => kir_err(st, "expression outside the kernel fragment")
-fn lrv_cx(tab, ar, xlen) = let nf = kir_len(tab) in {fns: tab, ar: ar, xlen: xlen, w: xlen / 8, lc: nf, lo: nf + 1, ld: nf + 2, lp: nf + 3}
+fn lrv_cx(tab, ar, xlen) = let nf = kir_len(tab) in {fns: tab, ar: ar, xlen: xlen, w: xlen / 8, lc: nf, lo: nf + 1, ld: nf + 2, lp: nf + 3, self: "", top: 0}
 fn lrv_fn(st, tab, xlen, f) = let cx = lrv_cx(tab, kir_len(f.ps), xlen) in let s1 = kir_ws(kir_def(st, kir_fn_id(tab, f.nm)), Cons(lrv_addi(2, 2, 0 - cx.w), Cons(lrv_store(cx, 1, 2, 0), Nil))) in kir_ws(lrv_x(s1, cx, kir_penv(f.ps, 0), 0, f.body), Cons(lrv_load(cx, 1, 2, 0), Cons(lrv_addi(2, 2, cx.w), Cons(lrv_jalr(0, 1, 0), Nil))))
 fn lrv_fns(st, tab, xlen, fns) = match fns
     Nil        => st
@@ -138,6 +142,47 @@ fn lrv_res(items, defs, i) = match items
     Cons(h, t) => let r = lrv_res(t, defs, i + 1) in if r.err != "" then r else lrv_res_item(h, defs, i, r.ws)
 ## image layout: `_start` at word 0 (the reset vector), the three trap stubs, the decimal writer (linux), the functions
 fn lrv_image(p, xlen, mode) = let tab = kir_fn_ids(p.fns, 0) in let cx = lrv_cx(tab, 0, xlen) in let st0 = kir_st0(cx.lp + 1) in if mode == "linux" and xlen != 64 then {err: "the linux variant exists for RV64 only", words: Nil, syms: Nil} else let s1 = if mode == "linux" then lrv_halt(lrv_prints(kir_w(st0, lrv_addi(10, 0, 0)), cx, p.prints)) else lrv_halt(lrv_x(lrv_li32(st0, 2, 524288 + 16384), cx, Nil, 0, lrv_first(p.prints))) in let s2 = if mode == "linux" then lrv_print(lrv_stub_linux(lrv_stub_linux(lrv_stub_linux(s1, cx.lc), cx.lo), cx.ld), cx.lp) else lrv_stub_bare(lrv_stub_bare(lrv_stub_bare(s1, cx.lc, 1), cx.lo, 2), cx.ld, 3) in let s3 = lrv_fns(s2, tab, xlen, p.fns) in if s3.err != "" then {err: s3.err, words: Nil, syms: Nil} else let r = lrv_res(kir_rev(s3.code, Nil), s3.defs, 0) in {err: r.err, words: r.ws, syms: lrv_syms(tab, cx, s3.defs)}
+
+## --- 2b. a program of RV64 Linux (`lrv_os_image`): what larm64.src section 2b says of AArch64. x27 is the lowest usable address of the stack ---
+fn lrv_exit(st, code) = kir_ws(st, Cons(lrv_addi(10, 0, code), Cons(lrv_addi(17, 0, 93), Cons(lrv_ecall(), Nil))))
+fn lrv_oct(s, i, k) = if k > 7 or i + k >= count(s) then 0 else let b = ord_at(s, i + k) in (if k == 7 and b > 127 then b - 256 else b) * kir_p2(8 * k) + lrv_oct(s, i, k + 1)
+fn lrv_octs(st, s, i, off) = if i >= count(s) then st else lrv_octs(kir_w(lrv_li64(st, 5, lrv_oct(s, i, 0)), lrv_sd(5, 2, off)), s, i + 8, off + 8)
+fn lrv_text(st, s, fd) = if s == "" then st else if count(s) > 1024 then lrv_text(lrv_text(st, slice(s, 0, 1024), fd), slice(s, 1024, count(s)), fd) else let room = (count(s) + 15) / 16 * 16 in kir_ws(lrv_octs(kir_w(st, lrv_addi(2, 2, 0 - room)), s, 0, 0), Cons(lrv_addi(10, 0, fd), Cons(lrv_addi(11, 2, 0), Cons(lrv_addi(12, 0, count(s)), Cons(lrv_addi(17, 0, 64), Cons(lrv_ecall(), Cons(lrv_addi(2, 2, room), Nil)))))))
+fn lrv_vals(st, cx, env, d, ps) = match ps
+    Nil        => st
+    Cons(h, t) => lrv_vals(if kir_isval(h) then lrv_push(lrv_x(st, cx, env, d, kir_piece(h)), cx) else st, cx, env, d + (if kir_isval(h) then 1 else 0), t)
+fn lrv_pieces(st, cx, ps, left, fd) = match ps
+    Nil        => st
+    Cons(h, t) => lrv_pieces(lrv_piece(st, cx, h, left - 1, fd), cx, t, if kir_isval(h) then left - 1 else left, fd)
+fn lrv_piece(st, cx, p, j, fd) = match p
+    KStr(s)  => lrv_text(st, s, fd)
+    KInt(e)  => lrv_j(kir_ws(st, Cons(lrv_ld(10, 2, 8 * j), Cons(lrv_addi(13, 0, fd), Nil))), 1, cx.lp)
+    KBool(e) => lrv_bool(lrv_bnez_skip(kir_w(kir_bump(st, 2), lrv_ld(10, 2, 8 * j)), st.lbl), st.lbl, fd)
+    _        => kir_err(st, "unknown piece of a text")
+fn lrv_bool(st, lb, fd) = kir_def(lrv_text(kir_def(lrv_j(lrv_text(st, "true", fd), 0, lb + 1), lb), "false", fd), lb + 1)
+fn lrv_say(st, cx, env, d, ps, fd) = let m = kir_nval(ps, 0) in if m > 250 then kir_err(st, "more than 250 values in one text") else kir_ws(lrv_pieces(lrv_vals(st, cx, env, d, ps), cx, ps, m, fd), Cons(lrv_addi(2, 2, 8 * m), Cons(lrv_addi(10, 0, 0), Nil)))
+fn lrv_t(st, cx, env, d, e) = match e
+    KIf(c, t, f)    => lrv_tif(st, cx, env, d, c, t, f)
+    KLet(nm, v, b)  => kir_w(lrv_t(lrv_push(lrv_x(st, cx, env, d, v), cx), cx, Cons({name: nm, slot: d + 1}, env), d + 1, b), lrv_addi(2, 2, cx.w))
+    KCall(nm, args) => if nm == cx.self and kir_len(args) == cx.ar then lrv_again(lrv_args(st, cx, env, d, args), cx, d, 0) else lrv_x(st, cx, env, d, e)
+    _               => lrv_x(st, cx, env, d, e)
+fn lrv_tif(st, cx, env, d, c, t, f) = let lb = st.lbl in let s1 = lrv_bnez_skip(lrv_x(kir_bump(st, 2), cx, env, d, c), lb) in let s2 = lrv_j(lrv_t(s1, cx, env, d, t), 0, lb + 1) in kir_def(lrv_t(kir_def(s2, lb), cx, env, d, f), lb + 1)
+## argument j from the top goes to the parameter's place: d words of the frame, n arguments and the return address are between them
+fn lrv_again(st, cx, d, j) = let n = cx.ar in if j >= n then lrv_j(kir_w(st, lrv_addi(2, 2, 8 * (n + d))), 0, cx.top) else if 8 * (n + d + 1 + j) > 2040 then kir_err(st, "frame deeper than 255 words") else lrv_again(kir_ws(st, Cons(lrv_ld(5, 2, 8 * j), Cons(lrv_sd(5, 2, 8 * (n + d + 1 + j)), Nil))), cx, d, j + 1)
+fn lrv_ofn(st0, tab, f) = let c = lrv_cx(tab, kir_len(f.ps), 64) in let top = st0.lbl in let cx = {fns: c.fns, ar: c.ar, xlen: 64, w: 8, lc: c.lc, lo: c.lo, ld: c.ld, lp: c.lp, self: f.nm, top: top} in let s1 = kir_ws(kir_def(kir_bump(st0, 1), kir_fn_id(tab, f.nm)), Cons(lrv_addi(2, 2, 0 - 8), Cons(lrv_sd(1, 2, 0), Cons(lrv_enc_b(8, 27, 2, 7), Nil)))) in let s2 = kir_def(lrv_j(s1, 0, c.lp + 1), top) in kir_ws(lrv_t(s2, cx, kir_penv(f.ps, 0), 0, f.body), Cons(lrv_ld(1, 2, 0), Cons(lrv_addi(2, 2, 8), Cons(lrv_jalr(0, 1, 0), Nil))))
+fn lrv_ofns(st, tab, fns) = match fns
+    Nil        => st
+    Cons(h, t) => lrv_ofns(lrv_ofn(st, tab, h), tab, t)
+fn lrv_items(st, cx, items) = match items
+    Nil        => st
+    Cons(h, t) => lrv_items(lrv_x(st, cx, Nil, 0, h), cx, t)
+fn lrv_stop(st, l, m, code) = lrv_exit(lrv_text(kir_def(st, l), m, 2), code)
+## the digits of a0 on the file of a3, no end of line
+fn lrv_print7(st, lp) = kir_ws(kir_def(st, lp), Cons(lrv_addi(2, 2, 0 - 48), Cons(lrv_addi(28, 10, 0), Cons(lrv_addi(11, 2, 40), Cons(lrv_addi(6, 0, 10), Cons(lrv_addi(5, 28, 0), Cons(lrv_bge(0, 5, 8), Cons(lrv_sub(5, 0, 5), Cons(lrv_rem(7, 5, 6), Cons(lrv_div(5, 5, 6), Cons(lrv_addi(29, 0, 48), Cons(lrv_sub(7, 29, 7), Cons(lrv_addi(11, 11, 0 - 1), Cons(lrv_sb(7, 11, 0), Cons(lrv_bne(5, 0, 0 - 24), Cons(lrv_bge(28, 0, 16), Cons(lrv_addi(7, 0, 45), Cons(lrv_addi(11, 11, 0 - 1), Cons(lrv_sb(7, 11, 0), Cons(lrv_addi(10, 13, 0), Cons(lrv_addi(12, 2, 40), Cons(lrv_sub(12, 12, 11), Cons(lrv_addi(17, 0, 64), Cons(lrv_ecall(), Cons(lrv_addi(2, 2, 48), Cons(lrv_jalr(0, 1, 0), Nil))))))))))))))))))))))))))
+fn lrv_stack(st, mb) = let lb = st.lbl in let s1 = lrv_li64(lrv_li64(lrv_li64(lrv_li64(lrv_li64(lrv_li64(kir_bump(st, 2), 10, 0), 11, mb * 1048576), 12, 3), 13, 16418), 14, 0 - 1), 15, 0) in let s2 = lrv_li64(kir_ws(s1, Cons(lrv_addi(17, 0, 222), Cons(lrv_ecall(), Nil))), 11, mb * 1048576) in let s3 = lrv_j(kir_w(s2, lrv_blt(0, 10, 8)), 0, lb) in let s4 = lrv_j(kir_ws(lrv_li64(s3, 27, 65536), Cons(lrv_add(27, 27, 10), Cons(lrv_add(2, 10, 11), Nil))), 0, lb + 1) in kir_def(kir_w(lrv_li64(kir_def(s4, lb), 27, 0 - 524288), lrv_add(27, 27, 2)), lb + 1)
+## 256 places of eight bytes above the stack for the `let` of the top level, x26 their middle
+fn lrv_globs(st) = kir_ws(st, Cons(lrv_addi(2, 2, 0 - 1024), Cons(lrv_addi(26, 2, 0), Cons(lrv_addi(2, 2, 0 - 1024), Nil))))
+fn lrv_os_image(p, mb) = let tab = kir_fn_ids(p.fns, 0) in let cx = lrv_cx(tab, 0, 64) in let s1 = lrv_exit(lrv_items(lrv_globs(lrv_stack(kir_st0(cx.lp + 2), mb)), cx, p.prints), 0) in let s2 = lrv_stop(lrv_stop(lrv_stop(lrv_stop(s1, cx.lc, "lume: runtime contract violation\n", 3), cx.lo, "lume: integer overflow\n", 3), cx.ld, "lume: division by zero\n", 3), cx.lp + 1, "lume: stack overflow (the recursion is too deep)\n", 12) in let s3 = lrv_ofns(lrv_print7(s2, cx.lp), tab, p.fns) in if s3.err != "" then {err: s3.err, words: Nil, syms: Nil} else let r = lrv_res(kir_rev(s3.code, Nil), s3.defs, 0) in {err: r.err, words: r.ws, syms: lrv_syms(tab, cx, s3.defs)}
 
 ## --- 3. ELF writers and the flat ROM image --------------------------------------------------------------------------
 ## Both: PT_LOAD R+X, the ROM, at 0x40000 (file offset 4096) and PT_LOAD RW, 16 KiB of zeroed static RAM at 0x80000.

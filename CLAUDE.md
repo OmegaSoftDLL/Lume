@@ -701,8 +701,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   compare with `!= 0`, never `== 1`). docs/LUME_MANUAL_*.md ARE `lume manual [--pt] --export`: regenerate them
   after a change to the command table (the appendix lists every row).
 - MATURITY LABELS (request 81 / 82 item 5.1, the commands): lume_driver `ld_mt_of(row)` (lists `ld_mt_stable`,
-  `ld_mt_research`; handler `sentience` = research; the rest experimental), shown by `ld_tusage`, `ld_tjson_row`,
-  `ld_tab_reference`. 124 rows: 15 stable, 54 experimental, 55 research. RULE: a command moves to stable only with a
+  `ld_mt_research`; handler `sentience` = research; the rest tested), shown by `ld_tusage`, `ld_tjson_row`,
+  `ld_tab_reference`. 124 rows: 15 stable, 54 tested, 55 research. RULE: a command moves to stable only with a
   test that runs on the three systems. NOT labelled yet: the library modules and builtins (`lume manual ref` has a
   status per builtin and module already), the skill file. cli-parity was NOT run with the new `--help` line (Acer).
 - LOOP PARAMETERS IN REGISTERS (request 82 item 2.2, first step): 05_codegen `lrp_*`, called by `ifp_fn2`. A text

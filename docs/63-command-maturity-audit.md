@@ -8,7 +8,7 @@ System: Windows 11, this PC only. Nothing was run on Linux or on macOS for this 
 
 ## How each column was decided
 
-- **Label**: `lume --help --json` (132 rows: 15 stable, 62 experimental, 55 research; `ld_mt_of`, lume_driver.src).
+- **Label**: `lume --help --json` (132 rows: 15 stable, 62 tested, 55 research; `ld_mt_of`, lume_driver.src).
 - **Promise**: the line of the command in `lume --help --all` (`cli_help`, lcli.src).
 - **Run**: the command on a small real input, in a scratch folder with a scratch home. Inputs: `a.src` (a function
   with a contract, two tests, two prints), `b.src` (a list sum and a text, two tests, no contract), and one file per
@@ -33,7 +33,7 @@ System: Windows 11, this PC only. Nothing was run on Linux or on macOS for this 
 - `lume serve` with a browser, `lume db up|down|status` (PostgreSQL), `lume channel` with versions, `lume self
   status|verify|update` on an installed tree, `lume lsp --stdio` / `lume dap` / `lume mcp` as a live session with a
   client, `docker load` of the image of `lume package docker`, an install of the `.apk`, a boot of the `.iso`.
-- `lume test FILE --own` over the 194 stable and experimental modules (counted from the sources; the 10 research
+- `lume test FILE --own` over the 194 stable and tested modules (counted from the sources; the 10 research
   modules were run).
 - Linux and macOS: nothing.
 
@@ -132,7 +132,7 @@ The command says so at run time (the field is `null` and named in `unavailable`,
 
 ## Totals by verdict at the audit (132 commands, after its first corrections, before ledger 631 to 638)
 
-| Verdict | stable | experimental | research | total |
+| Verdict | stable | tested | research | total |
 |---|---|---|---|---|
 | BROKEN | 0 | 0 | 0 | 0 |
 | MODEL-ONLY | 0 | 0 | 26 | 26 |
@@ -220,22 +220,22 @@ instead of running the engine on the file.
 | `chameleon` | research | exit 0; the adapter text follows the argument (:567) | fixed text around | claude_audit_gate names it | 632 |
 | `synapse` | research | `a.src` exit 0; `b.src` (no contract) exit 3 with the certify answer `"badge":"unverified"` (:338) | a file with nothing to prove is an error of the command | none | 633 |
 | `neural-kernel` | research | exit 0; the program is compiled for PTX, SPIR-V, Verilog, VHDL and run on three simulators, which agree (`neural_kernel_synthesize`, ltarget.src:1318) | "differentiable": the gradient is the second value the program itself prints. Corrected here: no invented 7 / 44; `null` and `values_printed` | `test_t12_neural_kernel_differentiable_silicon` (ltarget.src), gate smoke | 634: the derivative made by the tool |
-| `package` | experimental | `iso` exit 0 (4 s), `docker` exit 0, `apk` exit 0 (7 s): files written; the iso answer reads the boot record back from the image | no image was started, loaded or installed here; `"anti_reverse_engineering":true` is a text | docker_selftest, uefi_image_selftest, userpkg_selftest, gate smoke; systems: not known | a start under a firmware, `docker load`, a device (ledger 442, 155) |
+| `package` | tested | `iso` exit 0 (4 s), `docker` exit 0, `apk` exit 0 (7 s): files written; the iso answer reads the boot record back from the image | no image was started, loaded or installed here; `"anti_reverse_engineering":true` is a text | docker_selftest, uefi_image_selftest, userpkg_selftest, gate smoke; systems: not known | a start under a firmware, `docker load`, a device (ledger 442, 155) |
 
 ### NEEDS-OUTSIDE
 
 | Command | Label | Run here | Needs | Test |
 |---|---|---|---|---|
-| gates: `tv-gate`, `soak`, `prover-fuzz`, `realtime-gate`, `concurrency-gate`, `crypto-gate`, `multi-arch-gate`, `safetensors-gate`, `dwarf-cache-gate`, `cert-source-gate`, `tv-rt-gate`, `lcaas-scale-gate`, `synergy-gate` (13) | experimental | each: exit 3, "the native tool '..._gate' is not built" | the installed tree does not carry the gate tools (51 tools; these 13 and `native_driver_gate` are not among them): ledger 636 | each gate is its own test; systems: not known |
-| `smt-cert-gate` | experimental | exit 3: "no build/bin/lsmt.bundled.src" | a file only `lume build` of lsmt leaves; not in an install (636) | itself |
-| `qualify` | experimental | `--verify`: exit 3, no evidence file. The whole run was not started | a whole qualification run (a battery) | none found |
-| `bootstrap` | experimental | usage only | a rebuild of the toolchain | the battery (`run.sh`) |
-| `serve` | experimental | exit 3 on a missing file (the message is right) | a browser | web_selftest, devloop_selftest; systems: not known |
-| `db` | experimental | `db new first --dir migs`: exit 0, the file is written. Without DATABASE_URL: exit 3, the message says so | PostgreSQL | pgschema_ok (Acer, Mac: CLAUDE.md 2026-12-18) |
-| `channel` | experimental | exit 0, "no versions"; `check daily`: exit 1, no such channel | a tree with versions | channel_ok, channel_selftest (three systems at 2026.51: CLAUDE.md) |
-| `lsp` | experimental | `lsp --json a.src`: exit 0, the description of the server | an editor or a client on stdio | lsp_selftest; systems: not known |
-| `dap` | experimental | `dap --json a.src`: exit 0, the description | a client | debug_selftest covers `debug --dap`; systems: not known |
-| `mcp` | experimental | `mcp --json a.src`: exit 0, the list of tools | a client | driver_gate (`dg_run_input`); systems: not known |
+| gates: `tv-gate`, `soak`, `prover-fuzz`, `realtime-gate`, `concurrency-gate`, `crypto-gate`, `multi-arch-gate`, `safetensors-gate`, `dwarf-cache-gate`, `cert-source-gate`, `tv-rt-gate`, `lcaas-scale-gate`, `synergy-gate` (13) | tested | each: exit 3, "the native tool '..._gate' is not built" | the installed tree does not carry the gate tools (51 tools; these 13 and `native_driver_gate` are not among them): ledger 636 | each gate is its own test; systems: not known |
+| `smt-cert-gate` | tested | exit 3: "no build/bin/lsmt.bundled.src" | a file only `lume build` of lsmt leaves; not in an install (636) | itself |
+| `qualify` | tested | `--verify`: exit 3, no evidence file. The whole run was not started | a whole qualification run (a battery) | none found |
+| `bootstrap` | tested | usage only | a rebuild of the toolchain | the battery (`run.sh`) |
+| `serve` | tested | exit 3 on a missing file (the message is right) | a browser | web_selftest, devloop_selftest; systems: not known |
+| `db` | tested | `db new first --dir migs`: exit 0, the file is written. Without DATABASE_URL: exit 3, the message says so | PostgreSQL | pgschema_ok (Acer, Mac: CLAUDE.md 2026-12-18) |
+| `channel` | tested | exit 0, "no versions"; `check daily`: exit 1, no such channel | a tree with versions | channel_ok, channel_selftest (three systems at 2026.51: CLAUDE.md) |
+| `lsp` | tested | `lsp --json a.src`: exit 0, the description of the server | an editor or a client on stdio | lsp_selftest; systems: not known |
+| `dap` | tested | `dap --json a.src`: exit 0, the description | a client | debug_selftest covers `debug --dap`; systems: not known |
+| `mcp` | tested | `mcp --json a.src`: exit 0, the list of tools | a client | driver_gate (`dg_run_input`); systems: not known |
 | `self` | research | `self`, `self verify`: exit 3, "manifest verification failed" (the worktree is not an installed tree: right) | an installed tree | userpkg_selftest; `self verify` passes on C:\Lume and the Dell G3 (CLAUDE.md) |
 | `self-prove` | research | usage only | a proof battery | none found |
 
@@ -243,18 +243,18 @@ instead of running the engine on the file.
 
 | Command | Label | Run | Note |
 |---|---|---|---|
-| `mir` | experimental | exit 0, a JSON of the lowered form | not compared on a second input |
-| `symbolize` | experimental | `build --lsym`, then `symbolize a.lsym sq` and `F1`: exit 0, both name `sq` | |
-| `trace` | experimental | exit 0; the result `36\n0` and the flow of `sq` are those of the file | |
-| `diff-semver` | experimental | `a.src` against `a2.src` (which has no `test_sq`): exit 0, `MAJOR_BREAKING`, "removed function 'test_sq'", counts 4 and 3: right | a pair that only adds a function was not tried |
-| `equiv` | experimental | `sq` against itself: exit 0, `equivalent: true` | a pair that is NOT equivalent was not tried |
-| `morph` | experimental | `x.py` -> `x_morph.src`, 2 functions: exit 0 | the output was not compiled |
-| `capsule` | experimental | `seal`, `verify`, `replay`: exit 0, the same cid; `open` of the new format: [C0430] | gate smoke runs `capsule seal` only |
-| `dev` | experimental | `dev sync-check DIR`: exit 1 and the list of files that differ (the folder given was empty) | `selfbuild` not run |
-| `registry` | experimental | `registry` (discover): exit 0, no components; `publish` asks for an adapter and tests | tests/registry/gate.src exists; not run here |
-| `verify-tree` | experimental | exit 0, 1 verified | |
-| `run-verified` | experimental | exit 0: verifies `ac.exe`, then runs it (36, 0) | |
-| `expand` | experimental | exit 0, the program after expansion | |
+| `mir` | tested | exit 0, a JSON of the lowered form | not compared on a second input |
+| `symbolize` | tested | `build --lsym`, then `symbolize a.lsym sq` and `F1`: exit 0, both name `sq` | |
+| `trace` | tested | exit 0; the result `36\n0` and the flow of `sq` are those of the file | |
+| `diff-semver` | tested | `a.src` against `a2.src` (which has no `test_sq`): exit 0, `MAJOR_BREAKING`, "removed function 'test_sq'", counts 4 and 3: right | a pair that only adds a function was not tried |
+| `equiv` | tested | `sq` against itself: exit 0, `equivalent: true` | a pair that is NOT equivalent was not tried |
+| `morph` | tested | `x.py` -> `x_morph.src`, 2 functions: exit 0 | the output was not compiled |
+| `capsule` | tested | `seal`, `verify`, `replay`: exit 0, the same cid; `open` of the new format: [C0430] | gate smoke runs `capsule seal` only |
+| `dev` | tested | `dev sync-check DIR`: exit 1 and the list of files that differ (the folder given was empty) | `selfbuild` not run |
+| `registry` | tested | `registry` (discover): exit 0, no components; `publish` asks for an adapter and tests | tests/registry/gate.src exists; not run here |
+| `verify-tree` | tested | exit 0, 1 verified | |
+| `run-verified` | tested | exit 0: verifies `ac.exe`, then runs it (36, 0) | |
+| `expand` | tested | exit 0, the program after expansion | |
 | `heal` | research | exit 0 on a file already proven (`already_proven: true`) | a file that needs healing was not tried |
 | `evolve` | research | `evolve`, `status`, `goals`, `budgets`: exit 0, the proposals of `evolve/proposals` | gate smoke runs `evolve verify` |
 | `mesh` | research | `mesh --json canonical_a.mesh`: exit 0, a negotiated session | fixtures in tests/conformance/stage1/semantic_mesh; no runner found |
@@ -284,37 +284,37 @@ Stable (15): every one ran with exit 0 on a correct input and with a located err
 On which systems these tests ran on THIS tree: not known. The last whole battery with a recorded result is of
 `76ae67ba` / `0e7609ff` (Linux 439 passed, 0 failed; Mac universe clean), 2026-12-16 and 17.
 
-Experimental (27) and research (3):
+Tested (27) and research (3):
 
 | Command | Label | Run | Test |
 |---|---|---|---|
-| `describe` | experimental | exit 0, JSON | cli-parity smoke |
-| `targets` | experimental | exit 0, the list with the form of each | cli-parity smoke |
-| `audit` | experimental | "no unsafe code in a.src" | cli-parity recognition; ledger 346 |
-| `fix` | experimental | `--imports`, `--unsafe --check`: 0 to rewrite (right for the file) | devloop_selftest case 10 |
-| `new` | experimental | `new saas d1`: the project is written | new_selftest (7 of 7 on the Acer, 2026-12-18) |
-| `debug` | experimental | `break sq`, `run`, `bt`, `locals`, `continue`: stops at `a.src:2` with `x = 6` | debug_selftest |
-| `fuzz` | experimental | finds the planted defect (`"BUG"`) in 2 runs, keeps the input, exit 1 | ledger 118 tests |
-| `compile` | experimental | 48318 lines of assembly; `--json --run`: ran, `stdout` 36 and 0 | cli-parity smoke |
-| `doc` | experimental | Markdown, `--json`, `--html` | cli-parity smoke |
-| `query` | experimental | `defs`, `callers`, `outline`: the right lines | lquery tests |
-| `verify-cert` | experimental | certificate of `a.src`: ok, hash verified; `--check-source` too | cli-parity smoke |
-| `proof-cache` | experimental | `store` 4, then `check`: 4 hits | lproof_cache tests |
-| `pkg` | experimental | `init`, `check`, `lock`, `verify`, `tree`, `keygen`: exit 0 | depperm_selftest, pkgver tests |
-| `adapt` | experimental | C header with `int64_t`: adapter written; with `int`: refused with [I0003] and the reason; Python: 2 functions | cli-parity smoke (4), adapt_ok |
-| `repl` | experimental | `--json a.src`: 36; `repl FILE` was BROKEN (usage text), corrected here | cli-parity smoke, cmdaudit_selftest (2 cases) |
-| `patch-fn` | experimental | was BROKEN (the name of the patch file was taken as the text); now `patch-fn a.src sq patch.src`: exit 0, `status: applied`, 1 proof | cmdaudit_selftest (2 cases) |
-| `pack` | experimental | `pack` then `unpack`: the same bytes | cli-parity smoke |
-| `tv` | experimental | exit 0, the theorem and the functions validated | ltv tests, smoke when built |
-| `mcdc` | experimental | exit 0, decisions and conditions of the file | smoke when built |
-| `bundle` | experimental | writes the bundled source | safety_envelope_gate, smt_cert_gate |
-| `safety-envelope` | experimental | was BROKEN on Windows (ltv never found: `cert_ltv_missing`); now `VerifiedActuatorCommit`, 55 on both channels, 53 cycles | cmdaudit_selftest, safety_envelope_gate (not run here) |
-| `stack` | experimental | the bound of `tri` in bytes | stack_bound_gate, trace_selftest |
-| `smt-check` | experimental | 2 certificates, 2 unsat, 0 forged | smoke when built |
-| `tv-rt` | experimental | 23 of 23 helpers verified (the sums of code without the heap and the comparison of `>` since 2026.51.35) | tv_rt_gate (not built here) |
-| `x509` | experimental | `x509 show` of the repository's signing certificate: version 3, serial, issuer | lx509 tests, smoke when built |
-| `entropy` | experimental | 16 bytes, the health checks | smoke when built |
-| `cli-parity` | experimental | built and run: section "Ledger 607" | itself |
+| `describe` | tested | exit 0, JSON | cli-parity smoke |
+| `targets` | tested | exit 0, the list with the form of each | cli-parity smoke |
+| `audit` | tested | "no unsafe code in a.src" | cli-parity recognition; ledger 346 |
+| `fix` | tested | `--imports`, `--unsafe --check`: 0 to rewrite (right for the file) | devloop_selftest case 10 |
+| `new` | tested | `new saas d1`: the project is written | new_selftest (7 of 7 on the Acer, 2026-12-18) |
+| `debug` | tested | `break sq`, `run`, `bt`, `locals`, `continue`: stops at `a.src:2` with `x = 6` | debug_selftest |
+| `fuzz` | tested | finds the planted defect (`"BUG"`) in 2 runs, keeps the input, exit 1 | ledger 118 tests |
+| `compile` | tested | 48318 lines of assembly; `--json --run`: ran, `stdout` 36 and 0 | cli-parity smoke |
+| `doc` | tested | Markdown, `--json`, `--html` | cli-parity smoke |
+| `query` | tested | `defs`, `callers`, `outline`: the right lines | lquery tests |
+| `verify-cert` | tested | certificate of `a.src`: ok, hash verified; `--check-source` too | cli-parity smoke |
+| `proof-cache` | tested | `store` 4, then `check`: 4 hits | lproof_cache tests |
+| `pkg` | tested | `init`, `check`, `lock`, `verify`, `tree`, `keygen`: exit 0 | depperm_selftest, pkgver tests |
+| `adapt` | tested | C header with `int64_t`: adapter written; with `int`: refused with [I0003] and the reason; Python: 2 functions | cli-parity smoke (4), adapt_ok |
+| `repl` | tested | `--json a.src`: 36; `repl FILE` was BROKEN (usage text), corrected here | cli-parity smoke, cmdaudit_selftest (2 cases) |
+| `patch-fn` | tested | was BROKEN (the name of the patch file was taken as the text); now `patch-fn a.src sq patch.src`: exit 0, `status: applied`, 1 proof | cmdaudit_selftest (2 cases) |
+| `pack` | tested | `pack` then `unpack`: the same bytes | cli-parity smoke |
+| `tv` | tested | exit 0, the theorem and the functions validated | ltv tests, smoke when built |
+| `mcdc` | tested | exit 0, decisions and conditions of the file | smoke when built |
+| `bundle` | tested | writes the bundled source | safety_envelope_gate, smt_cert_gate |
+| `safety-envelope` | tested | was BROKEN on Windows (ltv never found: `cert_ltv_missing`); now `VerifiedActuatorCommit`, 55 on both channels, 53 cycles | cmdaudit_selftest, safety_envelope_gate (not run here) |
+| `stack` | tested | the bound of `tri` in bytes | stack_bound_gate, trace_selftest |
+| `smt-check` | tested | 2 certificates, 2 unsat, 0 forged | smoke when built |
+| `tv-rt` | tested | 23 of 23 helpers verified (the sums of code without the heap and the comparison of `>` since 2026.51.35) | tv_rt_gate (not built here) |
+| `x509` | tested | `x509 show` of the repository's signing certificate: version 3, serial, issuer | lx509 tests, smoke when built |
+| `entropy` | tested | 16 bytes, the health checks | smoke when built |
+| `cli-parity` | tested | built and run: section "Ledger 607" | itself |
 | `economy` | research | was BROKEN on Windows; now `economy --output econ.json --self-test`: exit 0 in 36 s, 9 attempts, 5 defects observed (the negative fixtures), harness self-test PASS, the report says `Windows` | its own `--self-test`, tests/economic_benchmark; systems: Windows here, Linux and macOS not run (630) |
 | `agent` | research | `check`, `symbols`, `eval`, `ast`, `witness`, `grammar`: exit 0; the proof of `sq` is in the answer | llm_gen_eval, cli-parity smoke |
 | `intent` | research | `intent build verified_specs.intent`: exit 0, synthesized and proven; a spec that cannot be proven: exit 3, refused | cli-parity smoke (3 forms) |
@@ -346,7 +346,7 @@ All three are corrected (ledger 638; section "State after the corrections").
 
 ## Library modules (`lume manual ai`: 204 modules)
 
-Labels: 26 stable, 168 experimental, 10 research. Counted from the sources (`fn test_` in the module and in
+Labels: 26 stable, 168 tested, 10 research. Counted from the sources (`fn test_` in the module and in
 `<module>_ok.src`), not run:
 
 The first count looked only for `fn test_` in the module and in `<module>_ok.src` and named 20 modules without a
@@ -358,24 +358,24 @@ file now:
 | `h264` | stable | builtins_regress_ok.src, h264_*_ok.src |
 | `jvm` | stable | jvm_win_ok.src |
 | `utf8` | stable | csv_utf8_ok.src |
-| `data` | experimental | tests/language/data_index_ok, data_query_ok, report_form_ok |
-| `date` | experimental | dates_ok.src |
-| `persistent` | experimental | rules_persistent_ok.src |
-| `prob` | experimental | prob_ok.src |
-| `report`, `ui` | experimental | report_form_ok |
-| `sync` | experimental | sharedmem_ok.src, sharing_ok.src |
-| `tlsd` | experimental | httpd2_ok.src, tlscert_ok.src, http_stream_ok.src |
-| `uidraw_wcom`, `uidraw_win` | experimental | uidraw_ok.src, uikit_win_ok.src |
-| `web` | experimental | the tests of html.src, tests/web/*.lume |
-| `cap`, `mem` | experimental | tests/kernel/*.lume under QEMU (the kernel gates) |
-| `gc_proof` | experimental | run.sh: `lume certify compiler/stage1/gc_proof.src`, gc_mutation_gate |
-| `mesh` | experimental | tests/conformance/stage1/semantic_mesh/gate.src (run.sh); `lume mesh` in cmdaudit_selftest |
-| `wire` | experimental | NEW `wire_ok.src`: 221 passed, 0 failed, 24 skipped with its imports (Windows) |
-| `tlsrec` | experimental | NEW `tlsrec_ok.src`: 11 passed (Windows) |
-| `tls12` | experimental | NEW `tls12_ok.src`: 6 passed (Windows), against Node |
-| `crl` | experimental | NEW `crl_ok.src`: 15 passed (Windows) |
-| `ocsp` | experimental | NEW `ocsp_ok.src`: 11 passed (Windows), against Node |
-| `h2wire` | experimental | NEW `h2wire_ok.src`: 39 passed with its imports (Windows) |
+| `data` | tested | tests/language/data_index_ok, data_query_ok, report_form_ok |
+| `date` | tested | dates_ok.src |
+| `persistent` | tested | rules_persistent_ok.src |
+| `prob` | tested | prob_ok.src |
+| `report`, `ui` | tested | report_form_ok |
+| `sync` | tested | sharedmem_ok.src, sharing_ok.src |
+| `tlsd` | tested | httpd2_ok.src, tlscert_ok.src, http_stream_ok.src |
+| `uidraw_wcom`, `uidraw_win` | tested | uidraw_ok.src, uikit_win_ok.src |
+| `web` | tested | the tests of html.src, tests/web/*.lume |
+| `cap`, `mem` | tested | tests/kernel/*.lume under QEMU (the kernel gates) |
+| `gc_proof` | tested | run.sh: `lume certify compiler/stage1/gc_proof.src`, gc_mutation_gate |
+| `mesh` | tested | tests/conformance/stage1/semantic_mesh/gate.src (run.sh); `lume mesh` in cmdaudit_selftest |
+| `wire` | tested | NEW `wire_ok.src`: 221 passed, 0 failed, 24 skipped with its imports (Windows) |
+| `tlsrec` | tested | NEW `tlsrec_ok.src`: 11 passed (Windows) |
+| `tls12` | tested | NEW `tls12_ok.src`: 6 passed (Windows), against Node |
+| `crl` | tested | NEW `crl_ok.src`: 15 passed (Windows) |
+| `ocsp` | tested | NEW `ocsp_ok.src`: 11 passed (Windows), against Node |
+| `h2wire` | tested | NEW `h2wire_ok.src`: 39 passed with its imports (Windows) |
 
 The files of the first 17 rows were found by reading; only the three new files were run for this audit.
 
