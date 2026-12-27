@@ -122,7 +122,7 @@ def decls (src : String) (ls : List String := tokens src) : List (String × Decl
   for w in ls ++ ["\n"] do
     if w == "\n" then
       let c := cur.reverse
-      let c := if c.head? == some "pub" then c.tail else c
+      let c := c.dropWhile fun w => ["pub", "priv", "unsafe"].contains w
       if c.head? == some "type" then if let .ok (d, _) := decl.run (c ++ ["\n"]) then out := d :: out
       cur := []
     else cur := w :: cur
@@ -164,6 +164,35 @@ structure Ctx where
   made : List String := []
   /-- whether what is written in two arms has a type only when both have it -/
   strict : Bool := false
+  /-- functions whose answer is always `Ok(..)` or `Err(..)`: `resultsOf` -/
+  results : List String := []
+  /-- whether `a > b` is `b < a`, and `a >= b` is `b <= a`, of values that are ordered by the runtime: so it is from Lume 1.3 on, where a number that is no number is ordered with nothing -/
+  turned : Bool := false
+  /-- whether a value that is one of a few, by what holds, gets a name where it is made (`oneValue`) -/
+  aside : Bool := false
+
+/-- Whether an expression always gives `Ok(..)` or `Err(..)`. -/
+partial def isResult (fs : List String) : E → Bool
+  | .call f _ => f == "__lume_ok" || f == "Ok" || f == "Err" || f == "ctfail" || fs.contains f
+  | .ite _ a b => isResult fs a && isResult fs b
+  | .let_ _ _ b => isResult fs b
+  | .mtch _ l => !l.isEmpty && l.all fun (_, _, b) => isResult fs b
+  | _ => false
+/-- The functions whose answer always is one. A call of the function itself is taken for one: every run ends on a way without that call. -/
+def resultsOf (fs : List Fun) : List String := (fs.filter fun f => isResult [f.name] f.body).map (·.name)
+/-- Whether an expression always gives `Some(..)` or `None`, and the functions whose answer always is one: they stand in the same list with a `?` before the name. -/
+partial def isOption (fs : List String) : E → Bool
+  | .call f _ => f == "__lume_some" || f == "Some" || f == "None" || f == "ctfail" || fs.contains f
+  | .var v => v == "None"
+  | .ite _ a b => isOption fs a && isOption fs b
+  | .let_ _ _ b => isOption fs b
+  | .mtch _ l => !l.isEmpty && l.all fun (_, _, b) => isOption fs b
+  | _ => false
+def optionsOf (fs : List Fun) : List String := (fs.filter fun f => isOption [f.name] f.body).map ("?" ++ ·.name)
+/-- Whether a text is a call of one of them, or is `Ok(..)` or `Err(..)` itself; `__lume_ok` gives back what it is given then. -/
+def isResultOf (fs : List String) (t : String) : Bool := t.startsWith "(F_" && (let g := (t.drop 3).takeWhile (· != ' '); g == "con_Ok" || g == "con_Err" || fs.contains g)
+/-- The same of `Some(..)` and `None`, for `__lume_some`. -/
+def isOptionOf (fs : List String) (t : String) : Bool := t.startsWith "(F_" && (let g := (t.drop 3).takeWhile (· != ' '); g == "con_Some" || g == "con_None" || fs.contains ("?" ++ g))
 
 /-- Ways that end in the same number, as one. What is only the meaning of a name is said on its own. -/
 def oneWay (l : List (List T × Int)) : Option (List T) :=
@@ -174,6 +203,36 @@ def oneWay (l : List (List T × Int)) : Option (List T) :=
   | l => if l.any fun (h, _) => h.any (·.startsWith "#") then none else
     let ands (h : List T) : T := match h.filter (!def_ ·) with | [] => "True" | h => "(" ++ " ∧ ".intercalate h ++ ")"
     some (((l.flatMap (·.1)).filter def_).eraseDups ++ ["(" ++ " ∨ ".intercalate (l.map fun (h, _) => ands h) ++ ")"])
+
+/-- The parts of `(a ∨ b ∨ ..)` or `(a ∧ b ∧ ..)`: what stands between the signs that are in no other brackets. -/
+def partsBy (op : Char) (t : T) : List T := Id.run do
+  if !t.startsWith "(" || !t.endsWith ")" then return [t]
+  let mut d := 0; let mut now := ""; let mut out := #[]
+  for c in ((t.drop 1).dropRight 1).toList do
+    if c == '(' then d := d + 1
+    if c == ')' then
+      -- the first bracket is not closed by the last one
+      if d == 0 then return [t]
+      d := d - 1
+    if c == op && d == 0 then out := out.push now.trim; now := "" else now := now.push c
+  return if out.isEmpty then [t] else (out.push now.trim).toList
+/-- Whether the first bracket of a text is closed by its last one. -/
+def closed (t : T) : Bool := t.startsWith "(" && t.endsWith ")" && Id.run do
+  let mut d := 0; let mut k := 0; let n := t.length
+  for c in t.toList do
+    k := k + 1
+    if c == '(' then d := d + 1
+    if c == ')' then d := d - 1
+    if d == 0 && k < n then return false
+  return true
+/-- A thing that is asked as the ways in which it holds, each a list of things with no `∨` between them. -/
+partial def waysToHold (t : T) : List (List T) :=
+  if t.startsWith "(¬" then [[t]] else
+  match partsBy '∨' t with
+  | [_] => match partsBy '∧' t with
+    | [_] => let x := (t.drop 1).dropRight 1; if closed t && closed x then waysToHold x else [[t]]
+    | l => l.foldl (fun out x => let ws := waysToHold x; if out.length * ws.length > 32 then [[t]] else out.flatMap fun h => ws.map (h ++ ·)) [[]]
+  | l => l.flatMap waysToHold
 
 def unknown : Ty := .mk "?" []
 def intT : Ty := .mk "int" []
@@ -202,18 +261,51 @@ partial def bytes : List Char → List Nat
 where
   one (a : Char) : Nat := match a with | 'n' => 10 | 't' => 9 | 'r' => 13 | '0' => 0 | 'e' => 27 | 'b' => 8 | 'f' => 12 | a => a.toNat
   hex (a : Char) : Nat := if a.isDigit then a.toNat - 48 else (a.toLower.toNat - 87)
+/-- The number that some digits are, also when they are very many: by halves. -/
+partial def digits (s : Substring) : Nat :=
+  let n := s.bsize
+  if n < 40 then s.foldl (fun k c => k * 10 + (c.toNat - 48)) 0 else let h := n / 2; digits (s.take h) * 10 ^ (n - h) + digits (s.drop h)
+def digits? (s : String) : Option Nat := if !s.isEmpty && s.all (·.isDigit) then some (digits s.toSubstring) else none
+/-- A number written out, in halves when it is long. -/
+partial def written (n : Nat) : String :=
+  if n.log2 < 400 then toString n else
+  let k := n.log2 * 3 / 20
+  let low := written (n % 10 ^ k)
+  written (n / 10 ^ k) ++ "".pushn '0' (k - low.utf8ByteSize) ++ low
+def signed? (s : String) : Option Int := if s.startsWith "-" then (digits? (s.drop 1)).map fun n => -(n : Int) else (digits? s).map fun n => (n : Int)
+/-- The number that some bytes are, in halves too. -/
+partial def bytesNumber (l : Array Nat) (a b : Nat) : Nat :=
+  if b - a < 32 then (l.extract a b).foldl (fun n x => n * 256 + x) 0 else let h := (a + b) / 2; bytesNumber l a h * 256 ^ (b - h) + bytesNumber l h b
 /-- The numbers of texts are past the ones of 64 bits. -/
-def bytesCode (l : List Nat) : T := s!"({l.foldl (fun n b => n * 256 + b) 1 + 18446744073709551616} : Int)"
-def textCode (s : String) : T := bytesCode (bytes ((s.drop 1).dropRight 1).toList)
+def bytesCode (l : List Nat) : T := s!"({written (bytesNumber l.toArray 0 l.length + 256 ^ l.length + 18446744073709551616)} : Int)"
+def textCode (s : String) : T := bytesCode (bytes (plainText ((s.drop 1).dropRight 1).toList))
+where
+  /-- in a text of the source a brace is written twice -/
+  plainText : List Char → List Char
+    | '\\' :: a :: r => '\\' :: a :: plainText r
+    | '{' :: '{' :: r => '{' :: plainText r
+    | '}' :: '}' :: r => '}' :: plainText r
+    | c :: r => c :: plainText r
+    | [] => []
+
+/-- The two parts of `(F_cat x y)`. Only `x` is gone through: `y` is the rest. -/
+def cutCat (t : T) : Option (T × T) := Id.run do
+  let start : String.Pos := ⟨7⟩; let mut p := start; let mut d := 0
+  while p < t.endPos do
+    let c := t.get p
+    if c == '(' then d := d + 1 else if c == ')' then d := d - 1
+    else if c == ' ' && d == 0 then return some (t.extract start p, t.extract (t.next p) ⟨t.endPos.byteIdx - 1⟩)
+    p := t.next p
+  return none
 
 /-- One text after another. It is the same however the parts are put together, so it is written from the right, and texts that are known become one. -/
 partial def catT (a b : T) : T :=
-  let lit (t : T) : Option Nat := if t.startsWith "(" && t.endsWith " : Int)" then ((t.drop 1).dropRight 7).toNat? else none
-  let two (t : T) : Option (T × T) := if t.startsWith "(F_cat " then match (callsIn t).getLast? with | some (_, [x, y]) => some (x, y) | _ => none else none
+  let lit (t : T) : Option Nat := if t.startsWith "(" && t.endsWith " : Int)" then digits? ((t.drop 1).dropRight 7) else none
+  let two (t : T) : Option (T × T) := if t.startsWith "(F_cat " then cutCat t else none
   let base := 18446744073709551616
   -- the bytes of a known text are the digits after a first 1
-  let rec size (n : Nat) : Nat := if n < 256 then 0 else 1 + size (n / 256)
-  let join (x y : Nat) : T := let y := y - base; s!"({(x - base) * 256 ^ size y + (y - 256 ^ size y) + base} : Int)"
+  let size (n : Nat) : Nat := n.log2 / 8
+  let join (x y : Nat) : T := let y := y - base; s!"({written ((x - base) * 256 ^ size y + (y - 256 ^ size y) + base)} : Int)"
   match two a with
   | some (x, y) => catT x (catT y b)
   | none => match lit a, lit b, two b with
@@ -223,11 +315,28 @@ partial def catT (a b : T) : T :=
     | none, some y, _ => if y == base + 1 then a else s!"(F_cat {a} {b})"
     | _, _, _ => s!"(F_cat {a} {b})"
 
+/-- Whether two of these cannot be together, as they are written: `(a = 1)` with `(a ≠ 1)` or with `(a = 2)`. -/
+def clash (l : List T) : Bool :=
+  let eqs := l.filterMap fun h => match h.splitOn " = " with | [a, b] => if a.contains '∨' || a.contains '∧' then none else some (a, b) | _ => none
+  let nes := l.filterMap fun h => match h.splitOn " ≠ " with | [a, b] => some (a, b) | _ => none
+  let isNum (b : T) := (!b.isEmpty && (b.dropRight 1).all (·.isDigit))
+  eqs.any fun (a, b) => nes.contains (a, b) || (isNum b && eqs.any fun (c, d) => a == c && b != d && isNum d)
+
 partial def codeOf : V → T
   | .num s => s.text
   | .code c _ => c
-  | .recd l _ => let l := l.toArray.qsort (fun a b => a.1 < b.1) |>.toList; s!"(F_mk_{"_".intercalate (l.map (·.1))} {" ".intercalate (l.map fun (_, v) => codeOf v)})"
+  | .recd l _ => let l := l.toArray.qsort (fun a b => a.1 < b.1) |>.toList; s!"(F_mk_{"_".intercalate (l.map (·.1))} {" ".intercalate (if l.isEmpty then ["0"] else l.map fun (_, v) => codeOf v)})"
   | .con n l _ => s!"(F_con_{n} {" ".intercalate (if l.isEmpty then ["0"] else l.map codeOf)})"
+
+/-- Of a value that is a function, what it takes with it and which one it is: this is all that a call through the value looks at. -/
+def madeText (t : T) : List T :=
+  if t.startsWith "(F_mk___env___fn_id " then match (callsIn t).find? fun (f, xs) => t == s!"({f} {" ".intercalate xs})" with
+    | some (_, [a, b]) => [a, b]
+    | _ => [s!"(F_fld___env {t})", s!"(F_fld___fn_id {t})"]
+  else [s!"(F_fld___env {t})", s!"(F_fld___fn_id {t})"]
+def madeOf : V → List T
+  | .recd l t => match l.lookup "__env", l.lookup "__fn_id" with | some a, some b => [codeOf a, codeOf b] | _, _ => madeText (codeOf (.recd l t))
+  | x => madeText (codeOf x)
 
 def isNum : V → Bool | .num _ => true | _ => false
 /-- With no type written, a value in a sum or a comparison of size is a number. -/
@@ -236,6 +345,61 @@ def asNum : V → Except String Sum
   | .code c (.mk "?" []) => .ok (.name c)
   | _ => .error "a value that is not a number where a number is asked for"
 
+/-- When the time that a function has is over. -/
+initialize until_ : IO.Ref Nat ← IO.mkRef 0
+/-- A written number. -/
+def literal? (t : T) : Option Int := if t.startsWith "(" && t.endsWith " : Int)" then signed? ((t.drop 1).dropRight 7) else none
+/-- `(a < b)`, `(a = b)` and their like, in its parts; a 0 is written in one way. Read in one go, and nothing for what is no such text. -/
+def relationIn (t : T) : Option (T × Char × T) := Id.run do
+  if t.get 0 != '(' then return none
+  let mut d : Int := 0; let mut p : String.Pos := 0; let mut at_ : Option (String.Pos × Char) := none
+  while p < t.endPos do
+    let c := t.get p
+    if c == '(' then d := d + 1
+    else if c == ')' then
+      d := d - 1
+      if d == 0 && t.next p < t.endPos then return none
+    else if d == 1 then
+      if c == '∨' || c == '∧' || c == '¬' || c == '→' then return none
+      if c == '=' || c == '≠' || c == '<' || c == '≥' || c == '≤' || c == '>' then
+        if at_.isSome then return none
+        at_ := some (p, c)
+    p := t.next p
+  let some (q, c) := at_ | return none
+  let zero (x : T) : T := if x == "((0 : Int))" then "0" else x
+  let n := t.next (t.next q)
+  if d != 0 || t.get (t.prev q) != ' ' || t.get (t.next q) != ' ' then return none
+  return some (zero (t.extract (t.next 0) (t.prev q)), c, zero (t.extract n (t.prev t.endPos)))
+@[noinline] def relationSeen (t : T) : IO (Option (T × Char × T)) := do
+  if let some r := (← LumeAsm.readAlready.get).get? t then return r
+  let r := relationIn t
+  LumeAsm.readAlready.modify fun m => (if m.size > 100000 then {} else m).insert t r
+  return r
+unsafe def relationKept (t : T) : Option (T × Char × T) :=
+  if t.utf8ByteSize < 80 then relationIn t else match unsafeIO (relationSeen t) with | .ok r => r | .error _ => relationIn t
+@[implemented_by relationKept] def relation? (t : T) : Option (T × Char × T) := relationIn t
+def related (a : T) (c : Char) (b : T) : T := s!"({a} {c} {b})"
+/-- The one that cannot be together with the other. -/
+def opposite (c : Char) : Char := match c with | '=' => '≠' | '≠' => '=' | '<' => '≥' | '≥' => '<' | '≤' => '>' | _ => '≤'
+def opposite? (t : T) : Option T := (relation? t).map fun (a, c, b) => related a (opposite c) b
+def plainly (t : T) : Option T := (relation? t).map fun (a, c, b) => related a c b
+def numberIn (k : T) : Option Int := match signed? k with | some n => some n | none => (literal? k).orElse fun _ => literal? ((k.drop 1).dropRight 1)
+/-- With a written number: what is held against it, the least and the greatest that it can be. -/
+def boundsOf? : T × Char × T → Option (T × Option Int × Option Int) := fun (a, c, b) => do
+  if b.length > 26 then none
+  let k ← numberIn b
+  match c with
+  | '<' => some (a, none, some (k - 1)) | '≤' => some (a, none, some k) | '>' => some (a, some (k + 1), none) | '≥' => some (a, some k, none) | '=' => some (a, some k, some k) | _ => none
+def bounds? (t : T) : Option (T × Option Int × Option Int) := (relation? t).bind boundsOf?
+def tighter (l m : Option Int × Option Int) : Option Int × Option Int :=
+  ((match l.1, m.1 with | some a, some b => some (max a b) | none, b => b | a, none => a), (match l.2, m.2 with | some a, some b => some (min a b) | none, b => b | a, none => a))
+def noneBetween (l : Option Int × Option Int) : Bool := match l with | (some a, some b) => a > b | _ => false
+/-- Whether no number is all that these say of it: each of the new ones is held against all that speak of the same value. -/
+def outOfRange (known new : List T) : Bool :=
+  let l := new.filterMap bounds?
+  !l.isEmpty && (let k := known.filterMap bounds? ++ l
+    l.any fun (a, _) => noneBetween (k.foldl (fun m (b, n) => if a == b then tighter m n else m) (none, none)))
+
 abbrev Ways (α : Type) := List (List T × α)
 def cap (l : Ways α) : Except String (Ways α) := if l.length > 3000 then .error "too many ways through the source" else .ok l
 /-- The state of the world outside is a value too: `w0` at the start, `(W_f a w)` after the call `f(a)` in the state `w`. Among what holds on a way, `#w` and a
@@ -243,30 +407,66 @@ def cap (l : Ways α) : Except String (Ways α) := if l.length > 3000 then .erro
 def worldOf (h : List T) : Option T := (h.reverse.find? (·.startsWith "#w")).map (·.drop 2)
 def after (env : List (String × V)) (h : List T) : List (String × V) := match worldOf h with | some w => ("#w", .code w (.mk "#" [])) :: env | none => env
 def each (env : List (String × V)) (l : Ways α) (f : List (String × V) → α → Except String (Ways β)) : Except String (Ways β) := do
-  let mut out := []
-  for (h, x) in l do out := out ++ (← f (after env h) x).map fun (g, y) => (h ++ g, y)
-  cap out
+  let mut out : List (Ways β) := []; let mut parts : Std.HashMap T (Option (T × Char × T)) := {}
+  for (h, x) in l do
+    let ways ← f (after env h) x
+    if h.isEmpty || ways.length < 2 then out := ways.map (fun (g, y) => (h ++ g, y)) :: out else
+      -- what is known until here is read once
+      for t in h do if !parts.contains t then parts := parts.insert t (relation? t)
+      let old := parts
+      let said := h.filterMap fun t => (old.get? t).bind id
+      let known : Std.HashSet T := said.foldl (fun m (a, c, b) => m.insert (related a c b)) {}
+      let ranges := said.filterMap boundsOf?
+      -- the same conditions come again for each of the ways before
+      for (g, _) in ways do for t in g do if !parts.contains t then parts := parts.insert t (relation? t)
+      let now := parts
+      let no (g : List T) : Bool := let q := g.filterMap fun t => (now.get? t).bind id
+        (q.any fun (a, c, b) => known.contains (related a (opposite c) b)) || (let l := q.filterMap boundsOf?; !l.isEmpty && l.any fun (a, _) => noneBetween ((ranges ++ l).foldl (fun m (b, n) => if a == b then tighter m n else m) (none, none)))
+      out := ((ways.filter fun (g, _) => g.isEmpty || !no g).map fun (g, y) => (h ++ g, y)) :: out
+  cap out.reverse.flatten
 
 /-- Builtins with no effect, and what they give. -/
-def builtins : List (String × Ty) := [("count", intT), ("str", .mk "str" []), ("bit_and", intT), ("bit_or", intT), ("bit_xor", intT), ("bit_shl", intT),
-  ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" []),
+def builtins : List (String × Ty) := [("count", intT), ("str", .mk "str" []), ("bit_and", intT), ("bit_or", intT), ("bit_xor", intT), ("ct_eq", intT), ("ct_select", intT), ("bit_shl", intT),
+  ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("lidx", unknown), ("__lume_text", .mk "str" []), ("__lume_rec_update", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" []), ("__lume_isty", intT),
   ("chr", .mk "str" []), ("ord", intT), ("ord_at", intT), ("slicen", unknown), ("ctfail", unknown), ("toint", intT), ("f64", .mk "f64" []), ("f64_sqrt", .mk "f64" []), ("f64_pow", .mk "f64" []), ("f64_log", .mk "f64" []), ("f64_log10", .mk "f64" []), ("f64_exp", .mk "f64" []),
   ("f64_abs", .mk "f64" []), ("f64_sin", .mk "f64" []), ("f64_cos", .mk "f64" []), ("f64_floor", .mk "f64" []), ("f64_ceil", .mk "f64" []), ("f64_round", .mk "f64" []),
   ("f64_atan2", .mk "f64" []), ("f64_from_bits", .mk "f64" []), ("f64_int", intT), ("f64_bits", intT), ("f64_is_nan", .mk "bool" []), ("f64_str", .mk "str" [])]
 
+/-- What is written so that it is true or false, and no number. -/
+partial def saysTruth (cx : Ctx) : E → Bool
+  | .tru _ | .not _ => true
+  | .bin o _ _ => ["and", "or", "==", "!=", "<", "<=", ">", ">="].contains o
+  | .let_ _ _ b => saysTruth cx b
+  | .ite _ a b => saysTruth cx a && saysTruth cx b
+  | .call f _ => match cx.fns.find? (·.name == f) with | some g => g.ret == .mk "bool" [] | none => builtins.lookup f == some (.mk "bool" [])
+  | _ => false
+
+
 def consOf (cx : Ctx) (c : String) : Option (String × Decl) := cx.types.find? fun (_, d) => d.cons.any (·.1 == c)
 
+/-- An operation on the bits of two written numbers, worked out. -/
+def onBits (f : String) (x y : Int) : Option Int :=
+  let u (x : Int) : Nat := (x % 18446744073709551616).toNat
+  let s (n : Nat) : Int := if n < 9223372036854775808 then n else (n : Int) - 18446744073709551616
+  if x < -9223372036854775808 || x > 9223372036854775807 || y < -9223372036854775808 || y > 9223372036854775807 then none else
+  match f with
+  | "bit_and" => some (s (u x &&& u y)) | "bit_or" => some (s (u x ||| u y)) | "bit_xor" => some (s (u x ^^^ u y))
+  | "bit_shl" => if 0 ≤ y && y < 63 && 0 ≤ x && x * 2 ^ y.toNat < 4611686018427387904 then some (x * 2 ^ y.toNat) else none
+  | "bit_shr" => if 0 ≤ y && y < 63 && 0 ≤ x then some (x / 2 ^ y.toNat) else none
+  | _ => none
+
 /-- A written number, and the name of a long value: the same one wherever the same value is written. Who uses it has to check that no name is given to two values. -/
-def literal? (t : T) : Option Int := if t.startsWith "(" && t.endsWith " : Int)" then ((t.drop 1).dropRight 7).toInt? else none
 def longName (x : Sum) : Option (T × T) := let t := x.text; if t.length > 200 && !t.startsWith "(F_" && (literal? t).isNone then some (s!"d{hash t}", t) else none
 
 /-- The quotient. Of a number and its opposite the quotients are opposite, so for a written divisor the one with a first part that is not negative is used. -/
 def quotS (x y : Sum) : Sum :=
+  if let (some a, some b) := (x.lit?, y.lit?.filter (· ≠ 0)) then .ofInt (a.tdiv b) else
   if y.lit?.isSome && (match x.ts with | (_, c) :: _ => c < 0 | [] => false) then (Sum.name s!"(tdiv {(x.scale (-1)).text} {y.text})").scale (-1) else .name s!"(tdiv {x.text} {y.text})"
 
 /-- An operator of two values that may be of every kind, by the name it has here, and what is known of it: of two whole numbers it is the one of numbers. -/
 def ofOp : List (String × String) := [("+", "plus"), ("-", "fminus"), ("*", "ftimes"), ("/", "fover"), ("%", "frest"), ("neg", "fneg")]
-def sumOf (t : T) : Sum := match (literal? t).orElse fun _ => t.toInt? with | some n => .ofInt n | none => .name t
+def written? (t : T) : Option Int := (literal? t).orElse fun _ => (signed? t).orElse fun _ => if t.startsWith "((" && t.endsWith "))" then literal? ((t.drop 1).dropRight 1) else none
+def sumOf (t : T) : Sum := match written? t with | some n => .ofInt n | none => .name t
 def opFact (f : T) (xs : List T) : Option T :=
   match xs with
   | [a, b] =>
@@ -279,6 +479,11 @@ def opFact (f : T) (xs : List T) : Option T :=
     | "F_ftimes" => some s!"({no} ∨ {v} = {(x.mul y).text})"
     | "F_fover" => some s!"({no} ∨ {y.text} = 0 ∨ {v} = {(quotS x y).text})"
     | "F_frest" => some s!"({no} ∨ {y.text} = 0 ∨ {v} = {(x.sub (y.mul (quotS x y))).text})"
+    -- a number that is moved by no bit is the same; with both written the answer can be worked out
+    | "F_bit_shl" | "F_bit_shr" | "F_bit_and" | "F_bit_or" | "F_bit_xor" => match x.lit?, y.lit? with
+      | some m, some n => (onBits (f.drop 2) m n).map fun r => s!"({v} = {(Sum.ofInt r).text})"
+      | _, some 0 => if f == "F_bit_shl" || f == "F_bit_shr" then some s!"({no} ∨ {v} = {x.text})" else none
+      | _, _ => none
     | "F_forder" => some s!"({no} ∨ ({a} < {b} ∧ {v} < 0) ∨ ({a} = {b} ∧ {v} = 0) ∨ ({a} > {b} ∧ {v} > 0))"
     | _ => none
   | [a] => if f == "F_fneg" then some s!"(¬ {fitsT a} ∨ ({f} {a}) = {((sumOf a).scale (-1)).text})" else none
@@ -287,18 +492,69 @@ def opFact (f : T) (xs : List T) : Option T :=
 /-- A state of the world outside, with a name when it is long: the state, and what the name stands for. -/
 def stateName (t : T) : List T := if t.length > 120 then [s!"(u{hash t} = {t})", s!"#wu{hash t}"] else [s!"#w{t}"]
 
+/-- What a call gives, where it is so long to write that it gets a name too: every value has in it all that came before, and what is used twice is written twice. -/
+def longCall (c : T) : Option T := if c.utf8ByteSize > 1500 then some s!"u{hash c}" else none
+
+/-- What a function that is done in place is given: what stands for an `f64` is made one. -/
+def asGiven (g : Fun) (xs : List V) : List V := if g.types.length != xs.length then xs else (g.types.zip xs).map fun (t, x) =>
+  if t != .mk "f64" [] then x else match x with
+    | .code c (.mk "?" []) => .code s!"(F_f64 {c})" (.mk "f64" [])
+    -- and so is a number that is written with a point
+    | x => if (codeOf x).startsWith "(F_mk_coefficient_precision_scale " then .code s!"(F_f64 {codeOf x})" (.mk "f64" []) else x
+
+/-- What `lumec` knows by the name to give a list. -/
+def listGivers : List String := ["__lume_rev", "Cons", "__lume_p_range", "__lume_p_range1", "__lume_p_enumerate", "__lume_p_to_list", "__lume_p_keys", "__lume_p_list"]
+/-- A value that is one of a few, by what holds, under one name, `F_if<number>`. What the name stands for is written down in the way itself, as `#b`: on each of the ways the value there.
+    The conditions of two ways are never true together, so there is always such a value; where none of them is true nothing is said of it. -/
+def oneValue (cx : Ctx) (env : List (String × V)) (l : Ways V) : Ways V := Id.run do
+  if !cx.aside || l.length < 2 || l.length > 12 || l.any (fun (h, _) => h.any fun t => t.startsWith "#" && !t.startsWith "#b" && !t.startsWith "#w") then return l
+  let t? : Option (Option Ty) := if l.all fun (_, v) => match v with | .num _ => true | _ => false then some none else
+    let ts := l.map fun (_, v) => match v with | .num _ => none | .code _ t | .recd _ t | .con _ _ t => some t
+    if ts.any (·.isNone) then none else some (some (if ts.all (· == ts.headD none) then (ts.headD none).getD unknown else unknown))
+  let some t := t? | return l
+  -- the state of the world after each of them
+  let before := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
+  let worlds := l.map fun (h, _) => (worldOf h).getD before
+  -- what is said whichever way it is stays said
+  let first := (l.headD ([], default)).1
+  let aside (h : T) : Bool := h.startsWith "#b" || ((h.startsWith "(d" || h.startsWith "(u") && (match h.splitOn " = " with | d :: _ :: _ => (d.drop 2).all Char.isDigit && d.length > 4 | _ => false)) || (!h.startsWith "#" && first.contains h && l.all fun (g, _) => g.contains h)
+  let whens := l.map fun (h, _) => h.filter fun t => !aside t && !t.startsWith "#w"
+  if whens.any (·.isEmpty) then return l
+  let pick (vs : List T) : T × List T :=
+    if vs.all (· == vs.headD "") then (vs.headD "", []) else
+      let text := "\x01".intercalate ((whens.zip vs).map fun (h, v) => "\x02".intercalate (v :: h))
+      let c := s!"(F_if{hash text} 0)"
+      (c, [s!"#b{c}\x01{text}"])
+  let (c, m) := pick (l.map fun (_, v) => codeOf v)
+  let (u, n) := pick worlds
+  let v := if m.isEmpty then (l.headD ([], default)).2 else match t with | none => .num (.name c) | some t => .code c t
+  return [((l.flatMap fun (h, _) => h.filter aside).eraseDups ++ m ++ n ++ (if u == before then [] else ["#w" ++ u]), v)]
+/-- What such a name stands for, read again. -/
+def oneOf? (h : T) : Option (T × List (List T × T)) := if !h.startsWith "#b" then none else match (h.drop 2).splitOn "\x01" with
+  | c :: l => some (c, l.map fun w => let p := w.splitOn "\x02"; (p.drop 1, p.headD ""))
+  | [] => none
 partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Except String (Ways V)
   | .num n => return [([], .num (.ofInt n))]
   | .tru b => return [([], .num (.ofInt (if b then 1 else 0)))]
   -- `{x}` in a text is a value; `{` before something that begins no value is only a sign
-  | .str s => if (s.splitOn "{").tail.any fun t => (t.get 0).isAlpha || t.get 0 == '_' || t.get 0 == '(' then throw "a text with a value in it" else return [([], .code (textCode s) (.mk "str" []))]
+  | .str s => return [([], .code (textCode s) (.mk "str" []))]
   | .var v => match env.lookup v with
     | some t => return [([], t)]
     | none => match consOf cx v with
       | some (n, d) => return [([], .con v [] (.mk n (d.params.map fun _ => unknown)))]
       | none => if v == "Nil" then return [([], .con "Nil" [] (listOf unknown))] else if cx.made.contains v then return [([], .code s!"(F_the_{v} 0)" unknown)] else throw s!"the name {v}"
-  | .not a => do each env (← eval cx deep env a) fun env x => return [([], .num ((Sum.ofInt 1).sub (← asNum x)))]
-  | .let_ v a b => do each env (← eval cx deep env a) fun env x => eval cx deep ((v, x) :: env) b
+  | .not a => do each env (← eval cx deep env a) fun env x => do
+      let x ← asNum x
+      if x.lit?.isNone && !saysTruth cx a then return [([s!"({x.text} = 0)"], .num (.ofInt 1)), ([s!"({x.text} ≠ 0)"], .num (.ofInt 0))]
+      return [([], .num ((Sum.ofInt 1).sub x))]
+  | .let_ v a b => do each env (oneValue cx env (← eval cx deep env a)) fun env x => eval cx deep ((v, x) :: env) b
+  -- what a loop goes over: a list as it is, anything else as the list that the library makes of it
+  -- of these `lumec` knows by the name that they are lists
+  | .call "__lume_iter" [a] =>
+    let isList := match a with | .call f _ => listGivers.contains f | _ => false
+    if isList then eval cx deep env a else do each env (← eval cx deep env a) fun env x => do
+      let list := match x with | .con c _ _ => c == "Nil" || c == "Cons" | .code _ (.mk "list" _) => true | _ => false
+      if list then return [([], x)] else eval cx deep (("#it", x) :: env) (.call "__lume_p_list" [.var "#it"])
   | .ite c a b => do
     let l ← eval cx deep env c
     let nums := l.filterMap fun (h, x) => match x with | .num s => s.lit?.map (h, ·) | _ => none
@@ -320,30 +576,49 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       let stop : Int := if o == "and" then 0 else 1
       each env (← eval cx deep env a) fun env x => do
         let x ← asNum x
-        let rest := fun (h : List T) => do return (← eval cx deep env b).map fun (g, y) => (h ++ g, y)
+        -- what stands last is a truth value too: of a number, whether it is not 0
+        let rest := fun (h : List T) => do
+          if saysTruth cx b then return (← eval cx deep env b).map fun (g, y) => (h ++ g, y)
+          let mut out : Ways V := []
+          for (g, y) in ← eval cx deep env b do
+            let y ← asNum y
+            out := out ++ match y.lit? with
+              | some k => [(h ++ g, .num (.ofInt (if k ≠ 0 then 1 else 0)))]
+              | none => [(h ++ g ++ [s!"({y.text} ≠ 0)"], .num (.ofInt 1)), (h ++ g ++ [s!"({y.text} = 0)"], .num (.ofInt 0))]
+          return out
         match x.lit? with
         | some k => if (k ≠ 0) == (o == "or") then return [([], .num (.ofInt stop))] else rest []
         | none =>
           let (s, g) := if o == "and" then ("=", "≠") else ("≠", "=")
           return ([s!"({x.text} {s} 0)"], .num (.ofInt stop)) :: (← rest [s!"({x.text} {g} 0)"])
-    else each env (← eval cx deep env a) fun env x => do each env (← eval cx deep env b) fun _ y => do
+    else each env (oneValue cx env (← eval cx deep env a)) fun env x => do each env (oneValue cx env (← eval cx deep env b)) fun _ y => do
       let two (h g : T) : Ways V := [([h], .num (.ofInt 1)), ([g], .num (.ofInt 0))]
+      -- of two that are written it is plain which way it is
+      let sure (b : Bool) : Ways V := [([], .num (.ofInt (if b then 1 else 0)))]
+      let written_ (v : V) : Option Int := match v with | .num s => s.lit? | .code c _ => literal? c | _ => none
       let real' (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
       let any_ (v : V) : Bool := cx.every && (match v with | .code _ (.mk "?" []) => true | _ => false)
       let text (v : V) : Bool := match v with | .code _ (.mk "str" []) => true | _ => false
       if (real' x || real' y) && ["==", "!="].contains o || (real' x || real' y || ((any_ x || any_ y) && !text x && !text y)) && ["<", "<=", ">", ">="].contains o then
         -- `F_fsame` is 1 or 0 and `F_forder` has the sign that the comparison of the runtime gives
         let e := s!"(F_fsame {codeOf x} {codeOf y})"; let c := s!"(F_forder {codeOf x} {codeOf y})"
+        if cx.turned && (o == ">" || o == ">=") then
+          let c := s!"(F_forder {codeOf y} {codeOf x})"
+          return if o == ">" then two s!"({c} < 0)" s!"({c} ≥ 0)" else two s!"({c} ≤ 0)" s!"({c} > 0)"
         return match o with
           | "==" => two s!"({e} = 1)" s!"({e} = 0)" | "!=" => two s!"({e} = 0)" s!"({e} = 1)"
           | "<" => two s!"({c} < 0)" s!"({c} ≥ 0)" | "<=" => two s!"({c} ≤ 0)" s!"({c} > 0)" | ">" => two s!"({c} > 0)" s!"({c} ≤ 0)" | _ => two s!"({c} ≥ 0)" s!"({c} < 0)"
       -- the order of two texts is the one that the runtime gives
       if (text x || text y) && ["<", "<=", ">", ">="].contains o then
+        if cx.turned && (o == ">" || o == ">=") then
+          let c := s!"(F_torder {codeOf y} {codeOf x})"
+          return if o == ">" then two s!"({c} < 0)" s!"({c} ≥ 0)" else two s!"({c} ≤ 0)" s!"({c} > 0)"
         let c := s!"(F_torder {codeOf x} {codeOf y})"
         return match o with | "<" => two s!"({c} < 0)" s!"({c} ≥ 0)" | "<=" => two s!"({c} ≤ 0)" s!"({c} > 0)" | ">" => two s!"({c} > 0)" s!"({c} ≤ 0)" | _ => two s!"({c} ≥ 0)" s!"({c} < 0)"
       if o == "==" || o == "!=" then
         unless isNum x == isNum y || (match x, y with | .code _ (.mk "?" []), _ | _, .code _ (.mk "?" []) => true | _, _ => false) do throw "two values of different types compared"
         let e := s!"({codeOf x} = {codeOf y})"; let n := s!"({codeOf x} ≠ {codeOf y})"
+        if let (some a, some b) := (written_ x, written_ y) then return sure ((a == b) == (o == "=="))
         return if o == "==" then two e n else two n e
       -- numbers with a point: what the runtime makes of the two
       let real (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
@@ -366,14 +641,17 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       let named (h : List T) (r : Sum) : Ways V := match if cx.short then longName r else none with
         | some (d, t) => [(h ++ [s!"({d} = {t})"], .num (.name d))]
         | none => [(h, .num r)]
-      let sum (r : Sum) : Ways V := named [fits r] r
+      let sum (r : Sum) : Ways V := named (match r.lit? with | some k => if -9223372036854775808 ≤ k && k < 9223372036854775808 then [] else [fits r] | none => [fits r]) r
       let cmp (s n : T) := two s!"({x.text} {s} {y.text})" s!"({x.text} {n} {y.text})"
       -- beside the machine code both sides are written with the same one of the two; of a contract the quotient is asked for as it is written
       let q := if cx.short then quotS x y else .name s!"(tdiv {x.text} {y.text})"
+      if let (some a, some b) := (x.lit?, y.lit?) then match o with
+        | "<" => return sure (a < b) | "<=" => return sure (a ≤ b) | ">" => return sure (a > b) | ">=" => return sure (a ≥ b) | _ => pure ()
+      let whole_ : List T := match y.lit? with | some k => if k ≠ 0 then [] else [s!"({y.text} ≠ 0)"] | none => [s!"({y.text} ≠ 0)"]
       match o with
       | "+" => return sum (x.add y) | "-" | "neg" => return sum (x.sub y) | "*" => return sum (x.mul y)
-      | "/" => return named [s!"({y.text} ≠ 0)"] q
-      | "%" => return named [s!"({y.text} ≠ 0)"] (x.sub (y.mul q))
+      | "/" => return named whole_ q
+      | "%" => return named whole_ (x.sub (y.mul q))
       | "<" => return cmp "<" "≥" | "<=" => return cmp "≤" ">" | ">" => return cmp ">" "≤" | ">=" => return cmp "≥" "<"
       | _ => throw s!"the operator {o}"
   | .field e f => do
@@ -394,7 +672,8 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | .recd l t => pure (l, t)
         | .code c t@(.mk n _) => match cx.types.lookup n with
           | some d => if d.fields.isEmpty then throw "a change of a value that is no record" else pure (← d.fields.mapM fun (f, _) => do return (f, ← fieldOf t c f), t)
-          | none => throw "a change of a value whose type is not known"
+          -- which fields it has is known only when it runs: the runtime makes the new one
+          | none => return (← many l).map fun (h, new) => (h, .code s!"(F___lume_rec_update {c} {codeOf (.recd new unknown)})" unknown)
         | _ => throw "a change of a value that is no record"
       for (f, _) in l do if (old.lookup f).isNone then throw s!"the field {f}"
       return (← many l).map fun (h, new) => (h, .recd (old.map fun (f, v) => (f, (new.lookup f).getD v)) t)
@@ -405,32 +684,53 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
     each env (← many (l.map ("", ·))) fun env xs => do
       let xs := xs.map (·.2)
       let xs := match (cx.fns ++ cx.plain).find? (·.name == f) with
-        | some g => if xs.length < g.params.length then xs ++ (g.defaults.drop xs.length).filterMap fun d => d.bind fun d => match d with | .num n => some (.num (.ofInt n)) | .tru b => some (.num (.ofInt (if b then 1 else 0))) | .str s => some (.code (textCode s) (.mk "str" [])) | _ => none else xs
+        | some g => if xs.length < g.params.length then xs ++ (g.defaults.drop xs.length).filterMap fun d => d.bind fun d => (match d with | .num n => some (.num (.ofInt n)) | .tru b => some (.num (.ofInt (if b then 1 else 0))) | .str s => some (.code (textCode s) (.mk "str" [])) | d => (match eval { cx with watch := none } 0 [] d with | .ok [([], v)] => some v | _ => none)) else xs
         | none => xs
       let mark : List T := if cx.watch == some f then ["#c" ++ "\t".intercalate (xs.map codeOf)] else []
       (·.map fun (h, x) => (mark ++ h, x)) <$> do
       if f == "Cons" && xs.length == 2 then return [([], .con "Cons" xs (listOf unknown))]
+      -- it marks a truth value for who prints it; the value is the same
+      if f == "__lume_bool" then if let [x] := xs then return [([], x)]
+      if (consOf cx f).isNone then if let some d := cx.types.lookup f then if !d.fields.isEmpty && d.fields.length == xs.length then
+        return [([], .recd (d.fields.map (·.1) |>.zip xs) (.mk f (d.params.map fun _ => unknown)))]
       if let some (n, d) := consOf cx f then return [([], .con f xs (.mk n (d.params.map fun _ => unknown)))]
+      -- the same operation by its other name
+      let f := match f with | "bv_and" => "bit_and" | "bv_or" => "bit_or" | "bv_xor" => "bit_xor" | "bv_shl" => "bit_shl" | "bv_shr" => "bit_shr" | f => f
+      if let [.num x, .num y] := xs then if let (some x, some y) := (x.lit?, y.lit?) then if let some n := onBits f x y then return [([], .num (.ofInt n))]
+      -- a number with a point is what it is made into
+      if f == "f64" then if let [.code c (.mk "f64" [])] := xs then return [([], .code c (.mk "f64" []))]
+      -- a thing of a list that is in plain sight
+      if f == "lidx" then if let [.con "Cons" [h, _] _, .num i] := xs then if i.lit? == some 0 then return [([], h)]
+      if f == "@apply" then
+        let g :: xs := xs | throw "a call of nothing"
+        let w := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
+        let l := " ".intercalate (madeOf g ++ xs.map codeOf ++ [w])
+        return [(if cx.short then stateName s!"(W_apply{xs.length} {l})" else [s!"#w(W_apply{xs.length} {l})"], .code s!"(F_apply{xs.length} {l})" unknown)]
       if let some g := env.lookup f then
         -- a function in a value: what it gives, and what it does to the world, is of it, of what it is given and of the state
         let w := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
-        let l := " ".intercalate (codeOf g :: xs.map codeOf ++ [w])
+        let l := " ".intercalate (madeOf g ++ xs.map codeOf ++ [w])
         return [(if cx.short then stateName s!"(W_apply{xs.length} {l})" else [s!"#w(W_apply{xs.length} {l})"], .code s!"(F_apply{xs.length} {l})" unknown)]
+      if f.startsWith "@" then throw "a function that is made here"
+      if f == "__lume_ok" then if let [x] := xs then if isResultOf cx.results (codeOf x) then return [([], x)]
+      if f == "__lume_some" then if let [x] := xs then if isOptionOf cx.results (codeOf x) then return [([], x)]
       let made (n : String) (t : Ty) : V := valueOf cx t s!"(F_{n} {" ".intercalate (if xs.isEmpty then ["0"] else xs.map codeOf)})"
       if let some g := if deep > 0 then cx.plain.find? (·.name == f) else none then
         if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
-        return ← eval cx (deep - 1) (g.params.zip xs ++ env.filter (·.1 == "#w")) g.body
+        return ← eval cx (deep - 1) (g.params.zip (asGiven g xs) ++ env.filter (·.1 == "#w")) g.body
       match cx.fns.find? (·.name == f) with
       | some g =>
         if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
         -- a function that calls itself is opened only on a value whose constructor is in plain sight
-        if deep > 0 && (cx.plain.any (·.name == f) || cx.onCon && xs.any fun x => match x with | .con .. => true | _ => false) then return ← eval cx (deep - 1) (g.params.zip xs ++ env.filter (·.1 == "#w")) g.body
-        return [([], made f g.ret)]
+        if deep > 0 && (cx.plain.any (·.name == f) || cx.onCon && xs.any fun x => match x with | .con .. => true | _ => false) then
+          let xs := asGiven g xs
+          return ← eval cx (deep - 1) (g.params.zip xs ++ env.filter (·.1 == "#w")) g.body
+        return called [] (made f g.ret)
       | none => if let some (n, t) := cx.effects.lookup f then
           if n ≠ xs.length then throw s!"{f} with another number of things"
           let w := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
           let l := " ".intercalate (xs.map codeOf ++ [w])
-          return [(if cx.short then stateName s!"(W_{f} {l})" else [s!"#w(W_{f} {l})"], valueOf cx t s!"(F_{f} {l})")]
+          return called (if cx.short then stateName s!"(W_{f} {l})" else [s!"#w(W_{f} {l})"]) (valueOf cx t s!"(F_{f} {l})")
         match f, xs with
         | "ctfail", _ => return []
         | "slicen", [a, _, b, c] => return [([], valueOf cx (match a with | .code _ t => t | _ => unknown) s!"(F_slice {codeOf a} {codeOf b} {codeOf c})")]
@@ -443,17 +743,28 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
           throw "the length of a value"
         | "count", [x] => let c := s!"(F_count {codeOf x})"; return [([s!"({c} ≥ 0)"], .num (.name c))]
         | "abs", [x] => let x ← asNum x; return [([s!"({x.text} ≥ 0)"], .num x), ([s!"({x.text} < 0)"], .num (x.scale (-1)))]
-        | _, _ => match builtins.lookup f with
-          | some t => return [([], made f (if f == "slice" then (match xs with | .code _ t :: _ => t | _ => t) else t))]
-          | none => throw s!"the call {f}"
+        | _, _ =>
+          let some t := builtins.lookup f | throw s!"the call {f}"
+          let of (t : Ty) : V := if f == "lidx" then
+              valueOf cx (match t with | .mk "list" [t] => t | _ => unknown) s!"(F_lidx {" ".intercalate (xs.map codeOf)})"
+            else made f t
+          return called [] (of (if f == "slice" || f == "lidx" then (match xs with | .code _ t :: _ => t | _ => t)
+            -- a character of a text is a text
+            else if f == "at" then (match xs with | .code _ (.mk "str" []) :: _ => .mk "str" [] | _ => t) else t))
 where
+  called (h : List T) (v : V) : Ways V :=
+    let name (c : T) : Option (T × T) := if cx.short then (longCall c).map (·, c) else none
+    match v with
+    | .code c t => match name c with | some (u, c) => [(h ++ [s!"({u} = {c})"], .code u t)] | none => [(h, v)]
+    | .num s => match name s.text with | some (u, c) => if c.startsWith "(F_" then [(h ++ [s!"({u} = {c})"], .num (.name u))] else [(h, v)] | none => [(h, v)]
+    | v => [(h, v)]
   many (l : List (String × E)) : Except String (Ways (List (String × V))) := do
     let mut ways : Ways (List (String × V)) := [([], [])]
     for (f, a) in l do
       let old := ways
       ways := []
       for (h, xs) in old do
-        ways := ways ++ (← eval cx deep (after env h) a).map fun (g, x) => (h ++ g, xs ++ [(f, x)])
+        ways := ways ++ (oneValue cx (after env h) (← eval cx deep (after env h) a)).map fun (g, x) => (h ++ g, xs ++ [(f, x)])
       ways ← cap ways
     return ways
   fieldOf (t : Ty) (c : T) (f : String) : Except String V :=
@@ -478,31 +789,84 @@ where
       let (a, b) := if p == "true" then ("≠", "=") else ("=", "≠")
       return (← take [s!"({c.text} {a} 0)"] env) ++ (← more s!"({c.text} {b} 0)")
     if p.startsWith "\"" then return (← take [s!"({codeOf x} = {textCode p})"] env) ++ (← more s!"({codeOf x} ≠ {textCode p})")
+    if !xs.all patPlain then
+      -- a pattern in a pattern: all its questions one after the other, and for each the way where it is the first that says no
+      let (yes, nos) ← test s!"{p}({", ".intercalate xs})" x
+      let mut out ← (match yes with | some (h, bs) => if clash (no ++ h) then return [] else take h (bs ++ env) | none => return [])
+      for h in nos do if !clash (no ++ h) then out := out ++ (← arms env rest x (no ++ h.filter (!no.contains ·)))
+      return out
     match x with
     | .con n l _ => if n == p then
                       if l.length ≠ xs.length then throw s!"{p} with another number of parts"
                       take [] ((xs.zip l) ++ env)
                     else arms env rest x no
     | .code c t =>
-      -- the constructors of its type, or of the type that has this one
-      let (cons, ps, ts) ← (do
-        if p == "Nil" || p == "Cons" then
-          let e := match t with | .mk "list" [e] => e | _ => unknown
-          return ([("Nil", []), ("Cons", [e, listOf e])], [], [])
-        let .mk n l := t
-        match cx.types.lookup n with
-        | some d => if d.cons.isEmpty then throw s!"a match on a value of the type {n}" else return (d.cons, d.params, l)
-        | none => match consOf cx p with
-          | some (_, d) => if t == unknown then return (d.cons, d.params, d.params.map fun _ => unknown) else throw s!"a match on a value of the type {n}"
-          | none => throw s!"the constructor {p}" : Except String (List (String × List Ty) × List String × List Ty))
-      let some k := cons.findIdx? (·.1 == p) | throw s!"the constructor {p}"
-      let as := ((cons.lookup p).getD []).map (Ty.put (ps.zip ts))
-      if as.length ≠ xs.length then throw s!"{p} with another number of parts"
-      let parts := (List.range as.length).zip as |>.map fun (i, a) => valueOf cx a s!"(F_part_{p}_{i} {c})"
-      let size := if p == "Nil" then [s!"((F_count {c}) = 0)"] else if p == "Cons" then
-        [s!"((F_count {c}) = (F_count {codeOf (parts.getD 1 default)}) + 1)", s!"((F_count {codeOf (parts.getD 1 default)}) ≥ 0)"] else []
+      -- the name of a record type: whether the value is one is asked by the name, and its fields are the parts
+      if let some d := (cx.types.lookup p).filter fun d => d.cons.isEmpty && !d.fields.isEmpty && d.fields.length == xs.length then
+        -- in the code a record type is told by the names of its fields, not by its own
+        let q := s!"(F___lume_isty {c} {textCode ("\"," ++ ",".intercalate (d.fields.map (·.1)) ++ ",\"")})"
+        return (← take [s!"({q} = 1)"] ((xs.zip (d.fields.map fun (g, u) => valueOf cx u s!"(F_fld_{g} {c})")) ++ env)) ++ (← more s!"({q} ≠ 1)")
+      let (k, parts, size) ← shape p c t
+      if parts.length ≠ xs.length then throw s!"{p} with another number of parts"
       return (← take (s!"((F_tag {c}) = {k})" :: size) ((xs.zip parts) ++ env)) ++ (← more s!"((F_tag {c}) ≠ {k})")
     | _ => throw s!"the constructor {p} against a number or a record"
+  /-- Which constructor of its type `p` is, what its parts are in a value, and what is known of their lengths. -/
+  shape (p : String) (c : T) (t : Ty) : Except String (Nat × List V × List T) := do
+    -- the constructors of its type, or of the type that has this one
+    let (cons, ps, ts) ← (do
+      if p == "Nil" || p == "Cons" then
+        let e := match t with | .mk "list" [e] => e | _ => unknown
+        return ([("Nil", []), ("Cons", [e, listOf e])], [], [])
+      let .mk n l := t
+      match cx.types.lookup n with
+      | some d => if d.cons.isEmpty then throw s!"a match on a value of the type {n}" else return (d.cons, d.params, l)
+      | none => match consOf cx p with
+        | some (_, d) => if t == unknown then return (d.cons, d.params, d.params.map fun _ => unknown) else throw s!"a match on a value of the type {n}"
+        | none => throw s!"the constructor {p}" : Except String (List (String × List Ty) × List String × List Ty))
+    let some k := cons.findIdx? (·.1 == p) | throw s!"the constructor {p}"
+    let as := ((cons.lookup p).getD []).map (Ty.put (ps.zip ts))
+    let parts := (List.range as.length).zip as |>.map fun (i, a) => valueOf cx a s!"(F_part_{p}_{i} {c})"
+    let size := if p == "Nil" then [s!"((F_count {c}) = 0)"] else if p == "Cons" then
+      [s!"((F_count {c}) = (F_count {codeOf (parts.getD 1 default)}) + 1)", s!"((F_count {codeOf (parts.getD 1 default)}) ≥ 0)"] else []
+    return (k, parts, size)
+  /-- A pattern against a value: what has to hold for it to fit and the names it gives (nothing when it cannot fit), and the ways where it does not. -/
+  test (q : String) (x : V) : Except String (Option (List T × List (String × V)) × List (List T)) := do
+    if q == "_" then return (some ([], []), [])
+    if patPlain q then return (some ([], [(q, x)]), [])
+    let one (h g : T) : Option (List T × List (String × V)) × List (List T) := (some ([h], []), [[g]])
+    if let some n := q.toNat? then
+      let c ← asNum x
+      return match c.lit? with | some k => if k == n then (some ([], []), []) else (none, [[]]) | none => one s!"({c.text} = {n})" s!"({c.text} ≠ {n})"
+    if q == "true" || q == "false" then
+      let c ← asNum x
+      let (a, b) := if q == "true" then ("≠", "=") else ("=", "≠")
+      return match c.lit? with | some k => if (k ≠ 0) == (q == "true") then (some ([], []), []) else (none, [[]]) | none => one s!"({c.text} {a} 0)" s!"({c.text} {b} 0)"
+    if q.startsWith "\"" then return one s!"({codeOf x} = {textCode q})" s!"({codeOf x} ≠ {textCode q})"
+    -- `Name(a, b)`: the parts at the outer brackets
+    let ws := (LumeAsm.words q.toList "" #[]).toList
+    let p := ws.headD "?"
+    let subs : List String := Id.run do
+      let mut out := []; let mut d := 0; let mut cur := ""
+      for w in ws.drop 1 do
+        if w == "(" then d := d + 1; if d == 1 then continue
+        if w == ")" then d := d - 1; if d == 0 then break
+        if w == "," && d == 1 then out := out ++ [cur]; cur := "" else cur := cur ++ w
+      return if cur.isEmpty then out else out ++ [cur]
+    let (h, parts, nos) ← (match x with
+      | .con n l _ => if n == p then return ([], l, []) else return ([], [], [[]])
+      | .code c t => do
+        let (k, parts, size) ← shape p c t
+        return (s!"((F_tag {c}) = {k})" :: size, parts, [[s!"((F_tag {c}) ≠ {k})"]])
+      | _ => throw s!"the constructor {p} against a number or a record" : Except String (List T × List V × List (List T)))
+    if nos == [[]] then return (none, [[]])
+    if parts.length ≠ subs.length then throw s!"{p} with another number of parts"
+    let mut yes : Option (List T × List (String × V)) := some (h, []); let mut nos := nos
+    for (r, v) in subs.zip parts do
+      let some (h, bs) := yes | break
+      let (y, ns) ← test r v
+      nos := nos ++ ns.map (h ++ ·)
+      yes := y.map fun (g, b) => (h ++ g, bs ++ b)
+    return (yes, nos)
 
 /-! ## What is a function of what it is given -/
 partial def callsOf : E → List String
@@ -526,7 +890,7 @@ partial def free (b : List String) : E → List String
   | .list l => l.flatMap (free b)
   | .rec_ l => l.flatMap fun (_, e) => free b e
   | .upd e l => free b e ++ l.flatMap fun (_, e) => free b e
-  | .mtch e l => free b e ++ l.flatMap fun (p, xs, e) => free ((if (p.get 0).isLower then [p] else []) ++ xs ++ b) e
+  | .mtch e l => free b e ++ l.flatMap fun (p, xs, e) => free ((if (p.get 0).isLower then [p] else []) ++ xs.flatMap patVars ++ b) e
 
 /-- The functions read whose bodies speak of nothing but their parameters, constructors, builtins with no effect, and each other. -/
 def pure_ (types : List (String × Decl)) (fs : List Fun) : List Fun := Id.run do
@@ -568,8 +932,8 @@ def constants (src : String) (ls : List String := tokens src) : List String := I
   for w in ls ++ ["\n"] do
     if w == "\n" then
       match cur.reverse with
-      | "pub" :: "const" :: n :: "=" :: r | "const" :: n :: "=" :: r => if r.length > 1 then out := n :: out
-      | "pub" :: "const" :: n :: ":" :: _ | "const" :: n :: ":" :: _ => out := n :: out
+      | "pub" :: "const" :: n :: "=" :: r | "priv" :: "const" :: n :: "=" :: r | "const" :: n :: "=" :: r => if r.length > 1 then out := n :: out
+      | "pub" :: "const" :: n :: ":" :: _ | "priv" :: "const" :: n :: ":" :: _ | "const" :: n :: ":" :: _ => out := n :: out
       | _ => pure ()
       cur := []
     else cur := w :: cur
@@ -581,7 +945,7 @@ def headers (src : String) (ls : List String := tokens src) : List (String × Na
   for w in ls ++ ["\n"] do
     if w == "\n" then
       let c := cur.reverse
-      let c := if c.head? == some "pub" then c.tail else c
+      let c := c.dropWhile fun w => ["pub", "priv", "unsafe"].contains w
       if c.head? == some "fn" && c[2]? == some "(" then
         let mut d := 0; let mut n := 0; let mut any_ := false
         for x in c.drop 2 do
@@ -608,6 +972,18 @@ partial def callsWith : E → List (String × Nat)
   | .upd e l => callsWith e ++ l.flatMap fun (_, e) => callsWith e
   | .mtch e l => callsWith e ++ l.flatMap fun (_, _, e) => callsWith e
 
+/-- The constructors in a pattern that stands in a pattern. -/
+partial def inPat (t : String) : List (String × Nat) :=
+  match t.splitOn "(" with
+  | [n] => if !n.isEmpty && (n.get 0).isUpper then [(n, 0)] else []
+  | n :: r =>
+    -- its parts, at the commas that stand in no brackets
+    let cs := ("(".intercalate r).dropRight 1
+    let (l, a, _) := cs.toList.foldl (fun (l, a, d) c => if c == ',' && d == 0 then (l ++ [a.trim], "", d) else (l, a.push c, if c == '(' then d + 1 else if c == ')' then d - 1 else d)) (([] : List String), "", (0 : Int))
+    let xs := l ++ (if a.trim.isEmpty then [] else [a.trim])
+    if n.isEmpty || !(n.get 0).isUpper then [] else (n, xs.length) :: xs.flatMap inPat
+  | [] => []
+
 /-- The constructors in what is written, with how many parts. -/
 partial def consIn : E → List (String × Nat)
   | .num _ | .tru _ | .str _ => []
@@ -619,26 +995,35 @@ partial def consIn : E → List (String × Nat)
   | .list l => l.flatMap consIn
   | .rec_ l => l.flatMap fun (_, e) => consIn e
   | .upd e l => consIn e ++ l.flatMap fun (_, e) => consIn e
-  | .mtch e l => consIn e ++ l.flatMap fun (p, xs, e) => (if (p.get 0).isUpper then [(p, xs.length)] else []) ++ consIn e
+  | .mtch e l => consIn e ++ l.flatMap fun (p, xs, e) => (if (p.get 0).isUpper then [(p, xs.length)] else []) ++ xs.flatMap inPat ++ consIn e
+
+/-- The names that values are taken apart by. -/
+partial def armsIn : E → List String
+  | .mtch e l => armsIn e ++ l.map (·.1) ++ l.flatMap fun (_, xs, e) => (xs.flatMap inPat).map (·.1) ++ armsIn e
+  | .let_ _ a b | .bin _ a b => armsIn a ++ armsIn b
+  | .not a | .field a _ => armsIn a
+  | .ite a b c => armsIn a ++ armsIn b ++ armsIn c
+  | .call _ l | .list l => l.flatMap armsIn
+  | .rec_ l => l.flatMap fun (_, e) => armsIn e
+  | .upd e l => armsIn e ++ l.flatMap fun (_, e) => armsIn e
+  | _ => []
 
 /-- The constructors that no type states are put together in one type, of which nothing is known but them. Only names that are taken apart somewhere: the others
     may be constants. -/
-def loose (types : List (String × Decl)) (read : List Fun) : List (String × Decl) :=
-  let all := (read.flatMap fun f => consIn f.body).eraseDups.filter fun (n, _) => n ≠ "Nil" && n ≠ "Cons" && !types.any fun (_, d) => d.cons.any (·.1 == n)
-  let good := all.filter fun (n, k) => (k > 0 || read.any fun f => (armsIn f.body).contains n) && !all.any fun (m, j) => m == n && j ≠ k
+def loose (types : List (String × Decl)) (read : List Fun) (made : String → Bool := fun _ => false) : List (String × Decl) :=
+  let all := (read.flatMap fun f => consIn f.body).eraseDups.filter fun (n, _) => (types.lookup n).isNone && n ≠ "Nil" && n ≠ "Cons" && !types.any fun (_, d) => d.cons.any (·.1 == n)
+  let good := all.filter fun (n, k) => (k > 0 || n.startsWith "Lume" || made n || read.any fun f => (armsIn f.body).contains n) && !all.any fun (m, j) => m == n && j ≠ k
   if good.isEmpty then [] else [("constructors", { cons := good.map fun (n, k) => (n, List.replicate k unknown) })]
-where
-  armsIn : E → List String
-    | .mtch e l => armsIn e ++ l.map (·.1) ++ []
-    | .let_ _ _ b => armsIn b
-    | _ => []
 
 /-- All that is called and is not a function of what it is given, as far as is known: the functions of the file that are not in `pure`, and what is of the runtime. -/
 def effectsOf (types : List (String × Decl)) (src : String) (read pure : List Fun) (ls : List String := tokens src) : List (String × Nat × Ty) :=
   let own := (headers src ls).filterMap fun (n, k) => if pure.any (·.name == n) then none else some (n, k, ((read.find? (·.name == n)).map (·.ret)).getD unknown)
   let con (c : String) := c == "Nil" || c == "Cons" || types.any fun (_, d) => d.cons.any (·.1 == c)
   let calls := (read.flatMap fun f => callsWith f.body).eraseDups.filter fun (n, _) => !(con n || n == "abs" || (builtins.lookup n).isSome || read.any (·.name == n) || own.any (·.1 == n))
-  own ++ calls.filterMap fun (n, k) => if calls.any fun (m, j) => m == n && j ≠ k then none else some (n, k, unknown)
+  own ++ calls.filterMap fun (n, k) => if calls.any fun (m, j) => m == n && j ≠ k then none else some (n, k, (answers.lookup n).getD unknown)
+where
+  /-- what kind of value these of the runtime give -/
+  answers : List (String × Ty) := [("buf_get", intT), ("buf_len", intT), ("buf_get_u64le", intT), ("os_monotonic_ns", intT), ("os_unix_time", intT), ("os_getpid", intT), ("buf_to_str", .mk "str" [])]
 
 partial def ands : E → List E | .bin "and" a b => ands a ++ ands b | e => [e]
 
@@ -668,7 +1053,7 @@ partial def typeOf (cx : Ctx) (env : List (String × Ty)) : E → Ty
     | some g => g.ret
     | none => match consOf cx f with
       | some (n, d) => .mk n (d.params.map fun _ => unknown)
-      | none => if f == "slice" then (match l with | a :: _ => typeOf cx env a | [] => unknown) else if f == "abs" then intT else (builtins.lookup f).getD unknown
+      | none => if f == "slice" then (match l with | a :: _ => typeOf cx env a | [] => unknown) else if f == "lidx" then (match l with | a :: _ => (match typeOf cx env a with | .mk "list" [t] => t | _ => unknown) | [] => unknown) else if f == "abs" then intT else (builtins.lookup f).getD unknown
   | .field e f => match typeOf cx env e with
     | .mk n l => match cx.types.lookup n with
       | some d => match d.fields.lookup f with | some t => Ty.put (d.params.zip l) t | none => unknown
@@ -676,7 +1061,7 @@ partial def typeOf (cx : Ctx) (env : List (String × Ty)) : E → Ty
   | .list _ => listOf unknown
   | .rec_ l => if l.any (·.1 == "coefficient") then .mk "dec" [] else unknown
   | .upd _ _ => unknown
-  | .mtch _ l => if cx.strict then l.foldl (fun t (p, xs, e) => either t (typeOf cx ((p :: xs).map (·, unknown) ++ env) e)) (.mk "!" []) else l.foldl (fun t (_, xs, e) => if t == unknown then typeOf cx (xs.map (·, unknown) ++ env) e else t) unknown
+  | .mtch _ l => if cx.strict then l.foldl (fun t (p, xs, e) => either t (typeOf cx ((p :: xs.flatMap patVars).map (·, unknown) ++ env) e)) (.mk "!" []) else l.foldl (fun t (_, xs, e) => if t == unknown then typeOf cx ((xs.flatMap patVars).map (·, unknown) ++ env) e else t) unknown
 
 /-- A function with no type written for what it gives has the one of its body. The compiler has checked that the ways through it give one type. -/
 def inferred (cx : Ctx) (fs : List Fun) : List Fun := Id.run do
