@@ -1712,7 +1712,10 @@ partial def outOf (called : Nat → String) (env : List String) : E → O E
       else
         put_ n (v :: "__fend" :: "_cacc_" :: caps) (.ite (.bin "<" (.var v) (.var "__fend")) (.call n (.bin "+" (.var v) (.num 1) :: .var "__fend" :: b :: more)) (.var "_cacc_"))
       return .call n (as ++ more)
-    else return .call f (← xs.mapM (outOf called env))
+    else
+      -- a loop in a function written in place takes from the parameters of that one too
+      let env := if f.startsWith "@fn:" then ((f.drop 4).splitOn ",").filter (· ≠ "") ++ env else env
+      return .call f (← xs.mapM (outOf called env))
   | .bin o a b => return .bin o (← outOf called env a) (← outOf called env b)
   | .not a => return .not (← outOf called env a)
   | .field a f => return .field (← outOf called env a) f
