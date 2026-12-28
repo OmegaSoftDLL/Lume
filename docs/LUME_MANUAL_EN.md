@@ -774,7 +774,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     each 30 s; `LUME_NOTES=off` turns these lines off.
   - `LUME_CACHE_DIR=<folder>` names where the commands keep their cache and their work files (by default `build/`
     under the root of the installation): for an installation that cannot be written, or a command run inside a box.
-    The folder is made when it is not there.
+    The folder is made when it is not there. Without the variable, an installation this user cannot write in sends
+    the work to `lume-cache` in the temporary folder of the user (TMPDIR, TEMP, then HOME). Inside a box of
+    `std/confine`: `{confine_limits(ms) with read: [INSTALLATION]}`, on Linux, macOS and Windows.
   - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three

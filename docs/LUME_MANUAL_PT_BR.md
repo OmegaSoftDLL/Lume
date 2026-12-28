@@ -753,7 +753,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   `LUME_NOTES=off` desliga essas linhas.
 - `LUME_CACHE_DIR=<pasta>` diz onde os comandos guardam o cache e os arquivos de trabalho (por padrao `build/` sob a
   raiz da instalacao): para uma instalacao que nao pode ser escrita, ou um comando rodado dentro de uma caixa. A pasta
-  e criada quando nao existe.
+  e criada quando nao existe. Sem a variavel, uma instalacao em que este usuario nao pode escrever manda o trabalho
+  para `lume-cache` na pasta temporaria do usuario (TMPDIR, TEMP, depois HOME). Dentro de uma caixa do `std/confine`:
+  `{confine_limits(ms) with read: [INSTALACAO]}`, no Linux, no macOS e no Windows.
 - Ambiente do programa: `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`) para o programa com saida 12
   quando o heap passaria desse tamanho; `LUME_GC_HEADROOM=<bytes>` (mesmos sufixos) limita quanto o heap
   cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos

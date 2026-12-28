@@ -12,7 +12,8 @@
 ##       memory_mb   0 = no limit of its own; else per process (Linux, Windows; macOS cannot enforce it: refused)
 ##       network     1 = may open network connections
 ##       env         names of the caller's variables it may see
-##       read/write  folders or files it may read, or read and write (Linux, macOS; on Windows: refused, see below)
+##       read/write  folders or files it may read, or read and write (Linux, macOS). Windows: `read` gives the folder to the
+##                   container of the box alone until the box closes (the caller must own the folder); `write` is refused
 ##       Linux: memory_mb counts the addresses a process reserves, which is gigabytes for node, java, go and .NET; before
 ##       Linux 6.12 a program started by the program cannot send signals, not even to itself
 ##   confine_run(prog, args, stdin_text, limits) -> {ok, status, out, err, timed_out}     as chameleon_run
@@ -707,8 +708,8 @@ fn cf_check(prog, args, lim) =
         "macOS does not enforce a memory limit for a process: memory_mb must be 0 there"
     else if lim.network != 0 and lim.network != 1 then
         "network is 0 or 1"
-    else if cf_win() and (cf_len(lim.read, 0) > 0 or cf_len(lim.write, 0) > 0) then
-        "read and write folders are not granted on Windows (the permissions of your folders would have to change): copy what the program needs into the box"
+    else if cf_win() and cf_len(lim.write, 0) > 0 then
+        "write folders are not granted on Windows (a container writes only where the folder is marked for it): the program writes in the box, and `read` gives it the folders it reads"
     else if bad != "" then
         "not an absolute path that exists: " + bad
     else if cf_names_bad(lim.env) then
@@ -719,10 +720,12 @@ fn cf_check(prog, args, lim) =
         "not an absolute path of a program: " + prog
     else
         ""
+## the limits are looked at, and on Windows the folders of `read` are given to the container of the box
+fn cf_checked(box, prog, args, lim) = if box.ok != 1 then box.err else let e = cf_check(prog, args, lim) in if e != "" or cf_win() == false then e else cf_win_grant(box, lim)
 fn confine_run_in(box, prog0, args, stdin_text, granted) =
     let prog = fs_native_path(prog0) in
     let limits = cf_limits(granted) in
-    let e = if box.ok != 1 then box.err else cf_check(prog, args, limits) in
+    let e = cf_checked(box, prog, args, limits) in
     if e != "" then
         cf_fail(e)
     else if fs_write_sync(box.io + "in", stdin_text) != 1 then
@@ -736,7 +739,7 @@ fn confine_run_in(box, prog0, args, stdin_text, granted) =
 fn confine_start(box, prog0, args, granted) =
     let prog = fs_native_path(prog0) in
     let limits = cf_limits(granted) in
-    let e = if box.ok != 1 then box.err else cf_check(prog, args, limits) in
+    let e = cf_checked(box, prog, args, limits) in
     if e != "" then
         cf_start_fail(e)
     else if cf_win() then
@@ -896,9 +899,48 @@ fn cf_win_box(box) =
         let t = fs_mkdir(box.dir + "\\Packages") + fs_mkdir(box.dir + "\\Packages\\" + box.name) + fs_mkdir(box.dir + "\\Packages\\" + box.name + "\\AC") + fs_mkdir(box.dir + "\\Packages\\" + box.name + "\\AC\\Temp") in
         let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
         if a == 1 and a2 == 1 and t == 4 then "" else "cannot give the folder to the application container"
+## Windows: a folder of `read` is given to the container of this box alone, by one more row in the list of who may open the folder (the
+## rows that are there stay), and the row is taken away when the box closes. The caller must be allowed to change that list (it is, for its own
+## folders). What was given is written in ROOT, so a box that runs many programs gives a folder once.
+##   mode 1 gives `mask` (0x1200a9: read and run), mode 4 takes every row of the container away
+fn cf_win_ace(path, sid, mask, mode) =
+    let w = ws_wstr(path) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    if g != 0 or buf_len(w) == 0 then
+        0
+    else
+        let ea = buf_set_u64le(cf_put32(cf_put32(cf_put32(buf_new(48), 0, mask), 4, mode), 8, 3), 40, sid) in
+        let pn = buf_new(8) in
+        let s = (unsafe ws_call("advapi32.dll", "SetEntriesInAclW", [1, buf_addr(ea), buf_get_u64le(pd, 0), buf_addr(pn)])) in
+        let r = (if s != 0 then 1 else (unsafe ws_call("advapi32.dll", "SetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_get_u64le(pn, 0), 0]))) in
+        let z = cf_k32("LocalFree", [buf_get_u64le(psd, 0)]) + (if s == 0 then cf_k32("LocalFree", [buf_get_u64le(pn, 0)]) else 0) in
+        if buf_len(ea) == 48 and s == 0 and r == 0 then 1 else 0
+fn cf_win_given(box) = if fs_path_exists(box.io + "given") == 1 then fs_read_file(box.io + "given") else ""
+fn cf_win_line(s, i) = if i >= count(s) or ord_at(s, i) == 10 then i else cf_win_line(s, i + 1)
+fn cf_win_was(s, p, i) = if i >= count(s) then false else let e = cf_win_line(s, i) in if slice(s, i, e) == p then true else cf_win_was(s, p, e + 1)
+fn cf_win_reads(box, sid, xs) = match xs
+    Nil        => ""
+    Cons(p, t) =>
+        if cf_win_was(cf_win_given(box), p, 0) then cf_win_reads(box, sid, t)
+        else if fs_append_sync(box.io + "given", p + "\n") != 1 then "cannot write in " + box.root
+        else if cf_win_ace(p, sid, 1179817, 1) != 1 then "cannot let the container of the box read " + p + " (this user may not change who opens it); the other way: icacls " + chr(34) + p + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX, once, by its owner"
+        else cf_win_reads(box, sid, t)
+fn cf_win_grant(box, lim) =
+    if cf_len(lim.read, 0) == 0 then ""
+    else
+        let sid = cf_win_sid(box) in
+        if sid == 0 then "the container of the box is not there"
+        else
+            let e = cf_win_reads(box, sid, lim.read) in
+            let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
+            e
+fn cf_win_ungive(s, sid, i, n) = if i >= count(s) then n else let e = cf_win_line(s, i) in cf_win_ungive(s, sid, e + 1, n + (if e > i then cf_win_ace(slice(s, i, e), sid, 0, 4) else 0))
 fn cf_win_unbox(box) =
     let sid = cf_win_sid(box) in
     let st = (if sid == 0 then "" else cf_sid_text(sid)) in
+    let ug = (if sid == 0 then 0 else cf_win_ungive(cf_win_given(box), sid, 0, 0)) in
     let r = (if st == "" then 0 else cf_wsta_unfor(st, box.io)) in
     let f = (if sid == 0 then 0 else (unsafe ws_call("advapi32.dll", "FreeSid", [sid]))) in
     let wn = ws_wstr(box.name) in
@@ -1138,6 +1180,24 @@ fn test_confine_grants_by_name() =
     let no = fs_path_exists(d + cf_sep() + "no") in
     let z = cf_remove(d) in
     if cf_win() then r.ok == 0 and cf_t_text(r.err, "not granted on Windows") else cf_t_said("grants", r, m == 2 and w == 1 and cf_t_text(r.out, "granted") and kept == "kept\n" and no != 1)
+## Windows: a folder of `read` is the container's to read while its box is there, never to write in, and no longer after the box is closed
+fn cf_t_type(b, f, lim) = confine_run_in(b, os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/d", "/c", "type " + f + " & echo x > " + f + ".no"], "", lim)
+fn test_confine_windows_gives_a_folder_to_read() =
+    if not cf_win() then skip_test("read and write are granted by Landlock and the sandbox on Linux and macOS: test_confine_grants_by_name")
+    else if not cf_t_on() then cf_t_skip() else
+    let d = cf_tmp() + cf_sep() + "lume_cf_read_" + str(os_getpid()) in
+    let f = d + cf_sep() + "in" in
+    let m = fs_mkdir_private(d) + fs_write_sync(f, "granted") in
+    let b = confine_box() in
+    let r0 = cf_t_type(b, f, cf_t_lim()) in
+    let r1 = cf_t_type(b, f, {cf_t_lim() with read: [d]}) in
+    let z = confine_box_close(b) in
+    let b2 = confine_box() in
+    let r2 = cf_t_type(b2, f, cf_t_lim()) in
+    let z2 = confine_box_close(b2) in
+    let no = fs_path_exists(f + ".no") in
+    let z3 = cf_remove(d) in
+    cf_t_said("windows read", r1, m == 2 and cf_t_text(r0.out, "granted") == false and cf_t_text(r1.out, "granted") and cf_t_text(r2.out, "granted") == false and no != 1)
 ## the time limit ends the program and what it left behind, also what went into a session of its own
 fn cf_t_left(mark) =
     if cf_win() then

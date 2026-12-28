@@ -8,6 +8,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 - A law about a function that branches on a truth value may be `proven` where it was `runtime_checked`; a false one gets its counterexample or stays `runtime_checked`. Nothing that passed fails.
 - The note of `lume build --effects` has five lines (the new one, `calls ..`, is the last): a reader that asks for exactly four must take the fifth.
+- `std/confine` on Windows: `read: [..]` was refused and is granted now; `write: [..]` is still refused there, with another message.
+- A command run from an installation its user cannot write in no longer fails: its work files go to `lume-cache` in the temporary folder of the user.
 - `--outside=required` is new. Without the word the exit status is as before.
 - With `LUME_CACHE_DIR` set, the work files of a command are written under that folder and no longer under `/tmp`.
 
