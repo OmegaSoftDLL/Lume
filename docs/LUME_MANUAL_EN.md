@@ -2404,10 +2404,19 @@ of the class, then the methods by their place in the interface.
                                          foreign code named as a value (`let f = chameleon_run`); links out of
                                          `lume_modules` are not followed.
   lume build <src> -o <out> --effects    x86_64-linux, a static program: a note in the ELF (PT_NOTE, name `Lume`,
-                                         type 1) with the effects of all the program reaches. Four lines of text:
+                                         type 1) with the effects of all the program reaches. Five lines of text:
                                          `lume-effects 1`, `effects io fs net ..` (a fixed order), `unsafe N` (the
                                          words `unsafe` and `asm` of its text), `checked yes|no` (yes: no `unsafe`,
-                                         no `sys`, no `ffi`). A kernel that loads the program reads it there.
+                                         no `sys`, no `ffi`), `calls 1 9 10 .. [any]`: every call of the system the
+                                         code reached from the start can make, by number, in order; `any` when a
+                                         number comes from a value. A kernel that loads the program reads it there.
+                                         What the runtime asks by itself in every program is in that line: memory
+                                         (9, 10, 11, 28), the clock 228 at each collection (it times the pauses; it decides where
+                                         a piece of a collection ends only with LUME_GC_PAUSE_MS or gc_pause_limit),
+                                         1 and 231 to write and to end. Numbers from 1000 up are of the layers of
+                                         Windows and macOS: on Linux the code before them never gets there. No
+                                         `rdrand`; `rdtsc` only under `lume run --profile` or when the program calls
+                                         `cpu_rdtsc`; `cpuid` only when it calls a `crypto_` or colour builtin.
   lume effects <program>                 That note, then `note-sha256` and `program-sha256`: the note is inside
                                          the program, so who signs the digest of the file signs the note.
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a

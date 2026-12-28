@@ -2398,10 +2398,19 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          codigo estrangeiro nomeado como valor (`let f = chameleon_run`); links para fora
                                          de `lume_modules` nao sao seguidos.
   lume build <fonte> -o <saida> --effects x86_64-linux, programa estatico: uma nota no ELF (PT_NOTE, nome `Lume`,
-                                         tipo 1) com os efeitos de tudo que o programa alcanca. Quatro linhas:
+                                         tipo 1) com os efeitos de tudo que o programa alcanca. Cinco linhas:
                                          `lume-effects 1`, `effects io fs net ..` (ordem fixa), `unsafe N` (as
                                          palavras `unsafe` e `asm` do texto), `checked yes|no` (yes: sem `unsafe`,
-                                         sem `sys`, sem `ffi`). O kernel que carrega o programa le a nota ali.
+                                         sem `sys`, sem `ffi`), `calls 1 9 10 .. [any]`: cada chamada de sistema que
+                                         o codigo alcancado a partir do inicio pode fazer, por numero, em ordem;
+                                         `any` quando um numero vem de um valor. O kernel que carrega o programa le
+                                         a nota ali. O que o runtime pede sozinho em todo programa esta nessa linha: memoria
+                                         (9, 10, 11, 28), o relogio 228 a cada coleta (mede as pausas; so decide onde um
+                                         pedaco de coleta termina com LUME_GC_PAUSE_MS ou gc_pause_limit), 1 e 231
+                                         para escrever e terminar. Numeros de 1000 para cima sao das camadas de
+                                         Windows e macOS: no Linux o codigo antes deles nunca chega la. Sem
+                                         `rdrand`; `rdtsc` so com `lume run --profile` ou quando o programa chama
+                                         `cpu_rdtsc`; `cpuid` so quando chama um builtin `crypto_` ou de cor.
   lume effects <programa>                Essa nota, e depois `note-sha256` e `program-sha256`: a nota esta dentro
                                          do programa, entao quem assina o digest do arquivo assina a nota.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao

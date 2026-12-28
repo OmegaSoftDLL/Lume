@@ -7,6 +7,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 ## 2026.52.4
 
 - A law about a function that branches on a truth value may be `proven` where it was `runtime_checked`; a false one gets its counterexample or stays `runtime_checked`. Nothing that passed fails.
+- The note of `lume build --effects` has five lines (the new one, `calls ..`, is the last): a reader that asks for exactly four must take the fifth.
 - `--outside=required` is new. Without the word the exit status is as before.
 - With `LUME_CACHE_DIR` set, the work files of a command are written under that folder and no longer under `/tmp`.
 
