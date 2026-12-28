@@ -291,6 +291,10 @@ fn svc_state(name) = if ws_win() == 0 then "" else let scm = ws_scm(1) in if scm
 ##       at once, and is never open to others. In a folder that is there, what is in it takes the new permissions besides those written
 ##       for itself, and keeps its owner.
 ##   fs_acl_sddl(path) -> the owner and the permissions of a path as Windows writes them (SDDL), or ""
+##   ws_readers(path), ws_writers(path) -> {ok, err, sids}   the accounts and groups that may read a path, or change it, by SID, with what
+##       comes from the folders above; the owner is always there. `ok` 0: it could not be told, and `sids` is empty
+##   ws_only(path, sids) -> bool   nobody else reaches the path, to read or to write; false when it cannot be told. SYSTEM is S-1-5-18,
+##       Administrators S-1-5-32-544, this account win_user_sid(), a service svc_account_sid(name)
 ## A password is in no error, and the copies made of it here are zeroed.
 fn ws_no(t) = {ok: 0, err: t}
 fn ws_rol(x, up, down) = (x % down) * up + x / down
@@ -470,6 +474,74 @@ fn fs_acl_sddl(path) =
             let t = (unsafe ws_wtext_at(ws_u64(out, 0))) in
             let f = ws_free(ws_u64(out, 0)) + ws_free(d.sd) in
             t
+## who reaches a path (LumeSCADA 54, ledger 1086): the list Windows applies to it, where what comes from the folders above is already written.
+## A row that allows counts; one that denies the same account before it takes those rights away; one that denies another account (a group the
+## account may be in) is not followed, so the answer may name an account too many and never one too few. The owner is always there: it may
+## change the list whenever it likes, and so may who has the right to change the list or the owner
+fn ws_mem(p, n) = let b = buf_new(n) in let z = (unsafe ws_call("kernel32.dll", "RtlMoveMemory", ws_l3(buf_addr(b), p, n))) in b
+fn ws_reach_put(xs, sid) = match xs
+    Nil        => [sid]
+    Cons(h, t) => if h == sid then xs else Cons(h, ws_reach_put(t, sid))
+fn ws_reach_has(xs, sid) = match xs
+    Nil        => false
+    Cons(h, t) => if h == sid then true else ws_reach_has(t, sid)
+## the bits denied to an account by the rows before
+fn ws_reach_off(den, sid) = match den
+    Nil        => 0
+    Cons(h, t) => if h.sid == sid then bit_or(h.bits, ws_reach_off(t, sid)) else ws_reach_off(t, sid)
+## the generic rights of a row in the words of a file: all, write, read
+fn ws_reach_bits(m) = bit_or(m, bit_or(if bit_and(m, 268435456) != 0 then 2032127 else 0, bit_or(if bit_and(m, 1073741824) != 0 then 278 else 0, if bit_and(m, 2147483648) != 0 then 137 else 0)))
+fn ws_reach_rows(acl, i, n, want, den, acc) =
+    if i >= n then
+        {ok: 1, err: "", sids: acc}
+    else
+        let pa = buf_new(8) in
+        if (unsafe ws_call("advapi32.dll", "GetAce", ws_l3(acl, i, buf_addr(pa)))) == 0 then
+            {ok: 0, err: "a row of the permissions cannot be read", sids: Nil}
+        else
+            let a = ws_u64(pa, 0) in
+            let h = ws_mem(a, 8) in
+            let kind = buf_get(h, 0) in
+            if bit_and(buf_get(h, 1), 8) != 0 then
+                ws_reach_rows(acl, i + 1, n, want, den, acc)
+            else if kind != 0 and kind != 1 and kind != 9 and kind != 10 then
+                {ok: 0, err: "a row of the permissions is of a kind not known here (" + str(kind) + ")", sids: Nil}
+            else
+                let bits = ws_reach_bits(buf_get(h, 4) + 256 * buf_get(h, 5) + 65536 * buf_get(h, 6) + 16777216 * buf_get(h, 7)) in
+                let sid = (unsafe ws_sid_text(a + 8)) in
+                if sid == "" then
+                    {ok: 0, err: "an account of the permissions cannot be read", sids: Nil}
+                else if kind == 1 then
+                    ws_reach_rows(acl, i + 1, n, want, Cons({sid: sid, bits: bits}, den), acc)
+                else if kind == 10 or sid == "S-1-3-4" or bit_and(bit_and(bits, want), 4294967295 - ws_reach_off(den, sid)) == 0 then
+                    ws_reach_rows(acl, i + 1, n, want, den, acc)
+                else
+                    ws_reach_rows(acl, i + 1, n, want, den, ws_reach_put(acc, sid))
+fn ws_reach(path, want) =
+    if ws_win() == 0 then
+        {ok: 0, err: "not windows", sids: Nil}
+    else
+        let d = ws_named_sd(path, 5) in
+        if d.sd == 0 or d.owner == "" then
+            (let f = ws_free(d.sd) in {ok: 0, err: "the permissions of the path cannot be read", sids: Nil})
+        else
+            let pres = buf_new(8) in
+            let pd = buf_new(8) in
+            let def = buf_new(8) in
+            let g = (unsafe ws_call("advapi32.dll", "GetSecurityDescriptorDacl", ws_l4(d.sd, buf_addr(pres), buf_addr(pd), buf_addr(def)))) in
+            let acl = ws_u64(pd, 0) in
+            let r = (if g == 0 then {ok: 0, err: "the permissions of the path cannot be read", sids: Nil}
+                else if buf_get(pres, 0) == 0 or acl == 0 then {ok: 1, err: "", sids: ws_reach_put([d.owner], "S-1-1-0")}
+                else let h = ws_mem(acl, 8) in ws_reach_rows(acl, 0, buf_get(h, 4) + 256 * buf_get(h, 5), want, Nil, [d.owner])) in
+            let f = ws_free(d.sd) in
+            r
+## read data, or change the list or the owner (1 | 0x40000 | 0x80000); to write also: write, append, delete what is in it, delete
+fn ws_readers(path) = ws_reach(path, 786433)
+fn ws_writers(path) = ws_reach(path, 852038)
+fn ws_only_in(xs, sids) = match xs
+    Nil        => true
+    Cons(h, t) => if ws_reach_has(sids, h) then ws_only_in(t, sids) else false
+fn ws_only(path, sids) = let r = ws_readers(path) in let w = ws_writers(path) in r.ok == 1 and w.ok == 1 and ws_only_in(r.sids, sids) and ws_only_in(w.sids, sids)
 ## who owns a path may always give others access to it: the owner has to be Administrators, SYSTEM or who runs this
 fn ws_owner_good(path) = let o = ws_named_sd(path, 1) in let f = ws_free(o.sd) in o.owner != "" and (o.owner == "S-1-5-32-544" or o.owner == "S-1-5-18" or o.owner == win_user_sid())
 fn ws_owned(path) = if ws_owner_good(path) then ws_ok() else ws_no("another account owns the path and Administrators could not take it: run as administrator")

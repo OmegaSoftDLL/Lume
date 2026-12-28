@@ -13,7 +13,8 @@
 ##       network     1 = may open network connections
 ##       env         names of the caller's variables it may see
 ##       read/write  folders or files it may read, or read and write (Linux, macOS). Windows: `read` gives the folder to the
-##                   container of the box alone until the box closes (the caller must own the folder); `write` is refused
+##                   container of the box alone, `write` lets it write there too (the caller must own the folder). On every system what is
+##                   given is of that run: the next run of the same box has only what its own limits name
 ##       Linux: memory_mb counts the addresses a process reserves, which is gigabytes for node, java, go and .NET; before
 ##       Linux 6.12 a program started by the program cannot send signals, not even to itself
 ##   confine_run(prog, args, stdin_text, limits) -> {ok, status, out, err, timed_out}     as chameleon_run
@@ -36,7 +37,7 @@
 ## closed in it; the home folder, /tmp, the keychain and the other processes are out of its reach.
 ## Windows: a program outside Windows and Program Files can run only when its folder already lets application packages
 ## read it (icacls FOLDER /grant *S-1-15-2-1:(OI)(CI)RX): this module does not change the permissions of your folders. A folder of
-## `read` or `write` gets one row for the container of the box alone, taken away when the box is closed.
+## `read` or `write` gets one row for the container of the box alone, taken away at the next run that does not name it, or when the box is closed.
 ## `app_share(folder)` of std/appshare writes that row; an installation of Lume has it (`lume self share` for one made before 2026.52.5), so
 ## `confine_run_in(box, lume, ["check", file], "", confine_limits(ms))` works with the installation shared by every box and written by none:
 ## the compiler puts its working files in the box when it may not write in its installation (LUME_CACHE_DIR names another place).
@@ -750,7 +751,7 @@ fn confine_start(box, prog0, args, granted) =
     if e != "" then
         cf_start_fail(e)
     else if cf_win() then
-        cf_start_win(box, prog, args, limits)
+        cf_win_begun(box, cf_start_win(box, prog, args, limits))
     else
         cf_start_unix(box, prog, args, limits)
 ## kills it and leaves the ends open: what it had said can still be read, and confine_stop is still due
@@ -766,7 +767,7 @@ fn confine_stop(box, p) =
     if p.ok != 1 then
         0
     else if cf_win() then
-        (let t = cf_k32("TerminateJobObject", [p.job, 9]) in let w = cf_k32("WaitForSingleObject", [p.hproc, 5000]) in let z = cf_close(p.win) + cf_close(p.rout) + cf_close(p.hproc) + cf_close(p.job) in 1)
+        (let t = cf_k32("TerminateJobObject", [p.job, 9]) in let w = cf_k32("WaitForSingleObject", [p.hproc, 5000]) in let z = cf_close(p.win) + cf_close(p.rout) + cf_close(p.hproc) + cf_close(p.job) in let l = cf_win_ended(box, p) in 1)
     else
         (let k = cf_kill_unix(box, p.pid) in let w = cf_wait(p.pid, buf_new(8), os_monotonic_ns() + 5000000000, 0) in let z = (unsafe sys_call(3, p.win, 0, 0, 0, 0)) in 1)
 fn confine_run(prog, args, stdin_text, limits) =
@@ -908,7 +909,7 @@ fn cf_win_box(box) =
         if a == 1 and a2 == 1 and t == 4 then "" else "cannot give the folder to the application container"
 ## Windows: a folder of `read` is given to the container of this box alone, by one more row in the list of who may open the folder (the
 ## rows that are there stay), and the row is taken away when the box closes. The caller must be allowed to change that list (it is, for its own
-## folders). What was given is written in ROOT, so a box that runs many programs gives a folder once.
+## folders). What was given is written in ROOT, so a box that runs many programs with the same limits gives a folder once.
 ##   mode 1 gives `mask` (0x1200a9: read and run), mode 4 takes every row of the container away
 fn cf_win_ace(path, sid, mask, mode) =
     let w = ws_wstr(path) in
@@ -944,13 +945,53 @@ fn cf_win_writes(box, sid, xs) = match xs
         else if fs_append_sync(box.io + "givenw", p + "\n") != 1 or (cf_win_was(cf_win_given(box), p, 0) == false and fs_append_sync(box.io + "given", p + "\n") != 1) then "cannot write in " + box.root
         else if cf_win_ace(p, sid, 1245631, 1) != 1 then "cannot let the container of the box write in " + p + " (this user may not change who opens it)"
         else cf_win_writes(box, sid, t)
+## The limits are of one run, as on Linux (LumeForge 31, ledger 1089): what an earlier run of this box was given and this one is not is taken back before
+## the program starts, and a folder given to write before and only to read now loses the rest. A row belongs to the container, which is of the box: while a
+## program begun with confine_start still runs nothing is taken from it, so another run of the same box at that moment reaches those folders too
+fn cf_win_live(box) = if fs_path_exists(box.io + "live") == 1 then fs_read_file(box.io + "live") else ""
+fn cf_win_begun(box, r) = if r.ok != 1 then r else let z = fs_append_sync(box.io + "live", str(r.pid) + "\n") in r
+fn cf_win_ended(box, p) = fs_write_sync(box.io + "live", cf_win_without(cf_win_live(box), str(p.pid), 0))
+fn cf_win_without(s, w, i) = if i >= count(s) then "" else let e = cf_win_line(s, i) in (if slice(s, i, e) == w then "" else slice(s, i, e) + "\n") + cf_win_without(s, w, e + 1)
+fn cf_win_in(p, xs) = match xs
+    Nil        => false
+    Cons(h, t) => if h == p then true else cf_win_in(p, t)
+## -> "" or the first folder whose rows could not be taken away
+fn cf_win_back(box, sid, lim, s, i) =
+    if i >= count(s) then
+        ""
+    else
+        let e = cf_win_line(s, i) in
+        let p = slice(s, i, e) in
+        let w = cf_win_was(cf_win_givenw(box), p, 0) in
+        if cf_win_in(p, lim.write) or (cf_win_in(p, lim.read) and w == false) then
+            cf_win_back(box, sid, lim, s, e + 1)
+        else if fs_path_exists(p) == 1 and cf_win_ace(p, sid, 0, 4) != 1 then
+            p
+        else
+            let z = (if w then cf_win_own_rows(p, sid, cf_names(p)) else 1) in
+            let a = fs_write_sync(box.io + "given", cf_win_without(cf_win_given(box), p, 0)) in
+            let b = (if w then fs_write_sync(box.io + "givenw", cf_win_without(cf_win_givenw(box), p, 0)) else 1) in
+            if z != 1 or a != 1 or b != 1 then p else cf_win_back(box, sid, lim, s, e + 1)
+## what a program of the box made private in a folder it could write has a row of its own (ledger 1077), which does not come from the folder
+fn cf_win_own_rows(dir, sid, names) = match names
+    Nil        => 1
+    Cons(h, t) =>
+        if h == "." or h == ".." or h == "" then cf_win_own_rows(dir, sid, t)
+        else
+            let p = dir + cf_sep() + h in
+            let k = cf_kind(p) in
+            let a = (if k == 0 then 1 else cf_win_ace(p, sid, 0, 4)) in
+            let b = (if k > 1 then cf_win_own_rows(p, sid, cf_names(p)) else 1) in
+            if a != 1 or b != 1 then 0 else cf_win_own_rows(dir, sid, t)
+fn cf_win_settle(box, sid, lim) = if cf_win_live(box) != "" then "" else let p = cf_win_back(box, sid, lim, cf_win_given(box), 0) in if p == "" then "" else "cannot take back what an earlier run of the box was given: " + p
 fn cf_win_grant(box, lim) =
-    if cf_len(lim.read, 0) == 0 and cf_len(lim.write, 0) == 0 then ""
+    if cf_len(lim.read, 0) == 0 and cf_len(lim.write, 0) == 0 and cf_win_given(box) == "" then ""
     else
         let sid = cf_win_sid(box) in
         if sid == 0 then "the container of the box is not there"
         else
-            let e0 = cf_win_writes(box, sid, lim.write) in
+            let s0 = cf_win_settle(box, sid, lim) in
+            let e0 = (if s0 != "" then s0 else cf_win_writes(box, sid, lim.write)) in
             let e = (if e0 != "" then e0 else cf_win_reads(box, sid, lim.read)) in
             let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
             e
@@ -1231,6 +1272,23 @@ fn test_confine_windows_gives_a_folder_to_read() =
     let no = fs_path_exists(f + ".no") in
     let z3 = cf_remove(d) in
     cf_t_said("windows read", r1, m == 2 and cf_t_text(r0.out, "granted") == false and cf_t_text(r1.out, "granted") and cf_t_text(r2.out, "granted") == false and no != 1)
+## what one run is given is not of the next run of the same box, on every system (ledger 1089)
+fn cf_t_wr(b, p, l) = if cf_win() then confine_run_in(b, os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/d", "/c", "echo x> " + p], "", l) else confine_run_in(b, "/bin/sh", ["-c", "echo x > " + p], "", l)
+fn test_confine_limits_are_of_one_run() =
+    if not cf_t_on() then cf_t_skip() else
+    let d = cf_tmp() + cf_sep() + "lume_cf_once_" + str(os_getpid()) in
+    let m = fs_mkdir_private(d) + fs_write_sync(d + cf_sep() + "in", "granted") in
+    let b = confine_box() in
+    let r1 = cf_t_wr(b, d + cf_sep() + "a", {cf_t_lim() with write: [d]}) in
+    let r2 = cf_t_wr(b, d + cf_sep() + "b", cf_t_lim()) in
+    let r3 = cf_t_wr(b, d + cf_sep() + "c", {cf_t_lim() with read: [d]}) in
+    let r4 = cf_t_wr(b, d + cf_sep() + "d", {cf_t_lim() with write: [d]}) in
+    let r5 = (if cf_win() then cf_t_type(b, d + "\\in", cf_t_lim()) else confine_run_in(b, "/bin/cat", [d + "/in"], "", cf_t_lim())) in
+    let have = fn(x) => fs_path_exists(d + cf_sep() + x) == 1 in
+    let yn = fn(x) => if have(x) then "y" else "n" in
+    let said = yn("a") + yn("b") + yn("c") + yn("d") in
+    let z = confine_box_close(b) + cf_remove(d) in
+    cf_t_said("one run (" + said + ")", r5, m == 2 and said == "ynny" and cf_t_text(r5.out, "granted") == false)
 ## the time limit ends the program and what it left behind, also what went into a session of its own
 fn cf_t_left(mark) =
     if cf_win() then
