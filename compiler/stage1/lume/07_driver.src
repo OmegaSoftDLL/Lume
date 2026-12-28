@@ -68,7 +68,7 @@ fn dfe_roots(prog, osm, acc) = match prog
     Nil        => acc
     Cons(h, t) => dfe_roots(t, osm, dfe_root1(h, osm, acc))
 fn dfe_step(nm, got, t, fm, seen) = match got
-    Nil           => dfe_reach(t, fm, seen)
+    Nil           => dfe_reach(t, fm, if dfa_mark(nm) then dfa_put(seen, nm) else seen)
     Cons(body, r) => dfe_reach(if dfe_disp(nm) then t else dfe_e(body, t), fm, sm_put(seen, nm, 1))
 fn dfe_reach(todo, fm, seen) = match todo
     Nil         => seen
@@ -93,7 +93,52 @@ fn dfe_nfn(prog, n) = match prog
     Nil        => n
     Cons(h, t) => dfe_nfn(t, n + dfe_nfn1(h))
 fn dfe_note(prog, out) = if os_getenv("LUME_TIMINGS") == "" or os_getenv("LUME_TIMINGS") == "0" then out else let z = os_fd_write(2, "lume: timing:   functions compiled: " + str(dfe_nfn(out, 0)) + " of " + str(dfe_nfn(prog, 0)) + " (the others are reached by nothing)\n") in out
-fn dfe_prog(prog) = if dfe_on() == false then prog else let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in let out = dfe_note(prog, dfe_keep(prog, live)) in let z = (if opr_on() == 0 then 0 else dfe_tell(out, pck_refs_prog(out, Nil), dfe_texts(out, Nil))) in pck_ast("dead-functions", prog, out)
+## --- an arm no value can take (LumeOS 40, ledger 1078). Every method of a list goes through `__lume_p_list`, which also reads a generator, an
+## iterator and a channel; so `xs.all(f)` on a plain list kept the scheduler of tasks in the program, and the note of effects named its calls.
+## A constructor of the library itself (`Lume..`) that nothing the program reaches builds has no value, and the arm that asks for it goes out
+## before the functions are counted. Found by going round: the arms are cut with what is known to be built, the reach is done again, until
+## nothing new is built. A program that reads a value from bytes (unpack) may get any constructor: nothing is cut there.
+fn dfa_mark(nm) = dfe_pre(nm, "Lume") or nm == "__lume_unpack" or nm == "__lume_mem_unpack" or nm == "mem_unpack"
+fn dfa_n(seen) = match sm_get(seen, "#lume")
+    Nil        => 0
+    Cons(v, r) => v
+fn dfa_put(seen, nm) = sm_put(sm_put(seen, nm, 1), "#lume", dfa_n(seen) + 1)
+fn dfa_pdead(p, b) = match p
+    PCons(tag, xs) => if dfe_pre(tag, "Lume") and sm_has(b, tag) == 0 then 1 else dfa_psdead(xs, b)
+    _              => 0
+fn dfa_psdead(xs, b) = match xs
+    Nil        => 0
+    Cons(h, t) => if dfa_pdead(h, b) == 1 then 1 else dfa_psdead(t, b)
+fn dfa_arms(xs, b) = match xs
+    Nil        => Nil
+    Cons(h, t) => if dfa_pdead(h.pat, b) == 1 then dfa_arms(t, b) else Cons({pat: h.pat, body: dfa_e(h.body, b)}, dfa_arms(t, b))
+fn dfa_es(xs, b) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(dfa_e(h, b), dfa_es(t, b))
+fn dfa_items(xs, b) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: dfa_e(h.val, b)}, dfa_items(t, b))
+fn dfa_e(e, b) = match e
+    Call(nm, args)  => Call(nm, dfa_es(args, b))
+    Bin(op, l, r)   => Bin(op, dfa_e(l, b), dfa_e(r, b))
+    If(c, t, x)     => If(dfa_e(c, b), dfa_e(t, b), dfa_e(x, b))
+    LetIn(nm, v, k) => LetIn(nm, dfa_e(v, b), dfa_e(k, b))
+    Rec(items)      => Rec(dfa_items(items, b))
+    RecT(tn, items) => RecT(tn, dfa_items(items, b))
+    Field(o, k)     => Field(dfa_e(o, b), k)
+    Match(sc, arms) => Match(dfa_e(sc, b), dfa_arms(arms, b))
+    _               => e
+fn dfa_st(st, b) = match st
+    Fn(nm, ps, body) => if dfe_pre(nm, "__lume_p_") then Fn(nm, ps, dfa_e(body, b)) else st
+    _                => st
+fn dfa_prog(prog, b) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(dfa_st(h, b), dfa_prog(t, b))
+fn dfa_any(seen) = sm_has(seen, "__lume_unpack") == 1 or sm_has(seen, "__lume_mem_unpack") == 1 or sm_has(seen, "mem_unpack") == 1 or sm_has(seen, "__lume_p_vunpack") == 1
+fn dfa_round(prog, p, seen, n, k) = if dfa_any(seen) then prog else if dfa_n(seen) == n then p else if k <= 0 then prog else dfa_fix(prog, seen, dfa_n(seen), k - 1)
+fn dfa_fix(prog, b, n, k) = let p = dfa_prog(prog, b) in dfa_round(prog, p, dfe_reach(dfe_roots(p, dfe_attr(p, Nil), Nil), dfe_fns(p, Nil), Nil), n, k)
+fn dfa_cut(prog) = if os_getenv("LUME_DCE_ARMS") == "off" then prog else dfa_fix(prog, Nil, 0 - 1, 8)
+fn dfe_prog(prog0) = if dfe_on() == false then prog0 else let prog = dfa_cut(prog0) in let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in let out = dfe_note(prog, dfe_keep(prog, live)) in let z = (if opr_on() == 0 then 0 else dfe_tell(out, pck_refs_prog(out, Nil), dfe_texts(out, Nil))) in pck_ast("dead-functions", prog, out)
 ## for the report: a function kept though no call and no use of its name reaches it, only a text of the program that is its name
 ## (a form that names a function by a text keeps it; a text that happens to be the name of a function keeps it too)
 fn dfe_tx(e, acc) = match e
@@ -1669,7 +1714,7 @@ fn lw_darwin_auto(asm) = if lw_hosted(asm) == 0 then asm else lw_darwin_do(asm)
 ## exit 0 when it reads, its L0001 error otherwise. `lume check --lex` runs it over files in milliseconds.
 fn lumec_mode_lex(src) = let toks = lxe_toks(lex(src, 0)) in ""
 ## `lumec --effects`: the effects of all the program reaches, and how many times its text tells the checker to look away (ledger 1031)
-fn lumec_mode_effects(src) / {io, fs} = "effects" + efn_prog(trf_gate(tpl_gate(tsx_gate(oc_told(lumec_parse(src)))))) + "\nunsafe " + str(efn_away(lex(src, 0), 0)) + "\n"
+fn lumec_mode_effects(src) / {io, fs} = "effects" + efn_prog(trf_gate(tpl_gate(tsx_gate(oc_told(lumec_parse(src)))))) + "\nunsafe " + str(efn_away(lex(src, 0), 0)) + "\nasm " + str(efn_asm_n(lex(src, 0), 0)) + " " + str(efn_asm_bad(lex(src, 0), 0)) + " " + str(efn_raw(lex(src, 0), 0)) + "\n"
 ## --- the loader of a kernel under UEFI firmware (ledger 442) ---------------------------------------------------------------------------
 ## `lumec --uefi-loader` prints the assembly of the loader: this glue, then rt/rt_uefi.src as `--raw` compiled it (rt_lume_uefi), then its
 ## memory. The driver puts the disk image of the kernel after it, between __uefi_kimg and __uefi_kimg_end, and lasm --uefi writes the

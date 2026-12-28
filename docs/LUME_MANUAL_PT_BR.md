@@ -452,6 +452,12 @@ fn twice(a: int) -> int
   linha que ele mudou. O endereco de um buffer que uma funcao auxiliar criou e devolveu e [R0207]: devolva o buffer e pegue o endereco
   onde ele e usado.
 - `@repr(c)` tem as posicoes de C, `@packed` nao deixa espaco entre os campos, `@bits` da um numero de bits a cada um. Tem lugar os tipos `u8 .. i64`, `f32`, `f64`, `bool`, `[T; n]`, outro leiaute e `ptr[T]`; [T0612] diz qual nao tem.
+- `@region(4096) type Proc = record { magic: u32, count: u16 at 8, regs: [u64; 16] at 3584 }`: o desenho de um pedaco de memoria de tamanho conhecido,
+  cada campo onde o programa diz. `at N` e o lugar do campo em bytes a partir do inicio; um campo sem `at` vem depois do anterior, no seu proprio
+  alinhamento. O tamanho do tipo e o numero dado. Um campo que comeca dentro do anterior, ou que termina depois do tamanho, e [T0618], onde o tipo
+  e declarado, usado ou nao. Le-se e escreve-se como qualquer layout, pelo nome: `let p = addr as ptr[Proc]`, `p.regs[3] = v`, `p.count as int`; um lugar de
+  um array fora dele para com [T0608]. Ler e escrever um campo de numeros nao cria nada no heap, em kernel tambem (um `u64` acima de 2^62 e o que
+  precisa de uma celula). Assim o estado que um kernel guarda numa pagina e nomeado uma vez, e nenhum deslocamento e escrito a mao.
 - `import c "h" [as z] [link "lib"] [(nomes)]`: funcoes, structs, enums e constantes. O cabecalho e procurado ao lado do fonte, em `LUME_C_INCLUDE` (pastas, como no PATH) e nas pastas do sistema. O que o cabecalho
   declara e nao tem forma na Lume e recusado so onde for usado.
 - Structs vao e voltam de C por valor. Uma funcao de C recebe qualquer numero de parametros, `f32` / `f64` e `...` tambem. `extern "c" fn` com corpo e uma funcao que C chama: o nome e o endereco (`cmp_i32 as rawptr`).
@@ -637,8 +643,12 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
 - Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa estatico) grava no ELF uma nota com os
   efeitos de tudo que o nivel de topo e o que ele entrega ao C alcancam, como esta verificacao os ve, e `lume effects <programa>` le de
-  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, cinco linhas de texto) antes de dar algo a ele.
+  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, seis linhas de texto) antes de dar algo a ele.
   `unsafe` e `asm` nao escondem nada ali: cada um e contado, e `checked` diz `no` quando ha algum, ou quando `sys` ou `ffi` e alcancado.
+  Um caso a mais, `checked calls`: todo `unsafe` do programa e um `asm` que so move valores entre os registradores de uma chamada
+  (`rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, `rcx`, `r11`) e faz `syscall`, nenhum ponteiro e nenhum `extern` esta escrito, a
+  linha `calls` nao tem `any` e `jumps` e `no`. Entao a verificacao so deixou de olhar onde uma chamada de sistema e feita, e tudo
+  que o programa pode pedir ao sistema e a linha `calls`.
   A linha `calls` da nota nomeia as chamadas do sistema que o programa pode fazer, lidas das instrucoes como estao escritas, as de um
   `asm` tambem. O que ela promete: todo `syscall` que o inicio do programa alcanca esta na linha, com o numero quando um
   `movq $N, %rax` (ou `movl $N, %eax`) o escreve antes, na mesma rotina, sem nada entre os dois que possa mudar o `%rax`; senao a linha
@@ -647,7 +657,10 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   `cpuid`, `lods`, `cmpxchg`; um numero posto por um `asm` e o `syscall` de outro com uma chamada ou um rotulo entre eles. O que ela
   nao acompanha: um salto cujo endereco um `asm` calcula, para o meio de uma instrucao ou para memoria que o programa tornou
   executavel por conta propria (com as chamadas 9 ou 10, que a linha nomeia). Os dados de um programa nunca sao executaveis. Entao um
-  kernel que quer uma prova sem condicao recusa o programa cuja nota tem `any`, e o que tem `asm` com salto por registrador.
+  kernel que quer uma prova sem condicao recusa o programa cuja nota tem `any`, e aquele cuja nota diz `jumps yes`. A linha `jumps`
+  e `yes` quando o codigo alcancado a partir do inicio tem um `jmp` ou um `call` por registrador ou por memoria (a Lume nao escreve nenhum
+  por conta propria num programa para Linux: uma funcao usada como valor e chamada por um numero, com chamadas diretas), ou quando um `asm` dele volta por um
+  endereco da pilha (`ret`, `iret`, `lret`, `sysret` escritos no texto); senao `no`.
   Numeros da propria Lume: as camadas de Windows e macOS usam 1000 a 1099 e 16777216 em diante, e um programa para Linux carrega o
   codigo de algumas (1010, 1011, 33554635, 33554636 estao em toda nota), que ele nunca alcanca ali. Um numero novo da Lume e tomado
   dentro dessas faixas: um kernel que numera as proprias chamadas esta seguro de 1100 a 16777215.
@@ -2359,6 +2372,14 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          regravada: uma nova nunca muda a que esta em uso.
   .lume-version                          Um arquivo de uma linha na pasta do projeto (ou numa acima): a versao ou o
                                          canal que o compila (`2026.51.34`). Todo comando ali roda por ela.
+  delivery = "2026.52.9"                 Em `[check]` no lume.toml: a entrega com que o projeto e construido (a versao, ou 8 digitos
+                                         ou mais do hash). Outra instalada: check, build, run e test param com [E0231];
+                                         LUME_DELIVERY=warn segue com um aviso. E lido do lume.toml do fonte, seja qual for a
+                                         pasta do comando.
+  lume_build()                           Num programa: `{version, delivery, id}` da Lume que o compilou, como `lume --version`
+                                         diz (`1.3.0`, `2026.52.9`, os 8 primeiros digitos do hash); textos fixos na compilacao.
+                                         `delivery` e `id` sao "" quando o compilador e uma arvore de fontes. Um programa que define
+                                         uma funcao com esse nome fica com a dele.
   Uma instalacao nunca muda debaixo de um comando que a usa: o instalador diz quem usa, espera ate 600 s
                                          (LUME_INSTALL_WAIT=<s>, ou `no`), e um comando iniciado nesse tempo espera.
   lume channel add <versao> [--from=PASTA]  Copia uma instalacao (esta, se nada for dito) como versao, cada
@@ -2427,11 +2448,15 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          install` so roda os testes de um pacote com as permissoes concedidas. Nao coberto:
                                          codigo estrangeiro nomeado como valor (`let f = chameleon_run`); links para fora
                                          de `lume_modules` nao sao seguidos.
+  lume build <fonte> -o <saida> --no-lines Nenhum numero de linha dos fontes no programa: o rastro de pilha diz a funcao e o
+                                         arquivo, sem linha. Um comentario a mais ou uma linha em branco a menos num fonte nao
+                                         muda nenhum byte da saida (um kernel que assina ou compara a imagem). LUME_LINES=none e o mesmo.
   lume build <fonte> -o <saida> --effects x86_64-linux, programa estatico: uma nota no ELF (PT_NOTE, nome `Lume`,
-                                         tipo 1) com os efeitos de tudo que o programa alcanca. Cinco linhas:
+                                         tipo 1) com os efeitos de tudo que o programa alcanca. Seis linhas:
                                          `lume-effects 1`, `effects io fs net ..` (ordem fixa), `unsafe N` (as
-                                         palavras `unsafe` e `asm` do texto), `checked yes|no` (yes: sem `unsafe`,
-                                         sem `sys`, sem `ffi`), `calls 1 9 10 .. [any]`: cada chamada de sistema que
+                                         palavras `unsafe` e `asm` do texto), `checked yes|calls|no` (yes: sem `unsafe`,
+                                         sem `sys`, sem `ffi`; calls: todo `unsafe` e um `asm` de chamada), `jumps yes|no`
+                                         (salto ou chamada por registrador), `calls 1 9 10 .. [any]`: cada chamada de sistema que
                                          o codigo alcancado a partir do inicio pode fazer, por numero, em ordem;
                                          `any` quando um numero vem de um valor. O kernel que carrega o programa le
                                          a nota ali. O que o runtime pede sozinho em todo programa esta nessa linha: memoria
@@ -2459,9 +2484,12 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          (fix-it: add `use std/netctl`).
                                          `lume explain reserved` mostra as palavras reservadas e os nomes com significado
                                          proprio (`secret_*`, `ct_*`, `test_*`); `lume explain own` diz que `own` e uma delas.
-  [W0006] (aviso, no check e no build)   `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
+  [W0006] (recusa, no check e no build)  `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
                                          uma chave e `}}}}` para duas (`"]}}"` fecha UM objeto JSON). Os arquivos
-                                         da biblioteca padrao nao sao varridos; LUME_W0006=off silencia, LUME_W0006=error recusa o programa.
+                                         da biblioteca padrao nao sao varridos, e um pacote em lume_modules so e avisado.
+                                         O que os dois caracteres escrevem depende do resto do texto, por isso o programa e recusado
+                                         (status 3). LUME_W0006=warn, ou `braces = "warn"` em `[check]` no lume.toml, volta a ser
+                                         aviso como era antes da 2026.52.9; `off` nao diz nada.
   lume check --undecided <src.src>       [W0007], so aqui: cada lugar onde um valor vai para um tipo declarado
                                          (um parametro, um resultado) e o check nao soube o tipo do valor (um
                                          item de lista, um parametro sem tipo). Um valor errado ali so aparece
