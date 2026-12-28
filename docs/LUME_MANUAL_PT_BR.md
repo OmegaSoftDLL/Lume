@@ -2440,7 +2440,7 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          proprio (`secret_*`, `ct_*`, `test_*`); `lume explain own` diz que `own` e uma delas.
   [W0006] (aviso, no check e no build)   `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
                                          uma chave e `}}}}` para duas (`"]}}"` fecha UM objeto JSON). Os arquivos
-                                         da biblioteca padrao nao sao varridos; LUME_W0006=off silencia.
+                                         da biblioteca padrao nao sao varridos; LUME_W0006=off silencia, LUME_W0006=error recusa o programa.
   lume check --undecided <src.src>       [W0007], so aqui: cada lugar onde um valor vai para um tipo declarado
                                          (um parametro, um resultado) e o check nao soube o tipo do valor (um
                                          item de lista, um parametro sem tipo). Um valor errado ali so aparece

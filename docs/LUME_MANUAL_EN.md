@@ -2446,7 +2446,7 @@ of the class, then the methods by their place in the interface.
                                          of their own (`secret_*`, `ct_*`, `test_*`); `lume explain own` tells that `own` is one.
   [W0006] (warning, check and build)     `}}` in a text with no open `{` before it writes ONE `}`: write `}` for
                                          one brace and `}}}}` for two (`"]}}"` ends ONE JSON object). The files of
-                                         the standard library are not scanned; LUME_W0006=off silences it.
+                                         the standard library are not scanned; LUME_W0006=off silences it, LUME_W0006=error refuses the program.
   lume check --undecided <src.src>       [W0007], only here: each place where a value goes to a declared type
                                          (a parameter, a result) and the check could not tell the type of the
                                          value (an item of a list, a parameter without a type). A wrong value
