@@ -27,7 +27,28 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-27, night (read this first; what is below is older)
+## State on 2026-12-28, 04:00 (read this first; what is below is older)
+
+- INSTALLED: 2026.52.7 = 3a52ad18 in C:\Lume of this PC (channel `daily`, 0 differ). The Dell G3 has 2026.52.6 = 58d70d2b (Windows and Linux) and gets 52.7 when
+  C:\Lume there is let go (`/tmp/e2/g3go527.sh 3a52ad18`); the two homes are at 2026.52.5 until the owner runs the homes command. HEAD of L:\lume-k is after the
+  delivery (the self-test of 1077 for Linux, this text).
+- C:\Lume IS INSTALLED BY A SWAP now (`mem/update_install_swap.ps1`, called by `/tmp/e2/chain527.sh`): the tree is made in `C:\Lume.incoming`, two renames, the old
+  tree is `C:\Lume\previous`. The folder gets exactly the files of the delivery: nine stale files of old deliveries went out, and `lume channel add` refused the
+  version until docs/what-may-break.md named their functions. After the swap: `lume self share --prefix C:/Lume` (without the prefix, under Git Bash, it fails).
+- IN 52.6 / 52.7 (LumeForge issues closed with the test of the developer run on Windows and Linux: 21, 23 to 28): `why` of a law not decided, `not_checked` of
+  certify, [T0604] for a text given to a parameter used in arithmetic, `[check] typed / braces` of lume.toml ([T0617]), [W0021], the policy `"https+public"` of
+  std/http, `write:` of std/confine on Windows, `httpd_openapi`, `--json` with one place (LumeSCADA 45-B), the line `calls` of the note of effects is `any` for bytes
+  in the code, `int`, `sysenter` (LumeOS 35, part).
+- A PRIVATE FILE IN A BOX (LumeForge 29, ledger 1077, 52.7): the Windows layer gives a file of mode 0600 a list with the user alone; a program in an application
+  container needs a row of its own, or it cannot open again what it made. `.Lws_pv_ac` (the container of the token) gets a row, and `fs_is_private` takes it.
+  scripts/confine_private_selftest.src. An output named `.exe` is a Windows program on every system: a self-test names it by `OS`.
+- OPEN, LumeForge: 17 (the two laws of std/deflate), 19 (a matcher without backtracking), 22 (one rule for braces), 2 (inference through several functions), 3 (one
+  code for check and build, ledger 1043). LumeOS: 39 (ledger 1072: `mem.give_back`, `crypto_*` over `kernel.buf_at`), 35 (3: calls with a name; the numbers of the
+  layers in the note of a program for Linux), 37, 36, 30. LumeSCADA: D2, 51, D1 to D5. LumeClaw: P2, P4.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go526.sh` (the log is the name given); here `/tmp/e2/chain527.sh HASH` (`chain527b.sh` when the delivery has `formal/` as
+  the folder of L:\lume has it), `/tmp/e2/g3go527.sh DELIVERY`. A change of the Windows layer makes the Mac build every tool again (14 minutes, not 4).
+
+## State on 2026-12-27, night (older)
 
 - INSTALLED: 2026.52.5 = ea7f1f6c in C:\Lume of this PC; the two homes and the Dell G3 (Windows) are at 2026.52.4 = 6a89dc4c until the owner runs the homes
   command and the G3 lets C:\Lume go (`/tmp/e2/g3go525.sh ea7f1f6c` waits there). After ea7f1f6c, not installed: `LUME_W0006=error`, `app_share` with a path of MSYS.
