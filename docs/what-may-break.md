@@ -10,6 +10,12 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 - The answer of `lume prove --json` may have `"why"` in a law that is `runtime_checked`, and the one of `lume certify` `"not_checked"` and `"reason"`. A reader that refuses a field it does not know must learn them.
 - A hole of a text that ends too early (`{n + }`) is told as a hole, at the line of the text. It was a parse error before too, told at the end of the program.
 - `LUME_W0006=error` makes the warning of `}}` an error. Without it nothing changes.
+- A call that gives a text or a list to a parameter the function always uses in arithmetic (`fn half(x) = x / 2`, `half("ten")`) is refused with [T0604]. The program stopped at that call before. A test that makes such a call on purpose, to see the program stop, gives the value through a parameter written `any`.
+- `lume.toml` may have `[check]` with `typed = "public"` or `"all"` ([T0617]) and `braces = "error"`. Without the section nothing changes.
+- [W0021] is a new warning: a module found in the folder above the one that has `lume.toml`. The module is used as before.
+- std/confine on Windows takes `write: [folder]` (it refused it): the folder gets one row for the container of the box, taken away when the box closes.
+- `re_check("a{2,1}")` answers a message (it answered ""), and a pattern with a least above its most is refused where it was taken as one that never matches.
+- std/http: a URL with an IPv6 address between brackets is read; the policy `"https+public"` is new.
 
 ## 2026.52.5
 

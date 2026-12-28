@@ -915,7 +915,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    macOS: /dev/bpf (root), escrito e ainda nao executado em um Mac.
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
-                   `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.
+                   `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo. `dns_public(end)` diz se um endereco e publico, e `dns_tcp_connect_public_timeout(host, porta, ms)` so conecta quando todo endereco do nome e.
                    `net_tcp_accept_now(l)` (uma conexao que espera no socket de escuta, -11 se nao ha nenhuma; nunca
                    espera, mesmo com varios processos no mesmo socket, caso em que `net_tcp_accept` pode esperar
                    para sempre no Windows).
@@ -2492,7 +2492,13 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume prove --strict <src.src>          Falha (saida 1) quando um contrato ou uma lei fica sem prova. Sem ele a
                                          resposta comeca com `proven` e `not_proven`, quantos ha de cada, e os
                                          nomes sem prova vao para a saida de erro.
+                                         Uma lei nao decidida tem `why` na resposta e uma linha na saida de erro: a
+                                         chamada que nao foi aberta (uma funcao que chama a si mesma ganha inducao
+                                         sobre lista ou enum, nenhuma sobre numero inteiro), uma lei sobre texto, ou
+                                         conta que o provador nao decide.
   lume certify <src.src>                 Emite um certificado de prova formal (JSON na saida padrao)
+                                         Quando o nucleo nao conferiu um termo, a resposta o nomeia em `not_checked`
+                                         com o `reason`.
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
   lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
                                          o que nao esta provado vai no certificado tambem, e o verify-binary o recusa. Status 0: tudo provado. Status 3: algo nao esta

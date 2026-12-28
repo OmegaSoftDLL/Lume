@@ -925,7 +925,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             path has not been run yet. macOS: /dev/bpf (root), written and not yet run on a Mac.
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
-            `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
+            `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below. `dns_public(addr)` says whether an address is a public one, and `dns_tcp_connect_public_timeout(host, port, ms)` connects only when every address of the name is.
             `net_tcp_accept_now(l)` (a connection that waits on the listener, -11 when none does; it never waits, also when
             several processes share the listener, where `net_tcp_accept` may wait for ever on Windows).
             `net_tcp_listen_backlog(ip, port, n)`: a listener that holds up to n connections the program has not taken
@@ -2499,7 +2499,13 @@ of the class, then the methods by their place in the interface.
   lume prove --strict <src.src>          Fails (exit 1) when a contract or a law is left without a proof. Without
                                          it the answer begins with `proven` and `not_proven`, how many there are of
                                          each, and the names without a proof go to the error output.
+                                         A law that is not decided has `why` in the answer and one line on the error
+                                         output: the call that was not written out (a function that calls itself gets
+                                         an induction over a list or an enum, none over a whole number), a law about
+                                         a text, or arithmetic the prover does not decide.
   lume certify <src.src>                 Emit a standalone proof certificate (JSON on stdout)
+                                         When the kernel did not check a term, the answer names it in `not_checked`
+                                         with the `reason`.
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
                                          what is not proven is in it too, and verify-binary refuses it. Status 0: all is proven. Status 3: something is not
