@@ -1353,6 +1353,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   - `kernel.cpu_rdrand()` and `kernel.cpu_rdseed()` answer `None` when the processor has no such instruction or it failed.
   - `buf_*`, std/hash, std/map, loops over a list, `str` and the `crypto_*` routines work in a kernel. So do `f64`, numbers with a fraction and `xs.push(v)`. `kernel.buf_at(at, size)` is a buffer
     over the memory of a driver, with no copy; `kernel.crc32c_at(at, size, crc)` uses the instruction of SSE4.2.
+    The head of that buffer is in the 8 bytes before `at`. `kernel.buf_in(at, size)` writes nothing outside the region: its head is the
+    first 8 bytes of the region and its bytes are the `size - 8` after them.
+  - A loop over the bytes of memory with no buffer: `p[i]` through a `ptr[u8]`, `ptr[u16]` or `ptr[u32]` (and a field of 8 to 32 bits of a
+    layout) in a function that calls itself at its end with whole numbers is one load a turn, with no call and nothing made in the heap,
+    as `buf_get` is. Measured in a program for Windows: the sum of 16 MiB through `ptr[u8]` 30 ms (289 ms before 2026.52.9), through
+    `buf_get` 26 ms. `x as int` of a value of 8 to 32 bits is the value. An address from 2^46 on (a port, in a kernel) is read by the
+    general code.
   - `mem.within(fn() => ..)` gives back what the work made and keeps its answer; `mem.attempt(fn() => ..)` answers `None` when the
     heap gets full, also with threads, and the kernel goes on. `try`, `os_monotonic_ns` and `os_sleep_ms` work too.
   - The code cannot be written and the data cannot be run (WP and NXE are on, by BIOS and by UEFI). What needs an operating system is
@@ -3013,7 +3020,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [tested]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]

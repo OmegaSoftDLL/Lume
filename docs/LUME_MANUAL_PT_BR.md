@@ -1338,6 +1338,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   - `kernel.cpu_rdrand()` e `kernel.cpu_rdseed()` respondem `None` quando o processador nao tem a instrucao ou ela falhou.
   - `buf_*`, std/hash, std/map, lacos sobre lista, `str` e as rotinas `crypto_*` funcionam em kernel. `f64`, numeros com fracao e `xs.push(v)` tambem. `kernel.buf_at(at, size)` e um buffer
     sobre a memoria de um driver, sem copia; `kernel.crc32c_at(at, size, crc)` usa a instrucao do SSE4.2.
+    A cabeca desse buffer fica nos 8 bytes antes de `at`. `kernel.buf_in(at, size)` nao escreve nada fora da regiao: a cabeca sao os
+    8 primeiros bytes da regiao e os bytes dele sao os `size - 8` seguintes.
+  - Um laco sobre os bytes da memoria sem buffer: `p[i]` por um `ptr[u8]`, `ptr[u16]` ou `ptr[u32]` (e um campo de 8 a 32 bits de um
+    layout) numa funcao que chama a si mesma no fim com numeros inteiros e uma leitura por volta, sem chamada e sem nada criado no heap,
+    como o `buf_get`. Medido num programa para Windows: a soma de 16 MiB por `ptr[u8]` 30 ms (289 ms antes da 2026.52.9), por
+    `buf_get` 26 ms. `x as int` de um valor de 8 a 32 bits e o proprio valor. Um endereco de 2^46 em diante (uma porta, em kernel) e
+    lido pelo codigo geral.
   - `mem.within(fn() => ..)` devolve o que o trabalho criou e guarda a resposta; `mem.attempt(fn() => ..)` responde `None` quando o
     heap se esgota, tambem com threads, e o kernel segue. `try`, `os_monotonic_ns` e `os_sleep_ms` tambem funcionam.
   - O codigo nao pode ser escrito e os dados nao podem ser executados (WP e NXE ligados, por BIOS e por UEFI). O que precisa de um sistema
@@ -3005,7 +3012,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [tested]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
