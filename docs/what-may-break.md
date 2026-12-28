@@ -16,6 +16,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 - std/confine on Windows takes `write: [folder]` (it refused it): the folder gets one row for the container of the box, taken away when the box closes.
 - `re_check("a{2,1}")` answers a message (it answered ""), and a pattern with a least above its most is refused where it was taken as one that never matches.
 - std/http: a URL with an IPv6 address between brackets is read; the policy `"https+public"` is new.
+- The line `calls` of the note of `lume build --effects` has `any` where it had a number, or nothing, for a program whose `asm` writes bytes among its instructions (`.byte 0x0f, 0x05`), uses `int` or `sysenter`, or changes `%rax` between the number and the `syscall` by an instruction that is not a plain one (`xchg`, `mul`, a part of the register). The note of a program without such an `asm` is the same.
+- An installation on Windows is made whole beside the one in use and the two folders change places; the folder gets exactly the files of the delivery. Nine files that older deliveries had left in `compiler/stage1` of an installation, and that are not of Lume, are no longer there: `block_native_smoke.src`, `calc_native.src` (its functions `scan`, `expr`, `prog`), `decimal_lumec.src`, `decimal_native.src`, `e1_bad.src`, `query_test.src`, `table_generic_bad.src`, `table_test.src`, `toplevel_let.src` (its functions `shadow`, `inner`, `after`). No module of the library and no command used them.
 
 ## 2026.52.5
 

@@ -637,8 +637,20 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
 - Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa estatico) grava no ELF uma nota com os
   efeitos de tudo que o nivel de topo e o que ele entrega ao C alcancam, como esta verificacao os ve, e `lume effects <programa>` le de
-  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, quatro linhas de texto) antes de dar algo a ele.
+  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, cinco linhas de texto) antes de dar algo a ele.
   `unsafe` e `asm` nao escondem nada ali: cada um e contado, e `checked` diz `no` quando ha algum, ou quando `sys` ou `ffi` e alcancado.
+  A linha `calls` da nota nomeia as chamadas do sistema que o programa pode fazer, lidas das instrucoes como estao escritas, as de um
+  `asm` tambem. O que ela promete: todo `syscall` que o inicio do programa alcanca esta na linha, com o numero quando um
+  `movq $N, %rax` (ou `movl $N, %eax`) o escreve antes, na mesma rotina, sem nada entre os dois que possa mudar o `%rax`; senao a linha
+  tem `any`. `any` tambem para: `sysenter` e `int` (outras portas, outros numeros); bytes escritos entre as instrucoes (`.byte 0x0f,
+  0x05` num `asm`), que podem ser uma instrucao; um numero posto numa parte do `%rax` (`%al`), ou deixado la por `xchg`, `mul`, `div`,
+  `cpuid`, `lods`, `cmpxchg`; um numero posto por um `asm` e o `syscall` de outro com uma chamada ou um rotulo entre eles. O que ela
+  nao acompanha: um salto cujo endereco um `asm` calcula, para o meio de uma instrucao ou para memoria que o programa tornou
+  executavel por conta propria (com as chamadas 9 ou 10, que a linha nomeia). Os dados de um programa nunca sao executaveis. Entao um
+  kernel que quer uma prova sem condicao recusa o programa cuja nota tem `any`, e o que tem `asm` com salto por registrador.
+  Numeros da propria Lume: as camadas de Windows e macOS usam 1000 a 1099 e 16777216 em diante, e um programa para Linux carrega o
+  codigo de algumas (1010, 1011, 33554635, 33554636 estao em toda nota), que ele nunca alcanca ali. Um numero novo da Lume e tomado
+  dentro dessas faixas: um kernel que numera as proprias chamadas esta seguro de 1100 a 16777215.
 - Funcoes marcadas com `/ pure` sao matematicamente puras: nao podem acessar disco,
   rede, processos ou mutar estado externo. Qualquer violacao gera `[E0200]`.
 - A lista de efeitos e opcional: sem `/ ...` os efeitos sao inferidos. Uma funcao que

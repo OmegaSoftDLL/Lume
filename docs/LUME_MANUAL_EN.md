@@ -657,8 +657,20 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   In an imported module the line counts for that module's `embed` only: it limits nobody and lends nothing.
 - The effects stay with the built program: `lume build --effects` (x86_64-linux, a static program) writes in its ELF a note with the
   effects of all that its top level and what it gives to C reach, as this check sees them, and `lume effects <program>` reads it back. A
-  kernel that loads the program reads the note (PT_NOTE, name `Lume`, type 1, four lines of text) before it gives the program anything.
+  kernel that loads the program reads the note (PT_NOTE, name `Lume`, type 1, five lines of text) before it gives the program anything.
   `unsafe` and `asm` hide nothing there: each one is counted, and `checked` says `no` when there is one, or when `sys` or `ffi` is reached.
+  The line `calls` of the note names the calls of the system the program can make, read from its instructions as they are written, the
+  ones of an `asm` too. What it promises: every `syscall` the start of the program reaches is in the line, with its number when a
+  `movq $N, %rax` (or `movl $N, %eax`) writes it before, in the same routine, with nothing between the two that can change `%rax`; else
+  the line has `any`. `any` too for: `sysenter` and `int` (other doors, other numbers); bytes written among the instructions (`.byte
+  0x0f, 0x05` in an `asm`), which may be an instruction; a number put in a part of `%rax` (`%al`), or left there by `xchg`, `mul`,
+  `div`, `cpuid`, `lods`, `cmpxchg`; a number set by one `asm` and the `syscall` of another with a call or a label between them. What
+  it does not follow: a jump whose address an `asm` works out, into the middle of an instruction or into memory the program made
+  executable by itself (with the calls 9 or 10, which the line names). The data of a program is never executable. So a kernel that
+  wants a proof with no condition refuses a program whose note has `any`, and one that has `asm` with a jump through a register.
+  Numbers of Lume itself: the layers of Windows and macOS use 1000 to 1099 and 16777216 and above, and a program for Linux carries the
+  code of some of them (1010, 1011, 33554635, 33554636 are in every note), which it never reaches there. A new number of Lume is
+  taken inside those ranges: a kernel that numbers its own calls is safe from 1100 to 16777215.
 - Functions marked `/ pure` cannot perform I/O, network, process execution, or raw
   global arena mutation; violations fail closed with `[E0200]`.
 - The effect list is optional: a function without `/ ...` has its effects inferred. A
