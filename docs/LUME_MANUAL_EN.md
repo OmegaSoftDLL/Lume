@@ -2362,7 +2362,7 @@ of the class, then the methods by their place in the interface.
                                          scripts/install.src of a checkout. LUME_INSTALL_WAIT: seconds to wait for
                                          commands that run from the folder (600), or `no`.
   lume self verify                       Checks an installation against its MANIFEST.sha256, with no outside program.
-  lume self share                        Windows: lets the application containers read the compiler, so that std/confine can run lume in a box.
+  lume self share                        Windows: lets the application containers read the compiler, so that std/confine can run the compiler in a box.
                                          In a source checkout it answers `sha256 mismatch` for the driver: not looked into.
                                          `native_installer --user --prefix <dir>` makes the package and puts it in place.
   lume db new <name>                     Writes the next file of the folder `migrations` (--dir=): NNNN_name.sql
