@@ -756,6 +756,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   e criada quando nao existe. Sem a variavel, uma instalacao em que este usuario nao pode escrever manda o trabalho
   para `lume-cache` na pasta temporaria do usuario (TMPDIR, TEMP, depois HOME). Dentro de uma caixa do `std/confine`:
   `{confine_limits(ms) with read: [INSTALACAO]}`, no Linux, no macOS e no Windows.
+- `LUME_CACHE_MAX=<bytes>` (ou `512M`, `2G`; 2G quando nao dito; 0: sem limite) e o tamanho do cache dos comandos.
+  No maximo uma vez a cada seis horas, quando um programa e guardado, as entradas mais antigas saem ate caber (14
+  dias, 3 dias, 1 dia, 1 hora), e tambem o que `lume run`, `lume test`, `lume verify` e `--watch` deixaram na pasta
+  de trabalho ha mais de um dia.
 - Ambiente do programa: `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`) para o programa com saida 12
   quando o heap passaria desse tamanho; `LUME_GC_HEADROOM=<bytes>` (mesmos sufixos) limita quanto o heap
   cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos

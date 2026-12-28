@@ -10,6 +10,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 - The note of `lume build --effects` has five lines (the new one, `calls ..`, is the last): a reader that asks for exactly four must take the fifth.
 - `std/confine` on Windows: `read: [..]` was refused and is granted now; `write: [..]` is still refused there, with another message.
 - A command run from an installation its user cannot write in no longer fails: its work files go to `lume-cache` in the temporary folder of the user.
+- The cache of the commands is kept under 2 GiB (`LUME_CACHE_MAX`): an old entry that goes is made again when asked for, so a build that was kept may run again once.
 - `--outside=required` is new. Without the word the exit status is as before.
 - With `LUME_CACHE_DIR` set, the work files of a command are written under that folder and no longer under `/tmp`.
 

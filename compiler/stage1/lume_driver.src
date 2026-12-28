@@ -251,7 +251,54 @@ fn ld_empty_sha() = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b785
 
 fn ld_cache_recall_binary(root, cid, out) = if os_getenv("LUME_SIZE_REPORT") != "" or ldo_nocache() or ldg_on() or ld_pf_on() == 1 then 0 else let bp = ld_cache_file(root, ld_bin_kind(out), cid) in if cid == "" or fs_path_exists(bp) == 0 or fs_path_exists(bp + ".sha256") == 0 then 0 else let want = fs_read_file(bp + ".sha256") in let tmp = out + "." + ld_pid() + ".tmp" in let cp = (if fs_copy(bp, tmp) == 1 then 0 else 1) in if cp != 0 or count(want) != 64 or want == ld_empty_sha() or ld_hash_file(root, tmp) != want then (let z = ld_remove_if_present(tmp) in 0) else if (if fs_make_executable(tmp) == 1 then 0 else 1) != 0 then (let z = fs_remove(tmp) in 0) else ld_cache_publish(tmp, out)
 
-fn ld_cache_store_binary(root, cid, out) = if ldg_on() or ld_pf_on() == 1 or os_getenv("LUME_TODO_SEEN") != "" then 0 else if os_getenv("LUME_SIZE_REPORT") != "" or ldo_nocache() then 0 else if cid == "" or fs_path_exists(out) == 0 then 0 else let sha = ld_hash_file(root, out) in if count(sha) != 64 or sha == ld_empty_sha() then 0 else let bp = ld_cache_file(root, ld_bin_kind(out), cid) in let tmp = bp + "." + ld_pid() + ".tmp" in if (if fs_copy(out, tmp) == 1 then 0 else 1) != 0 then (let z = ld_remove_if_present(tmp) in 0) else let ch = (if fs_make_executable(tmp) == 1 then 0 else 1) in let stmp = bp + ".sha256." + ld_pid() + ".tmp" in if ch != 0 or fs_write_sync(stmp, sha) != 1 or ld_cache_publish(stmp, bp + ".sha256") != 1 then (let z = ld_remove_if_present(tmp) in 0) else ld_cache_publish(tmp, bp)
+## -- the cache has a size (ledger 1055): it grew without end (7 GiB and 11768 files in one installation, with 180 programs `lume run` and
+## `lume test` had left behind). When a program is kept, and not more than once in six hours, the folder is looked at: what `lume run`, `lume test`,
+## `lume verify` and `--watch` left more than a day ago goes, and when the cache holds more than LUME_CACHE_MAX (bytes, or 512M, 2G; 2G when
+## not said; 0: no limit) its entries go by age, the oldest first: 14 days, 3 days, 1 day, 1 hour. A file somebody holds stays, and nothing fails.
+fn ld_cs_num(s, i, acc) = if i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 then ld_cs_num(s, i + 1, acc * 10 + ord_at(s, i) - 48) else if i >= count(s) then acc else if ord_at(s, i) == 71 or ord_at(s, i) == 103 then acc * 1073741824 else if ord_at(s, i) == 77 or ord_at(s, i) == 109 then acc * 1048576 else if ord_at(s, i) == 75 or ord_at(s, i) == 107 then acc * 1024 else acc
+fn ld_cs_max() = let v = os_getenv("LUME_CACHE_MAX") in if v == "" then 2147483648 else ld_cs_num(v, 0, 0)
+fn ld_cs_total(dir, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) => ld_cs_total(dir, t, acc + (let z = fs_size(dir + "/" + h) in if z > 0 then z else 0))
+## the entries last written before `cut` go; the bytes that went
+fn ld_cs_drop(dir, names, cut, acc) = match names
+    Nil        => acc
+    Cons(h, t) => let p = dir + "/" + h in let m = fs_mtime_ns(p) in if m > 0 and m < cut and h != ".swept" then (let z = fs_size(p) in ld_cs_drop(dir, t, cut, acc + (if fs_remove(p) == 1 and z > 0 then z else 0))) else ld_cs_drop(dir, t, cut, acc)
+fn ld_cs_ages() = Cons(14 * 86400, Cons(3 * 86400, Cons(86400, Cons(3600, Nil))))
+fn ld_cs_shrink(dir, now, total, max, ages) = match ages
+    Nil        => total
+    Cons(a, t) => if total <= max then total else ld_cs_shrink(dir, now, total - ld_cs_drop(dir, hio_entries(dir), now - a * 1000000000, 0), max, t)
+fn ld_cs_left(h) = ld_starts(h, "lume-driver-run-") == 1 or ld_starts(h, "lume-driver-test-") == 1 or ld_starts(h, "lume-driver-watch-") == 1 or ld_starts(h, "lume-driver-verify-") == 1
+fn ld_cs_old(dir, names, cut, n) = match names
+    Nil        => n
+    Cons(h, t) => let p = dir + "/" + h in ld_cs_old(dir, t, cut, n + (if ld_cs_left(h) and (let m = fs_mtime_ns(p) in m > 0 and m < cut) and fs_remove(p) == 1 then 1 else 0))
+fn ld_cs_sweep(wk, dir) =
+    let stamp = dir + "/.swept" in
+    let was = fs_mtime_ns(stamp) in
+    if fs_write_sync(stamp, "") != 1 then 0
+    else let now = fs_mtime_ns(stamp) in
+    if now <= 0 or (was > 0 and now - was < 21600 * 1000000000) then 0
+    else
+        let gone = ld_cs_old(wk, hio_entries(wk), now - 86400 * 1000000000, 0) in
+        let max = ld_cs_max() in
+        if max <= 0 then gone else (let left = ld_cs_shrink(dir, now, ld_cs_total(dir, hio_entries(dir), 0), max, ld_cs_ages()) in gone + 1)
+## real files: with the cut one hour ahead every file is old. What a command left goes and the rest stays; then the entries go, never the mark
+fn ld_cs_t_dir() = let d = (if os_getenv("TEMP") != "" then os_getenv("TEMP") else "/tmp") + "/lume-cs-test-" + str(os_getpid()) in let m = fs_mkdir(d) in d
+fn test_cs_the_sweep_on_real_files() =
+    let d = ld_cs_t_dir() in
+    let w = fs_write_sync(d + "/lume-driver-run-1.exe", "0123456789") + fs_write_sync(d + "/bin-x_abc", "0123456789012345678901234567890123456789") + fs_write_sync(d + "/.swept", "") in
+    let ahead = fs_mtime_ns(d + "/.swept") + 3600 * 1000000000 in
+    let kept = ld_cs_shrink(d, ahead, ld_cs_total(d, hio_entries(d), 0), 1000, ld_cs_ages()) in
+    let both = fs_path_exists(d + "/bin-x_abc") + fs_path_exists(d + "/lume-driver-run-1.exe") in
+    let gone = ld_cs_old(d, hio_entries(d), ahead, 0) in
+    let one = fs_path_exists(d + "/bin-x_abc") == 1 and fs_path_exists(d + "/lume-driver-run-1.exe") == 0 in
+    let left = ld_cs_shrink(d, ahead + 14 * 86400 * 1000000000, 40, 10, ld_cs_ages()) in
+    let none = fs_path_exists(d + "/bin-x_abc") == 0 and fs_path_exists(d + "/.swept") == 1 in
+    let z = hio_remove_tree(d) in
+    w == 3 and kept == 50 and both == 2 and gone == 1 and one and left == 0 and none
+fn test_cs_a_size_is_read() = ld_cs_num("2G", 0, 0) == 2147483648 and ld_cs_num("512M", 0, 0) == 536870912 and ld_cs_num("4096", 0, 0) == 4096 and ld_cs_num("0", 0, 0) == 0
+fn test_cs_only_what_a_command_left_goes() = ld_cs_left("lume-driver-run-123.exe") and ld_cs_left("lume-driver-test-9-bin.exe.s") and ld_cs_left("driver-cache") == false and ld_cs_left("bin") == false and ld_cs_left("lume-driver-compile.s") == false
+fn ld_cache_store_binary(root, cid, out) = if ldg_on() or ld_pf_on() == 1 or os_getenv("LUME_TODO_SEEN") != "" then 0 else if os_getenv("LUME_SIZE_REPORT") != "" or ldo_nocache() then 0 else if cid == "" or fs_path_exists(out) == 0 then 0 else let sha = ld_hash_file(root, out) in if count(sha) != 64 or sha == ld_empty_sha() then 0 else let bp = ld_cache_file(root, ld_bin_kind(out), cid) in let tmp = bp + "." + ld_pid() + ".tmp" in if (if fs_copy(out, tmp) == 1 then 0 else 1) != 0 then (let z = ld_remove_if_present(tmp) in 0) else let ch = (if fs_make_executable(tmp) == 1 then 0 else 1) in let stmp = bp + ".sha256." + ld_pid() + ".tmp" in if ch != 0 or fs_write_sync(stmp, sha) != 1 or ld_cache_publish(stmp, bp + ".sha256") != 1 then (let z = ld_remove_if_present(tmp) in 0) else let zs = ld_cs_sweep(ld_wk(root), ld_cache_dir(root)) in ld_cache_publish(tmp, bp)
 
 ## the hint the driver adds under a compiler or assembler diagnostic it knows (a pure function of the text)
 fn ld_diag_advice(err) = if ld_contains_at(err, "[V0002]", 0) == 1 then "hint: [V0002] the function costs more than its `@bound(cycles: N)`: raise N to the structural cost in the message, or simplify the critical path\n" else if ld_contains_at(err, "[V0001]", 0) == 1 then "hint: [V0001] an `ensures` or `law` was refuted: add the `requires` it needs, or run `lume heal <file.src>`\n" else ""

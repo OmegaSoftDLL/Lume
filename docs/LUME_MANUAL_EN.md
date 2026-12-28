@@ -777,6 +777,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     The folder is made when it is not there. Without the variable, an installation this user cannot write in sends
     the work to `lume-cache` in the temporary folder of the user (TMPDIR, TEMP, then HOME). Inside a box of
     `std/confine`: `{confine_limits(ms) with read: [INSTALLATION]}`, on Linux, macOS and Windows.
+  - `LUME_CACHE_MAX=<bytes>` (or `512M`, `2G`; 2G when not said; 0: no limit) is the size of the cache of the
+    commands. At most once in six hours, when a program is kept, the oldest entries go until it fits (14 days,
+    3 days, 1 day, 1 hour), and so does what `lume run`, `lume test`, `lume verify` and `--watch` left in the
+    work folder more than a day ago.
   - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three
