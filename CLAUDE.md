@@ -27,6 +27,21 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-27, night (read this first; what is below is older)
+
+- INSTALLED: 2026.52.5 = ea7f1f6c in C:\Lume of this PC; the two homes and the Dell G3 (Windows) are at 2026.52.4 = 6a89dc4c until the owner runs the homes
+  command and the G3 lets C:\Lume go (`/tmp/e2/g3go525.sh ea7f1f6c` waits there). After ea7f1f6c, not installed: `LUME_W0006=error`, `app_share` with a path of MSYS.
+- IN 52.4 / 52.5 (LumeForge, issues in OmegaSoftDLL/LumeForge): the prover follows a `bool` name (15, 16), `--outside=required` (13), the compiler writes nothing in
+  an installation it may not write in (`LUME_CACHE_DIR`, `ld_wk_try`), `lume check` inside std/confine with the plain limits on Linux and Windows (1: std/appshare,
+  `lume self share`; an install by a script must run `lume self share --prefix C:/Lume`), std/mcp (18), std/failure (20), `re_check` and `re_*_max` (19), LumeOS 38 / 39.
+- A PLAIN FUNCTION OF THE LIBRARY MUST KEEP ITS EFFECTS: every `buf_*` builtin has the effect `alloc`. The first form of the limit of std/regex put a buffer in the
+  matcher and a program with `/ {}` over `re_match` was refused ([E0200]); the matcher with a limit is a twin (`rxl_*`). Check with a program that writes `/ {}`.
+- "DONE" FOR A REQUEST OF A DEVELOPER means its own test ran on the real installation, on the systems it names (owner, 2026-12-27). Half is said as half.
+- OPEN, LumeForge: 17 (the two laws of std/deflate), 19 (a matcher without backtracking), 21 (`why` of `runtime_checked`: the prover must say it, no guess), 22 (one
+  rule for braces), `write:` of std/confine on Windows. LumeOS: 37 (ledger 1035 says what `__lume_pack` needs in a kernel), 1032 b, the rest of 1034, 1037 to 1039.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go525.sh` (a copy of go524.sh); here `/tmp/e2/chain549k.sh HASH`, `/tmp/e2/g3go525.sh DELIVERY`. Do not copy C:\Lume (its
+  `build` and `versions` are gigabytes; disk C: has about 12 GB free).
+
 ## State on 2026-12-27, evening (read this first; what is below is older)
 
 - INSTALLED: 2026.52 = 2187f5d9 in C:\Lume of this PC, in its two homes, and on the Dell G3 (Windows and WSL). The public version is still 1.3.0; the next package is 1.3.1 and needs the
