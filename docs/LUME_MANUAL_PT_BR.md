@@ -1304,6 +1304,15 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `kernel.user_enter`, a memoria de uma chamada de sistema ou de uma excecao do usuario e devolvida sozinha. Para uma thread que
     acabou ou nao serve mais: `unsafe kernel.ctx_drop(ctx)`, e a pilha dela pode servir a outra. Depois de `kernel.cpu_start` nada
     e devolvido, porque ninguem ve os registradores do outro processador.
+  - Quando a primeira thread nasce (`kernel.ctx_new`) dentro de um `mem.turns` ou de um `mem.within`, o que foi criado desde
+    que o mais externo deles comecou continua sendo devolvido depois. Nascida sem nenhum aberto, o que esta no heap naquele
+    momento fica para sempre: inicie as threads dentro do laco, ou dentro de um `mem.within` em
+    volta da partida. `mem.give_back()` devolve agora o que ninguem segura, tambem no meio de uma volta, e responde os bytes
+    que voltaram; da primeira chamada em diante o kernel olha as pilhas como faz com threads. `mem.heap_used()`,
+    `mem.heap_size()` e `mem.heap_kept()` respondem o mesmo em qualquer thread e num `@syscall`: o heap e um so. Com threads
+    `heap_used` conta tambem o que esta preso no lugar acima do ponto onde os valores novos sao criados.
+    `crypto_chacha20_xor`, `crypto_poly1305` e `crypto_sha256_blocks` aceitam um buffer de `kernel.buf_at` como dado: um kernel
+    cifra e soma a memoria de um driver onde ela esta, sem criar texto nenhum.
   - Um programa de usuario comeca com todos os registradores em zero, os `xmm` tambem.
   - Um disco com duas vagas para o kernel: `lume package slots kernel.src -o disco.img [--other antigo.src] [--size MIB] [--protect N]`
     parte por BIOS e por UEFI. Um kernel novo e tentado uma vez; se ele nao disser que esta bom, a partida seguinte volta ao

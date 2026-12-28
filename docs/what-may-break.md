@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.8
+
+- A kernel with threads: `mem.heap_size()` answers the size of the heap (it answered the end of the free stretch in use, a smaller number), and `mem.heap_used()` counts also the values held in place above the point where new ones are made. A kernel that compared the two to know how much is free sees more free memory than before, and the right amount.
+- A kernel whose first thread is born inside a `mem.turns` or a `mem.within`: what was made since the outermost of them began is given back afterwards (it stayed for ever). Nothing to change; `mem.heap_used()` goes lower.
+- `mem.give_back` is a new name of std/mem. A program with a function `give_back` of its own and `use std.mem` names it `mem.give_back` or its own module, as with any name in two modules.
+- `crypto_chacha20_xor`, `crypto_poly1305` and `crypto_sha256_blocks` take a byte buffer as their data. A program that gave a buffer there stopped with "not a str"; it runs now.
+
 ## 2026.52.7
 
 - Windows: a private file or folder (made with mode 0600 or 0700: `fs_write_private`, `fs_mkdir_private`, the tables of std/persist) that a program inside a box of std/confine makes has one more row in its list, the application container of that box, so that the program can open again what it made; `fs_is_private` answers 1 for it inside the box. Outside a box nothing changes: the list has the user alone.

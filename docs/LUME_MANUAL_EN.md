@@ -1319,6 +1319,15 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `kernel.user_enter` the memory of a syscall or of an exception of the user is given back by itself. A thread that ends or is
     not wanted: `unsafe kernel.ctx_drop(ctx)`, and its stack may be used for another. After `kernel.cpu_start` nothing is given
     back, because nobody sees the registers of the other processor.
+  - When the first thread is born (`kernel.ctx_new`) inside a `mem.turns` or a `mem.within`, what was made since the outermost
+    of them began is still given back afterwards. Born with none open, what is in the heap at that moment stays for ever:
+    start the threads inside the loop, or inside one `mem.within` around the start.
+    `mem.give_back()` gives back now what nobody holds, in the middle of a turn too, and answers the bytes that came back;
+    from its first call on the kernel looks at its stacks as it does with threads. `mem.heap_used()`, `mem.heap_size()` and
+    `mem.heap_kept()` answer the same in every thread and in a `@syscall`: the heap is one. With threads `heap_used` counts
+    also what is held in place above the point where new values are made.
+    `crypto_chacha20_xor`, `crypto_poly1305` and `crypto_sha256_blocks` take a buffer of `kernel.buf_at` as their data: a kernel
+    ciphers and hashes the memory of a driver where it is, and makes no text.
   - A program of a user begins with every register zero, the `xmm` ones too.
   - A disk with two places for the kernel: `lume package slots kernel.src -o disk.img [--other old.src] [--size MIB] [--protect N]`
     starts by BIOS and by UEFI. A new kernel is tried once; when it does not say it is good, the next start goes back to the one
