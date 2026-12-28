@@ -465,7 +465,7 @@ fn twice(a: int) -> int
   laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada devolve a C vale ate o C devolve-lo: toda biblioteca que devolve texto exporta tambem `void lume_text_free(const char*)` e `void lume_texts_free(void)` (estao no cabecalho C), e quem chama em C libera cada texto com `lume_text_free`. Uma biblioteca cujo chamador nunca libera cresce: `extern_texts_held()` diz quantos textos o C ainda tem.
   Uma falha apanhada por `try` pode sair de uma chamada de C; a limpeza do proprio C nao roda. As ligacoes
   feitas por `lume agent bind` e `lume adapt c` chamam a funcao de C dentro de `unsafe`.
-- `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx, rdx` se perdem. Um numero pode ser `0x1F`; uma linha `.byte 0xCC, 1` escreve bytes.
+- `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx, rdx` se perdem. Um operando com nome de registrador (`rdi = x`) e esse registrador; outro recebe um registrador que nem os operandos nem o texto citam. Um numero pode ser `0x1F`; uma linha `.byte 0xCC, 1` escreve bytes.
 - `lume audit unsafe <arquivo> [--all] [--json] [--deny]` lista cada linha dessas em um programa: `unsafe`, `asm`, `extern "c"` (funcoes de C e os callbacks que C chama), `import c`, chamadas do sistema, o camaleao (`chameleon_*`, `cabi_*`), memoria dividida com outros processos (`buf_shared`), memoria num endereco (`cmem_*`, `mmio_*` e os outros builtins que pedem `unsafe`) e chamadas de uma funcao que diz `unsafe`: aquilo para que o compilador pede `unsafe`, e o camaleao; `--json` as da em linhas, `--deny` termina com status 1 quando o proprio programa tem uma (para CI). `buf_get` / `buf_set` e o resto de `buf_*` testam os limites e sao seguros.
 
 # CAPITULO 4: CONTRATOS, LEIS MATEMATICAS E VERIFICACAO FORMAL
@@ -643,12 +643,16 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
 - Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa estatico) grava no ELF uma nota com os
   efeitos de tudo que o nivel de topo e o que ele entrega ao C alcancam, como esta verificacao os ve, e `lume effects <programa>` le de
-  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, seis linhas de texto) antes de dar algo a ele.
+  volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, seis linhas de texto, sete com `names`) antes de dar algo a ele.
   `unsafe` e `asm` nao escondem nada ali: cada um e contado, e `checked` diz `no` quando ha algum, ou quando `sys` ou `ffi` e alcancado.
   Um caso a mais, `checked calls`: todo `unsafe` do programa e um `asm` que so move valores entre os registradores de uma chamada
   (`rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, `rcx`, `r11`) e faz `syscall`, nenhum ponteiro e nenhum `extern` esta escrito, a
   linha `calls` nao tem `any` e `jumps` e `no`. Entao a verificacao so deixou de olhar onde uma chamada de sistema e feita, e tudo
   que o programa pode pedir ao sistema e a linha `calls`.
+  Uma chamada do sistema com nome nao precisa de `unsafe` no programa: `@syscall_of(lumeos, 1100, "channel.send")` na linha antes de
+  `fn send(ch: int, at: int, n: int) -> int` (sem corpo, ate seis `int`) cria a funcao: o numero e escrito antes do `syscall`, os
+  argumentos vao em `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, a resposta e o que o sistema deixa em `rax`. A nota fica com
+  `unsafe 0`, `checked calls`, o numero na linha `calls` e uma setima linha, `names lumeos:1100:channel.send`.
   A linha `calls` da nota nomeia as chamadas do sistema que o programa pode fazer, lidas das instrucoes como estao escritas, as de um
   `asm` tambem. O que ela promete: todo `syscall` que o inicio do programa alcanca esta na linha, com o numero quando um
   `movq $N, %rax` (ou `movl $N, %eax`) o escreve antes, na mesma rotina, sem nada entre os dois que possa mudar o `%rax`; senao a linha
@@ -1324,6 +1328,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     que voltaram; da primeira chamada em diante o kernel olha as pilhas como faz com threads. `mem.heap_used()`,
     `mem.heap_size()` e `mem.heap_kept()` respondem o mesmo em qualquer thread e num `@syscall`: o heap e um so. Com threads
     `heap_used` conta tambem o que esta preso no lugar acima do ponto onde os valores novos sao criados.
+  - `mem.keep(v)` e um buffer de bytes com o valor e tudo que ele alcanca (textos, numeros, listas, registros, as arvores de um
+    `enum`, buffers de bytes, uma funcao com o que ela guarda); `mem.back(bytes)` cria o valor de novo, neste kernel ou em outra
+    partida da mesma imagem (uma funcao e guardada pelo lugar dela na imagem). O que era compartilhado continua compartilhado na
+    copia. Bytes que nao sao um valor desta imagem param o kernel com uma mensagem: nunca viram endereco. Um valor contado
+    (`rc`, `arc`, `weak`) e recusado.
     `crypto_chacha20_xor`, `crypto_poly1305` e `crypto_sha256_blocks` aceitam um buffer de `kernel.buf_at` como dado: um kernel
     cifra e soma a memoria de um driver onde ela esta, sem criar texto nenhum.
   - Um programa de usuario comeca com todos os registradores em zero, os `xmm` tambem.

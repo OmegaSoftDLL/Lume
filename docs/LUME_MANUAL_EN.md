@@ -476,7 +476,7 @@ fn twice(a: int) -> int
   a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid until C gives it back: every library that returns a text also exports `void lume_text_free(const char*)` and `void lume_texts_free(void)` (they are in the C header), and the caller in C frees each text with `lume_text_free`. A library whose caller never frees grows: `extern_texts_held()` says how many texts C still has. A failure caught by `try`
   may leave a call of C; C's own cleanup does not run. Bindings made by `lume agent bind` and `lume adapt c` call the
   function of C inside `unsafe`.
-- `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx, rdx` are lost. A number may be `0x1F`; a line `.byte 0xCC, 1` writes bytes.
+- `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx, rdx` are lost. An operand named as a register (`rdi = x`) is that register; another one gets a register that neither the operands nor the text name. A number may be `0x1F`; a line `.byte 0xCC, 1` writes bytes.
 - `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`), memory at an address (`cmem_*`, `mmio_*` and the other builtins that ask `unsafe`) and calls of a function that says `unsafe`: what the compiler asks `unsafe` for, and the chameleon; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
 
 # CHAPTER 4: CONTRACTS, LAWS & FORMAL VERIFICATION
@@ -663,12 +663,16 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   In an imported module the line counts for that module's `embed` only: it limits nobody and lends nothing.
 - The effects stay with the built program: `lume build --effects` (x86_64-linux, a static program) writes in its ELF a note with the
   effects of all that its top level and what it gives to C reach, as this check sees them, and `lume effects <program>` reads it back. A
-  kernel that loads the program reads the note (PT_NOTE, name `Lume`, type 1, six lines of text) before it gives the program anything.
+  kernel that loads the program reads the note (PT_NOTE, name `Lume`, type 1, six lines of text, seven with `names`) before it gives the program anything.
   `unsafe` and `asm` hide nothing there: each one is counted, and `checked` says `no` when there is one, or when `sys` or `ffi` is reached.
   One case more, `checked calls`: every `unsafe` of the program is an `asm` that only moves values between the registers of a call
   (`rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, `rcx`, `r11`) and does `syscall`, no pointer and no `extern` is written, the line
   `calls` has no `any` and `jumps` is `no`. Then the check looked away only where a call of the system is made, and all the program
   can ask of the system is the line `calls`.
+  A call of the system with a name needs no `unsafe` in the program: `@syscall_of(lumeos, 1100, "channel.send")` on the line before
+  `fn send(ch: int, at: int, n: int) -> int` (no body, up to six `int`) makes the function: the number is written before `syscall`,
+  the arguments go in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, the answer is what the system leaves in `rax`. The note then has
+  `unsafe 0`, `checked calls`, the number in the line `calls` and a seventh line, `names lumeos:1100:channel.send`.
   The line `calls` of the note names the calls of the system the program can make, read from its instructions as they are written, the
   ones of an `asm` too. What it promises: every `syscall` the start of the program reaches is in the line, with its number when a
   `movq $N, %rax` (or `movl $N, %eax`) writes it before, in the same routine, with nothing between the two that can change `%rax`; else
@@ -1339,6 +1343,10 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     from its first call on the kernel looks at its stacks as it does with threads. `mem.heap_used()`, `mem.heap_size()` and
     `mem.heap_kept()` answer the same in every thread and in a `@syscall`: the heap is one. With threads `heap_used` counts
     also what is held in place above the point where new values are made.
+  - `mem.keep(v)` is a byte buffer with the value and all it reaches (texts, numbers, lists, records, the trees of an `enum`, byte
+    buffers, a function with what it holds); `mem.back(bytes)` makes the value again, in this kernel or in another start of the
+    same image (a function is kept by its place in the image). What was shared is shared in the copy. Bytes that are not a value
+    of this image stop the kernel with a message: they never become an address. A counted value (`rc`, `arc`, `weak`) is refused.
     `crypto_chacha20_xor`, `crypto_poly1305` and `crypto_sha256_blocks` take a buffer of `kernel.buf_at` as their data: a kernel
     ciphers and hashes the memory of a driver where it is, and makes no text.
   - A program of a user begins with every register zero, the `xmm` ones too.
