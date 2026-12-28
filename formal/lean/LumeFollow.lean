@@ -276,7 +276,9 @@ where
       if used.length != more + 1 then none else
       -- they lie in the order in which the source writes such a record, where it writes one; else in the order they are read
       let atCalls : List (List String) := fns.flatMap fun (g : Fun) => (givenTo n g.body).filterMap fun (l : List E) => match l[k]? with | some (E.rec_ fs) => some (fs.map (·.1)) | _ => none
-      let order := ((atCalls ++ fns.flatMap (recsOf ·.body) ++ orders).find? fun l => l.length == used.length && l.all used.contains).getD used
+      -- the shapes in the code that have these fields and no other: their order is the order of the parts
+      let shapes : List (List String) := d.quads.filterMap fun (l, qs) => if l.startsWith "__r_" then some ((qs.drop 2).map (·.drop 4)) else none
+      let order := ((atCalls ++ shapes ++ fns.flatMap (recsOf ·.body) ++ orders).find? fun l => l.length == used.length && l.all used.contains).getD used
       some (k, "#" ++ ",".intercalate order, more)
     let can := can ++ bare
     -- a part that is itself read as a record is less likely a part
@@ -289,6 +291,32 @@ where
       let used := (fieldsOf (f.params.getD k "") f.body).eraseDups
       let fs := ((d.quads.lookup l).getD []).filterMap fun q => if q.startsWith "__k_" && used.contains (q.drop 4) then some (q.drop 4) else none
       if m > more && fs.length == more + 1 then some (k, "#" ++ ",".intercalate fs, more) else none
+    -- the parts are read in the second version in the order in which the first one reads the fields: a guess that fits this, and the records that the source gives, goes first
+    let fieldsAt (l : String) : List String := if l.startsWith "#" then (l.drop 1).splitOn "," else ((d.quads.lookup l).getD []).drop 2 |>.map (·.drop 4)
+    let given (k : Nat) : List (List String) := (fns.flatMap fun (g : Fun) => (givenTo n g.body).filterMap fun (l : List E) => match l[k]? with | some (E.rec_ fs) => some (fs.map (·.1)) | _ => none).eraseDups
+    let recs := (can.map (·.1)).eraseDups
+    let reads : List (Nat × String) := (List.range ls.size).filterMap fun i => recs.findSome? fun k =>
+      if at_ i == ("movq", [s!"-{8 * (k + 1)}(%rbp)", "%rdi"]) && at_ (i + 1) == ("testq", ["$7", "%rdi"]) then
+        (List.range 14).findSome? fun j => match at_ (i + j) with | ("leaq", [l, "%rsi"]) => if l.startsWith "__k_" then some (k, (l.drop 4).dropRight 6) else none | _ => none
+      else none
+    let uses : List Nat := (c₂.toList.filterMap fun l => match l with
+      | .ins _ (s :: _) => if s.startsWith "-" && s.endsWith "(%rbp)" then ((s.drop 1).dropRight 6).toNat?.map (· / 8 - 1) else none | _ => none).eraseDups
+    let fits (g : List (Nat × String × Nat)) : Bool :=
+      let base (k : Nat) : Nat := g.foldl (fun b (k', _, m) => if k' < k then b + m else b) k
+      let want := (reads.filterMap fun (k, x) => (g.find? (·.1 == k)).bind fun (_, l, _) => ((fieldsAt l).findIdx? (· == x)).map (base k + ·)).eraseDups
+      let are := uses.filter fun u => g.any fun (k, _, m) => base k ≤ u && u ≤ base k + m
+      !want.isEmpty && want == are
+    let as_ := recs.map fun k => (k, given k)
+    -- a record that is only ever given in parts has no shape in the code
+    let can := can ++ ((f.params.zip (List.range f.params.length)).flatMap fun (x, k) => let used := (fieldsOf x f.body).eraseDups
+      if used.isEmpty then [] else (given k).filterMap fun fs => if fs.length ≥ 2 && used.all fs.contains && !can.any (fun (k', l, _) => k' == k && fieldsAt l == fs) then some (k, "#" ++ ",".intercalate fs, fs.length - 1) else none)
+    let (can₁, can₂) := can.partition fun (k, l, _) => ((as_.lookup k).getD []).contains (fieldsAt l)
+    let known := can₁.map (·.1)
+    let can₃ := can₁ ++ can₂
+    if let some (k, l, _) := can₃.find? fun g => g.2.2 == more && fits [g] then return (n, [(k, l)])
+    -- of a parameter that the source gives a record, only that record
+    let can₄ := can₁ ++ can₂.filter fun (k, _, _) => !known.contains k
+    if let some r := can₄.findSome? fun g => (can₄.find? fun g' => g.1 < g'.1 && g.2.2 + g'.2.2 == more && fits [g, g']).map fun g' => (n, [(g.1, g.2.1), (g'.1, g'.2.1)]) then return r
     match ((can.filter fun (_, _, m) => m == more).toArray.qsort fun (k, _, m) (k', _, m') => score k m < score k' m').toList.head? with
     | some (k, l, _) => some (n, [(k, l)])
     | none => can.findSome? fun (k, l, m) => (can.find? fun (k', _, m') => k < k' && m + m' == more).map fun (k', l', _) => (n, [(k, l), (k', l')])
@@ -338,10 +366,19 @@ def tagOf (w : World) (c : String) : Except String Nat :=
   | some (_, d) => match d.cons.findIdx? (·.1 == c) with | some i => .ok i | none => .error c
   | none => .error s!"the constructor {c}"
 
+/-- Whether a name is that of a product, `(a * b)`: what lies in the machine as a product is a number. -/
+def isProduct (a : T) : Bool := a.startsWith "(" && a.endsWith ")" && Id.run do
+  let mut deep := 0; let mut before := ' '; let mut last := ' '
+  for c in a.toList do
+    if deep == 1 && last == ' ' && c == '*' && before != ' ' then return true
+    if c == '(' then deep := deep + 1 else if c == ')' then deep := deep - 1
+    before := last; last := c
+  return false
+
 /-- The type of a value, by the number that stands for it. -/
 def tyOf (p : Path) (x : Sum) : Ty :=
   match x.ts, x.k with
-  | [(a, 1)], 0 => (p.tys.lookup a).getD (if ((literal? a).getD 0) ≥ half * 2 then .mk "str" [] else unknown)
+  | [(a, 1)], 0 => (p.tys.lookup a).getD (if ((literal? a).getD 0) ≥ half * 2 then .mk "str" [] else if isProduct a then intT else unknown)
   | _, _ => if x.ts.isEmpty && x.k ≥ half then .mk "str" [] else intT
 def isInt (t : Ty) : Bool := t == intT || t == .mk "bool" []
 def known (t : Ty) : Bool := match t with | .mk "?" _ => false | _ => true
@@ -996,6 +1033,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let (p, x) ← arg p "%rdi"
       if (← read p "%rsi").lit? != some 1 || !p.hyps.contains s!"((F_tag {x.text}) = {(Sum.ofInt 1).text})" then
         let (p, x, y) ← two
+        if let some k := y.lit? then if k ≥ 0 then if let some a := thingAt x.text k.toNat then return ← answer p (.name a) (match tyOf p x with | .mk "list" [t] => t | _ => unknown)
         return ← answer p (.name s!"(F_lidx {x.text} {y.text})") (match tyOf p x with | .mk "list" [t] => t | _ => unknown)
       answer p (.name s!"(F_part_Cons_0 {x.text})") (partTy w "Cons" 0 (tyOf p x))
     | "ord_at" => let (p, x, y) ← two; answer p (.name s!"(F_ord (F_at {x.text} {y.text}))") intT
@@ -1035,9 +1073,9 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let some (n, t) := (match w.cx.effects.lookup f with | some (n, t) => some (n, t) | none => match w.cx.fns.find? (·.name == f) with
         | some g => some (g.params.length, g.ret)
         | none => match f with
-          | "f64_pow" | "f64_atan2" => (builtins.lookup f).map (2, ·)
+          | "f64_pow" | "f64_atan2" | "f64_str" => (builtins.lookup f).map (2, ·)
           | "count" | "str" | "__lume_text" | "chr" | "ord" | "toint" | "f64" | "f64_sqrt" | "f64_log" | "f64_log10" | "f64_exp" | "f64_abs" | "f64_sin" | "f64_cos" | "f64_floor" | "f64_ceil"
-          | "f64_round" | "f64_from_bits" | "f64_int" | "f64_bits" | "f64_is_nan" | "f64_str" => (builtins.lookup f).map (1, ·)
+          | "f64_round" | "f64_from_bits" | "f64_int" | "f64_bits" | "f64_is_nan" | "__lume_kind" => (builtins.lookup f).map (1, ·)
           | "__lume_rec_update" => some (2, unknown)
           | "at" => some (2, match ((readReg p "rdi").toOption.bind (plain p)).map (tyOf p) with | some (.mk "str" []) => .mk "str" [] | _ => unknown)
           | "contains" | "starts_with" | "ends_with" | "__lume_isty" => (builtins.lookup f).map (2, ·)
@@ -1196,7 +1234,7 @@ def reads (w : World) (f : String) : Nat :=
       -- `__tr_NAME_aK`: the function of a type with K things
       if let some n := (if f.startsWith "__tr_" then (f.splitOn "_a").getLast?.bind (·.toNat?) else none) then n else ([("__tr_show", 1), ("__lume_isty", 2), ("__tr_add", 2), ("__tr_sub", 2), ("__tr_mul", 2), ("__tr_div", 2), ("__tr_rem", 2), ("__tr_radd", 2), ("__tr_rsub", 2), ("__tr_rmul", 2), ("__tr_rdiv", 2), ("__tr_rrem", 2), ("__tr_eq", 2), ("__tr_cmp", 2), ("__tr_neg", 1), ("__lume_global_get", 1), ("__rt_wadd", 2), ("__rt_wmul", 2), ("__rt_wsub", 2), ("slicen", 4), ("toint", 1), ("addv", 2), ("__rt_sub", 2), ("__rt_mul", 2), ("__rt_div", 2), ("__rt_mod", 2), ("cmpv", 2), ("cmpvg", 2), ("eqv", 2), ("mkint", 1), ("alloc", 1), ("__lume_alloc_a", 1),
       ("count", 1), ("str", 1), ("__lume_text", 1), ("__lume_rec_update", 2), ("chr", 1), ("ord", 1), ("at", 2), ("lidx", 2), ("__tr_index", 2), ("ord_at", 2), ("slice", 3), ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("__lume_bool", 1),
-      ("__rt_cond", 0), ("__rt_recget_ic", 3), ("ctfail", 1), ("__rt_un2", 0), ("__rt_wipe_keep", 1), ("__lume_p_cu_try", 1), ("f64", 1), ("f64_sqrt", 1), ("f64_log", 1), ("f64_log10", 1), ("f64_exp", 1), ("f64_abs", 1), ("f64_sin", 1), ("f64_cos", 1), ("f64_floor", 1), ("f64_ceil", 1), ("f64_round", 1), ("f64_from_bits", 1), ("f64_int", 1), ("f64_bits", 1), ("f64_is_nan", 1), ("f64_str", 1), ("buf_new", 1), ("buf_len", 1), ("buf_addr", 1), ("os_sleep_ms", 1), ("f64_pow", 2), ("f64_atan2", 2), ("bit_and", 2), ("bit_or", 2), ("bit_xor", 2), ("bit_shl", 2), ("bit_shr", 2), ("buf_get", 2), ("buf_get_u64le", 2), ("buf_set", 3), ("buf_set_u64le", 3)].lookup f).getD 6
+      ("__rt_cond", 0), ("__rt_recget_ic", 3), ("ctfail", 1), ("__rt_un2", 0), ("__rt_wipe_keep", 1), ("__lume_p_cu_try", 1), ("f64", 1), ("f64_sqrt", 1), ("f64_log", 1), ("f64_log10", 1), ("f64_exp", 1), ("f64_abs", 1), ("f64_sin", 1), ("f64_cos", 1), ("f64_floor", 1), ("f64_ceil", 1), ("f64_round", 1), ("f64_from_bits", 1), ("f64_int", 1), ("f64_bits", 1), ("f64_is_nan", 1), ("f64_str", 2), ("__lume_kind", 1), ("buf_new", 1), ("buf_len", 1), ("buf_addr", 1), ("os_sleep_ms", 1), ("f64_pow", 2), ("f64_atan2", 2), ("bit_and", 2), ("bit_or", 2), ("bit_xor", 2), ("bit_shl", 2), ("bit_shr", 2), ("buf_get", 2), ("buf_get_u64le", 2), ("buf_set", 3), ("buf_set_u64le", 3)].lookup f).getD 6
 
 /-- Whether what is in a register is read from line `i` on, on some way, before something else is put in it. In doubt it is. -/
 def live (w : World) (c : Array Line) (i : Nat) (r : String) : Bool := Id.run do

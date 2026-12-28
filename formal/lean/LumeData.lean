@@ -1061,8 +1061,8 @@ def implsIn (ls : List String) : List (String × List String) := Id.run do
   return out
 /-- A loop over what may be of any kind asks first for its list (`__tr_itx`), and a text with a value in it how that is shown (`__tr_showf`), where the code does. -/
 partial def iterated (its shows : Bool) (e : E) : E := match e with
-  | .call "__lume_iter" [a] => let a := iterated its shows a; .call "__lume_iter" [if its && !(match a with | .call f _ => listGivers.contains f | _ => false) then .call "__tr_itx" [a] else a]
-  | .call "__lume_text" [a] => let a := iterated its shows a; .call "__lume_text" [if shows then .call "__tr_showf" [a] else a]
+  | .call "__lume_iter" [a] => let a := iterated its shows a; .call "__lume_iter" [if its && !(match a with | .call f _ => f == "__tr_itx" || listGivers.contains f | _ => false) then .call "__tr_itx" [a] else a]
+  | .call "__lume_text" [a] => let a := iterated its shows a; .call "__lume_text" [if shows && !(a matches .call "__tr_showf" _) then .call "__tr_showf" [a] else a]
   | .call f l => .call f (l.map (iterated its shows))
   | .bin o a b => .bin o (iterated its shows a) (iterated its shows b)
   | .let_ v a b => .let_ v (iterated its shows a) (iterated its shows b)
@@ -1181,6 +1181,10 @@ def ofLoops (cs : List (String × Array Line)) (data : Data) (read : List Fun) (
     (l.toArray.qsort (at_ · < at_ ·)).toList.map fun g => (g.name, Except.ok g)).toArray
   inner.map fun (n, l) => (n, l.flatMap fun g => match fs.find? (·.1 == g.name), beside.lookup g.name with | some (_, .ok g), some m => m ++ [g] | _, _ => [g])
 
+/-- The same world, where a value with no type written is read as a number. How an order is asked for in the code (`turned`) is the same in both. -/
+def asNumbers (w : World) (plain_ : List Fun) (effects : List (String × Nat × Ty)) (fns : List Fun) : World :=
+  { w with cx := { turned := w.cx.turned, results := w.cx.results, types := w.cx.types, fns := plain_, plain := [], effects, made := w.cx.made }, fns }
+
 set_option maxHeartbeats 4000000 in
 elab "#lume_data" : command => do
   let some s ← liftIO (IO.getEnv "LUME_SRC") | logInfo "LUME_SRC and LUME_ASM name the source and the code"; return
@@ -1230,6 +1234,7 @@ elab "#lume_data" : command => do
   let data := dataOf asm fun l => l.startsWith ".Ls_" || l.startsWith "__r_" || l.startsWith "__cr_" || l.startsWith "__cl_"
   let read := fs.toList.filterMap fun (_, r) => match r with | .ok f => some f | .error _ => none
   let (fs, beside) := putAside cs data read fs
+  let beside := beside.map (askedIn cs)
   inner := ofLoops cs data read inner
   let beside := inner.map (fun (n, l) => (n, (beside.lookup n).getD [] ++ l)) ++ beside.filter fun (n, _) => (inner.lookup n).isNone
   let read := (fs.toList.filterMap fun (_, r) => match r with | .ok f => some f | .error _ => none) ++ beside.flatMap (·.2)
@@ -1237,6 +1242,10 @@ elab "#lume_data" : command => do
   let read₀ := read
   let every := (← liftIO (IO.getEnv "LUME_NUMBERS")).isNone
   let made := constants src ls
+  -- where the code asks for a place beyond them, the constants that are texts have a place too
+  let far := cs.any fun (_, c) => (List.range c.size).any fun k => match c[k]?, c[k + 1]? with
+    | some (.ins "movq" [n, "%rdi"]), some (.ins _ ["__lume_global_get"]) => (match lit? n with | some n => (n - 1) / 2 ≥ made.length | none => false) | _, _ => false
+  let made := if far then constants src ls true else made
   let read := inferred { types, fns := read₀, plain := [], every } read₀
   let fns := pure_ types read
   -- those made in a function that are of the state too
@@ -1255,7 +1264,7 @@ elab "#lume_data" : command => do
   -- the same world, where a value with no type written is read as a number in a sum and in a comparison of size: for what is not proven of every value
   let readN := inferred { types, fns := read₀, plain := [] } read₀
   let fnsN := pure_ types readN
-  let wN : World := { w with cx := { results := w.cx.results, types, fns := fnsN, plain := [], effects := made_ readN fnsN ++ effectsOf types src readN fnsN ls ++ drops, made }, fns := readN }
+  let wN : World := asNumbers w fnsN (made_ readN fnsN ++ effectsOf types src readN fnsN ls ++ drops) readN
   -- the claims shown so far, each with what it was shown from; each one speaks of all numbers and all functions, so it is of use for every function judged here
   let shown ← liftIO (IO.mkRef ({} : Std.HashMap T (List (List T))))
   let mut numbers := 0

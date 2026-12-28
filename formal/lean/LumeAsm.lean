@@ -2603,6 +2603,13 @@ partial def callsIn (t : String) : List (T × List T) := Id.run do
   for f in open_ do out := done_ out f t.endPos
   return out.toList.reverse
 
+/-- The thing at `k` of a list that is written out up to there. -/
+partial def thingAt (t : T) (k : Nat) : Option T :=
+  if !t.startsWith "(F_con_Cons " then none else
+  match (callsIn t).find? fun (f, xs) => t == s!"({f} {" ".intercalate xs})" with
+  | some (_, [a, b]) => if k == 0 then some a else thingAt b (k - 1)
+  | _ => none
+
 def judge (f : Fun) (arity : List (String × Nat)) (c : Array Line) : CommandElabM (Except String Nat) := do
   let regs := ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
   if f.params.length > 6 then return .error "not read: more than six parameters"

@@ -123,6 +123,8 @@ def decls (src : String) (ls : List String := tokens src) : List (String × Decl
     if w == "\n" then
       let c := cur.reverse
       let c := c.dropWhile fun w => ["pub", "priv", "unsafe"].contains w
+      -- `fn f[T](..)`: what stands for a type is no parameter
+      let c := if c[0]? == some "fn" && c[2]? == some "[" then c.take 2 ++ ((c.drop 2).dropWhile (· != "]")).drop 1 else c
       if c.head? == some "type" then if let .ok (d, _) := decl.run (c ++ ["\n"]) then out := d :: out
       cur := []
     else cur := w :: cur
@@ -430,7 +432,7 @@ def builtins : List (String × Ty) := [("count", intT), ("str", .mk "str" []), (
   ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("lidx", unknown), ("__lume_text", .mk "str" []), ("__lume_rec_update", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" []), ("__lume_isty", intT),
   ("chr", .mk "str" []), ("ord", intT), ("ord_at", intT), ("slicen", unknown), ("ctfail", unknown), ("toint", intT), ("f64", .mk "f64" []), ("f64_sqrt", .mk "f64" []), ("f64_pow", .mk "f64" []), ("f64_log", .mk "f64" []), ("f64_log10", .mk "f64" []), ("f64_exp", .mk "f64" []),
   ("f64_abs", .mk "f64" []), ("f64_sin", .mk "f64" []), ("f64_cos", .mk "f64" []), ("f64_floor", .mk "f64" []), ("f64_ceil", .mk "f64" []), ("f64_round", .mk "f64" []),
-  ("f64_atan2", .mk "f64" []), ("f64_from_bits", .mk "f64" []), ("f64_int", intT), ("f64_bits", intT), ("f64_is_nan", .mk "bool" []), ("f64_str", .mk "str" [])]
+  ("f64_atan2", .mk "f64" []), ("f64_from_bits", .mk "f64" []), ("f64_int", intT), ("f64_bits", intT), ("f64_is_nan", .mk "bool" []), ("f64_str", .mk "str" []), ("__lume_kind", intT)]
 
 /-- What is written so that it is true or false, and no number. -/
 partial def saysTruth (cx : Ctx) : E → Bool
@@ -673,10 +675,10 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | .code c t@(.mk n _) => match cx.types.lookup n with
           | some d => if d.fields.isEmpty then throw "a change of a value that is no record" else pure (← d.fields.mapM fun (f, _) => do return (f, ← fieldOf t c f), t)
           -- which fields it has is known only when it runs: the runtime makes the new one
-          | none => return (← many l).map fun (h, new) => (h, .code s!"(F___lume_rec_update {c} {codeOf (.recd new unknown)})" unknown)
+          | none => return (← many l env).map fun (h, new) => (h, .code s!"(F___lume_rec_update {c} {codeOf (.recd new unknown)})" unknown)
         | _ => throw "a change of a value that is no record"
       for (f, _) in l do if (old.lookup f).isNone then throw s!"the field {f}"
-      return (← many l).map fun (h, new) => (h, .recd (old.map fun (f, v) => (f, (new.lookup f).getD v)) t)
+      return (← many l env).map fun (h, new) => (h, .recd (old.map fun (f, v) => (f, (new.lookup f).getD v)) t)
   | .list l => do
     return (← many (l.map ("", ·))).map fun (h, l) => (h, l.foldr (fun (_, x) t => .con "Cons" [x, t] (listOf unknown)) (.con "Nil" [] (listOf unknown)))
   | .mtch e l => do each env (← eval cx deep env e) fun env x => arms env l x []
@@ -746,7 +748,7 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | _, _ =>
           let some t := builtins.lookup f | throw s!"the call {f}"
           let of (t : Ty) : V := if f == "lidx" then
-              valueOf cx (match t with | .mk "list" [t] => t | _ => unknown) s!"(F_lidx {" ".intercalate (xs.map codeOf)})"
+              valueOf cx (match t with | .mk "list" [t] => t | _ => unknown) (((match xs with | [x, .num k] => k.lit?.bind fun k => if k < 0 then none else thingAt (codeOf x) k.toNat | _ => none)).getD s!"(F_lidx {" ".intercalate (xs.map codeOf)})")
             else made f t
           return called [] (of (if f == "slice" || f == "lidx" then (match xs with | .code _ t :: _ => t | _ => t)
             -- a character of a text is a text
@@ -758,7 +760,7 @@ where
     | .code c t => match name c with | some (u, c) => [(h ++ [s!"({u} = {c})"], .code u t)] | none => [(h, v)]
     | .num s => match name s.text with | some (u, c) => if c.startsWith "(F_" then [(h ++ [s!"({u} = {c})"], .num (.name u))] else [(h, v)] | none => [(h, v)]
     | v => [(h, v)]
-  many (l : List (String × E)) : Except String (Ways (List (String × V))) := do
+  many (l : List (String × E)) (env : List (String × V) := env) : Except String (Ways (List (String × V))) := do
     let mut ways : Ways (List (String × V)) := [([], [])]
     for (f, a) in l do
       let old := ways
@@ -927,12 +929,12 @@ def callFacts (cx : Ctx) (calls : List (T × List T)) : Except String (List T) :
   return out
 
 /-- `const NAME = ..` of something that is no written number or text: made when the program begins, in the order of the file. -/
-def constants (src : String) (ls : List String := tokens src) : List String := Id.run do
+def constants (src : String) (ls : List String := tokens src) (texts : Bool := false) : List String := Id.run do
   let mut out := []; let mut cur : List String := []
   for w in ls ++ ["\n"] do
     if w == "\n" then
       match cur.reverse with
-      | "pub" :: "const" :: n :: "=" :: r | "priv" :: "const" :: n :: "=" :: r | "const" :: n :: "=" :: r => if r.length > 1 then out := n :: out
+      | "pub" :: "const" :: n :: "=" :: r | "priv" :: "const" :: n :: "=" :: r | "const" :: n :: "=" :: r => if r.length > 1 || texts && (r.headD "").startsWith "\"" then out := n :: out
       | "pub" :: "const" :: n :: ":" :: _ | "priv" :: "const" :: n :: ":" :: _ | "const" :: n :: ":" :: _ => out := n :: out
       | _ => pure ()
       cur := []
@@ -946,6 +948,8 @@ def headers (src : String) (ls : List String := tokens src) : List (String × Na
     if w == "\n" then
       let c := cur.reverse
       let c := c.dropWhile fun w => ["pub", "priv", "unsafe"].contains w
+      -- `fn f[T](..)`: what stands for a type is no parameter
+      let c := if c[0]? == some "fn" && c[2]? == some "[" then c.take 2 ++ ((c.drop 2).dropWhile (· != "]")).drop 1 else c
       if c.head? == some "fn" && c[2]? == some "(" then
         let mut d := 0; let mut n := 0; let mut any_ := false
         for x in c.drop 2 do

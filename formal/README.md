@@ -10,7 +10,7 @@ could repeat its mistakes. No build, installation or program needs it, and nothi
 | Certifier | Written in | Role | State |
 | --- | --- | --- | --- |
 | `lcert` | Lume | Lume's own kernel: checks every proof again | in use |
-| Lean 4 | outside | the judge from outside | works by hand with Lean 4.14.0. The whole library of Lume 1.3.0 (2026.51.35) is being judged with it; PARTIAL, see below |
+| Lean 4 | outside | the judge from outside | works by hand with Lean 4.14.0. The whole library of Lume 1.3.0 (2026.52.3) is being judged with it; PARTIAL, see below |
 
 ## What is in here
 
@@ -24,7 +24,7 @@ could repeat its mistakes. No build, installation or program needs it, and nothi
 | `lean/LumeFollow.lean` | New. The part of `LumeData.lean` that follows the code; `LumeData.lean` needs it. |
 | `lean/library_1.3.src` | New. The text of the library that `lumec` 1.3.0 puts in every program; `LUME_LIB` names it. |
 | `lean/build.sh`, `lean/judge.sh` | New. Make the certifier, and judge a program or some of its functions. |
-| `results_1.3.0_2026.51.35.tsv` | New. Every function of the 443 modules of the library: module, function, state, reason. |
+| `results_1.3.0_2026.52.3.tsv` | New. Every function of the 432 modules that have functions: module, function, state, reason. The one of 2026.51.35 is older and stays for comparison only. |
 | `lean/LumeRuntime.lean` | The arithmetic of the runtime, from its own code: `addv`, `__rt_sub`, `__rt_mul`, `__rt_div`, `__rt_mod`, `cmpv`, `eqv`, `mkint`, `rt_int`, `__rt_un2`, for every two whole numbers, small or in a box; and that they stop only where the result does not fit or the divisor is 0. |
 | `lean/LumeBytes.lean` | The assembler: takes the bytes of a program for Windows apart again and lays them beside the text of the machine code: every instruction, every address, every byte of data, every function of the system. |
 | `lean/LumeRules.lean` | The rules `lcert` uses are right: induction, termination, transition systems, arithmetic, reading and writing a store. |
@@ -61,7 +61,7 @@ One line for each step, in `formal/lean`, with Lean 4.14.0. Nothing is downloade
     # and more, deep, made, hidden, kept, secret; loops, lines, arena and wiped with bash judge.sh and these functions:
     #   loops sd_sobj,sd_wlist,sd_schema;  lines sm_put32;  arena arena_u8,arena_put_u64,arena_destroy;  wiped lcs_cut
     # each NAME.src with NAME.s is proven, but for what is named as left out; with each NAME_badN.s the function with the mistake is not proven
-    # secret: `use_secret` has to be left out. It is the mistake of `lumec` in section 1 of the next steps (`swp_newv`)
+    # secret: `use_secret` has to be left out: it is the code of `lumec` before 2026.52.3, with a mistake (`swp_newv`). secret.src with secret_52_3.s, the code of 2026.52.3: all 4 proven
     LUME_SRC=tests/ends.src LEAN_PATH=. lean LumeSource.lean                     # exit 0: the 6 `yes_` end, the 5 `no_` are not shown to
     LUME_SRC=tests/source.src LEAN_PATH=. lean LumeSource.lean                   # exit 1: 5 proven, 2 not proven, 1 EMPTY
     LUME_SRC=tests/source_types.src LEAN_PATH=. lean LumeSource.lean             # exit 1: 10 proven, 14 not proven (the `no_`), 4 left out (`next`, the `out_`)
@@ -92,21 +92,25 @@ This version is PARTIAL, and is here by order of the owner: the version of 2026-
 **Do not use the version of 2026-12-23.** It took an odd word and an even word to be only "not the same" where the code asks which of the two is larger, and could accept wrong code there. Its results for the machine code
 (2278 of 2325 functions of 2026.51.26) no longer count, and are not on this page any more. No code of `lumec` was found that makes use of that mistake.
 
-### The library of Lume 1.3.0, delivery 2026.51.35: 443 modules, 52095 functions
+### The library of Lume 1.3.0, delivery 2026.52.3: 52423 functions
 
-| State, 2026-12-27 18:58 | Functions |
+| State, 2026-12-28 00:47 | Functions |
 | --- | --- |
-| proven, for every value | 45711 |
-| proven for numbers: only when the values with no type are numbers | 2344 |
-| not proven | 1743 |
-| out of time: they are asked again with more | 1070 |
-| not judged yet | 1227 |
+| proven, for every value | 47924 |
+| proven for numbers: only when the values with no type are numbers | 2700 |
+| not proven | 288 |
+| out of time: they are asked again with more | 795 |
+| not judged yet | 716 |
 
-Of the 1743, 1217 have one reason: the call `cmpvg`, new in 1.3. The certifier reads it now, and they are being asked again. The 1227 not judged are in modules that are parts of the compiler and do not build alone (`own_flow` 959, `name_flow` 247, and four more).
-Each function is in `results_1.3.0_2026.51.35.tsv`. **Not proven is not wrong, and it is not covered either.** What is `not judged yet` has no judge from outside today.
+Each function is in `results_1.3.0_2026.52.3.tsv`. **Not proven is not wrong, and it is not covered either.** What is `not judged yet` has no judge from outside today.
+`own_flow` and `name_flow` are parts of the compiler and do not build alone: a function of them counts by what was found for it in `lumec.src`, where the same text is (1218 functions, marked in the table).
+A proof of an older delivery is kept for a function when the function, and all that its judgement looks at, is the same in the new one; the others are judged again.
 The run is made by several versions of the certifier, one after the other; the one on this page is the last. At the end what changed is judged again with one version only.
 
-The mistakes put in on purpose are refused: 108 runs over the texts in `lean/tests` give today what they gave before. In five functions of the new kinds of 1.3, 110 lines were changed one at a time: 88 refused, 22 accepted.
+What changed in the certifier since the version of 2026-12-27 18:58: how the parts of a record are ordered when it is given in parts; the state of the world while the fields of a changed record are worked out
+(it was read too early in the source, and right code was refused); the first things of a list that is written out; what `a > b` asks where values are numbers; `f64_str` with its digits. All of it was right code that was refused.
+
+The mistakes put in on purpose are refused: 115 runs over the texts in `lean/tests` and other samples give today what they gave before. In five functions of the new kinds of 1.3, 110 lines were changed one at a time: 88 refused, 22 accepted.
 Of the 22, 14 ask `alloc` for 2 more bytes, which does no harm; the other 8 are inside the question "are these two buffers the same one", see below.
 
 ### What is taken as given in 1.3, beyond what each file says at its top
