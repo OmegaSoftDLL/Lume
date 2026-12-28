@@ -250,6 +250,8 @@ partial def patText : P String := do
   return t
 /-- Such a word is a name for what lies there, and no pattern. -/
 def patPlain (x : String) : Bool := isName x && (x.get 0).isLower || x == "_" || (isName x && x.startsWith "_")
+/-- A pattern that is a name of its own takes the value; the name of a constructor is no value. -/
+def byName (p : String) : List String := if (p.get 0).isLower || p.startsWith "_" then [p] else []
 /-- The names that a pattern gives. -/
 def patVars (x : String) : List String := if patPlain x then [x] else (words x.toList "" #[]).toList.filter patPlain
 
@@ -492,6 +494,8 @@ partial def head : P E := do
     if isName n || n == "(" || n == "[" || n == "{" || n.startsWith "\"" then return ← head
   if t == "unsafe" then return ← atom
   if t == "fail" && !["(", ")", ",", "\n", ".", "==", "!=", "then", "else", "+", "=>", "]", "}"].contains (← peek) then return .call "@fail" [← expr]
+  -- `Some(y) => return y`: at the end of a function it is the value
+  if t == "return" && !["(", ")", ",", "\n", ".", "==", "!=", "then", "else", "+", "=>", "]", "}", "="].contains (← peek) then return .call "@return" [← expr]
   if (t.get 0).isDigit && !t.startsWith "0x" then if let some e ← scientific t then return e
   if t == "true" then return .tru true
   if t == "false" then return .tru false
@@ -668,13 +672,14 @@ partial def leaves (ok : String) : E → Except String E
     let (ps, e) ← steps_ e
     return wrap ps (.mtch e (← l.mapM fun (p, xs, b) => return (p, xs, ← leaves ok b)))
   | .call "@fail" [e] => return .call "Err" [← plain_ e]
+  | .call "@return" [e] => leaves ok e
   | .call "ctfail" l => return .call "ctfail" l
   | e => do let (ps, e) ← steps_ e; return wrap ps (.call ok [e])
 where
   wrap (ps : List (String × E × Bool)) (e : E) : E := ps.foldr (fun (n, a, t) e =>
     if t then .let_ n a (.ite (.call "__lume_bad" [.var n]) (.var n) (.let_ n (.call "__lume_val" [.var n]) e)) else .let_ n a e) e
   tries : E → Bool
-    | .call f l => f == "@try" || f == "@fail" || (!f.startsWith "@fn:" && l.any tries)
+    | .call f l => f == "@try" || f == "@fail" || f == "@return" || (!f.startsWith "@fn:" && l.any tries)
     | .bin _ a b | .let_ _ a b => tries a || tries b
     | .ite a b c => tries a || tries b || tries c
     | .not a | .field a _ => tries a
@@ -812,17 +817,17 @@ partial def block (ls : List (Nat × String)) : Option String := do
 where
   has (t w : String) : Bool := (t.splitOn w).length > 1
   /-- a condition on its own line: `if c`, with the block below it -/
-  isIf (t : String) (kids : List (Nat × String)) : Bool := (t.startsWith "if " || t.startsWith "elif ") && !hasThen t && !kids.isEmpty
+  isIf (t : String) (kids : List (Nat × String)) : Bool := (t.startsWith "if " || t.startsWith "elif " || t.startsWith "else if ") && !hasThen t && !kids.isEmpty
   returns (ls : List (Nat × String)) : Bool := match ls.head? with
     | none => false
     | some (b, _) => match (ls.filter (·.1 == b)).getLast? with | some (_, t) => t.startsWith "return " || t.startsWith "fail " | none => false
   /-- `if` with its `elif`s and its `else`: the conditions with their blocks, the block of the `else`, and what comes after -/
   chain (t : String) (kids : List (Nat × String)) (r : List (String × List (Nat × String))) :
       List (String × List (Nat × String)) × Option (List (Nat × String)) × List (String × List (Nat × String)) :=
-    let c := (if t.startsWith "elif " then t.drop 5 else t.drop 3).trim
+    let c := (if t.startsWith "elif " then t.drop 5 else if t.startsWith "else if " then t.drop 8 else t.drop 3).trim
     match r with
     | ("else", k) :: r => ([(c, kids)], some k, r)
-    | (u, k) :: r => if u.startsWith "elif " && isIf u k then let (l, e, r) := chain u k r; ((c, kids) :: l, e, r) else ([(c, kids)], none, (u, k) :: r)
+    | (u, k) :: r => if (u.startsWith "elif " || u.startsWith "else if ") && isIf u k then let (l, e, r) := chain u k r; ((c, kids) :: l, e, r) else ([(c, kids)], none, (u, k) :: r)
     | [] => ([(c, kids)], none, [])
   value (t : String) (kids : List (Nat × String)) : Option String :=
     if kids.isEmpty then some t
@@ -1297,9 +1302,21 @@ def nested (src : String) : String := Id.run do
   let indent (l : String) := (l.toList.takeWhile (· == ' ')).length
   -- the end of the last arm: where a bracket is closed that was opened before the `match`, it ends there, or at the comma before
   -- where the `match` is what comes after a `then`, it ends before the `else` of that `if`
-  let shut (l : String) (then_ : Bool := false) : String := Id.run do
+  -- what is opened in the lines of the arms before the last one, and not closed there, is closed in the last one and is not of the `match`
+  let left (ls : List String) : Int := Id.run do
+    let mut d : Int := 0
+    for l in ls do
+      let mut q := false; let mut esc := false
+      for c in l.toList do
+        if c == '"' && !esc then q := !q
+        esc := c == '\\' && !esc
+        if q then continue
+        if "([{".contains c then d := d + 1
+        if ")]}".contains c then d := d - 1
+    return max d 0
+  let shut (l : String) (then_ : Bool := false) (d₀ : Int := 0) : String := Id.run do
     let mut ifs := 0
-    let cs := l.toList.toArray; let mut d : Int := 0; let mut q := false; let mut esc := false; let mut comma := cs.size; let mut arm := false
+    let cs := l.toList.toArray; let mut d : Int := d₀; let mut q := false; let mut esc := false; let mut comma := cs.size; let mut arm := false
     for k in [0:cs.size] do
       let c := cs[k]!
       if c == '"' && !esc then q := !q
@@ -1340,7 +1357,7 @@ def nested (src : String) : String := Id.run do
         j := m
       if j == i || indent after == 0 || indent after ≥ indent l || (after.splitOn "=>").length < 2 || after.trim.startsWith "else" then continue
       ls := ls.set! i (before ++ " (match " ++ last)
-      ls := ls.set! j (shut (code ls[j]!))
+      ls := ls.set! j (shut (code ls[j]!) (d₀ := left (((List.range ls.size).drop (i + 1)).take (j - i - 1) |>.map fun m => code ls[m]!)))
       continue
     let mut j := i
     for m in [i+1:ls.size] do
@@ -1363,7 +1380,7 @@ def nested (src : String) : String := Id.run do
       if let some m := (List.range (j + 1 - i)).find? fun n => n > 0 && !(code ls[i + n]!).isEmpty && ends (code ls[i + n]!) then
         ls := ls.set! (i + m) (shut (code ls[i + m]!) true)
         continue
-    ls := ls.set! j (shut (code ls[j]!) (before.trimRight.endsWith " then"))
+    ls := ls.set! j (shut (code ls[j]!) (before.trimRight.endsWith " then") (left (((List.range ls.size).drop (i + 1)).take (j - i - 1) |>.map fun m => code ls[m]!)))
   return "\n".intercalate ls.toList
 
 /-- The functions of a file: each one read, or the reason why not. -/
@@ -1378,6 +1395,8 @@ def tokens (src : String) : List String := Id.run do
       if was then out := out.push l; continue
       -- `print x` on a line of its own
       let l := if l.startsWith " " && l.trimLeft.startsWith "print " && !(["=", "("].any ((l.trimLeft.drop 6).startsWith ·)) && !inText then "".pushn ' ' ((l.toList.takeWhile (· == ' ')).length) ++ "emit(__lume_text(" ++ (l.trimLeft.drop 6) ++ ") + \"\\n\")" else l
+      -- a note at the very left, between the arms of a `match`, ends nothing
+      let l := if l.startsWith "#" then " " ++ l else l
       out := out.push (if ["]", ")", "}", "\""].any (l.startsWith ·) || open_ && l.startsWith "let " then " " ++ l else l)
       if !(l.trimLeft.startsWith "#" || l.trim.isEmpty) then open_ := l.trimRight.endsWith " in" && l.startsWith " "
     return out.toList)
@@ -1472,7 +1491,7 @@ partial def tier (known : List String) (own : List String) (bound : List String)
   | .list l => .list (l.map (tier known own bound))
   | .rec_ l => .rec_ (l.map fun (f, e) => (f, tier known own bound e))
   | .upd e l => .upd (tier known own bound e) (l.map fun (f, e) => (f, tier known own bound e))
-  | .mtch e l => .mtch (tier known own bound e) (l.map fun (p, xs, e) => (p, xs, tier known own (p :: xs.flatMap patVars ++ bound) e))
+  | .mtch e l => .mtch (tier known own bound e) (l.map fun (p, xs, e) => (p, xs, tier known own (byName p ++ xs.flatMap patVars ++ bound) e))
   | e => e
 
 /-! ## Code as a value
@@ -1614,7 +1633,7 @@ partial def takes (l : List String) : E → List String
   | .list xs => xs.flatMap (takes l)
   | .rec_ xs => xs.flatMap fun (_, e) => takes l e
   | .upd e xs => takes l e ++ xs.flatMap fun (_, e) => takes l e
-  | .mtch e arms => takes l e ++ arms.flatMap fun (p, xs, b) => takes (l.filter fun x => !(p :: xs.flatMap patVars).contains x) b
+  | .mtch e arms => takes l e ++ arms.flatMap fun (p, xs, b) => takes (l.filter fun x => !(byName p ++ xs.flatMap patVars).contains x) b
 where takesCall (l : List String) (f : String) (xs : List E) : List String :=
   let own := if f.startsWith "@fn:" || f.startsWith "@for" then (f.dropWhile (· != ':')).drop 1 |>.splitOn "," else []
   if f.startsWith "@for" then xs.dropLast.flatMap (takes l) ++ takes (l.filter (!own.contains ·)) (xs.getLastD (.num 0))
@@ -1631,7 +1650,7 @@ partial def fromEnv (l : List String) : E → E
   | .list xs => .list (xs.map (fromEnv l))
   | .rec_ xs => .rec_ (xs.map fun (f, e) => (f, fromEnv l e))
   | .upd e xs => .upd (fromEnv l e) (xs.map fun (f, e) => (f, fromEnv l e))
-  | .mtch e arms => .mtch (fromEnv l e) (arms.map fun (p, xs, b) => (p, xs, fromEnv (l.filter fun x => !(p :: xs.flatMap patVars).contains x) b))
+  | .mtch e arms => .mtch (fromEnv l e) (arms.map fun (p, xs, b) => (p, xs, fromEnv (l.filter fun x => !(byName p ++ xs.flatMap patVars).contains x) b))
   | e => e
 
 /-- The functions taken out so far, the last one first: those written here, and those of the program that are used as a value. -/
@@ -1663,7 +1682,7 @@ partial def lift (own : String → Option Nat) (first : Nat) (env : List String)
   | .list xs => return .list (← xs.mapM (lift own first env))
   | .rec_ xs => return .rec_ (← xs.mapM fun (f, e) => return (f, ← lift own first env e))
   | .upd e xs => return .upd (← lift own first env e) (← xs.mapM fun (f, e) => return (f, ← lift own first env e))
-  | .mtch e arms => return .mtch (← lift own first env e) (← arms.mapM fun (p, xs, b) => return (p, xs, ← lift own first (p :: xs.flatMap patVars ++ env) b))
+  | .mtch e arms => return .mtch (← lift own first env e) (← arms.mapM fun (p, xs, b) => return (p, xs, ← lift own first (byName p ++ xs.flatMap patVars ++ env) b))
   | e => return e
 where made (n : Nat) (l : List String) : E := .rec_ [("__env", .rec_ (l.map fun x => (x, .var x))), ("__fn_id", .num n)]
 
@@ -1702,7 +1721,7 @@ partial def outOf (called : Nat → String) (env : List String) : E → O E
   | .list xs => return .list (← xs.mapM (outOf called env))
   | .rec_ xs => return .rec_ (← xs.mapM fun (f, e) => return (f, ← outOf called env e))
   | .upd e xs => return .upd (← outOf called env e) (← xs.mapM fun (f, e) => return (f, ← outOf called env e))
-  | .mtch e arms => return .mtch (← outOf called env e) (← arms.mapM fun (p, xs, b) => return (p, xs, ← outOf called (p :: xs.flatMap patVars ++ env) b))
+  | .mtch e arms => return .mtch (← outOf called env e) (← arms.mapM fun (p, xs, b) => return (p, xs, ← outOf called (byName p ++ xs.flatMap patVars ++ env) b))
   | e => return e
 where
   put_ (n : String) (ps : List String) (b : E) : O Unit :=

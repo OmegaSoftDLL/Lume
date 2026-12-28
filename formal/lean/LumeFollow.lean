@@ -309,7 +309,7 @@ where
     let as_ := recs.map fun k => (k, given k)
     -- a record that is only ever given in parts has no shape in the code
     let can := can ++ ((f.params.zip (List.range f.params.length)).flatMap fun (x, k) => let used := (fieldsOf x f.body).eraseDups
-      if used.isEmpty then [] else (given k).filterMap fun fs => if fs.length ≥ 2 && used.all fs.contains && !can.any (fun (k', l, _) => k' == k && fieldsAt l == fs) then some (k, "#" ++ ",".intercalate fs, fs.length - 1) else none)
+      (given k).filterMap fun fs => if (fs.length ≥ 2 || (fs.length == 1 && more == 0)) && used.all fs.contains && !can.any (fun (k', l, _) => k' == k && fieldsAt l == fs) then some (k, "#" ++ ",".intercalate fs, fs.length - 1) else none)
     let (can₁, can₂) := can.partition fun (k, l, _) => ((as_.lookup k).getD []).contains (fieldsAt l)
     let known := can₁.map (·.1)
     let can₃ := can₁ ++ can₂
@@ -317,6 +317,8 @@ where
     -- of a parameter that the source gives a record, only that record
     let can₄ := can₁ ++ can₂.filter fun (k, _, _) => !known.contains k
     if let some r := can₄.findSome? fun g => (can₄.find? fun g' => g.1 < g'.1 && g.2.2 + g'.2.2 == more && fits [g, g']).map fun g' => (n, [(g.1, g.2.1), (g'.1, g'.2.1)]) then return r
+    -- nothing of it is read here: it only goes on to others, and the source says which record is given
+    if reads.isEmpty then if let some (k, l, _) := can₁.find? (·.2.2 == more) then return (n, [(k, l)])
     match ((can.filter fun (_, _, m) => m == more).toArray.qsort fun (k, _, m) (k', _, m') => score k m < score k' m').toList.head? with
     | some (k, l, _) => some (n, [(k, l)])
     | none => can.findSome? fun (k, l, m) => (can.find? fun (k', _, m') => k < k' && m + m' == more).map fun (k', l', _) => (n, [(k, l), (k', l')])
@@ -643,6 +645,8 @@ def hidden (p : Path) (op : String) (more : List String) : R Next := do
     let some k := lit? n | throw "a hidden shift"
     if k < 1 || k > 62 then throw "a hidden shift"
     let v := x.scale (2 ^ k.toNat)
+    -- of a written number it is worked out
+    if let some m := x.lit? then if m ≥ 0 && m * 2 ^ k.toNat < 4611686018427387904 then return ← give p v false
     named { p with need := p.need ++ [smallT v.text] } s!"(F_bit_shl {whole p x} {(Sum.ofInt k).text})" (-top - 1) top [s!"(@ = {v.text})"]
   | _, _ =>
     let y ← num "%rcx"
@@ -1659,6 +1663,8 @@ def join (w : World) (c : Array Line) (i : Nat) (alive : Int → Bool) (later : 
       -- on one of the two the sum was made as of numbers: that is what `F_plus` is, of two numbers
       let plus? (v : Sum) : Option T := (nameOf v).bind fun t => if ofOp.any fun (_, n) => t.startsWith s!"(F_{n} " then (callsIn t).getLast?.bind fun (f, xs) => opFact f xs else none
       for (a, s, v) in [(p, u, v), (q, v, u)] do
+        -- a written number is what a comparison leaves behind, not a sum that was made
+        if s.lit?.isSome then continue
         if let some is := plus? v then
           let same := s!"({s.text} = {v.text})"
           -- a claim, so nothing is taken on trust here but what `F_plus` is
