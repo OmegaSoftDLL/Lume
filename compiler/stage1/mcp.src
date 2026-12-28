@@ -1,0 +1,92 @@
+## mcp.src -- serve the tools of a program to an agent over the Model Context Protocol (`use std/mcp`).
+## The protocol is JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`, and notifications, which get no answer. The versions
+## 2025-06-18, 2025-03-26 and 2024-11-05 are answered as the client asks; another one gets 2025-06-18. Nothing is sent that was not asked.
+##   mcp_tool(name, description, schema, run) -> a tool. `schema` is the JSON Schema of its arguments as text ("" for an object of any
+##                                    members); `run` is `fn(args) => text`, args the JSON value of `arguments` (std/json reads it).
+##                                    A failure of `run` is the answer of the call with `isError` true and the message: the server goes on.
+##   mcp_server(name, version, tools) -> a server (tools: a list)
+##   mcp_handle(server, text) -> str  one message of the client (a request, a notification, or a list of them) to the text of the answer;
+##                                    "" when nothing is to be answered. A text that is not JSON is answered with the error -32700.
+##   mcp_serve_stdio(server) -> int   the transport of the standard input and output: one message a line, until the input ends; answers
+##                                    how many messages it took. Nothing else may be printed by the program meanwhile.
+##   mcp_http(server, body) -> {status, content_type, body}   the transport of HTTP for one POST: 200 with the answer, 202 with no body
+##                                    for notifications. A route of std/httpd gives it the body of the request and sends this back.
+use json
+use failure
+use testing
+
+fn mcp_tool(name, description, schema, run) = let p = json_parse(if schema == "" then "{{\"type\":\"object\"}}" else schema) in {name: name, description: description, schema: (if p.ok and (p.value).k == "obj" then p.value else jv_obj(Cons(jv_field("type", jv_str("object")), Nil))), run: run}
+fn mcp_server(name, version, tools) = {name: name, version: version, tools: tools}
+
+fn mc_obj2(k1, v1, k2, v2) = jv_obj(Cons(jv_field(k1, v1), Cons(jv_field(k2, v2), Nil)))
+fn mc_ok(id, result) = jv_obj(Cons(jv_field("jsonrpc", jv_str("2.0")), Cons(jv_field("id", id), Cons(jv_field("result", result), Nil))))
+fn mc_err(id, code, message) = jv_obj(Cons(jv_field("jsonrpc", jv_str("2.0")), Cons(jv_field("id", id), Cons(jv_field("error", mc_obj2("code", jv_int(code), "message", jv_str(message))), Nil))))
+fn mc_tools(ts) = match ts
+    Nil        => Nil
+    Cons(t, r) => Cons(jv_obj(Cons(jv_field("name", jv_str(t.name)), Cons(jv_field("description", jv_str(t.description)), Cons(jv_field("inputSchema", t.schema), Nil)))), mc_tools(r))
+fn mc_find(ts, name) = match ts
+    Nil        => Nil
+    Cons(t, r) => if t.name == name then Cons(t, Nil) else mc_find(r, name)
+fn mc_version(asked) = if asked == "2025-06-18" or asked == "2025-03-26" or asked == "2024-11-05" then asked else "2025-06-18"
+fn mc_init(sv, id, params) = mc_ok(id, jv_obj(Cons(jv_field("protocolVersion", jv_str(mc_version(json_str(json_get(params, "protocolVersion"))))), Cons(jv_field("capabilities", jv_obj(Cons(jv_field("tools", jv_obj(Nil)), Nil))), Cons(jv_field("serverInfo", mc_obj2("name", jv_str(sv.name), "version", jv_str(sv.version))), Nil)))))
+fn mc_text(text, bad) = mc_obj2("content", jv_arr(Cons(mc_obj2("type", jv_str("text"), "text", jv_str(text)), Nil)), "isError", jv_bool(bad))
+fn mc_call(sv, id, params) = match mc_find(sv.tools, json_str(json_get(params, "name")))
+    Nil        => mc_err(id, 0 - 32602, "no tool is named '" + json_str(json_get(params, "name")) + "'")
+    Cons(t, r) =>
+        let a = json_get(params, "arguments") in
+        let args = (if a.k == "obj" then a else jv_obj(Nil)) in
+        let x = failure_take(fn() => (t.run)(args)) in
+        mc_ok(id, if x.ok then mc_text(str(x.value), false) else mc_text(x.err, true))
+## one message: {has, value}; has false for a notification
+fn mc_one(sv, v) =
+    if v.k != "obj" or json_str(json_get(v, "jsonrpc")) != "2.0" or (json_get(v, "method")).k != "str" then {has: true, value: mc_err(jv_null(), 0 - 32600, "not a request of JSON-RPC 2.0")}
+    else if json_has(v, "id") == false then {has: false, value: jv_null()}
+    else
+        let id = json_get(v, "id") in
+        let m = json_str(json_get(v, "method")) in
+        let p = json_get(v, "params") in
+        {has: true, value: (if m == "initialize" then mc_init(sv, id, p) else if m == "ping" then mc_ok(id, jv_obj(Nil)) else if m == "tools/list" then mc_ok(id, jv_obj(Cons(jv_field("tools", jv_arr(mc_tools(sv.tools))), Nil))) else if m == "tools/call" then mc_call(sv, id, p) else mc_err(id, 0 - 32601, "no method '" + m + "'"))}
+fn mc_many(sv, xs) = match xs
+    Nil        => Nil
+    Cons(v, r) => let o = mc_one(sv, v) in if o.has then Cons(o.value, mc_many(sv, r)) else mc_many(sv, r)
+fn mc_nil(xs) = match xs
+    Nil        => true
+    Cons(h, t) => false
+fn mcp_handle(sv, text) =
+    let p = json_parse(text) in
+    if p.ok == false then json_write(mc_err(jv_null(), 0 - 32700, "not JSON: " + p.err))
+    else if (p.value).k == "arr" then
+        (if mc_nil((p.value).items) then json_write(mc_err(jv_null(), 0 - 32600, "an empty list of requests")) else let outs = mc_many(sv, (p.value).items) in if mc_nil(outs) then "" else json_write(jv_arr(outs)))
+    else let o = mc_one(sv, p.value) in if o.has then json_write(o.value) else ""
+fn mcp_http(sv, body) = let out = mcp_handle(sv, body) in if out == "" then {status: 202, content_type: "", body: ""} else {status: 200, content_type: "application/json", body: out}
+
+## a line of the input, its bytes as they came: {line, end}; end true when the input is over
+fn mc_grow(b, n) = if n < buf_len(b) then b else buf_copy(buf_new(buf_len(b) * 2), 0, b, 0, n)
+fn mc_line(next, b, n) =
+    let c = next() in
+    if c < 0 then {line: buf_to_str(b, 0, n), end: true}
+    else if c == 10 then {line: buf_to_str(b, 0, if n > 0 and buf_get(b, n - 1) == 13 then n - 1 else n), end: false}
+    else let g = mc_grow(b, n) in mc_line(next, buf_set(g, n, c), n + 1)
+fn mc_loop(sv, next, out, k) =
+    let l = mc_line(next, buf_new(4096), 0) in
+    let a = (if l.line == "" then "" else mcp_handle(sv, l.line)) in
+    let w = (if a == "" then 0 else out(a + "\n")) in
+    let k2 = (if l.line == "" then k else k + 1) in
+    if l.end then k2 else mc_loop(sv, next, out, k2)
+fn mcp_serve_stdio(sv) = mc_loop(sv, fn() => io_read_byte(), fn(t) => os_fd_write(1, t), 0)
+
+fn mc_t_sv() = mcp_server("shop", "1.0", [mcp_tool("add", "the sum of a and b", "{{\"type\":\"object\",\"properties\":{{\"a\":{{\"type\":\"integer\"}},\"b\":{{\"type\":\"integer\"}}}}}}", fn(a) => str(json_int(json_get(a, "a")) + json_int(json_get(a, "b")))), mcp_tool("stop", "always fails", "", fn(a) => ctfail("the tool stopped\n"))])
+fn mc_t(text) = json_parse(mcp_handle(mc_t_sv(), text))
+fn test_mcp_initialize_answers_the_version_asked() = let r = mc_t("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"c\",\"version\":\"1\"}}}}}}") in r.ok and json_str(json_pointer(r.value, "/result/protocolVersion")) == "2024-11-05" and json_str(json_pointer(r.value, "/result/serverInfo/name")) == "shop" and json_has(json_pointer(r.value, "/result/capabilities"), "tools") and json_int(json_get(r.value, "id")) == 1 and json_str(json_pointer((mc_t("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"1999-01-01\"}}}}")).value, "/result/protocolVersion")) == "2025-06-18"
+fn test_mcp_the_list_of_tools() = let r = mc_t("{{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\"}}") in json_len(json_pointer(r.value, "/result/tools")) == 2 and json_str(json_pointer(r.value, "/result/tools/0/name")) == "add" and json_str(json_pointer(r.value, "/result/tools/0/inputSchema/properties/a/type")) == "integer" and json_str(json_pointer(r.value, "/result/tools/1/inputSchema/type")) == "object" and json_str(json_get(r.value, "id")) == "x"
+fn test_mcp_a_call_and_a_tool_that_fails() = let r = mc_t("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"add\",\"arguments\":{{\"a\":40,\"b\":2}}}}}}") in let f = mc_t("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"stop\"}}}}") in json_str(json_pointer(r.value, "/result/content/0/text")) == "42" and json_bool(json_pointer(r.value, "/result/isError")) == false and json_bool(json_pointer(f.value, "/result/isError")) and json_str(json_pointer(f.value, "/result/content/0/text")) == "the tool stopped"
+fn test_mcp_what_is_refused() = json_int(json_pointer((mc_t("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"none\"}}}}")).value, "/error/code")) == 0 - 32602 and json_int(json_pointer((mc_t("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}}")).value, "/error/code")) == 0 - 32601 and json_int(json_pointer((mc_t("not json")).value, "/error/code")) == 0 - 32700 and json_int(json_pointer((mc_t("{{\"id\":7,\"method\":\"ping\"}}")).value, "/error/code")) == 0 - 32600 and json_int(json_pointer((mc_t("[]")).value, "/error/code")) == 0 - 32600
+fn test_mcp_a_notification_gets_no_answer() = mcp_handle(mc_t_sv(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}") == "" and (mcp_http(mc_t_sv(), "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}")).status == 202 and (mcp_http(mc_t_sv(), "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}")).status == 200 and json_len((mc_t("[{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}},{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}},{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}]")).value) == 2
+## the transport of lines, fed from a text: three lines (one empty, one with \r), the last without a line break
+fn mc_t_feed(text, at) = fn() => let i = buf_get_u64le(at, 0) in if i >= count(text) then 0 - 1 else let z = buf_set_u64le(at, 0, i + 1) in ord_at(text, i)
+fn mc_t_keep(into) = fn(t) => let n = buf_get_u64le(into, 0) in let z = buf_set_u64le(buf_copy(into, 8 + n, buf_from_str(t), 0, count(t)), 0, n + count(t)) in 1
+fn test_mcp_the_lines_of_the_standard_input() =
+    let text = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}\r\n\n{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}" in
+    let into = buf_new(4096) in
+    let k = mc_loop(mc_t_sv(), mc_t_feed(text, buf_new(8)), mc_t_keep(into), 0) in
+    k == 3 and buf_to_str(into, 8, buf_get_u64le(into, 0)) == "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{}}}}\n"

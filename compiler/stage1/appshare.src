@@ -1,0 +1,88 @@
+## appshare.src -- let the application containers of Windows read a folder (`use std/appshare`).
+## A program that std/confine runs on Windows lives in an application container, and a container reads only the folders that say so:
+## Windows and Program Files do, a folder of a user does not. One row in the list of who may open the folder, written once by its
+## owner, lets every container read and run what is in it (never write): what `icacls FOLDER /grant *S-1-15-2-1:(OI)(CI)RX` does.
+## An installation of Lume is given this way, so that a confined `lume check` reads the compiler and writes only in its box.
+##   app_share(folder) -> str     "" when the row is there now (also when it was there before), else why not. On Linux and macOS: "",
+##                                nothing is to be done there (std/confine gives a program the tree it was installed in)
+##   app_shared(folder) -> bool   true when the folder has that row of its own or from the folder above (Linux and macOS: true)
+## The rows that are in the list stay as they are. Only the owner of the folder, or an administrator, may add one.
+use winsys
+use testing
+
+fn aps_win() = os_platform() == "windows"
+fn aps_put32(b, o, v) = buf_set(buf_set(buf_set(buf_set(b, o, v % 256), o + 1, (v / 256) % 256), o + 2, (v / 65536) % 256), o + 3, (v / 16777216) % 256)
+fn aps_free(p) = if p == 0 then 0 else (unsafe ws_call("kernel32.dll", "LocalFree", [p]))
+## the group of every application container, as Windows keeps it: its address, 0 when it cannot be made (to be freed with aps_free)
+fn aps_sid() =
+    let w = ws_wstr("S-1-15-2-1") in
+    let p = buf_new(8) in
+    let r = (unsafe ws_call("advapi32.dll", "ConvertStringSidToSidW", [buf_addr(w), buf_addr(p)])) in
+    if r == 0 or buf_len(w) == 0 then 0 else buf_get_u64le(p, 0)
+## read and run (0x1200a9), for the folder, the folders in it and their files
+fn aps_row(path, sid) =
+    let w = ws_wstr(path) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    if g != 0 or buf_len(w) == 0 then
+        0
+    else
+        let ea = buf_set_u64le(aps_put32(aps_put32(aps_put32(buf_new(48), 0, 1179817), 4, 1), 8, 3), 40, sid) in
+        let pn = buf_new(8) in
+        let s = (unsafe ws_call("advapi32.dll", "SetEntriesInAclW", [1, buf_addr(ea), buf_get_u64le(pd, 0), buf_addr(pn)])) in
+        let r = (if s != 0 then 1 else (unsafe ws_call("advapi32.dll", "SetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_get_u64le(pn, 0), 0]))) in
+        let z = aps_free(buf_get_u64le(psd, 0)) + (if s == 0 then aps_free(buf_get_u64le(pn, 0)) else 0) in
+        if buf_len(ea) == 48 and s == 0 and r == 0 then 1 else 0
+## the rows of the list, one by one: one that allows (kind 0), for that group, with all of read and run
+fn aps_at(addr, n) = let b = buf_new(n) in let z = (unsafe ws_call("kernel32.dll", "RtlMoveMemory", [buf_addr(b), addr, n])) in b
+fn aps_rows(acl, sid, i, n) =
+    if i >= n then false
+    else
+        let pa = buf_new(8) in
+        let g = (unsafe ws_call("advapi32.dll", "GetAce", [acl, i, buf_addr(pa)])) in
+        let a = buf_get_u64le(pa, 0) in
+        if g == 0 or a == 0 then false
+        else
+            let h = aps_at(a, 8) in
+            let mask = buf_get(h, 4) + buf_get(h, 5) * 256 + buf_get(h, 6) * 65536 + buf_get(h, 7) * 16777216 in
+            let all = (mask / 1048576) % 2 == 1 and (mask / 131072) % 2 == 1 and (mask / 128) % 2 == 1 and (mask / 32) % 2 == 1 and (mask / 8) % 2 == 1 and mask % 2 == 1 in
+            let gen = (mask / 268435456) % 2 == 1 or ((mask / 536870912) % 2 == 1 and (mask / 2147483648) % 2 == 1) in
+            if buf_get(h, 0) == 0 and (buf_get(h, 1) / 8) % 2 == 0 and (all or gen) and (unsafe ws_call("advapi32.dll", "EqualSid", [a + 8, sid])) != 0 then true
+            else aps_rows(acl, sid, i + 1, n)
+fn aps_has(path, sid) =
+    let w = ws_wstr(path) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    if g != 0 or buf_len(w) == 0 then false
+    else
+        let acl = buf_get_u64le(pd, 0) in
+        let n = (if acl == 0 then 0 else let h = aps_at(acl, 8) in buf_get(h, 4) + buf_get(h, 5) * 256) in
+        let yes = aps_rows(acl, sid, 0, n) in
+        let z = aps_free(buf_get_u64le(psd, 0)) in
+        yes
+fn app_shared(folder) = if not aps_win() then true else let sid = aps_sid() in if sid == 0 then false else let y = aps_has(folder, sid) in let z = aps_free(sid) in y
+fn app_share(folder) =
+    if not aps_win() then ""
+    else if fs_path_exists(folder) != 1 then "no folder " + folder
+    else
+        let sid = aps_sid() in
+        if sid == 0 then "the group of the application containers is not known to this Windows"
+        else
+            let had = aps_has(folder, sid) in
+            let r = (if had then 1 else aps_row(folder, sid)) in
+            let z = aps_free(sid) in
+            if r == 1 then "" else "cannot change who opens " + folder + " (only its owner or an administrator may); the same by hand: icacls " + chr(34) + folder + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX"
+
+fn aps_t_dir() = let d = (if aps_win() then os_getenv("TEMP") else "/tmp") + "/lume-appshare-" + str(os_getpid()) in let z = fs_mkdir(d) in d
+fn test_appshare_a_folder_is_given_once_and_seen() =
+    let d = aps_t_dir() in
+    let z = fs_mkdir(d + "/in") + fs_write_sync(d + "/in/f.txt", "x") in
+    let before = app_shared(d) in
+    let e = app_share(d) in
+    let after = app_shared(d) and app_shared(d + "/in") and app_shared(d + "/in/f.txt") in
+    let again = app_share(d) in
+    let c = fs_remove(d + "/in/f.txt") + fs_rmdir(d + "/in") + fs_rmdir(d) in
+    if aps_win() then before == false and e == "" and after and again == "" else before and e == "" and after
+fn test_appshare_a_folder_that_is_not_there() = if aps_win() then app_share("C:/no-such-folder-of-lume-9") != "" and app_shared("C:/no-such-folder-of-lume-9") == false else app_share("/no-such") == ""

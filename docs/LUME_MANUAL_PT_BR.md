@@ -755,7 +755,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   raiz da instalacao): para uma instalacao que nao pode ser escrita, ou um comando rodado dentro de uma caixa. A pasta
   e criada quando nao existe. Sem a variavel, uma instalacao em que este usuario nao pode escrever manda o trabalho
   para `lume-cache` na pasta temporaria do usuario (TMPDIR, TEMP, depois HOME). Dentro de uma caixa do `std/confine`:
-  `{confine_limits(ms) with read: [INSTALACAO]}`, no Linux, no macOS e no Windows.
+  o compilador roda com os limites simples: `confine_run_in(box, lume, ["check", arquivo], "", confine_limits(ms))`. A
+  instalacao e lida por todas as caixas e escrita por nenhuma; o trabalho vai para a caixa. No Windows a instalacao deixa
+  os conteineres de aplicativo lerem o compilador (`lume self share` faz isso numa instalacao anterior a 2026.52.5).
 - `LUME_CACHE_MAX=<bytes>` (ou `512M`, `2G`; 2G quando nao dito; 0: sem limite) e o tamanho do cache dos comandos.
   No maximo uma vez a cada seis horas, quando um programa e guardado, as entradas mais antigas saem ate caber (14
   dias, 3 dias, 1 dia, 1 hora), e tambem o que `lume run`, `lume test`, `lume verify` e `--watch` deixaram na pasta
@@ -2354,6 +2356,7 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          checkout. LUME_INSTALL_WAIT: segundos de espera pelos comandos que rodam da
                                          pasta (600), ou `no`.
   lume self verify                       Confere uma instalacao com o MANIFEST.sha256 dela, sem programa de fora.
+  lume self share                        Windows: deixa os conteineres de aplicativo lerem o compilador, para o std/confine rodar o lume numa caixa.
                                          Num checkout de fontes responde `sha256 mismatch` para o driver: nao investigado.
                                          `native_installer --user --prefix <pasta>` faz o pacote e o coloca no lugar.
   lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
@@ -2979,7 +2982,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal] [-- arguments-of-the-test-programs]    [research]
-  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
+  lume self <status|verify|update|share|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [tested]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [tested]

@@ -776,7 +776,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     under the root of the installation): for an installation that cannot be written, or a command run inside a box.
     The folder is made when it is not there. Without the variable, an installation this user cannot write in sends
     the work to `lume-cache` in the temporary folder of the user (TMPDIR, TEMP, then HOME). Inside a box of
-    `std/confine`: `{confine_limits(ms) with read: [INSTALLATION]}`, on Linux, macOS and Windows.
+    `std/confine` the compiler runs with the plain limits: `confine_run_in(box, lume, ["check", file], "", confine_limits(ms))`.
+    The installation is read by every box and written by none; the work goes to the box. On Windows an install lets the
+    application containers read the compiler (`lume self share` does it for an installation made before 2026.52.5).
   - `LUME_CACHE_MAX=<bytes>` (or `512M`, `2G`; 2G when not said; 0: no limit) is the size of the cache of the
     commands. At most once in six hours, when a program is kept, the oldest entries go until it fits (14 days,
     3 days, 1 day, 1 hour), and so does what `lume run`, `lume test`, `lume verify` and `--watch` left in the
@@ -2360,6 +2362,7 @@ of the class, then the methods by their place in the interface.
                                          scripts/install.src of a checkout. LUME_INSTALL_WAIT: seconds to wait for
                                          commands that run from the folder (600), or `no`.
   lume self verify                       Checks an installation against its MANIFEST.sha256, with no outside program.
+  lume self share                        Windows: lets the application containers read the compiler, so that std/confine can run lume in a box.
                                          In a source checkout it answers `sha256 mismatch` for the driver: not looked into.
                                          `native_installer --user --prefix <dir>` makes the package and puts it in place.
   lume db new <name>                     Writes the next file of the folder `migrations` (--dir=): NNNN_name.sql
@@ -2987,7 +2990,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal] [-- arguments-of-the-test-programs]    [research]
-  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
+  lume self <status|verify|update|share|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [tested]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [tested]

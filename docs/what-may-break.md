@@ -4,6 +4,12 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.5
+
+- Windows: an install adds one row to the list of who may open `bin`, `build/bin`, `compiler` and `stdlib` of the installation: the application containers may read and run what is there (never write). It is what lets a program run by `std/confine` be `lume` itself. To take it away: `icacls FOLDER /remove *S-1-15-2-1`.
+- `std/regex`: nothing changes for a program that does not ask for a limit; `re_check`, `re_search_max` and its sisters are new names of the module.
+- New modules of the library: `failure`, `mcp`, `appshare`. A program with a module of its own of one of these names keeps its own (a file beside the program comes first).
+
 ## 2026.52.4
 
 - A law about a function that branches on a truth value may be `proven` where it was `runtime_checked`; a false one gets its counterexample or stays `runtime_checked`. Nothing that passed fails.
