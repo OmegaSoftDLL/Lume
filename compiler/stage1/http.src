@@ -9,7 +9,9 @@
 ##   http_request_policy(method, url, headers, body, policy)     the same under a policy:
 ##   http_policy(ms, max_bytes, transport) max_bytes: the largest answer accepted, on the wire and after gzip (0: no
 ##                                         limit); transport: "https" (every hop, redirects included, must be https),
-##                                         "https+loopback" (plain http only to 127.0.0.1, ::1 or localhost) or "any"
+##                                         "https+loopback" (plain http only to 127.0.0.1, ::1 or localhost), "https+public" (https only, and only to
+##                                         a public address: the name is asked once, an address of this machine or of a network inside is refused
+##                                         before any connection, at every hop; for an address somebody else wrote: a webhook, a link) or "any"
 ##                                         The policy has `redirects` too, 5 as it is made: {http_policy(ms, 0, "any") with redirects: 0} follows none and
 ##                                         gives the answer with its Location and its cookies as it came (1 to 5: that many). And `tls12`: true takes a
 ##                                         server that has only TLS 1.2 (off unless asked for)
@@ -93,8 +95,9 @@ fn http_parse_url(url) =
         let sl = ht_find(rest, "/", 0) in
         let hp = if sl < 0 then rest else slice(rest, 0, sl) in
         let path = if sl < 0 then "/" else slice(rest, sl, count(rest)) in
-        let co = ht_find(hp, ":", 0) in
-        let host = if co < 0 then hp else slice(hp, 0, co) in
+        let br = (if count(hp) > 0 and at(hp, 0) == "[" then ht_find(hp, "]", 0) else 0 - 1) in
+        let co = (if br > 0 then (if br + 1 < count(hp) and at(hp, br + 1) == ":" then br + 1 else 0 - 1) else ht_find(hp, ":", 0)) in
+        let host = if br > 0 then slice(hp, 1, br) else if co < 0 then hp else slice(hp, 0, co) in
         let port = if co < 0 then (if scheme == "https" then 443 else 80) else ht_num(hp, co + 1, 0, 0) in
         {ok: if host != "" and port > 0 and port < 65536 and (scheme == "http" or scheme == "https") then 1 else 0, scheme: scheme, host: host, port: port, path: path}
 
@@ -103,7 +106,9 @@ fn ht_hdrs(hs) = match hs
     Nil        => ""
     Cons(h, t) => h.k + ": " + h.v + chr(13) + chr(10) + ht_hdrs(t)
 fn ht_crlf() = chr(13) + chr(10)
-fn ht_wire(method, u, hs, body, enc) = method + " " + u.path + " HTTP/1.1" + ht_crlf() + "Host: " + u.host + (if u.port == 80 then "" else ":" + str(u.port)) + ht_crlf() + "User-Agent: lume-http/1.0" + ht_crlf() + (if enc == "" then "" else "Accept-Encoding: " + enc + ht_crlf()) + "Connection: close" + ht_crlf() + (if body != "" or method == "POST" or method == "PUT" then "Content-Length: " + str(count(body)) + ht_crlf() else "") + ht_hdrs(hs) + ht_crlf() + body
+## an IPv6 address is written between brackets where a port may follow it
+fn ht_hostw(h) = if ht_find(h, ":", 0) >= 0 then "[" + h + "]" else h
+fn ht_wire(method, u, hs, body, enc) = method + " " + u.path + " HTTP/1.1" + ht_crlf() + "Host: " + ht_hostw(u.host) + (if u.port == 80 then "" else ":" + str(u.port)) + ht_crlf() + "User-Agent: lume-http/1.0" + ht_crlf() + (if enc == "" then "" else "Accept-Encoding: " + enc + ht_crlf()) + "Connection: close" + ht_crlf() + (if body != "" or method == "POST" or method == "PUT" then "Content-Length: " + str(count(body)) + ht_crlf() else "") + ht_hdrs(hs) + ht_crlf() + body
 ## the socket does not wait: when the system has no room, wait until it has, ms at most without a byte taken
 fn ht_sendall(fd, data, ms, tries) =
     if count(data) == 0 then
@@ -332,8 +337,11 @@ fn ht_await(c, ms, t0) =
 fn ht_noconn(why, err) = {ok: 0, why: why, err: err, c: Nil}
 ## the connection, and the request sent. pol: {ms, roots (Nil: the system's), loose, enc (what Accept-Encoding says, unless the headers say it), alpn}
 fn ht_connect(method, u, hs, body, pol) =
-    let fd = dns_tcp_connect_timeout(u.host, u.port, pol.ms) in
-    if fd < 0 then
+    let pc = (if pol.transport == "https+public" then dns_tcp_connect_public_timeout(u.host, u.port, pol.ms) else {fd: dns_tcp_connect_timeout(u.host, u.port, pol.ms), inside: ""}) in
+    let fd = pc.fd in
+    if pc.inside != "" then
+        ht_noconn("address", "the policy admits public addresses only: " + u.host + " is " + pc.inside + ", an address of this machine or of a network inside (nothing was connected)")
+    else if fd < 0 then
         ht_noconn("connect", (if u.scheme == "https" then "https: " else "") + "cannot connect to " + u.host + ":" + str(u.port))
     else
         let nb = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) in
@@ -362,7 +370,7 @@ fn ht_lows(hs) = match hs
     Cons(h, t) => Cons({k: ht_lower(h.k), v: h.v}, ht_lows(t))
 ## one request and its whole answer; ms: the longest silence, max: the longest body, on the wire and after gzip (0: no limit)
 fn ht_once(method, u, hs, body, pol) =
-    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: Nil, loose: true, enc: "gzip", alpn: "http/1.1", tls12: pol.tls12}) in
+    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: Nil, loose: true, enc: "gzip", alpn: "http/1.1", tls12: pol.tls12, transport: pol.transport}) in
     match r.c
         Nil        => ht_fail(r.err)
         Cons(c, t) => let a = ht_all(c, pol, u.scheme == "https") in let z = ht_shut(c) in a
@@ -385,7 +393,7 @@ fn ht_folder(p, i) = if i <= 0 then "/" else if at(p, i - 1) == "/" then slice(p
 fn ht_whole(s) = let i = ht_find(s, "://", 0) in i > 0 and ht_find(slice(s, 0, i), "/", 0) < 0 and ht_find(slice(s, 0, i), "?", 0) < 0
 fn ht_resolve(u, to) =
     let loc = ht_before(to, "#") in
-    let base = u.scheme + "://" + u.host + (if u.scheme == "http" and u.port == 80 or u.scheme == "https" and u.port == 443 then "" else ":" + str(u.port)) in
+    let base = u.scheme + "://" + ht_hostw(u.host) + (if u.scheme == "http" and u.port == 80 or u.scheme == "https" and u.port == 443 then "" else ":" + str(u.port)) in
     let path = ht_before(u.path, "?") in
     if ht_whole(loc) then
         loc
@@ -411,7 +419,7 @@ fn ht_blank(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if 
 fn ht_bad_headers(hs) = match hs
     Nil        => false
     Cons(h, t) => if h.k == "" or ht_blank(h.k, 0) or ht_find(h.k, ":", 0) >= 0 or ht_ctl(h.v, 0) then true else ht_bad_headers(t)
-fn ht_loopback(h) = h == "127.0.0.1" or h == "localhost" or h == "[::1]"
+fn ht_loopback(h) = h == "127.0.0.1" or h == "localhost" or h == "[::1]" or h == "::1"
 ## the transport rule, asked for every hop: a redirect to a plain-http address does not pass an https policy
 fn ht_allowed(u, pol) = u.scheme == "https" or pol.transport == "any" or (pol.transport == "https+loopback" and ht_loopback(u.host))
 ## hops: the redirects followed already, 5 at most. After a 303, and after a 301 or 302 of a POST, the next request is a GET without the body, as
@@ -446,7 +454,7 @@ fn ht_walk(open, method, url, hs, body, w) =
 ## what `redirects` says (0 to 5 are followed), as the number of those already spent of the 5
 fn ht_spent(n) = if n <= 0 then 5 else if n >= 5 then 0 else 5 - n
 fn http_policy(ms, max_bytes, transport) = {ms: ms, max: max_bytes, transport: transport, redirects: 5, tls12: false}
-fn http_request_policy(method, url, hs, body, policy) = if policy.transport != "https" and policy.transport != "https+loopback" and policy.transport != "any" then ht_fail("unknown transport in the policy: " + policy.transport) else ht_go(method, url, hs, body, policy, ht_spent(policy.redirects))
+fn http_request_policy(method, url, hs, body, policy) = if policy.transport != "https" and policy.transport != "https+loopback" and policy.transport != "https+public" and policy.transport != "any" then ht_fail("unknown transport in the policy: " + policy.transport) else ht_go(method, url, hs, body, policy, ht_spent(policy.redirects))
 fn http_request(method, url, hs, body, ms) = ht_go(method, url, hs, body, http_policy(ms, 0, "any"), 0)
 fn http_get(url) = http_request("GET", url, Nil, "", 10000)
 fn http_post(url, content_type, body) = http_request("POST", url, Cons({k: "Content-Type", v: content_type}, Nil), body, 10000)
@@ -458,12 +466,12 @@ fn http_open(method, url, headers, body, ms) = http_open_with(method, url, heade
 fn http_open_with(method, url, headers, body, o) = http_open_certs(method, url, headers, body, o, if o.roots == "" then Nil else tls_certs(o.roots))
 ## the same with the roots already read (tls_certs, tls_system_certs), for who opens many
 fn http_open_certs(method, url, headers, body, o, certs) =
-    if o.transport != "https" and o.transport != "https+loopback" and o.transport != "any" then
+    if o.transport != "https" and o.transport != "https+loopback" and o.transport != "https+public" and o.transport != "any" then
         ht_open_no("address", "unknown transport in the options: " + o.transport)
     else
         ht_walk(1, method, url, headers, body, {pol: {ms: o.ms, max: 0, transport: o.transport, roots: certs, alpn: (if o.protocols == "" then "http/1.1" else o.protocols), enc: if o.encoding == "" then "identity" else o.encoding, tls12: o.tls12}, hops: ht_spent(o.redirects)})
 fn ht_begin(method, u, hs, body, pol) =
-    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: pol.roots, loose: false, enc: pol.enc, alpn: pol.alpn, tls12: pol.tls12}) in
+    let r = ht_connect(method, u, hs, body, {ms: pol.ms, roots: pol.roots, loose: false, enc: pol.enc, alpn: pol.alpn, tls12: pol.tls12, transport: pol.transport}) in
     match r.c
         Nil        => ht_open_no(r.why, r.err)
         Cons(c, t) =>
@@ -549,7 +557,7 @@ fn hx_heads(hs) = match hs
 fn hx_request(method, u, hs, body, enc) =
     let ls = ht_lows(hs) in
     let host = ht_hget(ls, "host") in
-    let auth = (if host != "" then host else u.host + (if u.port == 443 then "" else ":" + str(u.port))) in
+    let auth = (if host != "" then host else ht_hostw(u.host) + (if u.port == 443 then "" else ":" + str(u.port))) in
     let mine = hx_heads(ls) in
     let len = (if body != "" or method == "POST" or method == "PUT" then Cons({k: "content-length", v: str(count(body))}, mine) else mine) in
     let ae = (if enc == "" then len else Cons({k: "accept-encoding", v: enc}, len)) in
