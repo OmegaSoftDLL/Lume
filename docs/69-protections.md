@@ -19,12 +19,12 @@ There is no stack guard word (canary): no generated function keeps an unchecked 
 
 | | Linux x86-64 | Linux aarch64 | Windows x86-64 | macOS x86-64 |
 |---|---|---|---|---|
-| The system chooses the place of the program | yes (`ET_DYN`) | yes (`ET_DYN`) | yes (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`, relocations) | the place of the libraries and of the stack; the program is linked as docs/42 says |
+| The system chooses the place of the program | yes (`ET_DYN`) | yes (`ET_DYN`) | yes (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`, relocations) | yes (`MH_PIE`) |
 | No memory that may be written and run | yes, `PT_GNU_STACK` without run | yes | yes | yes, each segment `r-x` or `rw-` |
-| Constants and addresses read-only once it starts | yes | yes | constants | constants |
+| Constants and addresses read-only once it starts | yes | yes | constants | yes |
 | A call by address must name a function | no | no | yes (Control Flow Guard, with its table) | no |
 | Read in the file by | `lumescada34_ok.src` | `lumescada34_ok.src` | `lumescada34_ok.src` | `lumescada34_ok.src` |
-| Seen in a running program by | `protections_ok.src` maps, place | the same under qemu | `lumescada34_ok.src` (0xC0000409) | the bootstrap on a Mac |
+| Seen in a running program by | `protections_ok.src` maps, place | the same under qemu | `lumescada34_ok.src` (0xC0000409) | `protections_ok.src` place |
 
 Nothing of this table has an option that turns it off in `lume build`. `lasm --flat`, which writes the form of the frozen seed (one segment, a fixed address), exists for
 the comparison of the bootstrap with the seed and no command of `lume` uses it.
