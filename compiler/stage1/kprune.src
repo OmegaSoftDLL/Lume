@@ -290,14 +290,121 @@ fn kpr_ind_in(xs) = match xs
 fn kpr_jumps_of(bs, live) = match bs
     Nil        => false
     Cons(b, t) => (kpr_has(live, b.name) and (kpr_ind_in(b.lines) or kpr_asm_backs(b.name))) or kpr_jumps_of(t, live)
+## -- what the system the program was built for never runs (LumeOS 35, question 2) --
+## The runtime is one text for every system. Where it asks which system this is, it reads the first byte of `.Lrt_platform`, a text among
+## the constants ("linux", "windows", "macos"), and compares it with a number. The byte is known when the program is built, so one side
+## of that jump never runs. Inside a routine, the instructions no jump of the routine can reach are left out before the calls are read.
+## Only this form is taken, these lines one after the other with no label between them:
+##     leaq .Lrt_platform(%rip), %rax / movzbq (%rax), %rax / [movq %rax, %R] / cmpq $C, %rax (or %R) / je L (or jne L)
+## Every other jump goes both ways, a label a reached line names in any way is reached, and a routine with a jump by address keeps all
+## of its lines.
+## a routine goes from its label to the next one that is not a place: a text it writes among the constants on its way does not end it
+fn kpr_pf_cuts(lab) = lab != "" and kpr_begins(lab, ".L") == false
+fn kpr_pf_first(xs) = match xs
+    Nil        => 0 - 1
+    Cons(s, t) => if kpr_begins(s, "    .asciz \"") and count(s) > 13 then ord_at(s, 12) else 0 - 1
+fn kpr_pf_byte(xs, ro) = match xs
+    Nil        => 0 - 1
+    Cons(s, t) => if kpr_begins(s, "    .section ") then kpr_pf_byte(t, kpr_begins(s, "    .section .rodata")) else if s == ".Lrt_platform:" then (if ro then kpr_pf_first(t) else 0 - 1) else kpr_pf_byte(t, ro)
+fn kpr_pf_in(xs, k) = match xs
+    Nil        => false
+    Cons(h, t) => h == k or kpr_pf_in(t, k)
+## the places (`.L..`) a line names, added to those in rs; g counts the new ones
+fn kpr_pf_names(s, n, i, st) =
+    if i >= n then st
+    else let c = ord_at(s, i) in
+    if c == 37 then kpr_pf_names(s, n, kpr_name_end(s, n, i + 1), st)
+    else if kpr_name_ch(c) == false then kpr_pf_names(s, n, i + 1, st)
+    else let e = kpr_name_end(s, n, i) in
+    let nm = slice(s, i, e) in
+    kpr_pf_names(s, n, e, if kpr_begins(nm, ".L") and kpr_pf_in(st.rs, nm) == false then {rs: Cons(nm, st.rs), g: st.g + 1, out: st.out} else st)
+## `    cmpq $C, %R`: the number and the register
+fn kpr_pf_cmp(s) =
+    if kpr_begins(s, "    cmpq $") == false then {v: 0 - 1, reg: ""}
+    else let n = count(s) in let r = kpr_num_at(s, 10, n, 0) in
+    if r.e > 10 and r.e + 3 < n and slice(s, r.e, r.e + 3) == ", %" then {v: r.v, reg: slice(s, r.e + 2, n)} else {v: 0 - 1, reg: ""}
+fn kpr_pf_head(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h
+## 1 the jump is always taken, 2 it is never taken, 0 not known. prev: the lines before this one, the last one first
+fn kpr_pf_side(w, prev, pb) =
+    if pb < 0 or (w != "je" and w != "jne") then 0
+    else match prev
+        Cons(p1, Cons(p2, Cons(p3, r3))) =>
+            let c = kpr_pf_cmp(p1) in
+            let known = (if c.v < 0 then false
+                else if c.reg == "%rax" then p2 == "    movzbq (%rax), %rax" and p3 == "    leaq .Lrt_platform(%rip), %rax"
+                else p2 == "    movq %rax, " + c.reg and p3 == "    movzbq (%rax), %rax" and kpr_pf_head(r3) == "    leaq .Lrt_platform(%rip), %rax") in
+            if known == false then 0 else if (w == "je") == (c.v == pb) then 1 else 2
+        _                                 => 0
+## one walk over the lines of a routine: st.rs the places reached, st.g how many were added, st.out the lines kept (the last one first)
+fn kpr_pf_scan(xs, code, live, prev, pb, st) = match xs
+    Nil        => st
+    Cons(s, t) =>
+        let c2 = kpr_code(s, code) in
+        let lab = kpr_label(s) in
+        let w = (if lab != "" then "" else kpr_word(s)) in
+        if c2 == false or code == false then kpr_pf_scan(t, c2, live, Cons(s, prev), pb, {rs: st.rs, g: st.g, out: Cons(s, st.out)})
+        else if lab != "" then kpr_pf_scan(t, c2, live or kpr_pf_in(st.rs, lab), Cons(s, prev), pb, {rs: st.rs, g: st.g, out: Cons(s, st.out)})
+        else if w == "" or ord_at(w, 0) == 46 then kpr_pf_scan(t, c2, live, Cons(s, prev), pb, {rs: st.rs, g: st.g, out: Cons(s, st.out)})
+        else if live == false then kpr_pf_scan(t, c2, false, Cons(s, prev), pb, st)
+        else let d = kpr_pf_side(w, prev, pb) in
+        let s2 = (if d == 2 then st else kpr_pf_names(s, count(s), 0, st)) in
+        kpr_pf_scan(t, c2, kpr_ends(w) == false and d != 1, Cons(s, prev), pb, {rs: s2.rs, g: s2.g, out: Cons(s, s2.out)})
+fn kpr_pf_fix(fw, c0, pb, rs, fuel) =
+    let st = kpr_pf_scan(fw, c0, true, Nil, pb, {rs: rs, g: 0, out: Nil}) in
+    if st.g == 0 or fuel <= 0 then (if st.g == 0 then st.out else kpr_over(fw, Nil)) else kpr_pf_fix(fw, c0, pb, st.rs, fuel - 1)
+fn kpr_pf_asks(xs) = match xs
+    Nil        => false
+    Cons(s, t) => s == "    leaq .Lrt_platform(%rip), %rax" or kpr_pf_asks(t)
+## A place of a routine that asks may be named by another routine (the runtime written by hand does it): such a place is reached from the
+## start. m: each place of a routine that asks -> that routine; the answer of kpr_pf_ext: the places a line of another routine names.
+fn kpr_pf_puts(labs, cur, m) = match labs
+    Nil        => m
+    Cons(h, t) => kpr_pf_puts(t, cur, kpr_put(m, h, cur))
+fn kpr_pf_defs(xs, code, cur, asks, labs, m) = match xs
+    Nil        => if asks then kpr_pf_puts(labs, cur, m) else m
+    Cons(s, t) =>
+        let c2 = kpr_code(s, code) in
+        let lab = kpr_label(s) in
+        if kpr_pf_cuts(lab) then kpr_pf_defs(t, c2, lab, false, Nil, if asks then kpr_pf_puts(labs, cur, m) else m)
+        else kpr_pf_defs(t, c2, cur, asks or s == "    leaq .Lrt_platform(%rip), %rax", if lab != "" then Cons(lab, labs) else labs, m)
+fn kpr_pf_ext_at(s, n, i, cur, m, acc) =
+    if i >= n then acc
+    else let c = ord_at(s, i) in
+    if c == 37 then kpr_pf_ext_at(s, n, kpr_name_end(s, n, i + 1), cur, m, acc)
+    else if kpr_name_ch(c) == false then kpr_pf_ext_at(s, n, i + 1, cur, m, acc)
+    else let e = kpr_name_end(s, n, i) in
+    let nm = slice(s, i, e) in
+    kpr_pf_ext_at(s, n, e, cur, m, if c != 46 then acc else match kpr_get(m, nm)
+        Nil        => acc
+        Cons(b, r) => if b == cur or kpr_pf_in(acc, nm) then acc else Cons(nm, acc))
+fn kpr_pf_ext(xs, code, cur, m, acc) = match xs
+    Nil        => acc
+    Cons(s, t) =>
+        let c2 = kpr_code(s, code) in
+        let lab = kpr_label(s) in
+        if kpr_pf_cuts(lab) then kpr_pf_ext(t, c2, lab, m, acc)
+        else if lab != "" then kpr_pf_ext(t, c2, cur, m, acc)
+        else kpr_pf_ext(t, c2, cur, m, kpr_pf_ext_at(s, count(s), 0, cur, m, acc))
+## cur: the lines of one routine, the last one first; the answer: those lines (the ones that stay) in front of acc
+fn kpr_pf_out(cur, c0, acc, cx) =
+    if kpr_pf_asks(cur) == false or kpr_ind_in(cur) then kpr_over(kpr_rev(cur), acc)
+    else kpr_over(kpr_rev(kpr_pf_fix(kpr_rev(cur), c0, cx.pb, cx.rs, 400)), acc)
+fn kpr_pf_all(xs, code, c0, cur, acc, cx) = match xs
+    Nil        => kpr_rev(kpr_pf_out(cur, c0, acc, cx))
+    Cons(s, t) =>
+        let c2 = kpr_code(s, code) in
+        if kpr_pf_cuts(kpr_label(s)) then kpr_pf_all(t, c2, code, Cons(s, Nil), kpr_pf_out(cur, c0, acc, cx), cx) else kpr_pf_all(t, c2, c0, Cons(s, cur), acc, cx)
+fn kpr_pf(ls) = let pb = kpr_pf_byte(ls, false) in if pb < 0 then ls else kpr_pf_all(ls, true, true, Nil, Nil, {pb: pb, rs: kpr_pf_ext(ls, true, "", kpr_pf_defs(ls, true, "", false, Nil, KprNil), Nil)})
 pub fn kpr_calls(asm: str) -> str =
-    let ls = kpr_lines(asm, count(asm), 0, Nil) in
+    let ls = kpr_pf(kpr_lines(asm, count(asm), 0, Nil)) in
     let r = kpr_read(ls, true, {name: "", lines: Nil, falls: false, next: ""}, Nil, KprNil) in
     let live = kpr_reach(kpr_start(r.blocks, Nil), kpr_map(r.blocks, KprNil), r.owner, KprNil) in
     let c = kpr_calls_of(r.blocks, live, {ns: Nil, any: false}) in
     "calls" + kpr_nums(c.ns) + (if c.any or kpr_bytes_in(ls, true, "", live) then " any" else "")
 pub fn kpr_jumps(asm: str) -> str =
-    let ls = kpr_lines(asm, count(asm), 0, Nil) in
+    let ls = kpr_pf(kpr_lines(asm, count(asm), 0, Nil)) in
     let r = kpr_read(ls, true, {name: "", lines: Nil, falls: false, next: ""}, Nil, KprNil) in
     let live = kpr_reach(kpr_start(r.blocks, Nil), kpr_map(r.blocks, KprNil), r.owner, KprNil) in
     "jumps " + (if kpr_jumps_of(r.blocks, live) then "yes" else "no")
@@ -318,5 +425,16 @@ fn kpr_t_c1(mid) = kpr_calls("_start:\n    movq $60, %rax\n" + mid + "    syscal
 fn test_kprune_what_may_change_rax_is_any() = kpr_t_c1("    movq %rbx, %rdi\n    xorq %r9, %r9\n    leaq 8(%rsp), %rsi\n") == "calls 60" and kpr_t_c1("    xchgq %rbx, %rax\n") == "calls any" and kpr_t_c1("    xchgq %rax, %rbx\n") == "calls any" and kpr_t_c1("    movb $1, %al\n") == "calls any" and kpr_t_c1("    mulq %rcx\n") == "calls any" and kpr_t_c1("    cpuid\n") == "calls any" and kpr_t_c1("    cltq\n") == "calls any" and kpr_t_c1("    lodsb\n") == "calls any" and kpr_t_c1("    .byte 0x48, 0x93\n") == "calls any" and kpr_t_c1("    # a note\n") == "calls 60"
 fn test_kprune_other_doors_are_any() = kpr_calls("_start:\n    movq $60, %rax\n    syscall\n    movl $1, %eax\n    int $0x80\n") == "calls 60 any" and kpr_calls("_start:\n    movq $60, %rax\n    syscall\n    sysenter\n") == "calls 60 any" and kpr_calls("_start:\n    movq $60, %rax\n    syscall\n    hlt\nnever:\n    int $0x80\n    ret\n") == "calls 60"
 fn test_kprune_bytes_in_the_code_are_any() = kpr_calls("_start:\n    movq $60, %rax\n    syscall\n    call f\nf:\n    movq $1, %rdi\n    .byte 0x0f, 0x05\n    ret\n") == "calls 60 any" and kpr_calls("_start:\n    movq $60, %rax\n    syscall\n    hlt\nnever:\n    .byte 0x0f, 0x05\n    ret\n    .section .rodata\n.Ls_a:\n    .byte 15, 5\n    .asciz \"x\"\n") == "calls 60" and kpr_calls("_start:\n    leaq .Ls_a(%rip), %rdi\n    movq $60, %rax\n    syscall\n    .section .rodata\n    .balign 8\n.Ls_a:\n    .byte 15, 5\n") == "calls 60"
+## a program for one system: the side of a question about the system that this system never takes is not in the line
+fn kpr_t_sys(name, ask) = "    .section .rodata\n.Lrt_platform:\n    .asciz \"" + name + "\"\n    .section .text\n_start:\n    call f\n    movq $60, %rax\n    syscall\nf:\n    leaq .Lrt_platform(%rip), %rax\n    movzbq (%rax), %rax\n" + ask + "    movq $1010, %rax\n    syscall\n    call g\n    ret\n.Lf_e:\n    movq $1, %rax\n    syscall\n    ret\ng:\n    movq $1011, %rax\n    syscall\n    ret\n"
+fn test_kprune_the_side_of_another_system_is_left_out() = kpr_calls(kpr_t_sys("linux", "    cmpq $119, %rax\n    jne .Lf_e\n")) == "calls 1 60" and kpr_calls(kpr_t_sys("windows", "    cmpq $119, %rax\n    jne .Lf_e\n")) == "calls 60 1010 1011"
+fn test_kprune_the_side_taken_through_a_register() = kpr_calls(kpr_t_sys("linux", "    movq %rax, %r13\n    cmpq $119, %r13\n    jne .Lf_e\n")) == "calls 1 60" and kpr_calls(kpr_t_sys("linux", "    cmpq $108, %rax\n    je .Lf_e\n")) == "calls 1 60"
+## a question that is not in this form goes both ways: a label between the lines, another register, a value changed before the jump
+fn test_kprune_a_question_not_in_the_form_goes_both_ways() = kpr_calls(kpr_t_sys("linux", "    cmpq $119, %rax\n.Lf_x:\n    jne .Lf_e\n")) == "calls 1 60 1010 1011" and kpr_calls(kpr_t_sys("linux", "    cmpq $119, %rbx\n    jne .Lf_e\n")) == "calls 1 60 1010 1011" and kpr_calls(kpr_t_sys("linux", "    addq $11, %rax\n    cmpq $119, %rax\n    jne .Lf_e\n")) == "calls 1 60 1010 1011"
+## a text among the constants in the middle of a routine does not hide what comes before it
+fn test_kprune_a_text_in_the_middle_of_a_side() = kpr_calls(kpr_t_sys("linux", "    cmpq $119, %rax\n    je .Lf_w\n    jmp .Lf_e\n.Lf_w:\n    leaq .Lf_t(%rip), %rax\n    .section .rodata\n.Lf_t:\n    .asciz \"kernel32.dll\"\n    .section .text\n")) == "calls 1 60"
+## a place another routine names is reached, and so is all after it; a text that is not among the constants is not believed
+fn test_kprune_a_place_named_from_outside_is_reached() = kpr_calls(kpr_t_sys("linux", "    cmpq $119, %rax\n    jne .Lf_e\n    ret\n.Lf_in:\n") + "h:\n    jmp .Lf_in\n") == "calls 1 60 1010 1011"
+fn test_kprune_a_system_that_can_be_written_is_not_believed() = kpr_calls("    .section .data\n.Lrt_platform:\n    .asciz \"linux\"\n    .section .text\n_start:\n    leaq .Lrt_platform(%rip), %rax\n    movzbq (%rax), %rax\n    cmpq $119, %rax\n    jne .Le\n    movq $1010, %rax\n    syscall\n.Le:\n    movq $60, %rax\n    syscall\n") == "calls 60 1010"
 fn test_kprune_a_jump_by_a_register_is_told() = kpr_jumps("_start:\n    movq $60, %rax\n    call f\n    syscall\nf:\n    ret\n") == "jumps no" and kpr_jumps("_start:\n    call f\nf:\n    jmp *%rcx\n") == "jumps yes" and kpr_jumps("_start:\n    call *8(%rax)\n") == "jumps yes" and kpr_jumps("_start:\n    ret\ng:\n    jmp *%rcx\n") == "jumps no"
 fn test_kprune_an_asm_that_goes_back_is_told() = kpr_jumps("_start:\n    call __lume_ffi_c__asm_0a707573687120257261780a726574\n__lume_ffi_c__asm_0a707573687120257261780a726574:\n    pushq %rax\n    ret\n    ret\n") == "jumps yes" and kpr_jumps("_start:\n    call __lume_ffi_c__asm_0a6e6f70\n__lume_ffi_c__asm_0a6e6f70:\n    nop\n    ret\n") == "jumps no"
