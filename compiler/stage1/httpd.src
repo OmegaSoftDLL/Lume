@@ -41,7 +41,8 @@
 ##   httpd_form_upload(method, pattern, max, fn(q) => answer)     a form of a browser with files (multipart/form-data): httpd_form(q, name) for
 ##                                      the fields (1 MiB in all), q.files = [{name, filename, type, file, size}] as httpd_upload has it
 ##   httpd_json_in(shape, fn(q, v) => answer)     a JSON object with the members of shape ("name:type", "?" when it may be missing; types
-##                                      str int num bool list obj), or 415, 400 or 422 with {"error": ..}
+##                                      str int num bool list obj, [type]), or 415, 400 or 422 with {"error": ..}
+##   httpd_form_in(shape, fn(q, v) => answer)     the same for a form: v is a JSON object with its members (str int num bool)
 ##   q: {method, path, query, body, file, size, files, env, ..}; httpd_param(q, name), httpd_int(q, name): the parts of the address;
 ##   httpd_query(q, name), httpd_form(q, name): "" when missing; httpd_header(q, name), in any case; httpd_peer(q): the address it came from; httpd_secure(q): by TLS; httpd_client_cert(q): the certificate of the client
 ##   httpd_health(pattern)              200 while the process answers: the liveness of Kubernetes
@@ -80,6 +81,13 @@ use fs_sha256_file
 use websocket
 use utf8
 use sharedmem
+## what a handler gets and what it answers, for who writes the types of a program: `fn home(q: HttpdRequest) -> HttpdAnswer = httpd_text(200, "hello")`.
+## `env` is what the setup of the program answered, so its type is of the program
+type HttpdRequest = {method: str, path: str, query: str, head: str, hs: [HttpdSpan], ps: [HttpdPart], body: str, file: str, size: int, files: [HttpdFile], form: [HttpdPart], who: str, fd: int, env: any, ob: [any], secure: bool, cert: str, down: buf}
+type HttpdSpan = {a: int, b: int, x: int, y: int}
+type HttpdPart = {n: str, v: str}
+type HttpdFile = {name: str, filename: str, type: str, file: str, size: int}
+type HttpdAnswer = {status: int, type: str, heads: str, body: str}
 
 ## --- small things -----------------------------------------------------------------------------------------------------------
 fn hd_rev(xs, acc) = match xs
@@ -279,7 +287,7 @@ fn hd_find(rs, m, ps, allow) = match rs
             hd_find(t, m, ps, allow + (if allow == "" then "" else ", ") + r.method + (if r.method == "GET" then ", HEAD" else ""))
 
 ## --- what a program builds ----------------------------------------------------------------------------------------------------
-fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max, quiet: false, talk: false, ws: Nil, sum: "", shape: "", gives: ""}
+fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max, quiet: false, talk: false, ws: Nil, sum: "", shape: "", gives: "", form: false, okst: 200, opid: "", hide: false, free: false}
 fn httpd_route(method, pattern, run) = hd_mkroute(method, pattern, run, Nil, 0 - 1)
 fn httpd_stream(method, pattern, max, h) = hd_mkroute(method, pattern, fn(q) => httpd_text(500, ""), [h], max)
 ## a request whose answer goes out while its body comes in (HTTP/2 only; `grpcd` is built on it): h is {start, piece, done, tick, drop, fault}.
@@ -344,6 +352,11 @@ fn httpd_peer(q) = if q.who != "" then q.who else (net_peer_addr(q.fd)).ip
 fn hd_who(c) = if c.who != "" then c.who else (net_peer_addr(c.fd)).ip
 
 ## --- checked JSON ---------------------------------------------------------------------------------------------------------------
+## what a member may be: str int num bool list obj; `[T]`, a list of T; or the name of a form (httpd_shape), which begins with a capital letter
+fn hd_isform(k) = count(k) > 0 and ord_at(k, 0) >= 65 and ord_at(k, 0) <= 90 and hd_tokend(k, 0) == count(k)
+fn hd_isarr(k) = count(k) > 2 and at(k, 0) == "[" and at(k, count(k) - 1) == "]"
+fn hd_inarr(k) = slice(k, 1, count(k) - 1)
+fn hd_kindok(k) = if hd_isarr(k) then hd_kindok(hd_inarr(k)) else k == "str" or k == "int" or k == "num" or k == "bool" or k == "list" or k == "obj" or hd_isform(k)
 fn hd_words(s, i, acc) =
     if i >= count(s) then
         hd_rev(acc, Nil)
@@ -355,33 +368,99 @@ fn hd_member(w) =
     let c = hd_chr(w, 58, 0) in
     let o = count(w) > 0 and at(w, count(w) - 1) == "?" in
     let k = slice(w, c + 1, if o then count(w) - 1 else count(w)) in
-    if c < 1 or k != "str" and k != "int" and k != "num" and k != "bool" and k != "list" and k != "obj" then ctfail("httpd: '" + w + "' is not name:type (str int num bool list obj)\n") else {n: slice(w, 0, c), k: k, o: o}
-fn hd_of(k, v) = if k == "int" then json_kind(v) == "num" and hd_isint(v.s) else json_kind(v) == (if k == "list" then "arr" else k)
-fn hd_kname(k) = if k == "int" then "a whole number" else if k == "num" then "a number" else if k == "str" then "a text" else if k == "bool" then "true or false" else if k == "list" then "a list" else "an object"
-fn hd_shape(ms, v) = match ms
+    if c < 1 or not hd_kindok(k) then ctfail("httpd: '" + w + "' is not name:type (str int num bool list obj, [type], or the name of a form)\n") else {n: slice(w, 0, c), k: k, o: o}
+fn httpd_shape(name, words) = if not hd_isform(name) then ctfail("httpd: the name of a form begins with a capital letter: '" + name + "'\n") else {n: name, ms: hd_words(words, 0, Nil)}
+fn hd_form_of(forms, name) = match forms
+    Nil        => ctfail("httpd: no form is called '" + name + "' (httpd_shape)\n")
+    Cons(f, t) => if f.n == name then f.ms else hd_form_of(t, name)
+## a whole value: the members of an object ("name:type ..", or nothing), or one kind (`Gap`, `[Gap]`, `[int]`)
+fn hd_iskind(s) = s != "" and hd_chr(s, 58, 0) < 0
+fn hd_knowk(forms, k) = if hd_isarr(k) then hd_knowk(forms, hd_inarr(k)) else if hd_isform(k) then (let ms = hd_form_of(forms, k) in 0) else if hd_kindok(k) then 0 else ctfail("httpd: '" + k + "' is no type (str int num bool list obj, [type], or the name of a form)\n")
+fn hd_know(forms, ms) = match ms
+    Nil        => 0
+    Cons(m, t) => let z = hd_knowk(forms, m.k) in hd_know(forms, t)
+fn hd_of(k, v) = if k == "int" then json_kind(v) == "num" and hd_isint(v.s) else json_kind(v) == (if k == "list" or hd_isarr(k) then "arr" else if hd_isform(k) then "obj" else k)
+fn hd_kname(k) = if k == "int" then "a whole number" else if k == "num" then "a number" else if k == "str" then "a text" else if k == "bool" then "true or false" else if k == "list" or hd_isarr(k) then "a list" else "an object"
+## "" or what is wrong, with the place: 'items[2].qty' must be a whole number
+fn hd_value(forms, k, v, at0) =
+    if not hd_of(k, v) then (if at0 == "" then hd_kname(k) + " is expected" else "'" + at0 + "' must be " + hd_kname(k))
+    else if hd_isarr(k) then hd_values(forms, hd_inarr(k), v.items, at0, 0)
+    else if hd_isform(k) then hd_shapes(forms, hd_form_of(forms, k), v, if at0 == "" then "" else at0 + ".")
+    else ""
+fn hd_values(forms, k, xs, at0, i) = match xs
+    Nil        => ""
+    Cons(h, t) => let e = hd_value(forms, k, h, at0 + "[" + str(i) + "]") in if e != "" then e else hd_values(forms, k, t, at0, i + 1)
+fn hd_shapes(forms, ms, v, pre) = match ms
     Nil        => ""
     Cons(m, t) =>
         let x = json_get(v, m.n) in
         if json_kind(x) == "none" or m.o and json_is_null(x) then
-            (if m.o then hd_shape(t, v) else "'" + m.n + "' is missing")
-        else if hd_of(m.k, x) then
-            hd_shape(t, v)
+            (if m.o then hd_shapes(forms, t, v, pre) else "'" + pre + m.n + "' is missing")
         else
-            "'" + m.n + "' must be " + hd_kname(m.k)
+            let e = hd_value(forms, m.k, x, pre + m.n) in
+            if e != "" then e else hd_shapes(forms, t, v, pre)
+fn hd_shape(ms, v) = hd_shapes(Nil, ms, v, "")
+fn hd_isctype(t, name) = let e0 = hd_chr(t, 59, 0) in hd_is(t, 0, hd_back(t, 0, if e0 < 0 then count(t) else e0), name)
 fn hd_isjson(t) = let e0 = hd_chr(t, 59, 0) in let e = hd_back(t, 0, if e0 < 0 then count(t) else e0) in hd_is(t, 0, e, "application/json") or e > 5 and hd_is(t, e - 5, e, "+json")
-fn httpd_json_in(shape, run) = let ms = hd_words(shape, 0, Nil) in fn(q) => hd_jsonrun(ms, q, run)
-fn hd_jsonrun(ms, q, run) =
+fn httpd_json_in(shape, run) = httpd_json_in_of(Nil, shape, run)
+fn httpd_json_in_of(forms, shape, run) =
+    if hd_iskind(shape) then
+        (let z = hd_knowk(forms, shape) in fn(q) => hd_jsonrun(fn(v) => hd_value(forms, shape, v, ""), q, run))
+    else
+        let ms = hd_words(shape, 0, Nil) in
+        let z = hd_know(forms, ms) in
+        fn(q) => hd_jsonrun(fn(v) => if json_kind(v) != "obj" then "a JSON object is expected" else hd_shapes(forms, ms, v, ""), q, run)
+fn hd_jsonrun(wrong, q, run) =
     if not hd_isjson(httpd_header(q, "content-type")) then
         hd_error(415, "the body must be application/json")
     else
         let p = json_parse(q.body) in
         if not p.ok then
             hd_error(400, p.err)
-        else if json_kind(p.value) != "obj" then
-            hd_error(422, "a JSON object is expected")
         else
-            let e = hd_shape(ms, p.value) in
+            let e = wrong(p.value) in
             if e != "" then hd_error(422, e) else run(q, p.value)
+## a form (what a browser sends, or a client of std/apiclient) with the members of `shape`: str int num bool. What is not there, or is empty and
+## is no text, is missing. run(q, v) gets the members as a JSON object, with their types
+fn httpd_form_in(shape, run) =
+    let ms = hd_words(shape, 0, Nil) in
+    let z = hd_formkinds(ms) in
+    fn(q) =>
+        let t = httpd_header(q, "content-type") in
+        if not hd_isctype(t, "application/x-www-form-urlencoded") and not hd_isctype(t, "multipart/form-data") and (t != "" or q.body != "") then
+            hd_error(415, "the body must be a form")
+        else
+            let r = hd_formread(q, ms, Nil) in
+            if r.err != "" then hd_error(422, r.err) else run(q, r.v)
+fn hd_formkinds(ms) = match ms
+    Nil        => 0
+    Cons(m, t) => if m.k == "str" or m.k == "int" or m.k == "num" or m.k == "bool" then hd_formkinds(t) else ctfail("httpd: a member of a form is str, int, num or bool: '" + m.n + ":" + m.k + "'\n")
+fn hd_phas(s, name, i) =
+    if i >= count(s) then
+        false
+    else
+        let e0 = hd_chr(s, 38, i) in
+        let e = (if e0 < 0 then count(s) else e0) in
+        let k0 = hd_chr(s, 61, i) in
+        let n = hd_dec(slice(s, i, if k0 < 0 or k0 > e then e else k0), true) in
+        if n.ok == 1 and n.s == name then true else hd_phas(s, name, e + 1)
+fn hd_ghas(ps, name) = match ps
+    Nil        => false
+    Cons(h, t) => h.n == name or hd_ghas(t, name)
+fn hd_formread(q, ms, acc) = match ms
+    Nil        => {err: "", v: jv_obj(hd_rev(acc, Nil))}
+    Cons(m, t) =>
+        let s = httpd_form(q, m.n) in
+        let there = (if s != "" then true else if m.k != "str" then false else if q.form == Nil then hd_phas(q.body, m.n, 0) else hd_ghas(q.form, m.n)) in
+        if not there then
+            (if m.o then hd_formread(q, t, acc) else {err: "'" + m.n + "' is missing", v: jv_null()})
+        else
+            let v = hd_formval(m.k, s) in
+            if json_kind(v) == "null" then {err: "'" + m.n + "' must be " + hd_kname(m.k), v: v} else hd_formread(q, t, Cons(jv_field(m.n, v), acc))
+fn hd_formval(k, s) =
+    if k == "str" then jv_str(s)
+    else if k == "bool" then (if s == "true" or s == "on" or s == "1" then jv_bool(true) else if s == "false" or s == "off" or s == "0" then jv_bool(false) else jv_null())
+    else let p = json_parse(s) in if p.ok and hd_of(k, p.value) then p.value else jv_null()
 
 ## --- uploads to a file -----------------------------------------------------------------------------------------------------------
 fn hd_tmp() = let a = os_getenv(if os_platform() == "windows" then "TEMP" else "TMPDIR") in if a != "" then a else "/tmp"
@@ -2664,49 +2743,130 @@ fn test_httpd_sec_h5_guards() =
     tg.path == "./srv" and tg.sha == sha and
     not hn_path_ok("", "") and not hn_path_ok("../evil", "") and not hn_path_ok("a\rb", "")
 
-## --- the description of a service, from its routes (OpenAPI 3.0; LumeForge 23) ----------------------------------------------------------------
+## --- the description of a service, from its routes (OpenAPI 3.0; LumeForge 23 and 33) --------------------------------------------------------
 ##   httpd_json_route(method, pattern, shape, fn(q, v) => answer)   a route whose body is the JSON object of `shape` (as httpd_json_in), and
 ##                                      the route keeps the shape: it is the body of the request in the description
-##   httpd_described(route, summary, gives)   the line that says what the route does, and the shape of the JSON object of a 200 answer ("" for
-##                                      none); the same words as a shape of httpd_json_in
+##   httpd_json_route_of(forms, method, pattern, shape, run)   the same with named forms, checked to the last member:
+##                                      forms = [httpd_shape("Item", "sku:str qty:int")], shape = "client:str items:[Item]", or "Item", or "[Item]"
+##   httpd_form_route(method, pattern, shape, fn(q, v) => answer)   a route whose body is a form with the members of `shape` (as httpd_form_in)
+##   httpd_described(route, summary, gives)   the line that says what the route does, and what a 200 answers: the words of a JSON object
+##                                      ("number:int title:str?"), a named form ("Gap"), a list ("[Gap]", "[int]"), a type of content
+##                                      ("text/csv"), or "" for none
+##   httpd_gives(route, status, gives)  the same with another status: httpd_gives(r, 201, "Made")
+##   httpd_named(route, name)           the name of the operation (operationId): the function of the client gets it
+##   httpd_hidden(route)                a route that is not told: a page, a style sheet
+##   httpd_open(route)                  a route that asks for no key, in a service that asks for one
 ##   httpd_openapi(app, title, version) the description, a JSON text: each route once, with the parts of its address and their types. A route
 ##                                      for it: httpd_route("GET", "/openapi.json", fn(q) => httpd_json(200, httpd_openapi(app, "shop", "1")))
+##   httpd_describe(app, {httpd_about(title, version) with url: "https://..", forms: [httpd_shape("Gap", "number:int title:str")], sign: "bearer"})
+##                                      the same with the address of the service, the named forms, and how a call is signed: "bearer", "basic",
+##                                      "header NAME", "query NAME" or "cookie NAME"
 fn httpd_json_route(method, pattern, shape, run) = {httpd_route(method, pattern, httpd_json_in(shape, run)) with shape: shape}
+fn httpd_json_route_of(forms, method, pattern, shape, run) = {httpd_route(method, pattern, httpd_json_in_of(forms, shape, run)) with shape: shape}
+fn httpd_form_route(method, pattern, shape, run) = {httpd_route(method, pattern, httpd_form_in(shape, run)) with shape: shape, form: true}
 fn httpd_described(route, summary, gives) = {route with sum: summary, gives: gives}
-## closing braces are written by number: in a text `}}` is one brace or two by what the text has before it
-fn hd_oa_c(n) = if n <= 0 then "" else chr(125) + hd_oa_c(n - 1)
+fn httpd_gives(route, status, gives) = if status < 200 or status > 299 then ctfail("httpd: httpd_gives tells the answer of success, 200 to 299: " + str(status) + "\n") else {route with gives: gives, okst: status}
+fn httpd_named(route, name) = if name == "" or hd_tokend(name, 0) != count(name) then ctfail("httpd: '" + name + "' is no name of an operation\n") else {route with opid: name}
+fn httpd_hidden(route) = {route with hide: true}
+fn httpd_open(route) = {route with free: true}
+fn httpd_about(title, version) = {title: title, version: version, url: "", forms: Nil, sign: ""}
 fn hd_oa_path(segs, acc) = match segs
     Nil        => if acc == "" then "/" else acc
     Cons(g, t) => hd_oa_path(t, acc + "/" + (if g.k == "" then g.n else "{" + g.n + "}"))
-fn hd_oa_kind(k) = if k == "int" then "\"type\":\"integer\"" else if k == "num" then "\"type\":\"number\"" else if k == "bool" then "\"type\":\"boolean\"" else if k == "list" then "\"type\":\"array\",\"items\":{}" else if k == "obj" then "\"type\":\"object\"" else if k == "uuid" then "\"type\":\"string\",\"format\":\"uuid\"" else "\"type\":\"string\""
-fn hd_oa_params(segs, acc) = match segs
-    Nil        => acc
-    Cons(g, t) => hd_oa_params(t, if g.k == "" then acc else (if acc == "" then "" else acc + ",") + "{\"name\":" + json_quote(g.n) + ",\"in\":\"path\",\"required\":true,\"schema\":{" + hd_oa_kind(g.k) + hd_oa_c(2))
-fn hd_oa_props(ms, acc) = match ms
-    Nil        => acc
-    Cons(m, t) => hd_oa_props(t, (if acc == "" then "" else acc + ",") + json_quote(m.n) + ":{" + hd_oa_kind(m.k) + "}")
-fn hd_oa_need(ms, acc) = match ms
-    Nil        => acc
-    Cons(m, t) => hd_oa_need(t, if m.o then acc else (if acc == "" then "" else acc + ",") + json_quote(m.n))
-fn hd_oa_schema(shape) = let ms = hd_words(shape, 0, Nil) in let need = hd_oa_need(ms, "") in "{\"type\":\"object\",\"properties\":{" + hd_oa_props(ms, "") + "}" + (if need == "" then "" else ",\"required\":[" + need + "]") + "}"
-fn hd_oa_op(r) =
-    let ps = hd_oa_params(r.segs, "") in
-    "{" + (if r.sum == "" then "" else "\"summary\":" + json_quote(r.sum) + ",") +
-    (if ps == "" then "" else "\"parameters\":[" + ps + "],") +
-    (if r.shape == "" then "" else "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":" + hd_oa_schema(r.shape) + hd_oa_c(3) + ",") +
-    "\"responses\":{\"200\":{\"description\":\"the answer\"" + (if r.gives == "" then "" else ",\"content\":{\"application/json\":{\"schema\":" + hd_oa_schema(r.gives) + hd_oa_c(2)) + hd_oa_c(3)
-fn hd_oa_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in hd_oa_low(s, i + 1, acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
-## the operations of one address: every route of `rs` with the path `p`
-fn hd_oa_ops(rs, p, acc) = match rs
-    Nil        => acc
-    Cons(r, t) => hd_oa_ops(t, p, if hd_oa_path(r.segs, "") != p then acc else (if acc == "" then "" else acc + ",") + json_quote(hd_oa_low(r.method, 0, "")) + ":" + hd_oa_op(r))
+fn hd_oa_t(t) = [jv_field("type", jv_str(t))]
+## the type of one place; a named form that nobody gave stops here
+fn hd_oa_kind(forms, k) =
+    if hd_isarr(k) then jv_obj([jv_field("type", jv_str("array")), jv_field("items", hd_oa_kind(forms, hd_inarr(k)))])
+    else if hd_isform(k) then (let ms = hd_form_of(forms, k) in jv_obj([jv_field("$ref", jv_str("#/components/schemas/" + k))]))
+    else if k == "list" then jv_obj([jv_field("type", jv_str("array")), jv_field("items", jv_obj(Nil))])
+    else if k == "uuid" then jv_obj([jv_field("type", jv_str("string")), jv_field("format", jv_str("uuid"))])
+    else jv_obj(hd_oa_t(if k == "int" then "integer" else if k == "num" then "number" else if k == "bool" then "boolean" else if k == "obj" then "object" else "string"))
+fn hd_oa_params(segs) = [jv_obj([jv_field("name", jv_str(g.n)), jv_field("in", jv_str("path")), jv_field("required", jv_bool(true)), jv_field("schema", hd_oa_kind(Nil, g.k))]) for g in segs if g.k != ""]
+fn hd_oa_object(forms, ms) =
+    let need = [jv_str(m.n) for m in ms if not m.o] in
+    let z = hd_know(forms, ms) in
+    jv_obj(Cons(jv_field("type", jv_str("object")), Cons(jv_field("properties", jv_obj([jv_field(m.n, hd_oa_kind(forms, m.k)) for m in ms])), if need == Nil then Nil else [jv_field("required", jv_arr(need))])))
+fn hd_oa_schema(forms, s) = if hd_iskind(s) then (let z = hd_knowk(forms, s) in hd_oa_kind(forms, s)) else hd_oa_object(forms, hd_words(s, 0, Nil))
+fn hd_oa_content(kind, schema) = jv_field("content", jv_obj([jv_field(kind, jv_obj([jv_field("schema", schema)]))]))
+fn hd_oa_op(about, r) =
+    let ps = hd_oa_params(r.segs) in
+    let gives = (if r.gives == "" then Nil else if hd_chr(r.gives, 47, 0) >= 0 then [hd_oa_content(r.gives, jv_obj(hd_oa_t("string")))] else [hd_oa_content("application/json", hd_oa_schema(about.forms, r.gives))]) in
+    let answers = jv_obj([jv_field(str(r.okst), jv_obj(Cons(jv_field("description", jv_str("the answer")), gives)))]) in
+    let body = jv_obj([jv_field("required", jv_bool(true)), hd_oa_content(if r.form then "application/x-www-form-urlencoded" else "application/json", hd_oa_schema(about.forms, r.shape))]) in
+    let e = (if r.free and about.sign != "" then [jv_field("security", jv_arr(Nil))] else Nil) in
+    let d = Cons(jv_field("responses", answers), e) in
+    let c = (if r.shape == "" then d else Cons(jv_field("requestBody", body), d)) in
+    let b = (if ps == Nil then c else Cons(jv_field("parameters", jv_arr(ps)), c)) in
+    let a = (if r.sum == "" then b else Cons(jv_field("summary", jv_str(r.sum)), b)) in
+    jv_obj(if r.opid == "" then a else Cons(jv_field("operationId", jv_str(r.opid)), a))
 fn hd_oa_seen(ps, p) = match ps
     Nil        => false
     Cons(h, t) => h == p or hd_oa_seen(t, p)
-fn hd_oa_paths(all, rs, seen, acc) = match rs
-    Nil        => acc
-    Cons(r, t) => let p = hd_oa_path(r.segs, "") in if hd_oa_seen(seen, p) then hd_oa_paths(all, t, seen, acc) else hd_oa_paths(all, t, Cons(p, seen), (if acc == "" then "" else acc + ",") + json_quote(p) + ":{" + hd_oa_ops(all, p, "") + "}")
-fn httpd_openapi(app, title, version) = "{\"openapi\":\"3.0.3\",\"info\":{\"title\":" + json_quote(title) + ",\"version\":" + json_quote(version) + "},\"paths\":{" + hd_oa_paths(app.routes, app.routes, Nil, "") + hd_oa_c(2)
+fn hd_oa_paths(about, all, rs, seen) = match rs
+    Nil        => Nil
+    Cons(r, t) =>
+        let p = hd_oa_path(r.segs, "") in
+        if hd_oa_seen(seen, p) then
+            hd_oa_paths(about, all, t, seen)
+        else
+            Cons(jv_field(p, jv_obj([jv_field(hd_lows(x.method, 0, ""), hd_oa_op(about, x)) for x in all if hd_oa_path(x.segs, "") == p])), hd_oa_paths(about, all, t, Cons(p, seen)))
+fn hd_oa_twice(rs, seen) = match rs
+    Nil        => 0
+    Cons(r, t) => if r.opid != "" and hd_oa_seen(seen, r.opid) then ctfail("httpd: two operations have the name '" + r.opid + "'\n") else hd_oa_twice(t, Cons(r.opid, seen))
+fn hd_oa_sign(s) =
+    let i = hd_chr(s, 32, 0) in
+    let w = (if i < 0 then s else slice(s, 0, i)) in
+    let n = (if i < 0 then "" else slice(s, i + 1, count(s))) in
+    if s == "bearer" or s == "basic" then jv_obj([jv_field("type", jv_str("http")), jv_field("scheme", jv_str(s))])
+    else if (w == "header" or w == "query" or w == "cookie") and n != "" then jv_obj([jv_field("type", jv_str("apiKey")), jv_field("in", jv_str(w)), jv_field("name", jv_str(n))])
+    else ctfail("httpd: '" + s + "' is no way to sign (bearer, basic, header NAME, query NAME, cookie NAME)\n")
+fn httpd_openapi(app, title, version) = httpd_describe(app, httpd_about(title, version))
+fn httpd_describe(app, about) =
+    let rs = [r for r in app.routes if not r.hide] in
+    let z = hd_oa_twice(rs, Nil) in
+    let forms = [jv_field(f.n, hd_oa_object(about.forms, f.ms)) for f in about.forms] in
+    let who = (if about.sign == "" then Nil else [jv_field("securitySchemes", jv_obj([jv_field("key", hd_oa_sign(about.sign))]))]) in
+    let parts = (if forms == Nil then who else Cons(jv_field("schemas", jv_obj(forms)), who)) in
+    let d = [jv_field("paths", jv_obj(hd_oa_paths(about, rs, rs, Nil)))] in
+    let c = (if about.sign == "" then d else Cons(jv_field("security", jv_arr([jv_obj([jv_field("key", jv_arr(Nil))])])), d)) in
+    let b = (if parts == Nil then c else Cons(jv_field("components", jv_obj(parts)), c)) in
+    let a = (if about.url == "" then b else Cons(jv_field("servers", jv_arr([jv_obj([jv_field("url", jv_str(about.url))])])), b)) in
+    json_write(jv_obj(Cons(jv_field("openapi", jv_str("3.0.3")), Cons(jv_field("info", jv_obj([jv_field("title", jv_str(about.title)), jv_field("version", jv_str(about.version))])), a))))
+## the service of LumeForge 33: a list of a named form, one of them, one made by a form with 201, and a page that is not told
+fn hd_tgaps() =
+    let forms = [httpd_shape("State", "delivery:str run:int"), httpd_shape("Gap", "number:int title:str cases:[int] states:[State]"), httpd_shape("Made", "number:int")] in
+    let app = httpd_app([httpd_named(httpd_described(httpd_route("GET", "/api/gaps", fn(q) => httpd_json(200, "[]")), "the gaps", "[Gap]"), "gaps"),
+        httpd_named(httpd_gives(httpd_form_route("POST", "/api/gaps", "title:str n:int?", fn(q, v) => httpd_json(201, json_write(v))), 201, "Made"), "gap_add"),
+        httpd_open(httpd_health("/live")), httpd_hidden(httpd_route("GET", "/app/gaps", fn(q) => httpd_html(200, "")))], Nil) in
+    json_parse(httpd_describe(app, {httpd_about("d1", "1") with url: "http://127.0.0.1:8080", forms: forms, sign: "bearer"}))
+fn hd_tpath(v, ks) = match ks
+    Nil        => v
+    Cons(h, t) => hd_tpath(json_get(v, h), t)
+fn test_httpd_describe_lists_forms_and_pages() =
+    let d = hd_tgaps() in
+    let p = json_get(d.value, "paths") in
+    let add = hd_tpath(p, ["/api/gaps", "post"]) in
+    d.ok and json_str(hd_tpath(p, ["/api/gaps", "get", "responses", "200", "content", "application/json", "schema", "items", "$ref"])) == "#/components/schemas/Gap" and json_str(json_get(add, "operationId")) == "gap_add" and
+    json_str(hd_tpath(add, ["requestBody", "content", "application/x-www-form-urlencoded", "schema", "properties", "n", "type"])) == "integer" and json_kind(hd_tpath(add, ["responses", "201", "content"])) == "obj" and not json_has(json_get(add, "responses"), "200") and
+    not json_has(p, "/app/gaps") and json_len(hd_tpath(p, ["/live", "get", "security"])) == 0 and json_has(hd_tpath(p, ["/live", "get"]), "security") and json_str(hd_tpath(d.value, ["components", "securitySchemes", "key", "scheme"])) == "bearer" and
+    json_str(hd_tpath(d.value, ["components", "schemas", "Gap", "properties", "states", "items", "$ref"])) == "#/components/schemas/State" and
+    (hd_try(fn(u) => httpd_describe(httpd_app([httpd_described(httpd_route("GET", "/x", fn(q) => httpd_text(200, "")), "", "[Nope]")], Nil), httpd_about("x", "1")))).v == Nil
+## a request as the server makes it, for the tests
+fn hd_treq(kind, body) = {method: "POST", path: "/x", query: "", head: "content-type" + kind, hs: if kind == "" then Nil else [{a: 0, b: 12, x: 12, y: 12 + count(kind)}], ps: Nil, body: body, file: "", size: 0, files: Nil, form: Nil}
+fn test_httpd_form_in() =
+    let h = httpd_form_in("title:str n:int? ok:bool?", fn(q, v) => httpd_json(201, json_write(v))) in
+    let f = "application/x-www-form-urlencoded" in
+    let a = h(hd_treq(f, "title=a+b&n=7&ok=on")) in
+    let b = h(hd_treq(f, "title=&n=")) in
+    a.status == 201 and a.body == "{\"title\":\"a b\",\"n\":7,\"ok\":true}" and b.body == "{\"title\":\"\"}" and (h(hd_treq(f, "n=7"))).status == 422 and (h(hd_treq(f, "title=a&n=x"))).status == 422 and
+    (h(hd_treq("text/plain", "title=a"))).status == 415 and (h(hd_treq("", ""))).status == 422
+fn test_httpd_named_shapes_are_checked() =
+    let forms = [httpd_shape("Item", "sku:str qty:int")] in
+    let h = httpd_json_in_of(forms, "client:str items:[Item]", fn(q, v) => httpd_text(200, "")) in
+    let l = httpd_json_in_of(forms, "[Item]", fn(q, v) => httpd_text(200, "")) in
+    let j = "application/json" in
+    (h(hd_treq(j, "{\"client\":\"c\",\"items\":[{\"sku\":\"a\",\"qty\":1}]}"))).status == 200 and (h(hd_treq(j, "{\"client\":\"c\",\"items\":[{\"sku\":\"a\",\"qty\":\"1\"}]}"))).body == "{\"error\": \"'items[0].qty' must be a whole number\"}\n" and
+    (l(hd_treq(j, "[]"))).status == 200 and (l(hd_treq(j, "{}"))).status == 422 and (l(hd_treq(j, "[{\"sku\":\"a\"}]"))).status == 422
 fn test_httpd_openapi_from_the_routes() =
     let app = httpd_app([httpd_described(httpd_route("GET", "/orders/<id:int>", fn(q) => httpd_json(200, "{}")), "one order", "id:int item:str"), httpd_json_route("POST", "/orders", "item:str qty:int note:str?", fn(q, v) => httpd_json(201, "{}")), httpd_route("DELETE", "/orders/<id:int>", fn(q) => httpd_text(204, "")), httpd_health("/live")], Nil) in
     let d = json_parse(httpd_openapi(app, "shop \"one\"", "1.2")) in

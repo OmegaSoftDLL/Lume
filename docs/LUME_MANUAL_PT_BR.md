@@ -665,8 +665,8 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   e `yes` quando o codigo alcancado a partir do inicio tem um `jmp` ou um `call` por registrador ou por memoria (a Lume nao escreve nenhum
   por conta propria num programa para Linux: uma funcao usada como valor e chamada por um numero, com chamadas diretas), ou quando um `asm` dele volta por um
   endereco da pilha (`ret`, `iret`, `lret`, `sysret` escritos no texto); senao `no`.
-  Numeros da propria Lume: as camadas de Windows e macOS usam 1000 a 1099 e 16777216 em diante, e um programa para Linux carrega o
-  codigo de algumas (1010, 1011, 33554635, 33554636 estao em toda nota), que ele nunca alcanca ali. Um numero novo da Lume e tomado
+  Numeros da propria Lume: as camadas de Windows e macOS usam 1000 a 1099 e 16777216 em diante; a nota de um programa para
+  Linux deixa de fora as que so outro sistema alcanca (ate a 2026.52.8 toda nota tinha 1010, 1011, 33554635, 33554636). Um numero novo da Lume e tomado
   dentro dessas faixas: um kernel que numera as proprias chamadas esta seguro de 1100 a 16777215.
 - Funcoes marcadas com `/ pure` sao matematicamente puras: nao podem acessar disco,
   rede, processos ou mutar estado externo. Qualquer violacao gera `[E0200]`.
@@ -1093,6 +1093,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   criado, mas e dona dos arquivos que cria e poderia mudar as permissoes deles). A conta pode ser usada antes de o
                   servico ser instalado. O que ja estava em uma pasta recebe tambem as novas permissoes, mas mantem o dono e as
                   permissoes escritas para ele mesmo. `fs_is_private` responde 0 para esses caminhos: uma terceira conta os alcanca.
+                  `ws_readers(caminho)`, `ws_writers(caminho)` -> `{ok, err, sids}`: quem pode ler um caminho ou muda-lo, por SID, ja com
+                  as pastas acima; `ws_only(caminho, sids)` e verdade quando ninguem mais o alcanca (falso quando nao da para saber).
                   `fs_acl_sddl(caminho)` e o dono e as permissoes em texto. LocalService e NetworkService sao de muitos servicos:
                   um caminho aberto para elas fica aberto para todos. `svc_account_sid(nome)`, `win_account_sid(conta)`,
                   `win_user_sid()`: SIDs. Para trocar um arquivo inteiro o servico precisa de "write" na pasta, nao so no arquivo.
@@ -1633,7 +1635,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      entrada, limites)`. Se um passo da protecao nao pode ser aplicado o programa NAO roda e `err` diz qual
      (`confine_supported()` responde antes). Linux 6.2 ou mais novo (Landlock, seccomp); macOS (a sandbox do
      sistema; nao tem limite de memoria: `memory_mb` e recusado); Windows (um conteiner de aplicativo num job:
-     `read` e `write` sao recusados, e um runtime numa pasta que so voce le nao inicia: `err` traz o comando
+     `read` e `write` dao a pasta so a esse conteiner, naquela execucao; um runtime numa pasta que so voce le nao inicia: `err` traz o comando
      `icacls` que libera a pasta). No Linux `memory_mb` conta os enderecos que um processo reserva, o que em
      `node`, `java`, `go` e .NET sao gigabytes.
      As chamadas e as sessoes tem a mesma caixa: `chameleon_call_confined(ling, alvo, funcao, args_json, limites)`,

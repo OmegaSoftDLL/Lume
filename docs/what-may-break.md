@@ -6,6 +6,9 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- `lume new client`: a function whose body is a form takes a record of the client (`payload: ShopLoginForm`), and no list of `{k, v}`; the client and the bodies have types (`c: ApiClient`), so the client passes `[check] typed = "public"`. A client written before goes on as it is; written again, its calls with a form change.
+- [T0616] a list or a record written in place (`f([{a: 1}])`, `f({a: 1})`) is refused where a record, a list or a plain value is wanted and the two can never meet. It compiled, and stopped at run time.
+- std/json, std/persist, std/httpd, std/session and std/apiclient declare types: `JsonValue`, `JsonField`, `PersistTable`, `PersistColumn`, `HttpdRequest`, `HttpdAnswer`, `HttpdFile`, `HttpdPart`, `HttpdSpan`, `HttpdSession`, `HttpdSessionStore`, `ApiClient`, `ApiPair`, `ApiPart`. A program with a type of one of these names qualifies it.
 - `fs_mode` on Windows answers 384 (448 for a folder) for a path that only its owner, SYSTEM and Administrators reach also when that comes from the folder it is in, as in the folder of a user; it answered 420 (493). `fs_is_private` is as it was: it asks for permissions the path does not take from a folder.
 - std/winsys has new names: `ws_readers`, `ws_writers`, `ws_only`.
 - std/confine on Windows: what `read:` and `write:` give is of one run, as on Linux. A box that wrote in a folder in one run and does not name it in the next one is refused there now: name the folder in the limits of each run that needs it.

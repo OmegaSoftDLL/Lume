@@ -685,8 +685,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   `yes` when the code the start reaches has a `jmp` or a `call` through a register or through memory (Lume writes none by itself in a program
   for Linux: a function used as a value is called by a number, through direct calls), or when an `asm` of it goes back by an address of the stack
   (`ret`, `iret`, `lret`, `sysret` written in its text); else `no`.
-  Numbers of Lume itself: the layers of Windows and macOS use 1000 to 1099 and 16777216 and above, and a program for Linux carries the
-  code of some of them (1010, 1011, 33554635, 33554636 are in every note), which it never reaches there. A new number of Lume is
+  Numbers of Lume itself: the layers of Windows and macOS use 1000 to 1099 and 16777216 and above; the note of a program for
+  Linux leaves out the ones only another system reaches (up to 2026.52.8 every note had 1010, 1011, 33554635, 33554636). A new number of Lume is
   taken inside those ranges: a kernel that numbers its own calls is safe from 1100 to 16777215.
 - Functions marked `/ pure` cannot perform I/O, network, process execution, or raw
   global arena mutation; violations fail closed with `[E0200]`.
@@ -1099,7 +1099,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             the account has `access`, nobody else any. access: "read", "run" (read and start programs) or "write" (in a folder
             also make, rename and remove what is in it; it cannot start it as it was made, but owns the files it makes and could
             change their permissions). The account may be named before the service is installed. What was already in a folder
-            takes the new permissions too, but keeps its owner and any permission written for itself. `fs_is_private` answers 0 for these paths: a third account reaches them. `fs_acl_sddl(path)` is the owner
+            takes the new permissions too, but keeps its owner and any permission written for itself. `fs_is_private` answers 0 for these paths: a third account reaches them. `ws_readers(path)`, `ws_writers(path)` -> `{ok, err, sids}`: who may read a path or change it, by SID, the folders above counted; `ws_only(path, sids)` is true when nobody else reaches it (false when it cannot be told). `fs_acl_sddl(path)` is the owner
             and the permissions as text. LocalService and NetworkService are shared by many services: a path open to them is
             open to all of those. `svc_account_sid(name)`, `win_account_sid(account)`, `win_user_sid()`: SIDs. To replace a file
             as a whole the service needs "write" on the folder, not only on the file.
@@ -1642,7 +1642,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      stdin_text, limits)`. When a step of the protection cannot be put in place the program does NOT run and
      `err` names the step (`confine_supported()` tells beforehand). Linux 6.2 or newer (Landlock, seccomp);
      macOS (the system's sandbox; it has no memory limit: `memory_mb` is refused); Windows (an application
-     container in a job: `read` and `write` are refused, and a runtime in a folder only you may read does not
+     container in a job: `read` and `write` give the folder to that container alone, for that run; a runtime in a folder only you may read does not
      start: `err` gives the `icacls` command that opens the folder). On Linux `memory_mb` counts the addresses
      a process reserves, which for `node`, `java`, `go` and .NET is gigabytes.
      Calls and sessions have the same box: `chameleon_call_confined(lang, target, function, args_json, limits)`,
