@@ -1336,6 +1336,19 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `kernel.user_enter` the memory of a syscall or of an exception of the user is given back by itself. A thread that ends or is
     not wanted: `unsafe kernel.ctx_drop(ctx)`, and its stack may be used for another. After `kernel.cpu_start` nothing is given
     back, because nobody sees the registers of the other processor.
+  - A kernel that runs guests (tests/kernel/os_guest.lume runs one on AMD-V and on VT-x). The registers of a guest are 15 words at
+    an address: rax rbx rcx rdx rsi rdi rbp r8 .. r15. `unsafe kernel.svm_run(vmcb, regs, host)` runs the guest of a control block
+    of AMD-V until it stops and answers the code of the exit; `host` is a page for the hidden state of the kernel.
+    `unsafe kernel.vmx_run(regs, again)` does it for VT-x (`again` 0 is `vmlaunch`, 1 is `vmresume`; it writes HOST_RSP and
+    HOST_RIP itself and answers 0 when the guest ran, 1 when the processor refused); `kernel.vmx_read(field)` and
+    `kernel.vmx_write(field, v)` are the fields of its structure. When vmx_run comes back the interrupts are off and the tables
+    of segments and of interrupts have the limit 0xFFFF, as the processor leaves them. The kernel goes on in the line after the call.
+    The floating-point state is 512 bytes at a multiple of 16, as `fxsave64` writes it: `kernel.fpu_save(at)`, `kernel.fpu_load(at)`.
+    Threads, interrupts and exceptions keep it by themselves; around a guest the kernel keeps its own and gives the guest's.
+    `kernel.cpu_data()` and `kernel.cpu_data_set(v)` are a word of the processor that calls, 0 at first.
+    What an `asm` may change: every register but `rsp` and `rbp`, which hold at its end what they held at its start (in the
+    middle they may be anything: an `asm` may go to another stack and come back). `rbx` and `r12` to `r15` are put back by the
+    compiler after every `asm`, and nothing is kept in the others across one. `clobber` only says which registers no operand may get.
   - When the first thread is born (`kernel.ctx_new`) inside a `mem.turns` or a `mem.within`, what was made since the outermost
     of them began is still given back afterwards. Born with none open, what is in the heap at that moment stays for ever:
     start the threads inside the loop, or inside one `mem.within` around the start.
@@ -1378,6 +1391,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     In code that may not use the heap (`@interrupt`) `print` writes texts and numbers piece by piece.
   - `lume tv --image kernel.img kernel.src` compares the code inside the finished image with the source, function by function, and says
     which helpers of the runtime it verified and what the image does not carry.
+    A function whose fast loop it does not follow says so; `lume build --plain-loops` builds the loops over numbers alone in the form
+    it follows (give `lume tv --image` the same `--plain-loops`, and `--no-lines` when the image was built with it).
   - The image carries only the functions, routines and texts that the kernel reaches from its start; `LUME_DCE=off` keeps everything.
 - `lume explain K0028` (any code of the list of errors): what it is, a wrong program and the same program right.
 - Kernels and targets. `--target x86_64-none-ihex` of a `@target(freestanding)` program writes its disk image (the one of
@@ -2469,6 +2484,8 @@ of the class, then the methods by their place in the interface.
                                          runs the tests of a package only when its permissions are granted. Not covered:
                                          foreign code named as a value (`let f = chameleon_run`); links out of
                                          `lume_modules` are not followed.
+  lume build <src> -o <out> --plain-loops No fast loop in a function that reads no buffer and no pointer: such a loop over numbers
+                                          keeps the form `lume tv` and `lume tv --image` follow, about a tenth slower there.
   lume build <src> -o <out> --no-lines   No line number of the sources in the program: a stack trace names the function and its
                                          file, with no line. A comment more or a blank line less in a source then changes no
                                          byte of the output (a kernel that signs or compares its image). LUME_LINES=none is the same.
@@ -3028,7 +3045,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--plain-loops] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [tested]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
@@ -3076,7 +3093,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume heal <source.src>    [research]
   lume equiv <spec.src> <fast.src>    [tested]
   lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]    [tested]
-  lume tv|translation-validate [--fn <value>] [--exec] [--json] [--image <value>] <source.src>    [tested]
+  lume tv|translation-validate [--fn <value>] [--exec] [--json] [--image <value>] [--plain-loops] [--no-lines] <source.src>    [tested]
   lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>    [tested]
   lume bundle <source.src>    [tested]
   lume safety-envelope|lockstep [--fn <value>] [--args <value>] [--budget <value>] [--timeout-ms <value>] [--ltv <value>] [--ltv-timeout-ms <value>] [--log <value>] [--work <value>] [--inject <value>] [--reset] [--gate] [--split <value>] [--split-run] [--manifest <value>] [--seq <value>] [--cmd-a <value>] [--cmd-b <value>] [--cmd-c <value>] [--frame-timeout-ms <value>] [--split-verify <value>] [kernel.src]    [tested]

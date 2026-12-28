@@ -1321,6 +1321,19 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `kernel.user_enter`, a memoria de uma chamada de sistema ou de uma excecao do usuario e devolvida sozinha. Para uma thread que
     acabou ou nao serve mais: `unsafe kernel.ctx_drop(ctx)`, e a pilha dela pode servir a outra. Depois de `kernel.cpu_start` nada
     e devolvido, porque ninguem ve os registradores do outro processador.
+  - Um kernel que roda convidados (tests/kernel/os_guest.lume roda um em AMD-V e em VT-x). Os registradores de um convidado sao 15
+    palavras num endereco: rax rbx rcx rdx rsi rdi rbp r8 .. r15. `unsafe kernel.svm_run(vmcb, regs, host)` roda o convidado de um
+    bloco de controle do AMD-V ate ele parar e responde o codigo da saida; `host` e uma pagina para o estado escondido do kernel.
+    `unsafe kernel.vmx_run(regs, again)` faz o mesmo no VT-x (`again` 0 e `vmlaunch`, 1 e `vmresume`; ele mesmo escreve HOST_RSP e
+    HOST_RIP e responde 0 quando o convidado rodou, 1 quando o processador recusou); `kernel.vmx_read(field)` e
+    `kernel.vmx_write(field, v)` sao os campos da estrutura. Quando vmx_run volta as interrupcoes estao desligadas e as tabelas
+    de segmentos e de interrupcoes tem o limite 0xFFFF, como o processador deixa. O kernel segue na linha depois da chamada.
+    O estado de ponto flutuante sao 512 bytes num multiplo de 16, como o `fxsave64` escreve: `kernel.fpu_save(at)`,
+    `kernel.fpu_load(at)`. Threads, interrupcoes e excecoes guardam sozinhas; em volta de um convidado o kernel guarda o seu e da o dele.
+    `kernel.cpu_data()` e `kernel.cpu_data_set(v)` sao uma palavra do processador que chama, 0 no comeco.
+    O que um `asm` pode mudar: todo registrador menos `rsp` e `rbp`, que no fim tem o que tinham no comeco (no meio podem ter
+    qualquer valor: um `asm` pode ir para outra pilha e voltar). `rbx` e `r12` a `r15` sao repostos pelo compilador depois de
+    cada `asm`, e nada e guardado nos outros atraves de um. `clobber` so diz quais registradores nenhum operando pode receber.
   - Quando a primeira thread nasce (`kernel.ctx_new`) dentro de um `mem.turns` ou de um `mem.within`, o que foi criado desde
     que o mais externo deles comecou continua sendo devolvido depois. Nascida sem nenhum aberto, o que esta no heap naquele
     momento fica para sempre: inicie as threads dentro do laco, ou dentro de um `mem.within` em
@@ -1364,6 +1377,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     (`crypto_slhdsa`) atrasa o relogio. Em codigo que nao pode usar o heap (`@interrupt`) o `print` escreve textos e numeros parte por parte.
   - `lume tv --image kernel.img kernel.src` compara o codigo dentro da imagem pronta com o fonte, funcao por funcao, e diz quais
     rotinas do runtime verificou e o que a imagem nao leva.
+    Uma funcao cujo laco rapido ele nao acompanha diz isso; `lume build --plain-loops` monta os lacos so de numeros na forma que
+    ele acompanha (de ao `lume tv --image` o mesmo `--plain-loops`, e `--no-lines` quando a imagem foi montada com ele).
   - A imagem leva so as funcoes, rotinas e textos que o kernel alcanca desde a partida; `LUME_DCE=off` mantem tudo.
 - `lume explain K0028` (qualquer codigo da lista de erros): o que e, um programa errado e o mesmo programa certo.
 - Kernels e alvos.     `--target x86_64-none-ihex` de um programa `@target(freestanding)` grava a imagem de disco (a mesma de
@@ -2464,6 +2479,8 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          install` so roda os testes de um pacote com as permissoes concedidas. Nao coberto:
                                          codigo estrangeiro nomeado como valor (`let f = chameleon_run`); links para fora
                                          de `lume_modules` nao sao seguidos.
+  lume build <fonte> -o <saida> --plain-loops Sem laco rapido numa funcao que nao le buffer nem ponteiro: um laco so de numeros
+                                          fica na forma que `lume tv` e `lume tv --image` acompanham, cerca de um decimo mais lento ali.
   lume build <fonte> -o <saida> --no-lines Nenhum numero de linha dos fontes no programa: o rastro de pilha diz a funcao e o
                                          arquivo, sem linha. Um comentario a mais ou uma linha em branco a menos num fonte nao
                                          muda nenhum byte da saida (um kernel que assina ou compara a imagem). LUME_LINES=none e o mesmo.
@@ -3021,7 +3038,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--plain-loops] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [tested]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
@@ -3069,7 +3086,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume heal <source.src>    [research]
   lume equiv <spec.src> <fast.src>    [tested]
   lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]    [tested]
-  lume tv|translation-validate [--fn <value>] [--exec] [--json] [--image <value>] <source.src>    [tested]
+  lume tv|translation-validate [--fn <value>] [--exec] [--json] [--image <value>] [--plain-loops] [--no-lines] <source.src>    [tested]
   lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>    [tested]
   lume bundle <source.src>    [tested]
   lume safety-envelope|lockstep [--fn <value>] [--args <value>] [--budget <value>] [--timeout-ms <value>] [--ltv <value>] [--ltv-timeout-ms <value>] [--log <value>] [--work <value>] [--inject <value>] [--reset] [--gate] [--split <value>] [--split-run] [--manifest <value>] [--seq <value>] [--cmd-a <value>] [--cmd-b <value>] [--cmd-c <value>] [--frame-timeout-ms <value>] [--split-verify <value>] [kernel.src]    [tested]
