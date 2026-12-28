@@ -27,7 +27,30 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-28, 04:00 (read this first; what is below is older)
+## State on 2026-12-28, 06:40 (read this first; what is below is older)
+
+- INSTALLED: 2026.52.8 = 8044764f in C:\Lume of this PC (channel `daily`, 0 differ) and on the Dell G3 (Windows and Linux, `self share` run there) and in the two homes
+  of this PC. HEAD of L:\lume-k is after the delivery: `formal/` as the auditor left it at 05:22, and,
+  LumeForge 30 (a parameter whose type is written gets no mark of `tnu_marks`: `check` says T2001 again, not [T0604]) and LumeSCADA D2 (lmod.src
+  `dup_visible`, `dup_seen_at`: [W0003] names only the modules the file of the use sees). They are 2026.52.9.
+- THE CODES OF `lume check` DO NOT CHANGE: LumeForge keeps the code and the text of each failure it expects. 1043 (T2001 in check, T0001 in build) is closed
+  by `lume explain`, where each names the other; a change of check to T0001 was made and taken back.
+- OWNER'S ORDER OF 07:10: NO NEW DELIVERY before the whole open list below is finished; the homes are updated by me after every install
+  (`chain528.sh` does it; both homes are at 8044764f).
+- IN 52.8, LumeOS 39 whole (ledger 1072): `mem.give_back()`; the bits of where each value begins exist from the outermost `mem.turns` / `mem.within` on
+  (`__kg_bon`), so the first `kernel.ctx_new` inside one keeps the loops as they are (`__kg_on3`); `mem.heap_size()` and `heap_used` with threads;
+  `crypto_chacha20_xor`, `crypto_poly1305`, `crypto_sha256_blocks` take a byte buffer (`kernel.buf_at`) as data.
+- THE FULL HEAP IN `mem.within` WITH THREADS WAS AN OLD DEFECT OF THE COLLECTOR: the end of a pinned value has a bit too (`__kg_bits`), and a word left of a
+  value that was given back, pointing right after a pinned one, took that bit for a value of unknown size: all from there to the end of the heap was pinned for
+  ever, and a new loop (it begins after all there is, `__kg_last`) found no room. `__kg_nowhere` answers that a word in a free stretch nothing was made in names
+  no value. To see the table of the pinned in a kernel, add three ops to `__rt_kloop` for a moment and print `[start end kind]` at each turn: it showed it at once.
+- KERNEL TESTS RUN ON THE ACER: `/tmp/e2/k/kq39all.sh` builds the 25 of tests/kernel and sends them, `/tmp/e2/k/kqallrun.sh` (stdin of `wsl -u root -- bash -s`)
+  runs them under QEMU with the words of `## run:` and checks `## expects:` / `## refuses:`. A process started with nohup dies with its WSL session there: keep
+  the ssh open in a background task. The Lean certifier was built again there from the `formal` of 05:22 (`/root/lume-langs/lean/run/formal`, BUILT).
+- OPEN: LumeOS 37, 36, 30, 35 item 3; LumeForge 17, 19 (matcher without backtracking), 22 (one rule for braces), 2; LumeSCADA 51, D1, D3 to D5; LumeClaw
+  P2 / P4; the auditor's 7, 2, 4a, 5, 6.
+
+## State on 2026-12-28, 04:00 (older)
 
 - INSTALLED: 2026.52.7 = 3a52ad18 in C:\Lume of this PC (channel `daily`, 0 differ). The Dell G3 has 2026.52.6 = 58d70d2b (Windows and Linux) and gets 52.7 when
   C:\Lume there is let go (`/tmp/e2/g3go527.sh 3a52ad18`); the two homes are at 2026.52.5 until the owner runs the homes command. HEAD of L:\lume-k is after the

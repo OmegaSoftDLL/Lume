@@ -1,4 +1,5 @@
-## regex.src -- regular expressions in Lume (`use std/regex`): a backtracking matcher over UTF-8 strings.
+## regex.src -- regular expressions in Lume (`use std/regex`): a matcher over UTF-8 strings that goes back over its choices and keeps the
+## places known to fail, so that the work of a search grows with the text times the pattern (a pattern with a backreference keeps none).
 ## Syntax: literals, . (any character but a line break), [abc] [a-z0-9_] [^...] classes, \d \w \s \D \W \S (also in
 ## classes), \. \* \\ ... escapes, \n \t \r \f \v, \xHH (U+00HH, also in classes), ^ $ anchors, \b \B word
 ## boundaries (ASCII word characters), (group) with captures, (?<name>group) / (?P<name>group) named captures,
@@ -38,7 +39,7 @@ fn rx_alts(p, i, g) =
     let a = rx_seq(p, i, g, Nil) in
     if a.i < count(p) and at(p, a.i) == "|" then
         let b = rx_alts(p, a.i + 1, a.g) in
-        {nodes: Cons({k: "alt", alts: Cons(a.nodes, rx_altlist(b.nodes))}, Nil), i: b.i, g: b.g}
+        {nodes: Cons({k: "alt", id: a.i, one: false, alts: Cons(a.nodes, rx_altlist(b.nodes))}, Nil), i: b.i, g: b.g}
     else
         {nodes: a.nodes, i: a.i, g: a.g}
 fn rx_altlist(ns) = match ns
@@ -107,7 +108,7 @@ fn rx_capgroup(p, i, st, g) =
     if r.i >= count(p) or at(p, r.i) != ")" then
         rx_err(p, i, "unclosed (")
     else
-        {node: {k: "alt", alts: Cons(Cons({k: "open", n: n}, rx_app(rx_one(r.nodes), Cons({k: "close", n: n}, Nil))), Nil)}, i: r.i + 1, g: r.g}
+        {node: {k: "alt", id: i, one: true, alts: Cons(Cons({k: "open", n: n}, rx_app(rx_one(r.nodes), Cons({k: "close", n: n}, Nil))), Nil)}, i: r.i + 1, g: r.g}
 fn rx_group2(p, i, g) =
     let cap = not(i + 2 < count(p) and at(p, i + 1) == "?" and at(p, i + 2) == ":") in
     let st = if cap then i + 1 else i + 3 in
@@ -116,7 +117,7 @@ fn rx_group2(p, i, g) =
     if r.i >= count(p) or at(p, r.i) != ")" then
         rx_err(p, i, "unclosed (")
     else
-        {node: {k: "alt", alts: if cap then Cons(Cons({k: "open", n: n}, rx_app(rx_one(r.nodes), Cons({k: "close", n: n}, Nil))), Nil) else Cons(rx_one(r.nodes), Nil)}, i: r.i + 1, g: r.g}
+        {node: {k: "alt", id: i, one: true, alts: if cap then Cons(Cons({k: "open", n: n}, rx_app(rx_one(r.nodes), Cons({k: "close", n: n}, Nil))), Nil) else Cons(rx_one(r.nodes), Nil)}, i: r.i + 1, g: r.g}
 fn rx_one(ns) = ns
 fn rx_app(xs, ys) = match xs
     Nil        => ys
@@ -234,7 +235,7 @@ fn rx_brace(p, i, node) =
         rx_err(p, i, "malformed {{m,n}}")
 fn rx_lazy(p, i, node, lo, hi) =
     let lz = i < count(p) and at(p, i) == "?" in
-    {node: {k: "rep", body: Cons(node, Nil), lo: lo, hi: hi, lazy: lz, at: 0 - 1}, i: if lz then i + 1 else i}
+    {node: {k: "rep", id: i, body: Cons(node, Nil), lo: lo, hi: hi, lazy: lz, at: 0 - 1}, i: if lz then i + 1 else i}
 
 ## --- matching: m(ns, s, i, caps) -> {e, caps}, e = -1 when it fails; caps is a list of {n, st, en} ---------------------
 ## UTF-8 byte order is code point order and no character is a prefix of another, so a range compares the strings
@@ -265,9 +266,9 @@ fn rx_ci1(n) =
     else if n.k == "cls" then
         {k: "clsi", items: n.items, neg: n.neg}
     else if n.k == "alt" then
-        {k: "alt", alts: rx_cialts(n.alts)}
+        {k: "alt", id: n.id, one: n.one, alts: rx_cialts(n.alts)}
     else if n.k == "rep" then
-        {k: "rep", body: rx_ci(n.body), lo: n.lo, hi: n.hi, lazy: n.lazy, at: n.at}
+        {k: "rep", id: n.id, body: rx_ci(n.body), lo: n.lo, hi: n.hi, lazy: n.lazy, at: n.at}
     else if n.k == "look" then
         {k: "look", body: rx_ci(n.body), neg: n.neg}
     else if n.k == "bref" then
@@ -277,91 +278,224 @@ fn rx_ci1(n) =
 fn rx_cialts(xs) = match xs
     Nil        => Nil
     Cons(a, t) => Cons(rx_ci(a), rx_cialts(t))
-fn rx_fail(caps) = {e: 0 - 1, caps: caps}
-fn rx_m(ns, s, i, caps) = match ns
+## --- what is known to fail (LumeForge 19): a search goes back over its choices, and a pattern as `(a+)+$` on 24 letters went through the same
+## places millions of times (77 s). A place is a choice (a repetition, or a group with `|`), what is still to be matched after it, and where the
+## text is; what is still to be matched is told by the choice itself and by the repetitions that wait behind it (how many turns each still
+## needs and may take, and whether its turn began right here), since the rest never changes for one choice. When the first way of a choice
+## fails at a place, the place is kept, and the next time it is not tried again: so the work grows with the text times the pattern, and no
+## answer changes. A backreference makes the same place answer differently, so a pattern with one keeps nothing. Nothing is kept either before
+## a search has made many choices at one start (`c` counts them down): a usual search pays one subtraction a choice.
+## The places are a map from a text to nothing: a trie with four ways a level over a hash, a leaf of up to four.
+type RxDead = enum RxNode(RxDead, RxDead, RxDead, RxDead) | RxLeaf(any) | RxNone
+fn rxd_hash(s, i, n, h) = if i >= n then h else rxd_hash(s, i + 1, n, (h * 131 + ord_at(s, i)) % 1073741789)
+fn rxd_in(xs, k) = match xs
+    Nil        => false
+    Cons(e, t) => e.k == k or rxd_in(t, k)
+fn rxd_has(m, h, k) = match m
+    RxNone             => false
+    RxLeaf(xs)         => rxd_in(xs, k)
+    RxNode(a, b, c, d) => let w = h % 4 in if w == 0 then rxd_has(a, h / 4, k) else if w == 1 then rxd_has(b, h / 4, k) else if w == 2 then rxd_has(c, h / 4, k) else rxd_has(d, h / 4, k)
+fn rxd_put(m, h, k) = match m
+    RxNone             => RxLeaf(Cons({k: k, h: h}, Nil))
+    RxLeaf(xs)         => if rx_len(xs, 0) < 4 or h == 0 then RxLeaf(Cons({k: k, h: h}, xs)) else rxd_put(rxd_split(xs, RxNode(RxNone, RxNone, RxNone, RxNone)), h, k)
+    RxNode(a, b, c, d) => let w = h % 4 in if w == 0 then RxNode(rxd_put(a, h / 4, k), b, c, d) else if w == 1 then RxNode(a, rxd_put(b, h / 4, k), c, d) else if w == 2 then RxNode(a, b, rxd_put(c, h / 4, k), d) else RxNode(a, b, c, rxd_put(d, h / 4, k))
+fn rxd_split(xs, m) = match xs
+    Nil        => m
+    Cons(e, t) => rxd_split(t, rxd_put(m, e.h, e.k))
+## the repetitions of what is still to be matched: `left` is how much text is left, and a most that is above it never binds
+fn rxk_rest(r, i, left, acc) = match r
+    Nil        => acc
+    Cons(n, t) => rxk_rest(t, i, left, if n.k == "rep" then acc + ";" + str(n.id) + "," + str(n.lo) + "," + (if n.hi > left + 1 then "*" else str(n.hi)) + (if n.at == i then "=" else "") else acc)
+fn rxk_rep(n, r, s, i) = str(i) + "r" + rxk_rest(Cons(n, r), i, count(s) - i, "")
+fn rxk_alt(n, j, r, s, i) = str(i) + "a" + str(n.id) + "." + str(j) + rxk_rest(r, i, count(s) - i, "")
+fn rx_known(d, k) = rxd_has(d, rxd_hash(k, 0, count(k), 7), k)
+## a pattern with a backreference keeps nothing; else the choices one start may make before places are kept
+fn rx_hasref(ns) = match ns
+    Nil        => false
+    Cons(n, r) => (if n.k == "bref" or n.k == "brefi" then true else if n.k == "rep" or n.k == "look" then rx_hasref(n.body) else if n.k == "alt" then rx_hasrefs(n.alts) else false) or rx_hasref(r)
+fn rx_hasrefs(xs) = match xs
+    Nil        => false
+    Cons(a, t) => rx_hasref(a) or rx_hasrefs(t)
+fn rx_never() = 1000000000000000
+## the choices one start may make before the search begins again from it with the places kept
+fn rx_c0(s, i) = 64 + 4 * (count(s) - i)
+## --- the plain matcher: it counts its choices (c) and keeps nothing. e is the end; below 0 there is no match, and e is -1 - c
+## (what is left of the count), so -1 says that the count ran out
+fn rxq_out(caps, c) = {e: 0 - 1 - c, caps: caps}
+fn rxq_spent(caps) = {e: 0 - 1, caps: caps}
+fn rxq(ns, s, i, caps, c) = match ns
     Nil        => {e: i, caps: caps}
-    Cons(n, r) => rx_m1(n, r, s, i, caps)
-fn rx_m1(n, r, s, i, caps) =
+    Cons(n, r) => rxq1(n, r, s, i, caps, c)
+fn rxq1(n, r, s, i, caps, c) =
     if n.k == "c" then
-        (if i + count(n.c) <= count(s) and slice(s, i, i + count(n.c)) == n.c then rx_m(r, s, i + count(n.c), caps) else rx_fail(caps))
+        (if i + count(n.c) <= count(s) and slice(s, i, i + count(n.c)) == n.c then rxq(r, s, i + count(n.c), caps, c) else rxq_out(caps, c))
     else if n.k == "any" then
-        (if i < count(s) and at(s, i) != chr(10) then rx_m(r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and at(s, i) != chr(10) then rxq(r, s, i + rx_clen(s, i), caps, c) else rxq_out(caps, c))
     else if n.k == "cls" then
-        (if i < count(s) and rx_incls(n.items, rx_ch(s, i)) != n.neg then rx_m(r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and rx_incls(n.items, rx_ch(s, i)) != n.neg then rxq(r, s, i + rx_clen(s, i), caps, c) else rxq_out(caps, c))
     else if n.k == "bol" then
-        (if i == 0 then rx_m(r, s, i, caps) else rx_fail(caps))
+        (if i == 0 then rxq(r, s, i, caps, c) else rxq_out(caps, c))
     else if n.k == "eol" then
-        (if i == count(s) then rx_m(r, s, i, caps) else rx_fail(caps))
+        (if i == count(s) then rxq(r, s, i, caps, c) else rxq_out(caps, c))
     else if n.k == "open" then
-        rx_m(r, s, i, Cons({n: n.n, st: i, en: 0 - 1}, caps))
+        rxq(r, s, i, Cons({n: n.n, st: i, en: 0 - 1}, caps), c)
     else if n.k == "close" then
-        rx_m(r, s, i, rx_close(caps, n.n, i))
+        rxq(r, s, i, rx_close(caps, n.n, i), c)
     else if n.k == "alt" then
-        rx_alt(n.alts, r, s, i, caps)
+        (if n.one then rxq(rx_app(rx_first(n.alts), r), s, i, caps, c) else rxq_alt(n.alts, r, s, i, caps, c))
     else if n.k == "rep" then
-        rx_rep(n, r, s, i, caps)
+        rxq_rep(n, r, s, i, caps, c)
     else
-        rx_m2(n, r, s, i, caps)
-fn rx_m2(n, r, s, i, caps) =
+        rxq2(n, r, s, i, caps, c)
+fn rxq2(n, r, s, i, caps, c) =
     if n.k == "ci" then
-        (if i + count(n.c) <= count(s) and rx_lowers(slice(s, i, i + count(n.c)), 0, "") == n.c then rx_m(r, s, i + count(n.c), caps) else rx_fail(caps))
+        (if i + count(n.c) <= count(s) and rx_lowers(slice(s, i, i + count(n.c)), 0, "") == n.c then rxq(r, s, i + count(n.c), caps, c) else rxq_out(caps, c))
     else if n.k == "clsi" then
-        (if i < count(s) and rx_inclsi(n.items, rx_ch(s, i)) != n.neg then rx_m(r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and rx_inclsi(n.items, rx_ch(s, i)) != n.neg then rxq(r, s, i + rx_clen(s, i), caps, c) else rxq_out(caps, c))
     else if n.k == "wb" then
-        (if (rx_isw(s, i - 1) != rx_isw(s, i)) != n.neg then rx_m(r, s, i, caps) else rx_fail(caps))
+        (if (rx_isw(s, i - 1) != rx_isw(s, i)) != n.neg then rxq(r, s, i, caps, c) else rxq_out(caps, c))
     else if n.k == "bref" or n.k == "brefi" then
-        let c = rx_capof(caps, n.n) in
-        let t = if c.st < 0 then "" else slice(s, c.st, c.en) in
+        let cp = rx_capof(caps, n.n) in
+        let t = if cp.st < 0 then "" else slice(s, cp.st, cp.en) in
         let e = i + count(t) in
-        if c.st < 0 or e > count(s) then
-            rx_fail(caps)
+        if cp.st < 0 or e > count(s) then
+            rxq_out(caps, c)
         else if (if n.k == "bref" then slice(s, i, e) == t else rx_lowers(slice(s, i, e), 0, "") == rx_lowers(t, 0, "")) then
-            rx_m(r, s, e, caps)
+            rxq(r, s, e, caps, c)
         else
-            rx_fail(caps)
+            rxq_out(caps, c)
     else
-        let x = rx_m(n.body, s, i, caps) in
-        if (x.e >= 0) != n.neg then
-            rx_m(r, s, i, if n.neg then caps else x.caps)
+        let x = (if c <= 0 then rxq_spent(caps) else rxq(n.body, s, i, caps, c - 1)) in
+        if x.e == 0 - 1 then
+            x
+        else if (x.e >= 0) != n.neg then
+            rxq(r, s, i, if n.neg then caps else x.caps, if x.e >= 0 then c - 1 else 0 - 1 - x.e)
         else
-            rx_fail(caps)
+            rxq_out(caps, if x.e >= 0 then c - 1 else 0 - 1 - x.e)
+fn rxq_alt(alts, r, s, i, caps, c) = match alts
+    Nil        => rxq_out(caps, c)
+    Cons(a, t) =>
+        if c <= 0 then
+            rxq_spent(caps)
+        else
+            let x = rxq(rx_app(a, r), s, i, caps, c - 1) in
+            if x.e >= 0 - 1 then x else rxq_alt(t, r, s, i, caps, 0 - 1 - x.e)
+## one more iteration of the body (when allowed and it advances) then the rest, or the rest; lazy tries the rest first
+fn rxq_rep(n, r, s, i, caps, c) =
+    let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", id: n.id, body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
+    if n.lo > 0 then
+        (if rx_isnil(more) then rxq_out(caps, c) else rxq(more, s, i, caps, c))
+    else if rx_isnil(more) then
+        rxq(r, s, i, caps, c)
+    else if c <= 0 then
+        rxq_spent(caps)
+    else
+        let x = rxq(if n.lazy then r else more, s, i, caps, c - 1) in
+        if x.e >= 0 - 1 then x else rxq(if n.lazy then more else r, s, i, caps, 0 - 1 - x.e)
+## --- the matcher that keeps the places where it failed (d): the same answers, and no place is tried twice
+fn rx_fail(caps, d) = {e: 0 - 1, caps: caps, d: d}
+fn rx_m(ns, s, i, caps, d) = match ns
+    Nil        => {e: i, caps: caps, d: d}
+    Cons(n, r) => rx_m1(n, r, s, i, caps, d)
+fn rx_m1(n, r, s, i, caps, d) =
+    if n.k == "c" then
+        (if i + count(n.c) <= count(s) and slice(s, i, i + count(n.c)) == n.c then rx_m(r, s, i + count(n.c), caps, d) else rx_fail(caps, d))
+    else if n.k == "any" then
+        (if i < count(s) and at(s, i) != chr(10) then rx_m(r, s, i + rx_clen(s, i), caps, d) else rx_fail(caps, d))
+    else if n.k == "cls" then
+        (if i < count(s) and rx_incls(n.items, rx_ch(s, i)) != n.neg then rx_m(r, s, i + rx_clen(s, i), caps, d) else rx_fail(caps, d))
+    else if n.k == "bol" then
+        (if i == 0 then rx_m(r, s, i, caps, d) else rx_fail(caps, d))
+    else if n.k == "eol" then
+        (if i == count(s) then rx_m(r, s, i, caps, d) else rx_fail(caps, d))
+    else if n.k == "open" then
+        rx_m(r, s, i, Cons({n: n.n, st: i, en: 0 - 1}, caps), d)
+    else if n.k == "close" then
+        rx_m(r, s, i, rx_close(caps, n.n, i), d)
+    else if n.k == "alt" then
+        (if n.one then rx_m(rx_app(rx_first(n.alts), r), s, i, caps, d) else rx_alt(n, n.alts, 0, r, {s: s, i: i, caps: caps}, d))
+    else if n.k == "rep" then
+        rx_rep(n, r, s, i, caps, d)
+    else
+        rx_m2(n, r, s, i, caps, d)
+fn rx_m2(n, r, s, i, caps, d) =
+    if n.k == "ci" then
+        (if i + count(n.c) <= count(s) and rx_lowers(slice(s, i, i + count(n.c)), 0, "") == n.c then rx_m(r, s, i + count(n.c), caps, d) else rx_fail(caps, d))
+    else if n.k == "clsi" then
+        (if i < count(s) and rx_inclsi(n.items, rx_ch(s, i)) != n.neg then rx_m(r, s, i + rx_clen(s, i), caps, d) else rx_fail(caps, d))
+    else if n.k == "wb" then
+        (if (rx_isw(s, i - 1) != rx_isw(s, i)) != n.neg then rx_m(r, s, i, caps, d) else rx_fail(caps, d))
+    else
+        let x = rx_m(n.body, s, i, caps, d) in
+        if (x.e >= 0) != n.neg then
+            rx_m(r, s, i, if n.neg then caps else x.caps, x.d)
+        else
+            rx_fail(caps, x.d)
 fn rx_close(caps, k, i) = match caps
     Nil        => Nil
     Cons(h, t) => if h.n == k and h.en < 0 then Cons({n: k, st: h.st, en: i}, t) else Cons(h, rx_close(t, k, i))
-fn rx_alt(alts, r, s, i, caps) = match alts
-    Nil        => rx_fail(caps)
-    Cons(a, t) => let x = rx_m(rx_app(a, r), s, i, caps) in if x.e >= 0 then x else rx_alt(t, r, s, i, caps)
-## one more iteration of the body (when allowed and it advances) then the rest, or the rest; lazy tries the rest first
-fn rx_rep(n, r, s, i, caps) =
-    let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
+fn rx_first(xs) = match xs
+    Nil        => Nil
+    Cons(a, t) => a
+fn rx_tail(xs) = match xs
+    Nil        => Nil
+    Cons(a, t) => t
+## the ways of a group with `|`, in order; `w` is {s, i, caps}, and j counts the ways: a way that failed at this place is not tried again
+fn rx_alt(n, alts, j, r, w, d) = match alts
+    Nil        => rx_fail(w.caps, d)
+    Cons(a, t) =>
+        let k = rxk_alt(n, j, r, w.s, w.i) in
+        if rx_known(d, k) then
+            rx_alt(n, t, j + 1, r, w, d)
+        else
+            let x = rx_m(rx_app(a, r), w.s, w.i, w.caps, d) in
+            if x.e >= 0 then x else rx_alt(n, t, j + 1, r, w, rxd_put(x.d, rxd_hash(k, 0, count(k), 7), k))
+## The way tried first is the one whose failure is kept: the second is a jump, as it always was.
+fn rx_rep(n, r, s, i, caps, d) =
+    let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", id: n.id, body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
     if n.lo > 0 then
-        (if rx_isnil(more) then rx_fail(caps) else rx_m(more, s, i, caps))
-    else if n.lazy then
-        let x = rx_m(r, s, i, caps) in
-        if x.e >= 0 or rx_isnil(more) then
-            x
-        else
-            rx_m(more, s, i, caps)
+        (if rx_isnil(more) then rx_fail(caps, d) else rx_m(more, s, i, caps, d))
+    else if rx_isnil(more) then
+        rx_m(r, s, i, caps, d)
     else
-        let x = if rx_isnil(more) then rx_fail(caps) else rx_m(more, s, i, caps) in
-        if x.e >= 0 then
-            x
+        let k = rxk_rep(n, r, s, i) in
+        if rx_known(d, k) then
+            rx_m(if n.lazy then more else r, s, i, caps, d)
         else
-            rx_m(r, s, i, caps)
+            let x = rx_m(if n.lazy then r else more, s, i, caps, d) in
+            if x.e >= 0 then x else rx_m(if n.lazy then more else r, s, i, caps, rxd_put(x.d, rxd_hash(k, 0, count(k), 7), k))
 
 ## --- the API ----------------------------------------------------------------------------------------------------------
-fn rx_from(ns, s, i) =
+## the first match at i or after it. A start that makes more choices than rx_c0 is begun again with the places kept, and what is
+## known to fail then goes from one start to the next. A pattern with a backreference keeps nothing: a place there is not the whole state.
+fn rx_from(ns, s, i) = rx_scan(ns, s, i, rx_hasref(ns))
+fn rx_scan(ns, s, i, ref) =
     if i > count(s) then
         {st: 0 - 1, e: 0 - 1, caps: Nil}
     else
-        let x = rx_m(ns, s, i, Nil) in
+        let x = rxq(ns, s, i, Nil, if ref then rx_never() else rx_c0(s, i)) in
+        if x.e == 0 - 1 then
+            rx_scand(ns, s, i, RxNone)
+        else if x.e >= 0 then
+            {st: i, e: x.e, caps: x.caps}
+        else if i >= count(s) then
+            {st: 0 - 1, e: 0 - 1, caps: Nil}
+        else
+            rx_scan(ns, s, i + rx_clen(s, i), ref)
+fn rx_scand(ns, s, i, d) =
+    if i > count(s) then
+        {st: 0 - 1, e: 0 - 1, caps: Nil}
+    else
+        let x = rx_m(ns, s, i, Nil, d) in
         if x.e >= 0 then
             {st: i, e: x.e, caps: x.caps}
         else if i >= count(s) then
             {st: 0 - 1, e: 0 - 1, caps: Nil}
         else
-            rx_from(ns, s, i + rx_clen(s, i))
-fn re_match(p, s) = let x = rx_m(rx_app(rx_compile(p), Cons({k: "eol"}, Nil)), s, 0, Nil) in x.e == count(s)
+            rx_scand(ns, s, i + rx_clen(s, i), x.d)
+## the end of a match of the whole of ns from 0, -1 for none
+fn rx_whole(ns, s) = let x = rxq(ns, s, 0, Nil, if rx_hasref(ns) then rx_never() else rx_c0(s, 0)) in if x.e == 0 - 1 then rx_m(ns, s, 0, Nil, RxNone) else x
+fn re_match(p, s) = (rx_whole(rx_app(rx_compile(p), Cons({k: "eol"}, Nil)), s)).e == count(s)
 fn re_search(p, s) = let r = rx_from(rx_compile(p), s, 0) in {start: r.st, end: r.e}
 fn re_find(p, s) = let r = rx_from(rx_compile(p), s, 0) in if r.st < 0 then "" else slice(s, r.st, r.e)
 fn re_find_all(p, s) = rx_all(rx_compile(p), s, 0)
@@ -458,6 +592,7 @@ fn rx_split(ns, s, from, i) =
 fn rx_budget(steps) = buf_set_u64le(buf_new(16), 0, if steps < 1 then 1 else steps)
 fn rx_spent(b) = if buf_get(b, 8) == 1 then true else let n = buf_get_u64le(b, 0) in if n <= 0 then (let z = buf_set(b, 8, 1) in true) else (let z = buf_set_u64le(b, 0, n - 1) in false)
 fn rx_out(b) = buf_get(b, 8) == 1
+fn rxl_fail(caps) = {e: 0 - 1, caps: caps}
 fn rxl_m(b, ns, s, i, caps) = match ns
     Nil        => {e: i, caps: caps}
     Cons(n, r) => rxl_m1(b, n, r, s, i, caps)
@@ -465,15 +600,15 @@ fn rxl_m1(b, n, r, s, i, caps) =
     if rx_spent(b) then
         {e: 0 - 2, caps: caps}
     else if n.k == "c" then
-        (if i + count(n.c) <= count(s) and slice(s, i, i + count(n.c)) == n.c then rxl_m(b, r, s, i + count(n.c), caps) else rx_fail(caps))
+        (if i + count(n.c) <= count(s) and slice(s, i, i + count(n.c)) == n.c then rxl_m(b, r, s, i + count(n.c), caps) else rxl_fail(caps))
     else if n.k == "any" then
-        (if i < count(s) and at(s, i) != chr(10) then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and at(s, i) != chr(10) then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rxl_fail(caps))
     else if n.k == "cls" then
-        (if i < count(s) and rx_incls(n.items, rx_ch(s, i)) != n.neg then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and rx_incls(n.items, rx_ch(s, i)) != n.neg then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rxl_fail(caps))
     else if n.k == "bol" then
-        (if i == 0 then rxl_m(b, r, s, i, caps) else rx_fail(caps))
+        (if i == 0 then rxl_m(b, r, s, i, caps) else rxl_fail(caps))
     else if n.k == "eol" then
-        (if i == count(s) then rxl_m(b, r, s, i, caps) else rx_fail(caps))
+        (if i == count(s) then rxl_m(b, r, s, i, caps) else rxl_fail(caps))
     else if n.k == "open" then
         rxl_m(b, r, s, i, Cons({n: n.n, st: i, en: 0 - 1}, caps))
     else if n.k == "close" then
@@ -486,34 +621,34 @@ fn rxl_m1(b, n, r, s, i, caps) =
         rxl_m2(b, n, r, s, i, caps)
 fn rxl_m2(b, n, r, s, i, caps) =
     if n.k == "ci" then
-        (if i + count(n.c) <= count(s) and rx_lowers(slice(s, i, i + count(n.c)), 0, "") == n.c then rxl_m(b, r, s, i + count(n.c), caps) else rx_fail(caps))
+        (if i + count(n.c) <= count(s) and rx_lowers(slice(s, i, i + count(n.c)), 0, "") == n.c then rxl_m(b, r, s, i + count(n.c), caps) else rxl_fail(caps))
     else if n.k == "clsi" then
-        (if i < count(s) and rx_inclsi(n.items, rx_ch(s, i)) != n.neg then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rx_fail(caps))
+        (if i < count(s) and rx_inclsi(n.items, rx_ch(s, i)) != n.neg then rxl_m(b, r, s, i + rx_clen(s, i), caps) else rxl_fail(caps))
     else if n.k == "wb" then
-        (if (rx_isw(s, i - 1) != rx_isw(s, i)) != n.neg then rxl_m(b, r, s, i, caps) else rx_fail(caps))
+        (if (rx_isw(s, i - 1) != rx_isw(s, i)) != n.neg then rxl_m(b, r, s, i, caps) else rxl_fail(caps))
     else if n.k == "bref" or n.k == "brefi" then
         let c = rx_capof(caps, n.n) in
         let t = if c.st < 0 then "" else slice(s, c.st, c.en) in
         let e = i + count(t) in
         if c.st < 0 or e > count(s) then
-            rx_fail(caps)
+            rxl_fail(caps)
         else if (if n.k == "bref" then slice(s, i, e) == t else rx_lowers(slice(s, i, e), 0, "") == rx_lowers(t, 0, "")) then
             rxl_m(b, r, s, e, caps)
         else
-            rx_fail(caps)
+            rxl_fail(caps)
     else
         let x = rxl_m(b, n.body, s, i, caps) in
         if (x.e >= 0) != n.neg then
             rxl_m(b, r, s, i, if n.neg then caps else x.caps)
         else
-            rx_fail(caps)
+            rxl_fail(caps)
 fn rxl_alt(b, alts, r, s, i, caps) = match alts
-    Nil        => rx_fail(caps)
+    Nil        => rxl_fail(caps)
     Cons(a, t) => let x = rxl_m(b, rx_app(a, r), s, i, caps) in if x.e >= 0 then x else rxl_alt(b, t, r, s, i, caps)
 fn rxl_rep(b, n, r, s, i, caps) =
-    let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
+    let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", id: n.id, body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
     if n.lo > 0 then
-        (if rx_isnil(more) then rx_fail(caps) else rxl_m(b, more, s, i, caps))
+        (if rx_isnil(more) then rxl_fail(caps) else rxl_m(b, more, s, i, caps))
     else if n.lazy then
         let x = rxl_m(b, r, s, i, caps) in
         if x.e >= 0 or rx_isnil(more) then
@@ -521,7 +656,7 @@ fn rxl_rep(b, n, r, s, i, caps) =
         else
             rxl_m(b, more, s, i, caps)
     else
-        let x = if rx_isnil(more) then rx_fail(caps) else rxl_m(b, more, s, i, caps) in
+        let x = if rx_isnil(more) then rxl_fail(caps) else rxl_m(b, more, s, i, caps) in
         if x.e >= 0 then
             x
         else
@@ -585,7 +720,7 @@ fn re_split_max(p, s, steps) = let b = rx_budget(steps) in let xs = rxl_split(b,
 fn re_prepare(p: str) = {ns: rx_compile(p), names: rx_gnames(p, 0, false, Nil)}
 fn re_from(c, s: str, i: int) = rx_from(c.ns, s, i)
 fn re_whole(c, s: str) =
-    let x = rx_m(rx_app(c.ns, Cons({k: "eol"}, Nil)), s, 0, Nil) in
+    let x = rx_whole(rx_app(c.ns, Cons({k: "eol"}, Nil)), s) in
     if x.e == count(s) then {st: 0, e: x.e, caps: x.caps} else {st: 0 - 1, e: 0 - 1, caps: Nil}
 fn re_next(s: str, r) = rx_step(s, r)
 fn re_rev(xs) = rx_rev(xs, Nil)
