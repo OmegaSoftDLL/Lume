@@ -4,6 +4,10 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.7
+
+- Windows: a private file or folder (made with mode 0600 or 0700: `fs_write_private`, `fs_mkdir_private`, the tables of std/persist) that a program inside a box of std/confine makes has one more row in its list, the application container of that box, so that the program can open again what it made; `fs_is_private` answers 1 for it inside the box. Outside a box nothing changes: the list has the user alone.
+
 ## 2026.52.6
 
 - `lume certify` checks the term of a law over a truth value: a file that was `unverified` only for such a law is verified. Nothing that was verified changes.
