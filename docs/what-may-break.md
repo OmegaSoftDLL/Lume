@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.6
+
+- `lume certify` checks the term of a law over a truth value: a file that was `unverified` only for such a law is verified. Nothing that was verified changes.
+- The answer of `lume prove --json` may have `"why"` in a law that is `runtime_checked`, and the one of `lume certify` `"not_checked"` and `"reason"`. A reader that refuses a field it does not know must learn them.
+- A hole of a text that ends too early (`{n + }`) is told as a hole, at the line of the text. It was a parse error before too, told at the end of the program.
+- `LUME_W0006=error` makes the warning of `}}` an error. Without it nothing changes.
+
 ## 2026.52.5
 
 - Windows: an install adds one row to the list of who may open `bin`, `build/bin`, `compiler` and `stdlib` of the installation: the application containers may read and run what is there (never write). It is what lets a program run by `std/confine` be `lume` itself. To take it away: `icacls FOLDER /remove *S-1-15-2-1`.
