@@ -624,7 +624,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   (agrees, refuses, did not judge, passed its time limit), exit status, counts and the lines it refused. A judge that refuses what
   Lume accepted makes `ok` false and the status 3, unless a line `@finding` of tests/EXCEPTIONS.txt knows it. Lean is the program
   LUME_LEAN names, or `lean` on PATH; Lume never downloads it. Without it: `"outside":{"ran":false,"status":"not run (no Lean)"}`,
-  nothing else changes, and it is never a pass. formal/ is not changed: the work is done in build/outside/. An installation has
+  nothing else changes, and it is never a pass. With `--outside=required` (alone, or in the list) judges that did not run make the command fail, so the status alone tells. formal/ is not changed: the work is done in build/outside/. An installation has
   formal/; Lean 4.14.0 itself is installed apart. LUME_FORMAL names another folder. NOT COVERED by the judges: in the source, tuples, functions as values, `list[i]`, methods,
   `for` (such a function is left out by name); in the code, closures, methods, functions with too many paths, targets other than
   x86-64; numbers with a point beyond "the same call, the same answer"; the runtime beyond whole numbers; contracts that stay

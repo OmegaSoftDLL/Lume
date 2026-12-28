@@ -614,7 +614,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   estado (agrees, refuses, did not judge, passed its time limit), o codigo de saida, as contagens e as linhas recusadas. Um juiz que
   recusa o que a Lume aceitou torna `ok` falso e a saida 3, a nao ser que uma linha `@finding` de tests/EXCEPTIONS.txt o conheca. O
   Lean e o programa que LUME_LEAN nomeia, ou `lean` no PATH; a Lume nunca o baixa. Sem ele:
-  `"outside":{"ran":false,"status":"not run (no Lean)"}`, nada mais muda, e isso nunca conta como aprovado. formal/ nao e alterado:
+  `"outside":{"ran":false,"status":"not run (no Lean)"}`, nada mais muda, e isso nunca conta como aprovado. Com `--outside=required` (sozinho, ou na lista) juizes que nao rodaram fazem o comando falhar: o status sozinho diz. formal/ nao e alterado:
   o trabalho e feito em build/outside/. A instalacao traz formal/; o Lean 4.14.0 e instalado a parte. LUME_FORMAL nomeia outra pasta. NAO COBERTO pelos juizes: na
   fonte, tuplas, funcoes como valores, `list[i]`, metodos, `for` (a funcao e deixada de fora pelo nome); no codigo, closures,
   metodos, funcoes com caminhos demais, alvos que nao sejam x86-64; numeros com ponto alem de "a mesma chamada, a mesma resposta";

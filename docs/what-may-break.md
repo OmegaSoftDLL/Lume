@@ -4,6 +4,14 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.4
+
+- A law about a function that branches on a truth value may be `proven` where it was `runtime_checked`; a false one gets its counterexample or stays `runtime_checked`. Nothing that passed fails.
+- `--outside=required` is new. Without the word the exit status is as before.
+- With `LUME_CACHE_DIR` set, the work files of a command are written under that folder and no longer under `/tmp`.
+
+Since 2026.52.3. Nothing known breaks.
+
 ## 2026.52.3
 
 - A function marked secret (a name `secret_*`, `ct_*`, `@secret`) no longer wipes a value that it got from a function which also gave it away under another name (to a cell, a record): the value stays as it is. A program that read zeros there by mistake reads the value now.
