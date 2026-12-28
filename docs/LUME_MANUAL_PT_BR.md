@@ -2368,7 +2368,7 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          checkout. LUME_INSTALL_WAIT: segundos de espera pelos comandos que rodam da
                                          pasta (600), ou `no`.
   lume self verify                       Confere uma instalacao com o MANIFEST.sha256 dela, sem programa de fora.
-  lume self share                        Windows: deixa os conteineres de aplicativo lerem o compilador, para o std/confine rodar o lume numa caixa.
+  lume self share                        Windows: deixa os conteineres de aplicativo lerem o compilador, para o std/confine rodar o compilador numa caixa.
                                          Num checkout de fontes responde `sha256 mismatch` para o driver: nao investigado.
                                          `native_installer --user --prefix <pasta>` faz o pacote e o coloca no lugar.
   lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
