@@ -6,6 +6,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- A contract or a law over a text, a record, a list or a variant that a value of the code breaks is refused by `lume check` and `lume prove` ([V0001], with the value). It was let through and stopped the program when the value came.
 - A comparison of decimals with zero was wrong in a program that uses std/decimal, std/table, std/persist or std/query: `0.00 < 0.05` was false there. It is right now; a filter, `money_cmp` and an order of rows that had a zero in them can answer otherwise than before.
 - [W0023] is new: a decimal written with 16 digits or more in a product (`x * 0.7071067811865476`). A warning: past 18 digits such a product stops the program, as before.
 - `lume check` tells errors of names and of types in one answer. It told the ones of names first, and the ones of types when those were gone.
