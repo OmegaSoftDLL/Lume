@@ -32,7 +32,8 @@
 ## instances in one, to link them by their exports.
 ##
 ## PROGRAMS (WASI preview 1): wasi_run(mod, {wasi_options() with args: [..], env: [{k, v}], stdin: ".."}, limits) runs `_start` and answers {ok, code, out, errs,
-## err, kind}. They see their arguments, the clocks, random bytes and three streams; no file and no network.
+## err, kind}. They see their arguments, the clocks, random bytes and three streams; no file and no network. wasi_run_live(mod, options, limits) gives the
+## program the three streams of this process as they are, with nothing kept (out and errs are ""): it is what `lume run X.lumb` does.
 ## A program of Lume built with `--target wasm32-web-dom` runs the same way: wasi_run answers what it asks the page for, as far as it needs no page.
 use std/utf8
 use std/map
@@ -2011,7 +2012,8 @@ fn wasm_global_set(i: any, name: str, v: any) -> int = match wz_expo(i, name, 3)
 ## out: how many bytes each of the two streams keeps; what a program writes over it is refused (NOSPC) and `cut` is 1
 fn wasi_options() -> WasiOptions = {args: ["program"], env: Nil, stdin: "", out: 1048576}
 ## the state of one program, for wasi_imports; wasi_run does it all
-fn wasi_new(o: any) -> any = wz_any({o: o, args: wz_zero_ends(o.args, Nil), env: wz_zero_ends(wz_envs(o.env, Nil), Nil), at_: cell(0), outs: cell(Nil), nout: cell(0), errs: cell(Nil), nerr: cell(0), cut: cell(0)})
+fn wasi_new(o: any) -> any = wz_wasi(o, 0)
+fn wz_wasi(o, live) = wz_any({live: live, o: o, args: wz_zero_ends(o.args, Nil), env: wz_zero_ends(wz_envs(o.env, Nil), Nil), at_: cell(0), outs: cell(Nil), nout: cell(0), errs: cell(Nil), nerr: cell(0), cut: cell(0)})
 fn wz_envs(es, acc) = match es
     Nil        => wz_rev(acc, Nil)
     Cons(e, t) => wz_envs(t, Cons(e.k + "=" + e.v, acc))
@@ -2026,8 +2028,9 @@ fn wz_join1(b: buf, xs, e) = match xs
     Cons(h, t) => let p = e - count(h) in let z = buf_copy(b, p, h, 0, count(h)) in wz_join1(b, t, p)
 ## the function `_start` of a module of a program, with nothing but what o gives it: {ok, kind, code, err, out, errs, cut, used}. ok 1 when it ended by itself,
 ## whatever its code
-fn wasi_run(m: any, o: any, lim: any) -> any =
-    let w = wasi_new(o) in
+fn wasi_run(m: any, o: any, lim: any) -> any = wz_wrun(m, wasi_new(o), lim)
+fn wasi_run_live(m: any, o: any, lim: any) -> any = wz_wrun(m, wz_wasi(o, 1), lim)
+fn wz_wrun(m, w, lim) =
     let p = wasm_new(m, wasi_imports(w), lim) in
     let r = (if p.ok == 1 then wasm_call(p.inst, "_start", Nil) else p) in
     wz_any({ok: if r.ok == 1 or r.kind == "exit" then 1 else 0, kind: if r.kind == "exit" then "" else r.kind, code: r.code, err: if r.kind == "exit" then "" else r.err, out: wasi_out(w), errs: wasi_errs(w), cut: w.cut.get(), used: r.used})
@@ -2141,13 +2144,34 @@ fn wz_fdw(w, m, fd, iov: int, n, res: int, done: int) =
         let to = if fd == 1 then w.outs else w.errs in
         if p < 0 or k < 0 then
             [21]
+        else if w.live == 1 then
+            match wasm_mem_get(m, p, k)
+                Nil        => [21]
+                Cons(b, t) => let c = wasm_charge(m, k / 8 + 20) in if k > 0 and wz_putfd(fd, b, 0, k) == 0 then [29] else wz_fdw(w, m, fd, iov + 8, n - 1, res, done + k)
         else if had.get() + k > w.o.out then
             let z = w.cut.set(1) in
             [51]
         else match wasm_mem_text(m, p, k)
             Nil        => [21]
             Cons(s, t) => let a = if k > 0 then to.set(Cons(s, to.get())) else to in let b = had.set(had.get() + k) in let c = wasm_charge(m, k / 8 + 20) in wz_fdw(w, m, fd, iov + 8, n - 1, res, done + k)
-fn wz_fdread(w, m, fd: int, iov: int, n: int, res: int) = if fd != 0 then [8] else if n > 1024 then [28] else wz_fdr(w, m, iov, n, res, 0)
+## what is left to write goes on until all of it is written: 1, or 0
+fn wz_putfd(fd: int, b: buf, i: int, n: int) = if i >= n then 1 else let r = (unsafe sys_call(1, fd, buf_addr(b) + i, n - i, 0, 0)) in if r <= 0 then 0 else wz_putfd(fd, b, i + r, n)
+## one read of the standard input of this process, into the first place that has room
+fn wz_fdlive(m, iov: int, n: int, res: int) =
+    if n <= 0 then
+        wz_ok(wasm_mem_set_u32(m, res, 0))
+    else
+        let p = wasm_mem_u32(m, iov) in
+        let k = wasm_mem_u32(m, iov + 4) in
+        if p < 0 or k < 0 or not wz_inmem(m, p, k) then
+            [21]
+        else if k == 0 then
+            wz_fdlive(m, iov + 8, n - 1, res)
+        else
+            let b = buf_new(if k > 65536 then 65536 else k) in
+            let r = (unsafe sys_call(0, 0, buf_addr(b), buf_len(b), 0, 0)) in
+            if r < 0 then [29] else let z = wasm_mem_put(m, p, buf_slice(b, 0, r)) in wz_ok(wasm_mem_set_u32(m, res, r))
+fn wz_fdread(w, m, fd: int, iov: int, n: int, res: int) = if fd != 0 then [8] else if n > 1024 then [28] else if w.live == 1 then wz_fdlive(m, iov, n, res) else wz_fdr(w, m, iov, n, res, 0)
 fn wz_fdr(w, m, iov: int, n, res: int, done: int) =
     let left = count(w.o.stdin) - w.at_.get() in
     if n <= 0 or left <= 0 then
