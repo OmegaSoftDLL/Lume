@@ -8,6 +8,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 - A contract or a law over a text, a record, a list or a variant that a value of the code breaks is refused by `lume check` and `lume prove` ([V0001], with the value). It was let through and stopped the program when the value came.
 - A comparison of decimals with zero was wrong in a program that uses std/decimal, std/table, std/persist or std/query: `0.00 < 0.05` was false there. It is right now; a filter, `money_cmp` and an order of rows that had a zero in them can answer otherwise than before.
+- A `cell[T]`, a signal, a promise or a weak is no longer taken where `T` is asked, nor `T` where one of them is (`[T0001]`, `[T2001]`, `[T2002]`): write `c.get()`, or `.await`. A name that holds a list is refused where a number or a text is asked. What an `async fn` gives is a `promise[T]`. Each of these stopped the program when it ran.
 - [W0023] is new: a decimal written with 16 digits or more in a product (`x * 0.7071067811865476`). A warning: past 18 digits such a product stops the program, as before.
 - `lume check` tells errors of names and of types in one answer. It told the ones of names first, and the ones of types when those were gone.
 - A function of the program or of the library with no result type written, whose body always gives a text or always gives a number, has that type for who calls it: `half(str_trim(s))` with `half(n: int)` is refused with `[T2001]`. It compiled, and stopped at run time. A function that gives 0 or 1 as an answer yes / no keeps both uses.
