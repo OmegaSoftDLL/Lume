@@ -557,6 +557,8 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
     if isList then eval cx deep env a else do each env (← eval cx deep env a) fun env x => do
       let list := match x with | .con c _ _ => c == "Nil" || c == "Cons" | .code _ (.mk "list" _) => true | _ => false
       if list then return [([], x)] else eval cx deep (("#it", x) :: env) (.call "__lume_p_list" [.var "#it"])
+  -- asked the other way round: nothing has to be known of what `not` is asked of
+  | .ite (.not c) a b => eval cx deep env (.ite c b a)
   | .ite c a b => do
     let l ← eval cx deep env c
     let nums := l.filterMap fun (h, x) => match x with | .num s => s.lit?.map (h, ·) | _ => none
@@ -576,6 +578,7 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
   | .bin o a b => do
     if o == "and" || o == "or" then
       let stop : Int := if o == "and" then 0 else 1
+      let (a, no) := match a with | .not c => (c, true) | _ => (a, false)
       each env (← eval cx deep env a) fun env x => do
         let x ← asNum x
         -- what stands last is a truth value too: of a number, whether it is not 0
@@ -589,9 +592,9 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
               | none => [(h ++ g ++ [s!"({y.text} ≠ 0)"], .num (.ofInt 1)), (h ++ g ++ [s!"({y.text} = 0)"], .num (.ofInt 0))]
           return out
         match x.lit? with
-        | some k => if (k ≠ 0) == (o == "or") then return [([], .num (.ofInt stop))] else rest []
+        | some k => if (decide (k ≠ 0) != no) == (o == "or") then return [([], .num (.ofInt stop))] else rest []
         | none =>
-          let (s, g) := if o == "and" then ("=", "≠") else ("≠", "=")
+          let (s, g) := if (o == "and") != no then ("=", "≠") else ("≠", "=")
           return ([s!"({x.text} {s} 0)"], .num (.ofInt stop)) :: (← rest [s!"({x.text} {g} 0)"])
     else each env (oneValue cx env (← eval cx deep env a)) fun env x => do each env (oneValue cx env (← eval cx deep env b)) fun _ y => do
       let two (h g : T) : Ways V := [([h], .num (.ofInt 1)), ([g], .num (.ofInt 0))]

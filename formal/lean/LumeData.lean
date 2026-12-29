@@ -720,7 +720,7 @@ def judge (shown : IO.Ref (Std.HashMap T (List (List T)))) (w : World) (f₀ : F
         | some n => .recd [("__env", .code "n___cl____env" unknown), ("__fn_id", .num (.ofInt n))] unknown
         | none => valueOf w.cx t s!"n_{p}")
     -- a function that is read, that does not call itself and that this code never calls, had its body put in the place of the call
-    let calls := c.toList.flatMap fun l => match l with | .ins "jmp" [g] => if g.startsWith "." then [] else [base g] | .ins "call" [g] => base g :: (if g.startsWith "__tr_" then [((g.drop 5).splitOn "_a").headD ""] else []) | _ => []
+    let calls := c.toList.flatMap fun l => match l with | .ins "jmp" [g] => if g.startsWith "." then [] else [base g] | .ins "call" [g] => (if g == "#tlen" then "__lume_p_len" else base g) :: (if (base g).startsWith "__tr_" then [(((base g).drop 5).splitOn "_a").headD ""] else []) | _ => []
     let cx := { w.cx with onCon := false, short := true, aside, plain := w.fns.filter fun g => !calls.contains g.name && g.name ≠ f₀.name && !(callsOf g.body).contains g.name }
     -- the small functions with a few ways, that were done in place, stay calls
     let few := if !brief then [] else cx.plain.filter fun g => !(cx.effects.any (·.1 == g.name)) && hasWays g.body && (match eval { cx with plain := [], aside := false } 0 (g.params.zip ((g.params.zip g.types).map fun (p, t) => valueOf cx t s!"n_{p}")) g.body with | .ok l => l.length > 1 && l.length < 9 | _ => false)
@@ -1181,6 +1181,32 @@ def ofLoops (cs : List (String × Array Line)) (data : Data) (read : List Fun) (
     (l.toArray.qsort (at_ · < at_ ·)).toList.map fun g => (g.name, Except.ok g)).toArray
   inner.map fun (n, l) => (n, l.flatMap fun g => match fs.find? (·.1 == g.name), beside.lookup g.name with | some (_, .ok g), some m => m ++ [g] | _, _ => [g])
 
+/-- Which of its `n` things a loop is given a second time, in the form for reading: seen in its code, by what the calls for that form are given. -/
+def givenTwice (c : Array Line) (n : Nat) : Option Nat :=
+  let regs : List String := ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+  let start : List Line := c.toList.takeWhile fun x => match x with | .lab x => !x.startsWith ".Lloop" | _ => true
+  let slots : List (String × Nat) := start.filterMap fun x => match x with
+    | .ins "movq" [s, d] => (regs.findIdx? (· == s)).bind fun k => if d.startsWith "-" then some (d, k) else none
+    | _ => none
+  if n < 2 || (slots.map (·.2)).eraseDups.length != n + 1 then none else
+  let line (k : Nat) : Option Line := c[k]?
+  let copies : List (String × String) := (List.range c.size).filterMap fun k => match (line k, line (k + 1)) with
+    | (some (.ins "movq" [s, "%rax"]), some (.ins "movq" ["%rax", d])) => if s.startsWith "-" && d.startsWith "-" then some (d, s) else none
+    | _ => none
+  let at_ : Option Nat := (List.range c.size).findSome? fun k => match line k with
+    | some (.ins "call" [h]) => if !(["#tlen", "__lume_p_tlen", "__lume_p_aget"].contains h) then none else
+      (List.range (min k 9)).findSome? fun b => match line (k - 1 - b) with
+        | some (.ins "movq" [s, "%rdi"]) => (slots.lookup s).orElse fun _ => (copies.lookup s).bind slots.lookup
+        | _ => none
+    | _ => none
+  some ((at_.getD n) - 1)
+
+/-- What a loop takes from the function around it, and nothing there gives another value to, has the type that is written there. -/
+def typedLike (f g : Fun) : Fun :=
+  let other := bound f.body
+  let old := if g.types.length == g.params.length then g.types else g.params.map fun _ => unknown
+  { g with types := (g.params.zip old).map fun (x, t) => if other.contains x then t else ((f.params.zip f.types).lookup x).getD t }
+
 /-- The same world, where a value with no type written is read as a number. How an order is asked for in the code (`turned`) is the same in both. -/
 def asNumbers (w : World) (plain_ : List Fun) (effects : List (String × Nat × Ty)) (fns : List Fun) : World :=
   { w with cx := { turned := w.cx.turned, results := w.cx.results, types := w.cx.types, fns := plain_, plain := [], effects, made := w.cx.made }, fns }
@@ -1220,6 +1246,13 @@ elab "#lume_data" : command => do
       let f := asCoded cs n f
       let called (k : Nat) : String := match cs.find? fun (m, _) => m.startsWith s!"__fn_{n}_{k}__" || m == s!"__for_{n}_{k}" with | some (m, _) => m | none => s!"__for_{n}_{k}"
       let (b, (_, l)) := (outOf called f.params f.body).run (1, [])
+      -- a list or a text that a loop goes over is given to it a second time, in the form for reading (`tnode`), as the last thing: so it is read here too
+      let twice := l.filterMap fun (g : Fun) => (cs.lookup g.name).bind fun c => (givenTwice c g.params.length).map (g.name, ·)
+      let l := if twice.isEmpty then l else l.map (typedLike f)
+      let (b, l) := if twice.isEmpty then (b, l) else (lastTwice twice b, l.map fun (g : Fun) => { g with
+        body := lastTwice twice g.body
+        params := match twice.lookup g.name with | some k => again k g.params | none => g.params
+        types := match twice.lookup g.name with | some k => if g.types.length == g.params.length then again k g.types else g.types | none => g.types })
       if l.isEmpty then fs₁ := fs₁.push (n, .ok f) else
         fs₁ := fs₁.push (n, .ok { f with body := b }); inner := (n, l) :: inner
     | _ => fs₁ := fs₁.push (n, r)

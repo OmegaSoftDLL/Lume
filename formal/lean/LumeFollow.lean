@@ -228,7 +228,8 @@ def writtenFields (src : List String) : List (List String) := Id.run do
 /-- The second versions, from the code: `f` looks whether the value has the shape, reads its parts, and goes to `__rsr_f`. That it gives these parts is seen in `step`. -/
 partial def apartOf (cs : List (String × Array Line)) (fns : List Fun) (d : Data) (orders : List (List String)) : List (String × List (Nat × String)) :=
   let lists : Std.HashMap String (List (List Nat)) := fns.foldl (fun m f => (givenIn f.body).foldl (fun m (n, l) => m.insert n (l :: m.getD n [])) m) {}
-  cs.filterMap fun (n, c) => if !cs.any (·.1 == "__rsr_" ++ n) then none else (seen n c).orElse fun _ => guess lists n
+  (cs.filterMap fun (n, c) => if !cs.any (·.1 == "__rsr_" ++ n) then none else (seen n c).orElse fun _ => guess lists n) ++
+    (cs.map (·.1)).filterMap fun r => let n := r.drop 6; if r.startsWith "__rsr___tr_" && !cs.any (·.1 == n) then guess lists n else none
 where
   /-- With no such look in the code, which value it is is guessed: a parameter whose fields the source reads, and a shape that has them and as many as are given.
       A wrong guess proves nothing: the second version is judged as given that shape, and whoever calls it is read as giving it that. -/
@@ -245,6 +246,14 @@ where
       if put < 6 && put == k + 1 then return (n, [])
       let (l, _) ← d.quads.find? fun (l, qs) => l.startsWith "__r_" && qs.length == 4 && qs.contains "__k___fn_id" && qs.contains "__k___env"
       return (n, [(0, l)])
+    -- a method chosen when it runs, `x.with(fn(z) => ..)`: the function it is given last comes as what it is and what it has with it
+    if n.startsWith "__tr_" then
+      let c ← cs.lookup ("__rsr_" ++ n)
+      let k ← ((n.splitOn "_a").getLast?).bind (·.toNat?)
+      let put := (c.toList.filterMap fun l => match l with | .ins "movq" [s, d] => if ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].contains s && d.startsWith "-" then some s else none | _ => none).eraseDups.length
+      if put != k + 1 || k < 1 then none
+      let (l, _) ← d.quads.find? fun (l, qs) => l.startsWith "__r_" && qs.length == 4 && qs.contains "__k___fn_id" && qs.contains "__k___env"
+      return (n, [(k - 1, l)])
     let f ← fns.find? (·.name == n)
     let c ← cs.lookup ("__rsr_" ++ n)
     let put := (c.toList.filterMap fun l => match l with | .ins "movq" [s, d] => if ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].contains s && d.startsWith "-" then some s else none | _ => none).eraseDups.length
@@ -367,6 +376,13 @@ def tagOf (w : World) (c : String) : Except String Nat :=
   match consOf w.cx c with
   | some (_, d) => match d.cons.findIdx? (·.1 == c) with | some i => .ok i | none => .error c
   | none => .error s!"the constructor {c}"
+
+/-- How many things a list has that is written out to its end. -/
+partial def sizeOf (t : T) : Option Int :=
+  if t == "(F_con_Nil 0)" then some 0 else if !t.startsWith "(F_con_Cons " then none else
+  match (callsIn t).find? fun (f, xs) => t == s!"({f} {" ".intercalate xs})" with
+  | some (_, [_, b]) => (sizeOf b).map (· + 1)
+  | _ => none
 
 /-- Whether a name is that of a product, `(a * b)`: what lies in the machine as a product is a number. -/
 def isProduct (a : T) : Bool := a.startsWith "(" && a.endsWith ")" && Id.run do
@@ -1072,8 +1088,12 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
         let some c := w.cx.made[((n - 1) / 2).toNat]? | throw "a constant that is not known"
         return ← answer p (.name s!"(F_the_{c} 0)") unknown
       if f == "__lume_try_begin" then throw "the start of a `try` in another form"
-      if g ≠ f && !f.startsWith "__tr_" && (w.apart.lookup g).isNone then throw s!"the call {f}"
-      let given := f; let f := g
+      if g ≠ f && !f.startsWith "__tr_" && !(f.startsWith "__rsr___tr_" && (w.apart.lookup (f.drop 6)).isSome) && (w.apart.lookup g).isNone then throw s!"the call {f}"
+      let given := f
+      -- how long a text or a list is: `count` in the source. Of any other thing it is what the library answers
+      let f := if g != "#tlen" then g else match ((readReg p "rdi").toOption.bind (plain p)).map (tyOf p) with
+        | some (.mk t _) => if t == "str" || t == "list" then "count" else "__lume_p_len"
+        | _ => "__lume_p_len"
       let some (n, t) := (match w.cx.effects.lookup f with | some (n, t) => some (n, t) | none => match w.cx.fns.find? (·.name == f) with
         | some g => some (g.params.length, g.ret)
         | none => match f with
@@ -1102,6 +1122,8 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       if p.wiped.any fun x => (namesOf w.fresh w.clean p.defs x).any fun x => xs.any fun t => holds w.fresh w.clean x t then throw "what was wiped is used"
       -- a list is its own list
       if let ("__lume_p_list", x :: _) := (f, xs) then if x.startsWith "(F_con_Nil " || x.startsWith "(F_con_Cons " || (match tyOf p (Sum.name x) with | .mk "list" _ => true | _ => false) then return ← answer p (.name x) (.mk "list" [unknown])
+      -- how long a list is that is written out to its end
+      if let ("count", x :: _) := (f, xs) then if let some k := sizeOf x then return ← answer p (.ofInt k) intT
       let state := (w.cx.effects.lookup f).isSome
       let l := " ".intercalate (if state then xs ++ [p.world] else if xs.isEmpty then ["0"] else xs)
       let c := s!"(F_{f} {l})"
@@ -1237,7 +1259,7 @@ def reads (w : World) (f : String) : Nat :=
       | _, _ => 6) else if let some (n, _) := w.cx.effects.lookup f then n else
       -- `__tr_NAME_aK`: the function of a type with K things
       if let some n := (if f.startsWith "__tr_" then (f.splitOn "_a").getLast?.bind (·.toNat?) else none) then n else ([("__tr_show", 1), ("__lume_isty", 2), ("__tr_add", 2), ("__tr_sub", 2), ("__tr_mul", 2), ("__tr_div", 2), ("__tr_rem", 2), ("__tr_radd", 2), ("__tr_rsub", 2), ("__tr_rmul", 2), ("__tr_rdiv", 2), ("__tr_rrem", 2), ("__tr_eq", 2), ("__tr_cmp", 2), ("__tr_neg", 1), ("__lume_global_get", 1), ("__rt_wadd", 2), ("__rt_wmul", 2), ("__rt_wsub", 2), ("slicen", 4), ("toint", 1), ("addv", 2), ("__rt_sub", 2), ("__rt_mul", 2), ("__rt_div", 2), ("__rt_mod", 2), ("cmpv", 2), ("cmpvg", 2), ("eqv", 2), ("mkint", 1), ("alloc", 1), ("__lume_alloc_a", 1),
-      ("count", 1), ("str", 1), ("__lume_text", 1), ("__lume_rec_update", 2), ("chr", 1), ("ord", 1), ("at", 2), ("lidx", 2), ("__tr_index", 2), ("ord_at", 2), ("slice", 3), ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("__lume_bool", 1),
+      ("count", 1), ("#tlen", 1), ("str", 1), ("__lume_text", 1), ("__lume_rec_update", 2), ("chr", 1), ("ord", 1), ("at", 2), ("lidx", 2), ("__tr_index", 2), ("ord_at", 2), ("slice", 3), ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("__lume_bool", 1),
       ("__rt_cond", 0), ("__rt_recget_ic", 3), ("ctfail", 1), ("__rt_un2", 0), ("__rt_wipe_keep", 1), ("__lume_p_cu_try", 1), ("f64", 1), ("f64_sqrt", 1), ("f64_log", 1), ("f64_log10", 1), ("f64_exp", 1), ("f64_abs", 1), ("f64_sin", 1), ("f64_cos", 1), ("f64_floor", 1), ("f64_ceil", 1), ("f64_round", 1), ("f64_from_bits", 1), ("f64_int", 1), ("f64_bits", 1), ("f64_is_nan", 1), ("f64_str", 2), ("__lume_kind", 1), ("buf_new", 1), ("buf_len", 1), ("buf_addr", 1), ("os_sleep_ms", 1), ("f64_pow", 2), ("f64_atan2", 2), ("bit_and", 2), ("bit_or", 2), ("bit_xor", 2), ("bit_shl", 2), ("bit_shr", 2), ("buf_get", 2), ("buf_get_u64le", 2), ("buf_set", 3), ("buf_set_u64le", 3)].lookup f).getD 6
 
 /-- Whether what is in a register is read from line `i` on, on some way, before something else is put in it. In doubt it is. -/

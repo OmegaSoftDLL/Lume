@@ -1653,6 +1653,22 @@ partial def fromEnv (l : List String) : E → E
   | .mtch e arms => .mtch (fromEnv l e) (arms.map fun (p, xs, b) => (p, xs, fromEnv (l.filter fun x => !(byName p ++ xs.flatMap patVars).contains x) b))
   | e => e
 
+/-- With the thing at `k` a second time, after it. -/
+def again {α : Type} (k : Nat) (xs : List α) : List α := xs.take (k + 1) ++ xs.drop k
+/-- The thing at this place that these functions are given is given to them once more, after it. -/
+partial def lastTwice (l : List (String × Nat)) : E → E
+  | .bin o a b => .bin o (lastTwice l a) (lastTwice l b)
+  | .not a => .not (lastTwice l a)
+  | .field a f => .field (lastTwice l a) f
+  | .ite a b c => .ite (lastTwice l a) (lastTwice l b) (lastTwice l c)
+  | .let_ v a b => .let_ v (lastTwice l a) (lastTwice l b)
+  | .call f xs => let xs := xs.map (lastTwice l); .call f (match l.lookup f with | some k => again k xs | none => xs)
+  | .list xs => .list (xs.map (lastTwice l))
+  | .rec_ xs => .rec_ (xs.map fun (f, e) => (f, lastTwice l e))
+  | .upd e xs => .upd (lastTwice l e) (xs.map fun (f, e) => (f, lastTwice l e))
+  | .mtch e arms => .mtch (lastTwice l e) (arms.map fun (p, xs, b) => (p, xs, lastTwice l b))
+  | e => e
+
 /-- The functions taken out so far, the last one first: those written here, and those of the program that are used as a value. -/
 abbrev L := StateM (List (Fun × Bool))
 /-- `lift own first env e`: `own` are the functions of the program with how many things they are given, and `first` is the number of the first one taken out here.
@@ -2319,6 +2335,9 @@ def buffers (c : Array Line) : Array Line := Id.run do
       out := out.push (i "movq" ["%rdi", "%rax"])
       for r in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9", "%r10", "%r11"] do out := out.push (i "#gone" [r])
       k := k + 1; done := true
+    -- what is read of it in that form is what is read of the list. In the library, where these are functions of the source, they stay
+    if !done then if let some (.ins "call" [g]) := c[k]? then if (g == "__lume_p_aget" || g == "__lume_p_tlen") && !(c.any fun l => match l with | .lab l => l.startsWith ".Ltail___lume_" || l.startsWith ".Lloop___lume_" | _ => false) then
+      out := out.push (i "call" [if g == "__lume_p_aget" then "lidx" else "#tlen"]); k := k + 1; done := true
     if !done then if let some (.ins "movq" [x, "%rcx"]) := c[k+2]? then
       if x.endsWith "(%rbp)" && same k [i "leaq" ["__c_Nil_0(%rip)", "%rsi"], i "movq" ["$17", "%rdx"], i "movq" [x, "%rcx"], i "call" ["__lume_p_pset"]] then
         out := (out.push (i "movq" [x, "%rsi"])).push (i "call" ["__lume_p_push"]); k := k + 4; done := true

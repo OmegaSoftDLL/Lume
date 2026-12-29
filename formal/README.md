@@ -94,13 +94,13 @@ This version is PARTIAL, and is here by order of the owner: the version of 2026-
 
 ### The library of Lume 1.3.0, delivery 2026.52.8: 52619 functions
 
-| State, 2026-12-28 11:07 | Functions |
+| State, 2026-12-29 07:28 | Functions |
 | --- | --- |
-| proven, for every value | 48264 |
-| proven for numbers: only when the values with no type are numbers | 2859 |
-| not proven | 501 |
-| out of time: they are asked again with more | 985 |
-| not judged yet | 10 |
+| proven, for every value | 48615 |
+| proven for numbers: only when the values with no type are numbers | 3282 |
+| not proven | 281 |
+| out of time: they are asked again with more | 441 |
+| not judged yet | 0 |
 
 Each function is in `results_1.3.0_2026.52.8.tsv`. **Not proven is not wrong, and it is not covered either.** What is `not judged yet` has no judge from outside today.
 `own_flow` and `name_flow` are parts of the compiler and do not build alone: a function of them counts by what was found for it in `lumec.src`, where the same text is (1217 functions, marked in the table).
@@ -108,7 +108,7 @@ A proof of an older delivery is kept for a function when the function, and all t
 The run is made by several versions of the certifier, one after the other; the one on this page is the last. At the end what changed is judged again with one version only.
 
 What changed in the certifier since the version of 2026-12-27 18:58: how the parts of a record are ordered when it is given in parts; the state of the world while the fields of a changed record are worked out
-(it was read too early in the source, and right code was refused); the first things of a list that is written out; what `a > b` asks where values are numbers; `f64_str` with its digits; a number that a comparison leaves behind, that was taken for the sum it was compared with; a note at the very left between two arms; `return` at the end of an arm; a `match` inside a call; `else if` in blocks; a loop inside a function written in place. All of it was right code that was refused.
+(it was read too early in the source, and right code was refused); the first things of a list that is written out; what `a > b` asks where values are numbers; `f64_str` with its digits; a number that a comparison leaves behind, that was taken for the sum it was compared with; a note at the very left between two arms; `return` at the end of an arm; a `match` inside a call; `else if` in blocks; a loop inside a function written in place; a list read in the form it has while it grows; how long a written list is; `not` in a condition; a method chosen when it runs that is given a function in its parts; a text or a list that a loop is given twice. All of it was right code that was refused.
 
 The mistakes put in on purpose are refused: 115 runs over the texts in `lean/tests` and other samples give today what they gave before. In five functions of the new kinds of 1.3, 110 lines were changed one at a time: 88 refused, 22 accepted.
 Of the 22, 14 ask `alloc` for 2 more bytes, which does no harm; the other 8 are inside the question "are these two buffers the same one", see below.
