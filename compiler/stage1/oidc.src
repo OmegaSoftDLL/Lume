@@ -38,10 +38,14 @@ use session
 use jwt
 use sharedmem
 
+@shape type Oidc = {s: any, iss: str, id: str, key: str, back: str, scope: str, ms: int, transport: str, conf: [any], mem: any}
+@shape type OidcToken = {ok: bool, err: str, access: str, refresh: str, id: str, seconds: int}
+@shape type OidcBack = {ok: bool, err: str, to: str, claims: JsonValue, access: str, refresh: str, id: str, name: str}
+
 fn od_size() -> int = 262144
 fn od_mem() -> SharedBox = shared_box(od_size(), "")
-fn oidc_new(s, iss, id, key, back) = {s: s, iss: iss, id: id, key: key, back: back, scope: "openid email profile", ms: 10000, transport: "https", conf: Nil, mem: od_mem()}
-fn oauth_new(s, login_url: str, token_url: str, id, key, back) = {oidc_new(s, "", id, key, back) with scope: "", conf: [jv_obj([jv_field("authorization_endpoint", jv_str(login_url)), jv_field("token_endpoint", jv_str(token_url))])]}
+fn oidc_new(s, iss: str, id: str, key: str, back: str) -> Oidc = {s: s, iss: iss, id: id, key: key, back: back, scope: "openid email profile", ms: 10000, transport: "https", conf: Nil, mem: od_mem()}
+fn oauth_new(s, login_url: str, token_url: str, id: str, key: str, back: str) -> Oidc = {oidc_new(s, "", id, key, back) with scope: "", conf: [jv_obj([jv_field("authorization_endpoint", jv_str(login_url)), jv_field("token_endpoint", jv_str(token_url))])]}
 
 ## --- the text of a form ---
 fn od_hex(n: int) -> str = at("0123456789ABCDEF", n)
@@ -91,7 +95,7 @@ fn od_local(to: str) -> bool = count(to) > 0 and at(to, 0) == "/" and at(to, 1) 
 fn od_vis(s: str, i: int) -> bool = i >= count(s) or ord_at(s, i) > 32 and ord_at(s, i) < 127 and od_vis(s, i + 1)
 fn od_cname(o, state: str) -> str = (if o.s.plain then "" else "__Host-") + o.s.name + "-login-" + slice(state, 0, 12)
 fn od_copts(o) = {cookie_options() with age: 600, secure: not o.s.plain}
-fn oidc_login(o, q, to: str) =
+fn oidc_login(o: Oidc, q, to: str) =
     let now = os_unix_time() in
     let c = od_conf(o, now) in
     let url = od_at(c.c, "authorization_endpoint") in
@@ -126,8 +130,8 @@ fn od_token(o, c: JsonValue, ps) =
 fn od_app(a, b) = match a
     Nil        => b
     Cons(h, t) => Cons(h, od_app(t, b))
-fn oidc_refresh(o, refresh) = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "refresh_token"}, {k: "refresh_token", v: refresh}])
-fn oidc_client(o, what) = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "client_credentials"}, {k: "scope", v: what}])
+fn oidc_refresh(o: Oidc, refresh: str) -> OidcToken = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "refresh_token"}, {k: "refresh_token", v: refresh}])
+fn oidc_client(o: Oidc, what: str) -> OidcToken = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "client_credentials"}, {k: "scope", v: what}])
 
 ## a token of the service: its keys as they are, and once more from the service when none has that name
 fn od_alg(token: str, c: JsonValue) =
@@ -141,7 +145,7 @@ fn od_verify(o, c, token: str, rules, now: int) =
         (let f = od_fetch(o, now) in if f.err != "" then v else jwt_verify(token, jwt_jwks(f.k, od_alg(token, f.c)), rules))
     else
         v
-fn oidc_bearer(o, q, aud) =
+fn oidc_bearer(o: Oidc, q, aud: str) -> JwtVerified =
     let h = httpd_header(q, "authorization") in
     let now = os_unix_time() in
     let c = od_conf(o, now) in
@@ -159,7 +163,7 @@ fn od_id_bad(o, c: JsonValue, nonce) -> str =
     else if json_kind(azp) != "none" and json_str(azp) != o.id then "the ID token was asked for by another program (azp)"
     else if od_at(c, "sub") == "" then "the ID token does not say who it is (sub)"
     else ""
-fn oidc_back(o, q) =
+fn oidc_back(o: Oidc, q) -> OidcBack =
     let st = httpd_query(q, "state") in
     let name = (if count(st) == 43 and ck_name(st, 0) then od_cname(o, st) else "") in
     let x = (if name == "" then {ok: false, text: ""} else se_open(o.s.keys, name, cookie_get(httpd_header(q, "cookie"), name))) in
@@ -185,14 +189,14 @@ fn od_back2(o, c, code, l: JsonValue, name, now: int) =
         let v = od_verify(o, c, t.id, jwt_rules(o.iss, o.id), now) in
         let e = (if v.ok then od_id_bad(o, v.claims, od_at(l, "n")) else "the ID token: " + v.err) in
         if e != "" then od_bad(name, e) else {good with claims: v.claims}
-fn oidc_done(r, answer) = let a = httpd_with(answer, "Cache-Control", "no-store") in if r.name == "" then a else httpd_with(a, "Set-Cookie", cookie_clear(r.name, {cookie_options() with secure: slice(r.name, 0, 7) == "__Host-"}))
-fn oidc_userinfo(o, r) =
+fn oidc_done(r: OidcBack, answer) = let a = httpd_with(answer, "Cache-Control", "no-store") in if r.name == "" then a else httpd_with(a, "Set-Cookie", cookie_clear(r.name, {cookie_options() with secure: slice(r.name, 0, 7) == "__Host-"}))
+fn oidc_userinfo(o: Oidc, r: OidcBack) -> JsonValue =
     let c = od_conf(o, os_unix_time()) in
     let url = od_at(c.c, "userinfo_endpoint") in
     let a = (if url == "" then ht_fail("") else ht_go("GET", url, [{k: "Authorization", v: "Bearer " + r.access}, {k: "Accept", v: "application/json"}], "", http_policy(o.ms, 1048576, o.transport), 5)) in
     let p = json_parse(if a.ok == 1 and a.status == 200 then a.body else "") in
     if p.ok and od_at(p.value, "sub") != "" and od_at(p.value, "sub") == od_at(r.claims, "sub") then p.value else jv_null()
-fn oidc_logout_url(o, id, to) =
+fn oidc_logout_url(o: Oidc, id: str, to: str) -> str =
     let c = od_conf(o, os_unix_time()) in
     let url = od_at(c.c, "end_session_endpoint") in
     if url == "" then "" else od_join(url, [{k: "id_token_hint", v: id}, {k: "client_id", v: o.id}, {k: "post_logout_redirect_uri", v: to}])
