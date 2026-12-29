@@ -2578,7 +2578,7 @@ of the class, then the methods by their place in the interface.
                                          standard-library module that defines it the module to `use`, the
                                          signature and the comment. Read from the sources, so it cannot go stale.
                                          The name of a module gives its first line and a whole program that uses it
-                                         (examples/library/NAME.src, run on every release); `lume manual ai MODULE` ends with it.
+                                         (a file in examples/library/, run on every release); `lume manual ai MODULE` ends with it.
                                          An undefined function ([R0200]) names the module that really defines it
                                          the same way (fix-it: add `use std/netctl`).
                                          `lume explain reserved` lists the reserved words and the names with a meaning
@@ -3108,7 +3108,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume explain <name>    [stable]
   lume fix [--types] [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
   lume new [--target] app|saas <directory> | client <openapi file> <client.src> [--target web] (values: app|saas|client)    [tested]
-  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
+  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [--no-notes] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
   lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--plain-loops] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]

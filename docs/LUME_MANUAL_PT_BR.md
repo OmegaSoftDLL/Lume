@@ -2577,7 +2577,7 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          ([R0200]) aponta do mesmo jeito o modulo que realmente a define
                                          (fix-it: add `use std/netctl`).
                                          O nome de um modulo da a primeira linha dele e um programa inteiro que o usa
-                                         (examples/library/NOME.src, rodado em cada versao); `lume manual ai MODULO` termina com ele.
+                                         (um arquivo em examples/library/, rodado em cada versao); `lume manual ai MODULO` termina com ele.
                                          `lume explain reserved` mostra as palavras reservadas e os nomes com significado
                                          proprio (`secret_*`, `ct_*`, `test_*`); `lume explain own` diz que `own` e uma delas.
   [W0006] (recusa, no check e no build)  `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
@@ -3103,7 +3103,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume explain <name>    [stable]
   lume fix [--types] [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
   lume new [--target] app|saas <directory> | client <openapi file> <client.src> [--target web] (values: app|saas|client)    [tested]
-  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
+  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [--no-notes] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
   lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--effects] [--no-lines] [--plain-loops] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] [--except <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]

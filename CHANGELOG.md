@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026.52.9: `lume build X.src -o X.wat` and `lume agent c-export` write the module the program is: `and`, `or` and the operators that wrap came out as an addition, a called function was missing, an overflow did not stop, and `wasm_hex` was the same for every function (ledger 1138).
 - 2026.52.9: a decimal is equal to the integer of the same value (`5.00 == 5`), in lists and records too, and a program with an `impl Ord` compares the two rightly: `5.00 <= 5` was false there, with nothing said (ledger 1129).
 - 2026.52.9, Windows: `os_kill` ends a child that became another program (1130); `lume run --watch` and `next` of std/httpd change the program of a server (1133); `lume repl`, `lume qualify` and `lume registry publish` run what they build (1134); a library written in Go starts inside a Lume program (1132).
 - 2026.52.9: the cryptography runs against Project Wycheproof and ACVP of NIST (`scripts/crypto_vectors.src`, a job of the CI, docs/71). They found that `ecdsa_verify` of std/tlspki took a signature that is not in the one form of DER; it is refused now.
