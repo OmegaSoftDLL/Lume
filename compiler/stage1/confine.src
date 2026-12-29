@@ -17,7 +17,9 @@
 ##                   given is of that run: the next run of the same box has only what its own limits name
 ##       Linux: memory_mb counts the addresses a process reserves, which is gigabytes for node, java, go and .NET; before
 ##       Linux 6.12 a program started by the program cannot send signals, not even to itself
-##   confine_run(prog, args, stdin_text, limits) -> {ok, status, out, err, timed_out}     as chameleon_run
+##   confine_run(prog, args, stdin_text, limits) -> {ok, status, code, out, err, timed_out}     as chameleon_run
+##       code: the number the program ended with (0 to 255), -1 when it did not run, was ended by a signal or by the time limit
+##       status: code * 256, plus the signal that ended it, as wait() of Unix gives it, on every system; -1 when it did not run
 ##   confine_run_in(box, prog, args, stdin_text, limits)      the same in a folder prepared with confine_box()
 ##   confine_box() -> {ok, dir, io, root, err}    a private folder: dir is the only place the program may write (its
 ##                                                working folder, HOME and temporary folder)
@@ -37,7 +39,9 @@
 ## closed in it; the home folder, /tmp, the keychain and the other processes are out of its reach.
 ## Windows: a program outside Windows and Program Files can run only when its folder already lets application packages
 ## read it (icacls FOLDER /grant *S-1-15-2-1:(OI)(CI)RX): this module does not change the permissions of your folders. A folder of
-## `read` or `write` gets one row for the container of the box alone, taken away at the next run that does not name it, or when the box is closed.
+## `read` or `write` gets one row for the container of the box alone, taken away at the next run that does not name it, or when the box is closed; for a
+## box that was never closed, because its program ended before, by the next confine_box() of the same user. Windows writes such a row on every file under the
+## folder, and takes it away from each: name small folders (10 000 files take some seconds each time); an installation of Lume needs none, it is shared.
 ## `app_share(folder)` of std/appshare writes that row; an installation of Lume has it (`lume self share` for one made before 2026.52.5), so
 ## `confine_run_in(box, lume, ["check", file], "", confine_limits(ms))` works with the installation shared by every box and written by none:
 ## the compiler puts its working files in the box when it may not write in its installation (LUME_CACHE_DIR names another place).
@@ -49,7 +53,8 @@ use appshare
 fn cf_win() = os_platform() == "windows"
 fn cf_sep() = if cf_win() then chr(92) else "/"
 fn confine_limits(timeout_ms) = {timeout_ms: timeout_ms, memory_mb: 0, network: 0, env: Nil, read: Nil, write: Nil}
-fn cf_fail(err) = {ok: 0, status: 0 - 1, out: "", err: err, timed_out: 0}
+fn cf_code(status) = if status < 0 or status % 128 != 0 then 0 - 1 else (status / 256) % 256
+fn cf_fail(err) = {ok: 0, status: 0 - 1, code: 0 - 1, out: "", err: err, timed_out: 0}
 fn cf_app(xs, ys) = match xs
     Nil        => ys
     Cons(h, t) => Cons(h, cf_app(t, ys))
@@ -140,8 +145,42 @@ fn cf_linked_all(ps) = match ps
     Cons(h, t) => Cons(cf_linked(h), cf_linked_all(t))
 fn cf_limits(l) = {l with read: cf_linked_all(l.read), write: cf_linked_all(l.write)}
 fn cf_box_fail(err) = {ok: 0, dir: "", io: "", root: "", give: "", fd: 0 - 1, name: "", err: err}
+## A box whose program ended before it closed the box is closed by the next confine_box() of the same user: its private folder goes away, and on
+## Windows the rows that its container had in the lists of the folders it was given (LumeForge 50, ledger 1109). `owner` holds the process that made
+## the box, the time that process began (Windows: a number is given to another process later; Linux: the space of process numbers it lives in, because two
+## containers may share one /tmp and a process of the other one is not seen from here) and the name of the container
+fn cf_born() =
+    if cf_win() then app_born(os_getpid())
+    else if os_platform() != "linux" then ""
+    else
+        let p = ws_cz("/proc/self/ns/pid") in
+        let b = buf_new(128) in
+        let n = (unsafe sys_call(89, buf_addr(p), buf_addr(b), 120, 0, 0)) in
+        if n <= 0 or n > 120 or buf_len(p) == 0 then "?" else buf_to_str(b, 0, n)
+fn cf_owner(b) = fs_write_sync(b.io + "owner", str(os_getpid()) + "\n" + cf_born() + "\n" + b.name + "\n")
+fn cf_oline(s, k, i) = let e = cf_line_end(s, i) in if k == 0 then slice(s, i, e) else cf_oline(s, k - 1, e + 1)
+fn cf_line_end(s, i) = if i >= count(s) or ord_at(s, i) == 10 then i else cf_line_end(s, i + 1)
+fn cf_pid_of(s, i, n) = if i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and n < 100000000 then cf_pid_of(s, i + 1, n * 10 + ord_at(s, i) - 48) else n
+## the folder is of this user and nobody else may write in it: a name under /tmp may be made by anyone
+fn cf_mine(p) =
+    if cf_win() then true
+    else
+        let b = buf_new(160) in
+        let c = ws_cz(p) in
+        let r = (unsafe sys_call(6, buf_addr(c), buf_addr(b), 0, 0, 0)) in
+        r == 0 and buf_len(c) > 0 and bit_and(cf_u32(b, 24), 61503) == 16384 and cf_u32(b, 28) == (unsafe sys_call(102, 0, 0, 0, 0, 0))
+fn cf_dead(pid, born) = if pid <= 0 then false else if cf_win() then app_gone(pid, born) else born == cf_born() and born != "?" and (unsafe sys_call(62, pid, 0, 0, 0, 0)) == 0 - 3
+fn cf_old(t, names) = match names
+    Nil        => 0
+    Cons(h, r) => if count(h) < 14 or slice(h, 0, 13) != "lume_confine_" then cf_old(t, r) else let z = cf_old1(t + cf_sep() + h, cf_pid_of(h, 13, 0)) in cf_old(t, r)
+fn cf_old1(root, pid) =
+    let o = root + cf_sep() + "owner" in
+    let s = (if fs_path_exists(o) == 1 then fs_read_file(o) else "") in
+    if (s == "" and not cf_win()) or not cf_dead(pid, cf_oline(s, 1, 0)) or not cf_mine(root) then 0
+    else confine_box_close({ok: 1, dir: root + cf_sep() + "box", io: root + cf_sep(), root: root, give: root + cf_sep() + "give", fd: 0 - 1, name: cf_oline(s, 2, 0), err: ""})
 fn confine_box() =
     let t = cf_tmp() in
+    let old = cf_old(t, cf_names(t)) in
     let r = t + cf_sep() + "lume_confine_" + str(os_getpid()) + "_" + str(os_monotonic_ns()) in
     if t == "" or fs_path_exists(r) == 1 or fs_mkdir_private(r) != 1 then
         cf_box_fail("cannot make a private folder in " + t)
@@ -149,7 +188,8 @@ fn confine_box() =
         let d = r + cf_sep() + "box" in
         let gv = r + cf_sep() + "give" in
         let b = {ok: 1, dir: d, io: r + cf_sep(), root: r, give: gv, fd: 0 - 1, name: if cf_win() then "lume.confine." + str(os_getpid()) + "." + str(os_monotonic_ns()) else "", err: ""} in
-        let e = if fs_mkdir_private(d) != 1 or fs_mkdir_private(gv) != 1 then "cannot make a private folder in " + r else if cf_win() then cf_win_box(b) else "" in
+        let zo = cf_owner(b) in
+        let e = if zo != 1 or fs_mkdir_private(d) != 1 or fs_mkdir_private(gv) != 1 then "cannot make a private folder in " + r else if cf_win() then cf_win_box(b) else "" in
         if e != "" then
             let z = confine_box_close(b) in
             cf_box_fail(e)
@@ -669,7 +709,7 @@ fn cf_start_unix(box, prog, args, lim) =
         let p = cf_spawn_unix({box with fd: fd1}, prog, args, lim) in
         let c = (unsafe sys_call(3, fd1, 0, 0, 0, 0)) in
         if p.ok != 1 then (let z = (unsafe sys_call(3, fd0, 0, 0, 0, 0)) in cf_start_fail(p.err)) else {ok: 1, err: "", pid: p.pid, hproc: 0, job: 0, win: fd0, rout: fd0}
-fn cf_answer(box, status, timed, lim) = {ok: if status == 0 and timed == 0 then 1 else 0, status: status, out: fs_read_file(box.io + "out"), err: if timed == 1 then "timed out after " + str(lim.timeout_ms) + " ms" else fs_read_file(box.io + "err"), timed_out: timed}
+fn cf_answer(box, status, timed, lim) = {ok: if status == 0 and timed == 0 then 1 else 0, status: status, code: if timed == 1 then 0 - 1 else cf_code(status), out: fs_read_file(box.io + "out"), err: if timed == 1 then "timed out after " + str(lim.timeout_ms) + " ms" else fs_read_file(box.io + "err"), timed_out: timed}
 
 ## --- the common door ------------------------------------------------------------------------------------------------------
 fn confine_supported() =
@@ -996,7 +1036,8 @@ fn cf_win_grant(box, lim) =
             let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
             e
 fn cf_win_ungive(s, sid, i, n) = if i >= count(s) then n else let e = cf_win_line(s, i) in cf_win_ungive(s, sid, e + 1, n + (if e > i then cf_win_ace(slice(s, i, e), sid, 0, 4) else 0))
-fn cf_win_unbox(box) =
+fn cf_win_unbox(box) = if box.name == "" then 0 else cf_win_unbox1(box)
+fn cf_win_unbox1(box) =
     let sid = cf_win_sid(box) in
     let st = (if sid == 0 then "" else cf_sid_text(sid)) in
     let ug = (if sid == 0 then 0 else cf_win_ungive(cf_win_given(box), sid, 0, 0)) in
@@ -1163,9 +1204,9 @@ fn cf_start_win(box, prog, args, lim) =
 fn cf_win_hint(prog) = "the container may not read " + cf_parent(prog) + "; to let every application container read it: icacls " + chr(34) + cf_parent(prog) + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX" + " (an installation of Lume: lume self share)"
 fn cf_win_said(prog, r) =
     if r.err == "" and r.out == "" and (r.status == 13579 or r.status == 8715) then
-        {ok: 0, status: r.status, out: "", err: cf_win_hint(prog), timed_out: 0}
+        {ok: 0, status: r.status, code: r.code, out: "", err: cf_win_hint(prog), timed_out: 0}
     else if r.err == "" and r.out == "" and r.status == 16907 then
-        {ok: 0, status: r.status, out: "", err: "a library of " + prog + " could not start in the container (0xC0000142): the window station of this session is closed to it", timed_out: 0}
+        {ok: 0, status: r.status, code: r.code, out: "", err: "a library of " + prog + " could not start in the container (0xC0000142): the window station of this session is closed to it", timed_out: 0}
     else
         r
 fn cf_win_wait(box, lim, p) =
@@ -1417,3 +1458,33 @@ fn test_confine_start_give_and_stop() =
     let s = confine_stop(b, p) in
     let z = fs_remove(f) + confine_box_close(b) in
     cf_t_said("stays [" + p.err + a + "]", r, w == 1 and p.ok == 1 and (cf_win() or a == "1:lume\n") and g != "" and g == same and cf_t_text(r.out, "given") and kept == "given" and s == 1 and fs_path_exists(b.root) != 1)
+## a box left by a process that is gone: the next box takes it away, and on Windows the row it had in a folder of the user; a box in use stays
+fn test_confine_a_box_nobody_closed_goes_with_the_next() =
+    if not cf_t_on() then cf_t_skip()
+    else
+        let a = confine_box() in
+        let d = a.root + "_given" in
+        let m = fs_mkdir(d) in
+        let l = confine_limits(20000) in
+        let r = cf_t_wr(a, d + cf_sep() + "x.txt", {l with write: [d]}) in
+        let keep = confine_box() in
+        let live = fs_path_exists(a.dir) == 1 in
+        let gone = cf_t_dead_name(a.root) in
+        let o = fs_write_sync(a.io + "owner", "999999999\n" + (if cf_win() then "1" else cf_born()) + "\n" + a.name + "\n") in
+        let mv = fs_rename(a.root, gone) in
+        let next = confine_box() in
+        let left = fs_path_exists(gone) in
+        let row = (if cf_win() then cf_t_row(d, a.name) else false) in
+        let z = confine_box_close(next) + confine_box_close(keep) + cf_remove(d) in
+        cf_t_said("a box nobody closed: live " + str(live) + " moved " + str(mv) + " left " + str(left) + " row " + str(row), r, m == 1 and r.ok == 1 and r.code == 0 and live and o == 1 and left == 0 and row == false)
+fn cf_t_dead_name(root) = cf_parent(root) + cf_sep() + "lume_confine_999999999_" + str(os_monotonic_ns())
+## does the list of the folder still name the container
+fn cf_t_row(d, name) =
+    let sid = cf_win_sid({name: name}) in
+    let w = ws_wstr(d) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    let acl = buf_get_u64le(pd, 0) in
+    g != 0 or buf_len(w) == 0 or sid == 0 or (let h = aps_at(acl, 8) in aps_any(acl, sid, 0, buf_get(h, 4) + buf_get(h, 5) * 256))
+fn test_confine_code_of_a_status() = cf_code(0) == 0 and cf_code(768) == 3 and cf_code(9) == 0 - 1 and cf_code(139) == 0 - 1 and cf_code(0 - 1) == 0 - 1 and cf_code(65280) == 255
