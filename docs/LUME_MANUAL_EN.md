@@ -465,6 +465,11 @@ fn twice(a: int) -> int
 - `lume fix --unsafe [--check] [<file|dir>...]` writes `(unsafe ..)` around every such call that is outside of one; read each line it changed.
   The address of a buffer that a helper made and returned is [R0207]: return the buffer and take the address where it is used.
 - `@repr(c)` has the offsets of C, `@packed` no space between the fields, `@bits` a number of bits for each. The types `u8 .. i64`, `f32`, `f64`, `bool`, `[T; n]`, another layout and `ptr[T]` have a place; [T0612] names one that has not.
+- The records that the library answers have names: `HttpGot`, `SqliteRows`, `X509Cert`. With `use std/tlspki` a program writes
+  `fn who(c: X509Cert) -> str`, and a field the record has not is [T0001]. `lume manual ref` shows the name in each signature. Such a name is a SHAPE:
+  `@shape type Done = {ok: bool, err: str}`. All the shapes with the same fields are one type, and a type of the program with those fields is that type
+  too: after `type Saved = {ok: bool, err: str}` a `Saved` is taken where a `Done` is asked, and the other way. A program may declare shapes of its own.
+  Two ordinary types with the same fields are two types, and when a program has two of them for one shape, the shape promises nothing (`any`).
 - `@region(4096) type Proc = record { magic: u32, count: u16 at 8, regs: [u64; 16] at 3584 }`: the layout of a piece of memory of a known size,
   each field where the program says. `at N` is the place of the field in bytes from the start; a field with no `at` follows the one before it, at its own
   alignment. The size of the type is the number given. A field that begins inside the one before it, or that ends past the size, is [T0618], where the type

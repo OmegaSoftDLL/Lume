@@ -454,6 +454,11 @@ fn twice(a: int) -> int
   linha que ele mudou. O endereco de um buffer que uma funcao auxiliar criou e devolveu e [R0207]: devolva o buffer e pegue o endereco
   onde ele e usado.
 - `@repr(c)` tem as posicoes de C, `@packed` nao deixa espaco entre os campos, `@bits` da um numero de bits a cada um. Tem lugar os tipos `u8 .. i64`, `f32`, `f64`, `bool`, `[T; n]`, outro leiaute e `ptr[T]`; [T0612] diz qual nao tem.
+- Os registros que a biblioteca responde tem nome: `HttpGot`, `SqliteRows`, `X509Cert`. Com `use std/tlspki` um programa escreve
+  `fn who(c: X509Cert) -> str`, e um campo que o registro nao tem e [T0001]. `lume manual ref` mostra o nome em cada assinatura. Esse nome e uma FORMA:
+  `@shape type Done = {ok: bool, err: str}`. Todas as formas com os mesmos campos sao um tipo so, e um tipo do programa com esses campos e esse tipo
+  tambem: depois de `type Saved = {ok: bool, err: str}` um `Saved` e aceito onde se pede um `Done`, e o contrario. Um programa pode declarar as suas formas.
+  Dois tipos comuns com os mesmos campos sao dois tipos, e quando um programa tem dois deles para uma forma, a forma nao promete nada (`any`).
 - `@region(4096) type Proc = record { magic: u32, count: u16 at 8, regs: [u64; 16] at 3584 }`: o desenho de um pedaco de memoria de tamanho conhecido,
   cada campo onde o programa diz. `at N` e o lugar do campo em bytes a partir do inicio; um campo sem `at` vem depois do anterior, no seu proprio
   alinhamento. O tamanho do tipo e o numero dado. Um campo que comeca dentro do anterior, ou que termina depois do tamanho, e [T0618], onde o tipo

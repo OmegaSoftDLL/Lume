@@ -193,8 +193,40 @@ fn cham_small_stacks() -> int =
     let w = (unsafe mmio_volatile_write64(at_, 16777216)) in
     let z = (unsafe ws_callq("kernel32.dll", "VirtualProtect", Cons(at_, Cons(8, Cons(buf_get_u64le(old, 0), Cons(buf_addr(old), Nil)))))) in
     unsafe mmio_volatile_read64(at_)
+## The thread that calls has the 4 GiB of the program, and a library written in Go measures it at its first call. So a library of Go is called on a stack
+## of its own, 8 MiB (pseudo call 1020 of the Windows layer). It is known by the mark the linker of Go leaves in the data of each file it writes.
+fn cham_u16_at(a: int) -> int = bit_and((unsafe mmio_volatile_read64(a)), 65535)
+fn cham_u32_at(a: int) -> int = bit_and((unsafe mmio_volatile_read64(a)), 4294967295)
+fn cham_go_scan(a: int, end: int) -> bool = if a + 16 > end then false else if cham_u32_at(a) == 1866932479 and cham_u32_at(a + 4) == 1769300512 then true else cham_go_scan(a + 16, end)
+fn cham_go_sections(h: int, s: int, n: int) -> bool =
+    if n == 0 then false else
+    let size = cham_u32_at(s + 8) in
+    let start = h + cham_u32_at(s + 12) in
+    if cham_u32_at(s + 36) >= 2147483648 and cham_go_scan(start, start + (if size > 1048576 then 1048576 else size)) then true else cham_go_sections(h, s + 40, n - 1)
+fn cham_is_go(h: int) -> bool = let nt = h + cham_u32_at(h + 60) in cham_go_sections(h, nt + 24 + cham_u16_at(nt + 20), cham_u16_at(nt + 6))
+fn cham_on_own_stack(h: int) -> int =
+    let low = (unsafe ws_callq("kernel32.dll", "VirtualAlloc", Cons(0, Cons(8388608, Cons(12288, Cons(4, Nil)))))) in
+    if low == 0 then 0 else unsafe sys_call(1020, h, cham_u32_at(h + cham_u32_at(h + 60) + 80), low + 8388608, low, 0)
+fn cham_loaded(h: int) = let s = (if cham_is_go(h) then cham_on_own_stack(h) else 0) in {ok: 1, h: h, err: ""}
+fn cham_t_stack() -> int =
+    let b = buf_new(16) in
+    let c = (unsafe ws_callq("kernel32.dll", "GetCurrentThreadStackLimits", Cons(buf_addr(b), Cons(buf_addr(b) + 8, Nil)))) in
+    buf_get_u64le(b, 8) - buf_get_u64le(b, 0)
+fn cham_t_deep(n: int) -> int = if n == 0 then 0 else 1 + cham_t_deep(n - 1)
+fn test_a_library_is_called_on_a_stack_of_its_own() = if os_platform() != "windows" then skip_test("only on Windows") else
+    let nm = ws_cz("kernelbase.dll") in
+    let k = (unsafe ws_callq("kernel32.dll", "GetModuleHandleA", Cons(buf_addr(nm), Nil))) in
+    let big = cham_t_stack() in
+    let fp = ws_fn("kernelbase.dll", "GetCurrentThreadStackLimits") in
+    let far = ws_fn("ntdll.dll", "RtlGetCurrentPeb") in
+    let n = cham_on_own_stack(k) in
+    let b = buf_new(16) in
+    let c = (unsafe chameleon_c_call(fp, Cons(buf_addr(b), Cons(buf_addr(b) + 8, Nil)))) in
+    let mine = buf_get_u64le(b, 8) - buf_get_u64le(b, 0) in
+    let p = (unsafe chameleon_c_call(far, Nil)) in
+    k != 0 and buf_len(nm) > 0 and n == 1 and big > 1073741824 and mine == 8388608 and p != 0 and cham_t_deep(3000000) == 3000000 and not cham_is_go(k)
 ## 2048: System32 alone (LOAD_LIBRARY_SEARCH_SYSTEM32)
-fn cham_load(path) = let ss = cham_small_stacks() in let w = ws_wstr(path) in let h = (unsafe ws_callq("kernel32.dll", "LoadLibraryExW", Cons(buf_addr(w), Cons(0, Cons(2048, Nil))))) in if h == 0 or buf_len(w) == 0 then cham_lib_fail("LoadLibraryExW failed for " + path + " (Win32 error " + str((unsafe ws_callq("kernel32.dll", "GetLastError", Nil))) + ")") else {ok: 1, h: h, err: ""}
+fn cham_load(path) = let ss = cham_small_stacks() in let w = ws_wstr(path) in let h = (unsafe ws_callq("kernel32.dll", "LoadLibraryExW", Cons(buf_addr(w), Cons(0, Cons(2048, Nil))))) in if h == 0 or buf_len(w) == 0 then cham_lib_fail("LoadLibraryExW failed for " + path + " (Win32 error " + str((unsafe ws_callq("kernel32.dll", "GetLastError", Nil))) + ")") else cham_loaded(h)
 ## chameleon_c_open_pinned(path, sha256_hex): the second way in, the contract -- for a library that carries no
 ## Authenticode signature or lives next to the program (an open-source codec shipped with the application). The file is
 ## loaded only when its SHA-256 is exactly the one written in the program. What is hashed is what is loaded: the file is
@@ -268,7 +300,7 @@ fn cham_load_held(hold, shown: str) =
     else
         let ss = cham_small_stacks() in
         let h = (unsafe ws_callq("kernel32.dll", "LoadLibraryExW", Cons(buf_addr(b) + 8, Cons(0, Cons(2048, Nil))))) in
-        if h == 0 or buf_len(b) != 4096 then cham_lib_fail("LoadLibraryExW failed for " + shown + " (Win32 error " + str((unsafe ws_callq("kernel32.dll", "GetLastError", Nil))) + "); a dependency outside System32 must be opened first, under its own pin") else {ok: 1, h: h, err: ""}
+        if h == 0 or buf_len(b) != 4096 then cham_lib_fail("LoadLibraryExW failed for " + shown + " (Win32 error " + str((unsafe ws_callq("kernel32.dll", "GetLastError", Nil))) + "); a dependency outside System32 must be opened first, under its own pin") else cham_loaded(h)
 ## open the file for reading with no write or delete sharing: the handle, 0 when it cannot be held
 fn cham_hold(path) = let w = ws_wstr(path) in let h = (unsafe ws_callq("kernel32.dll", "CreateFileW", ws_l7(buf_addr(w), 2147483648, 1, 0, 3, 128, 0))) in if h == 0 - 1 or h == 0 or buf_len(w) == 0 then 0 else h
 fn cham_unhold(h) = if h <= 0 then 0 else if os_platform() == "windows" then (unsafe ws_call("kernel32.dll", "CloseHandle", ws_l1(h))) else if h > 2 then (unsafe sys_call(3, h, 0, 0, 0, 0)) else 0
@@ -2108,6 +2140,8 @@ fn test_isolated_lua_when_installed() = if chameleon_runtime("lua") == "" or not
 ## a session: the module keeps its counter between calls, a line break in the arguments and what the module prints do no
 ## harm, a wrong name is an answer, an endless call is cut at its time limit and closes the session, the folder is removed
 fn cham_t_sess_ok(lang: str) -> bool = chameleon_runtime(lang) != "" and chameleon_runtime_trusted(chameleon_runtime(lang))
+## a runtime the system does not vouch for (a compiler with no signature on Windows) enters by the contract, as in a program
+fn cham_t_run(lang: str, source: str, stdin_text: str, ms: int) = if cham_t_sess_ok(lang) then chameleon_run(lang, source, stdin_text, ms) else let p = chameleon_runtime(lang) in chameleon_run_pinned(lang, chameleon_pin(p, fs_sha256_file(p)), source, stdin_text, ms)
 fn cham_t_sess_file(lang: str, name: str, text) =
     if not cham_t_sess_ok(lang) then
         skip_test("no " + lang + " on this machine that may be run")
@@ -2396,10 +2430,10 @@ fn cham_t_node_major() -> int = let r = chameleon_run("node", "process.stdout.wr
 fn test_isolated_typescript_when_installed() = if chameleon_runtime("typescript") == "" or cham_t_node_major() < 23 then skip_test("no typescript on this machine that may be run") else let r = chameleon_run("typescript", "const x: number = 41;" + chr(10) + "console.log(x + 1);", "", 30000) in r.ok == 1 and slice(r.out, 0, 2) == "42"
 ## rustc on PATH may be the rustup proxy, which needs the real home folder: a toolchain that cannot build an empty program is skipped
 fn test_isolated_rust_when_installed() = if chameleon_runtime("rust") == "" or (chameleon_run("rust", "fn main() {{}}", "", 120000)).ok != 1 then skip_test("no rust on this machine that may be run") else let r = chameleon_run("rust", "use std::io::Read;" + chr(10) + "fn main() {{ let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); println!(" + chr(34) + "{{}}" + chr(34) + ", s.trim().len() * 6); }}", "lumelum", 120000) in let bad = chameleon_run("rust", "fn main() {{ let x: u8 = 1000; }}", "", 120000) in r.ok == 1 and slice(r.out, 0, 2) == "42" and bad.ok == 0 and slice(bad.err, 0, 18) == "compilation failed"
-fn test_run_flags_reach_the_compiler() = if chameleon_runtime("c") == "" then skip_test("no c on this machine that may be run") else let r = chameleon_run_flags("c", ["-DLUME_FLAG=7"], "#include <stdio.h>" + chr(10) + "int main(void) {{ printf(" + chr(34) + "%d" + chr(34) + ", LUME_FLAG * 6); return 0; }}", "", 60000) in cham_t_said("test_run_flags_reach_the_compiler, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
+fn test_run_flags_reach_the_compiler() = if not cham_t_sess_ok("c") then skip_test("no c on this machine that may be run") else let r = chameleon_run_flags("c", ["-DLUME_FLAG=7"], "#include <stdio.h>" + chr(10) + "int main(void) {{ printf(" + chr(34) + "%d" + chr(34) + ", LUME_FLAG * 6); return 0; }}", "", 60000) in cham_t_said("test_run_flags_reach_the_compiler, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
 fn test_run_flags_refuse_an_unknown_language() = chameleon_run_flags("klingon", ["-O2"], "x", "", 1000).ok == 0
-fn test_isolated_c_when_installed() = if chameleon_runtime("c") == "" then skip_test("no c on this machine that may be run") else let r = chameleon_run("c", "#include <stdio.h>" + chr(10) + "int main(void) {{ int c, n = 0; while ((c = getchar()) != EOF) n++; printf(" + chr(34) + "%d" + chr(34) + ", n * 6); return 0; }}", "lumelum", 60000) in cham_t_said("test_isolated_c_when_installed, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
-fn test_isolated_cpp_when_installed() = if chameleon_runtime("cpp") == "" then skip_test("no cpp on this machine that may be run") else let r = chameleon_run("cpp", "#include <iostream>" + chr(10) + "#include <vector>" + chr(10) + "int main() {{ std::vector<int> v(7, 6); int s = 0; for (int x : v) s += x; std::cout << s; return 0; }}", "", 60000) in cham_t_said("test_isolated_cpp_when_installed, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
+fn test_isolated_c_when_installed() = if chameleon_runtime("c") == "" then skip_test("no c on this machine that may be run") else let r = cham_t_run("c", "#include <stdio.h>" + chr(10) + "int main(void) {{ int c, n = 0; while ((c = getchar()) != EOF) n++; printf(" + chr(34) + "%d" + chr(34) + ", n * 6); return 0; }}", "lumelum", 60000) in cham_t_said("test_isolated_c_when_installed, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
+fn test_isolated_cpp_when_installed() = if chameleon_runtime("cpp") == "" then skip_test("no cpp on this machine that may be run") else let r = cham_t_run("cpp", "#include <iostream>" + chr(10) + "#include <vector>" + chr(10) + "int main() {{ std::vector<int> v(7, 6); int s = 0; for (int x : v) s += x; std::cout << s; return 0; }}", "", 60000) in cham_t_said("test_isolated_cpp_when_installed, " + chameleon_runtime("c"), r.ok == 1 and r.out == "42", {ok: 0, result: r.out, err: r.err})
 fn test_isolated_language_table() = (cham_spec("cobol")).kind == "compile" and (cham_spec("clipper")).ext == ".prg" and (cham_spec("klingon")).ok == 0 and (cham_spec("rust")).kind == "compile" and (cham_spec("c++")).ext == ".cpp" and (cham_spec("go")).ext == ".go" and (chameleon_call("ruby", "m", "f", "[]", 1000)).ok == 0 and count(chameleon_languages()) > 40
 fn test_pinned_door_refusals() = let a = (unsafe chameleon_c_open_pinned("C:" + chr(92) + "x.dll", "abc")) in let b = (unsafe chameleon_c_open_pinned("x.dll", "0000000000000000000000000000000000000000000000000000000000000000")) in let c = (unsafe chameleon_c_open_pinned("C:" + chr(92) + "no" + chr(92) + "such-lume-probe.dll", "0000000000000000000000000000000000000000000000000000000000000000")) in a.ok == 0 and b.ok == 0 and c.ok == 0 and a.h == 0
 fn test_sec_h2_revocation_and_held_verify() =
