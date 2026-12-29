@@ -6,6 +6,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- `[W0006]` has a second form, a warning in this version and a refusal from the next one on: a text where one `{` is open and `}}` comes, as in `"{ }}"`. It writes two braces, and the same `}}` in a text with no `{` writes one. Write `}` for one brace and `\}\}` for two (LumeForge 22).
 - `lume build --target lumb` writes version 2 of the container (the fifth byte is 2): the whole language, not only integer functions. `lume run` of this version runs the files of version 1 too; a `lume` older than 2026.52.9 does not run the new ones.
 - `-o X.wat` writes every function of the file that fits (over whole numbers), with the functions they call and the stops of a native program; it held the first one alone. With no function that fits it is refused.
 - A decimal and an integer of the same value are equal now: `5.00 == 5` is true, and so are `[1.50] == [1.5]` and a record that holds them. A program with an `impl Ord` in it answered false to `5.00 <= 5` and `5.00 >= 5`; it answers true. Look at a filter or a `delete` that compares a decimal with an integer: it takes the rows it left out before.
