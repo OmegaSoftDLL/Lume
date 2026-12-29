@@ -15,118 +15,38 @@
 ##   ctap_request(dev, kind, request, token, timeout_ms) -> {ok, err, status, response}
 ##       kind "make" or "get"; request the CTAP2 CBOR map of authenticatorMakeCredential / authenticatorGetAssertion
 ##       (with or without its command byte); with a token the PIN proof is added to the map before it is sent.
-## The CBOR values a program may need: cbor_decode(bytes) -> {ok, v, next}, cbor_encode(v), and the constructors
-## CbInt(n), CbBytes(s), CbText(s), CbArr(list), CbMap(list of {k, v}), CbBool(0 / 1), CbNull.
+## The CBOR of the messages is std/cbor (cbor_decode, cbor_encode, CbInt, CbMap ..), which comes with this module.
 ##
 ## Linux: /dev/hidraw* (the user needs access to the node: a udev rule or root). Windows: hid.dll / setupapi.dll; Windows
 ## lets only an elevated process open a FIDO key. Elsewhere ctap_devices() is empty. Binary values are byte strings.
 use lcrypto_tls
-
-type Cbor = enum CbInt(int) | CbBytes(str) | CbText(str) | CbArr([Cbor]) | CbMap([any]) | CbBool(int) | CbNull
-
-## --- CBOR (RFC 8949): integers, byte and text strings, arrays, maps, true / false / null ------------------------------
-fn cb_be(n, k, acc) = if k <= 0 then acc else cb_be(n / 256, k - 1, chr(n % 256) + acc)
-fn cb_head(major, n) = let m = major * 32 in if n < 24 then chr(m + n) else if n < 256 then chr(m + 24) + chr(n) else if n < 65536 then chr(m + 25) + cb_be(n, 2, "") else if n < 4294967296 then chr(m + 26) + cb_be(n, 4, "") else chr(m + 27) + cb_be(n, 8, "")
-fn cb_len(xs, n) = match xs
-    Nil        => n
-    Cons(h, t) => cb_len(t, n + 1)
-fn cb_enc_items(xs, acc) = match xs
-    Nil        => acc
-    Cons(h, t) => cb_enc_items(t, acc + cbor_encode(h))
-fn cb_enc_pairs(xs, acc) = match xs
-    Nil        => acc
-    Cons(h, t) => cb_enc_pairs(t, acc + cbor_encode(h.k) + cbor_encode(h.v))
-fn cbor_encode(v) = match v
-    CbInt(n)   => if n >= 0 then cb_head(0, n) else cb_head(1, 0 - 1 - n)
-    CbBytes(s) => cb_head(2, count(s)) + s
-    CbText(s)  => cb_head(3, count(s)) + s
-    CbArr(xs)  => cb_head(4, cb_len(xs, 0)) + cb_enc_items(xs, "")
-    CbMap(xs)  => cb_head(5, cb_len(xs, 0)) + cb_enc_pairs(xs, "")
-    CbBool(b)  => if b == 0 then chr(244) else chr(245)
-    CbNull     => chr(246)
-fn cb_bad() = {ok: 0, v: CbNull, next: 0}
-fn cb_num(s, i, k, acc) = if k <= 0 then acc else cb_num(s, i + 1, k - 1, acc * 256 + ord_at(s, i))
-## the argument of a head: {ok, n, next}; indefinite lengths and 64-bit values past 2^62 are refused
-fn cb_arg(s, i) = let n = count(s) in if i >= n then {ok: 0, n: 0, next: 0} else let a = ord_at(s, i) % 32 in if a < 24 then {ok: 1, n: a, next: i + 1} else if a == 24 and i + 2 <= n then {ok: 1, n: ord_at(s, i + 1), next: i + 2} else if a == 25 and i + 3 <= n then {ok: 1, n: cb_num(s, i + 1, 2, 0), next: i + 3} else if a == 26 and i + 5 <= n then {ok: 1, n: cb_num(s, i + 1, 4, 0), next: i + 5} else if a == 27 and i + 9 <= n and ord_at(s, i + 1) < 64 then {ok: 1, n: cb_num(s, i + 1, 8, 0), next: i + 9} else {ok: 0, n: 0, next: 0}
-fn cb_rev(xs, acc) = match xs
-    Nil        => acc
-    Cons(h, t) => cb_rev(t, Cons(h, acc))
-fn cb_dec_items(s, i, k, depth, acc) = if k <= 0 then {ok: 1, v: CbArr(cb_rev(acc, Nil)), next: i} else let e = cb_dec(s, i, depth) in if e.ok == 0 then cb_bad() else cb_dec_items(s, e.next, k - 1, depth, Cons(e.v, acc))
-fn cb_dec_pairs(s, i, k, depth, acc) = if k <= 0 then {ok: 1, v: CbMap(cb_rev(acc, Nil)), next: i} else let a = cb_dec(s, i, depth) in if a.ok == 0 then cb_bad() else let b = cb_dec(s, a.next, depth) in if b.ok == 0 then cb_bad() else cb_dec_pairs(s, b.next, k - 1, depth, Cons({k: a.v, v: b.v}, acc))
-fn cb_dec(s, i, depth) = if depth > 16 or i >= count(s) then cb_bad() else
-    let major = ord_at(s, i) / 32 in
-    let b = ord_at(s, i) in
-    if major == 7 then (if b == 244 then {ok: 1, v: CbBool(0), next: i + 1} else if b == 245 then {ok: 1, v: CbBool(1), next: i + 1} else if b == 246 then {ok: 1, v: CbNull, next: i + 1} else cb_bad()) else
-        let a = cb_arg(s, i) in
-        if a.ok == 0 then cb_bad() else
-        if major == 0 then {ok: 1, v: CbInt(a.n), next: a.next} else
-        if major == 1 then {ok: 1, v: CbInt(0 - 1 - a.n), next: a.next} else
-        if major == 2 then (if a.next + a.n > count(s) then cb_bad() else {ok: 1, v: CbBytes(slice(s, a.next, a.next + a.n)), next: a.next + a.n}) else
-        if major == 3 then (if a.next + a.n > count(s) then cb_bad() else {ok: 1, v: CbText(slice(s, a.next, a.next + a.n)), next: a.next + a.n}) else
-        if major == 4 then (if a.n > count(s) then cb_bad() else cb_dec_items(s, a.next, a.n, depth + 1, Nil)) else
-        if major == 5 then (if a.n > count(s) then cb_bad() else cb_dec_pairs(s, a.next, a.n, depth + 1, Nil)) else cb_bad()
-fn cbor_decode(s) = cb_dec(s, 0, 0)
-## a map read by integer key
-fn cb_pairs(v) = match v
-    CbMap(xs) => xs
-    _         => Nil
-fn cb_key_is(k, n) = match k
-    CbInt(m) => if m == n then 1 else 0
-    _        => 0
-fn cb_get_go(xs, n) = match xs
-    Nil        => CbNull
-    Cons(h, t) => if cb_key_is(h.k, n) == 1 then h.v else cb_get_go(t, n)
-fn cb_get(v, n) = cb_get_go(cb_pairs(v), n)
-fn cb_text_key_is(k, name) = match k
-    CbText(s) => if s == name then 1 else 0
-    _         => 0
-fn cb_get_text_go(xs, name) = match xs
-    Nil        => CbNull
-    Cons(h, t) => if cb_text_key_is(h.k, name) == 1 then h.v else cb_get_text_go(t, name)
-fn cb_get_text(v, name) = cb_get_text_go(cb_pairs(v), name)
-fn cb_bytes_of(v) = match v
-    CbBytes(s) => s
-    _          => ""
-fn cb_int_of(v, dflt) = match v
-    CbInt(n) => n
-    _        => dflt
-fn cb_bool_of(v) = match v
-    CbBool(b) => b
-    _         => 0 - 1
-fn cb_key_int(k) = match k
-    CbInt(n) => n
-    _        => 1000000
-## a map with key n set to v, integer keys kept in ascending order (CTAP2 canonical form)
-fn cb_put_go(xs, n, v) = match xs
-    Nil        => Cons({k: CbInt(n), v: v}, Nil)
-    Cons(h, t) => let m = cb_key_int(h.k) in if m == n then Cons({k: CbInt(n), v: v}, t) else if m > n then Cons({k: CbInt(n), v: v}, xs) else Cons(h, cb_put_go(t, n, v))
-fn cb_put(mapv, n, v) = CbMap(cb_put_go(cb_pairs(mapv), n, v))
+use cbor
 
 ## --- AES-256-CBC (std/lcrypto_tls) --------------------------------------------------------------------------------------
-fn ctap_aes256_cbc_encrypt(key, iv, data) = if count(key) != 32 then "" else lcs_aes_cbc_encrypt(key, iv, data)
-fn ctap_aes256_cbc_decrypt(key, iv, data) = if count(key) != 32 then "" else lcs_aes_cbc_decrypt(key, iv, data)
+fn ctap_aes256_cbc_encrypt(key: str, iv: str, data: str) -> str = if count(key) != 32 then "" else lcs_aes_cbc_encrypt(key, iv, data)
+fn ctap_aes256_cbc_decrypt(key: str, iv: str, data: str) = if count(key) != 32 then "" else lcs_aes_cbc_decrypt(key, iv, data)
 
 ## --- ECDH on P-256 and PIN protocol one (CTAP 2.0 section 5.5) --------------------------------------------------------
 ## the x of priv * point (32 bytes); "" when the point is not on the curve or the key is out of range
-fn ctap_ecdh_x(priv, pub) = (lcs_p256_shared(priv, pub)).secret
+fn ctap_ecdh_x(priv: str, pub: str) = (lcs_p256_shared(priv, pub)).secret
 fn fk_zero16() = lcs_zeros(16)
-fn fk_rand(n) = let r = lct_random_bytes_checked(n) in if r.ok == 0 then "" else lcs_l2s(r.bytes)
+fn fk_rand(n: int) = let r = lct_random_bytes_checked(n) in if r.ok == 0 then "" else lcs_l2s(r.bytes)
 ## a fresh private key in range
-fn fk_new_priv(tries) = if tries <= 0 then "" else let k = fk_rand(32) in if count(k) == 32 and count(lcs_p256_public(k)) == 65 then k else fk_new_priv(tries - 1)
-fn ctap_pin_shared(priv, peer_pub) = let x = ctap_ecdh_x(priv, peer_pub) in if x == "" then "" else lcs_sha256(x)
-fn ctap_pin_hash_enc(shared, pin) = ctap_aes256_cbc_encrypt(shared, fk_zero16(), slice(lcs_sha256(pin), 0, 16))
-fn ctap_pin_token_dec(shared, token_enc) = ctap_aes256_cbc_decrypt(shared, fk_zero16(), token_enc)
-fn ctap_pin_auth(token, client_data_hash) = if count(token) == 0 then "" else slice(lcs_hmac_sha256(token, client_data_hash), 0, 16)
+fn fk_new_priv(tries: int) = if tries <= 0 then "" else let k = fk_rand(32) in if count(k) == 32 and count(lcs_p256_public(k)) == 65 then k else fk_new_priv(tries - 1)
+fn ctap_pin_shared(priv: str, peer_pub: str) = let x = ctap_ecdh_x(priv, peer_pub) in if x == "" then "" else lcs_sha256(x)
+fn ctap_pin_hash_enc(shared: str, pin) -> str = ctap_aes256_cbc_encrypt(shared, fk_zero16(), slice(lcs_sha256(pin), 0, 16))
+fn ctap_pin_token_dec(shared: str, token_enc: str) = ctap_aes256_cbc_decrypt(shared, fk_zero16(), token_enc)
+fn ctap_pin_auth(token, client_data_hash) -> str = if count(token) == 0 then "" else slice(lcs_hmac_sha256(token, client_data_hash), 0, 16)
 ## a P-256 public key as the COSE_Key CTAP exchanges: kty EC2, alg ECDH-ES+HKDF-256 (-25), crv P-256, x, y
-fn fk_cose(pub) = CbMap(Cons({k: CbInt(1), v: CbInt(2)}, Cons({k: CbInt(3), v: CbInt(0 - 25)}, Cons({k: CbInt(0 - 1), v: CbInt(1)}, Cons({k: CbInt(0 - 2), v: CbBytes(slice(pub, 1, 33))}, Cons({k: CbInt(0 - 3), v: CbBytes(slice(pub, 33, 65))}, Nil))))))
-fn fk_cose_pub(v) = let x = cb_bytes_of(cb_get(v, 0 - 2)) in let y = cb_bytes_of(cb_get(v, 0 - 3)) in if count(x) != 32 or count(y) != 32 then "" else chr(4) + x + y
+fn fk_cose(pub: str) = CbMap(Cons({k: CbInt(1), v: CbInt(2)}, Cons({k: CbInt(3), v: CbInt(0 - 25)}, Cons({k: CbInt(0 - 1), v: CbInt(1)}, Cons({k: CbInt(0 - 2), v: CbBytes(slice(pub, 1, 33))}, Cons({k: CbInt(0 - 3), v: CbBytes(slice(pub, 33, 65))}, Nil))))))
+fn fk_cose_pub(v) -> str = let x = cb_bytes_of(cb_get(v, 0 - 2)) in let y = cb_bytes_of(cb_get(v, 0 - 3)) in if count(x) != 32 or count(y) != 32 then "" else chr(4) + x + y
 
 ## --- the request a key receives ----------------------------------------------------------------------------------------
 ## authenticatorMakeCredential (1): the client data hash is key 1, the PIN proof keys 8 and 9;
 ## authenticatorGetAssertion (2): the hash is key 2, the proof keys 6 and 7.
-fn fk_cmd(kind) = if kind == "make" then 1 else if kind == "get" then 2 else 0
-fn fk_strip_cmd(kind, request) = if count(request) > 0 and ord_at(request, 0) == fk_cmd(kind) then slice(request, 1, count(request)) else request
-fn ctap_request_bytes(kind, request, token) =
+fn fk_cmd(kind: str) -> int = if kind == "make" then 1 else if kind == "get" then 2 else 0
+fn fk_strip_cmd(kind: str, request: str) -> str = if count(request) > 0 and ord_at(request, 0) == fk_cmd(kind) then slice(request, 1, count(request)) else request
+fn ctap_request_bytes(kind: str, request: str, token) -> str =
     let c = fk_cmd(kind) in
     let body = fk_strip_cmd(kind, request) in
     let d = cbor_decode(body) in
@@ -138,42 +58,42 @@ fn ctap_request_bytes(kind, request, token) =
             chr(c) + cbor_encode(if c == 1 then cb_put(cb_put(d.v, 8, auth), 9, CbInt(1)) else cb_put(cb_put(d.v, 6, auth), 7, CbInt(1)))
 
 ## --- CTAPHID: messages cut into 64-byte reports -----------------------------------------------------------------------
-fn fk_pad(s, n) = if count(s) >= n then slice(s, 0, n) else s + lcs_zeros(n - count(s))
-fn fk_cont(cid, data, i, seq, acc) = if i >= count(data) then cb_rev(acc, Nil) else fk_cont(cid, data, i + 59, seq + 1, Cons(fk_pad(cid + chr(seq) + slice(data, i, if i + 59 > count(data) then count(data) else i + 59), 64), acc))
+fn fk_pad(s, n: int) = if count(s) >= n then slice(s, 0, n) else s + lcs_zeros(n - count(s))
+fn fk_cont(cid: str, data: str, i: int, seq: int, acc) = if i >= count(data) then cb_rev(acc, Nil) else fk_cont(cid, data, i + 59, seq + 1, Cons(fk_pad(cid + chr(seq) + slice(data, i, if i + 59 > count(data) then count(data) else i + 59), 64), acc))
 ## the reports of one message; Nil when it does not fit (7609 bytes: one initial report and 128 continuations)
-fn ctaphid_packets(cid, cmd, data) = let n = count(data) in if count(cid) != 4 or n > 7609 then Nil else Cons(fk_pad(cid + chr(128 + cmd % 128) + chr(n / 256) + chr(n % 256) + slice(data, 0, if n > 57 then 57 else n), 64), if n > 57 then fk_cont(cid, data, 57, 0, Nil) else Nil)
+fn ctaphid_packets(cid: str, cmd: int, data: str) = let n = count(data) in if count(cid) != 4 or n > 7609 then Nil else Cons(fk_pad(cid + chr(128 + cmd % 128) + chr(n / 256) + chr(n % 256) + slice(data, 0, if n > 57 then 57 else n), 64), if n > 57 then fk_cont(cid, data, 57, 0, Nil) else Nil)
 ## reassembly: st = {cmd, total, data, seq}; a report of another channel or out of order is refused
-fn ctaphid_start(cid, pkt) = if count(pkt) < 7 or slice(pkt, 0, 4) != cid or ord_at(pkt, 4) < 128 then {ok: 0, cmd: 0, total: 0, data: "", seq: 0} else let total = ord_at(pkt, 5) * 256 + ord_at(pkt, 6) in {ok: 1, cmd: ord_at(pkt, 4) - 128, total: total, data: slice(pkt, 7, if total < count(pkt) - 7 then 7 + total else count(pkt)), seq: 0}
-fn ctaphid_more(cid, st, pkt) = if count(pkt) < 5 or slice(pkt, 0, 4) != cid or ord_at(pkt, 4) != st.seq then {ok: 0, cmd: st.cmd, total: st.total, data: st.data, seq: st.seq} else let left = st.total - count(st.data) in {ok: 1, cmd: st.cmd, total: st.total, data: st.data + slice(pkt, 5, if left < count(pkt) - 5 then 5 + left else count(pkt)), seq: st.seq + 1}
-fn ctaphid_done(st) = st.ok == 1 and count(st.data) >= st.total
+fn ctaphid_start(cid: str, pkt: str) = if count(pkt) < 7 or slice(pkt, 0, 4) != cid or ord_at(pkt, 4) < 128 then {ok: 0, cmd: 0, total: 0, data: "", seq: 0} else let total = ord_at(pkt, 5) * 256 + ord_at(pkt, 6) in {ok: 1, cmd: ord_at(pkt, 4) - 128, total: total, data: slice(pkt, 7, if total < count(pkt) - 7 then 7 + total else count(pkt)), seq: 0}
+fn ctaphid_more(cid: str, st, pkt: str) = if count(pkt) < 5 or slice(pkt, 0, 4) != cid or ord_at(pkt, 4) != st.seq then {ok: 0, cmd: st.cmd, total: st.total, data: st.data, seq: st.seq} else let left = st.total - count(st.data) in {ok: 1, cmd: st.cmd, total: st.total, data: st.data + slice(pkt, 5, if left < count(pkt) - 5 then 5 + left else count(pkt)), seq: st.seq + 1}
+fn ctaphid_done(st) -> bool = st.ok == 1 and count(st.data) >= st.total
 
 ## --- the device: Linux hidraw, Windows hid.dll ------------------------------------------------------------------------
 fn fk_now() = os_monotonic_ns() / 1000000
-fn fk_z(s) = let n = count(s) in buf_copy(buf_new(n + 1), 0, buf_from_str(s), 0, n)
-fn fk_lin_open(path) = let p = fk_z(path) in let pa = buf_addr(p) in (unsafe sys_call(2, pa, 2, 0, 0, 0))
+fn fk_z(s: str) = let n = count(s) in buf_copy(buf_new(n + 1), 0, buf_from_str(s), 0, n)
+fn fk_lin_open(path: str) = let p = fk_z(path) in let pa = buf_addr(p) in (unsafe sys_call(2, pa, 2, 0, 0, 0))
 ## the report descriptor of a FIDO key starts with usage page F1D0 (06 D0 F1), usage 1 (09 01)
-fn fk_lin_is_fido(fd) = let sz = buf_new(8) in let sa = buf_addr(sz) in if (unsafe sys_call(16, fd, 2147764225, sa, 0, 0)) != 0 then 0 else let d = buf_new(4100) in let da = buf_addr(d) in let d0 = buf_set_u64le(d, 0, buf_get_u64le(sz, 0)) in if (unsafe sys_call(16, fd, 2416199682, da, 0, 0)) != 0 then 0 else if buf_get(d, 4) == 6 and buf_get(d, 5) == 208 and buf_get(d, 6) == 241 and buf_get(d, 7) == 9 and buf_get(d, 8) == 1 then 1 else 0
-fn fk_lin_scan(i, acc) = if i < 0 then acc else let path = "/dev/hidraw" + str(i) in let fd = fk_lin_open(path) in if fd < 0 then fk_lin_scan(i - 1, acc) else let f = fk_lin_is_fido(fd) in let c = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in fk_lin_scan(i - 1, if f == 1 then Cons(path, acc) else acc)
-fn fk_lin_write(fd, pkt) = let b = buf_copy(buf_new(65), 1, buf_from_str(pkt), 0, 64) in let ba = buf_addr(b) in if (unsafe sys_call(1, fd, ba, 65, 0, 0)) == 65 then 1 else 0
+fn fk_lin_is_fido(fd) -> int = let sz = buf_new(8) in let sa = buf_addr(sz) in if (unsafe sys_call(16, fd, 2147764225, sa, 0, 0)) != 0 then 0 else let d = buf_new(4100) in let da = buf_addr(d) in let d0 = buf_set_u64le(d, 0, buf_get_u64le(sz, 0)) in if (unsafe sys_call(16, fd, 2416199682, da, 0, 0)) != 0 then 0 else if buf_get(d, 4) == 6 and buf_get(d, 5) == 208 and buf_get(d, 6) == 241 and buf_get(d, 7) == 9 and buf_get(d, 8) == 1 then 1 else 0
+fn fk_lin_scan(i: int, acc) = if i < 0 then acc else let path = "/dev/hidraw" + str(i) in let fd = fk_lin_open(path) in if fd < 0 then fk_lin_scan(i - 1, acc) else let f = fk_lin_is_fido(fd) in let c = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in fk_lin_scan(i - 1, if f == 1 then Cons(path, acc) else acc)
+fn fk_lin_write(fd, pkt: str) -> int = let b = buf_copy(buf_new(65), 1, buf_from_str(pkt), 0, 64) in let ba = buf_addr(b) in if (unsafe sys_call(1, fd, ba, 65, 0, 0)) == 65 then 1 else 0
 ## a device that is none (a negative number) is not waited for: the poll record is its low 32 bits and the event 1 above them
-fn fk_lin_read(fd, timeout_ms) = if fd < 0 then "" else let pf = buf_set_u64le(buf_new(8), 0, bit_and(fd, 4294967295) + 4294967296) in let pa = buf_addr(pf) in if (unsafe sys_call(7, pa, 1, timeout_ms, 0, 0)) <= 0 then "" else let b = buf_new(64) in let ba = buf_addr(b) in if (unsafe sys_call(0, fd, ba, 64, 0, 0)) != 64 then "" else buf_to_str(b, 0, 64)
+fn fk_lin_read(fd: int, timeout_ms) = if fd < 0 then "" else let pf = buf_set_u64le(buf_new(8), 0, bit_and(fd, 4294967295) + 4294967296) in let pa = buf_addr(pf) in if (unsafe sys_call(7, pa, 1, timeout_ms, 0, 0)) <= 0 then "" else let b = buf_new(64) in let ba = buf_addr(b) in if (unsafe sys_call(0, fd, ba, 64, 0, 0)) != 64 then "" else buf_to_str(b, 0, 64)
 ## Windows: the calls of hid.dll / setupapi.dll / kernel32.dll through the layer's generic call
-fn fk_wargs(b, xs, o) = match xs
+fn fk_wargs(b: buf, xs, o: int) -> buf = match xs
     Nil        => b
     Cons(h, t) => fk_wargs(buf_set_u64le(b, o, h), t, o + 8)
-fn fk_wfn(dll, name) = let d = fk_z(dll) in let n = fk_z(name) in let da = buf_addr(d) in let na = buf_addr(n) in (unsafe sys_call(1010, da, na, 0, 0, 0))
+fn fk_wfn(dll: str, name: str) = let d = fk_z(dll) in let n = fk_z(name) in let da = buf_addr(d) in let na = buf_addr(n) in (unsafe sys_call(1010, da, na, 0, 0, 0))
 unsafe fn fk_wcall(dll, name, xs) = let fp = fk_wfn(dll, name) in if fp <= 0 then 0 - 1 else let n = cb_len(xs, 0) in let a = fk_wargs(buf_new(8 * n + 8), xs, 0) in let aa = buf_addr(a) in sys_call(1011, fp, aa, n, 0, 0)
-fn fk_w32(dll, name, xs) = bit_and((unsafe fk_wcall(dll, name, xs)), 4294967295)
-fn fk_wide_go(s, i, b) = if i >= count(s) then b else fk_wide_go(s, i + 1, buf_set(b, 2 * i, ord_at(s, i)))
-fn fk_wide(s) = fk_wide_go(s, 0, buf_new(2 * count(s) + 2))
-fn fk_narrow(b, o, acc) = if o + 1 >= buf_len(b) then acc else let u = buf_get(b, o) + 256 * buf_get(b, o + 1) in if u == 0 then acc else fk_narrow(b, o + 2, acc + chr(u % 256))
+fn fk_w32(dll: str, name: str, xs) -> int = bit_and((unsafe fk_wcall(dll, name, xs)), 4294967295)
+fn fk_wide_go(s: str, i: int, b: buf) -> buf = if i >= count(s) then b else fk_wide_go(s, i + 1, buf_set(b, 2 * i, ord_at(s, i)))
+fn fk_wide(s: str) -> buf = fk_wide_go(s, 0, buf_new(2 * count(s) + 2))
+fn fk_narrow(b: buf, o: int, acc: str) -> str = if o + 1 >= buf_len(b) then acc else let u = buf_get(b, o) + 256 * buf_get(b, o + 1) in if u == 0 then acc else fk_narrow(b, o + 2, acc + chr(u % 256))
 fn fk_l1(a) = Cons(a, Nil)
 fn fk_l2(a, b) = Cons(a, Cons(b, Nil))
 fn fk_l4(a, b, c, d) = Cons(a, Cons(b, Cons(c, Cons(d, Nil))))
 fn fk_l5(a, b, c, d, e) = Cons(a, fk_l4(b, c, d, e))
 fn fk_l7(a, b, c, d, e, f, g) = Cons(a, Cons(b, fk_l5(c, d, e, f, g)))
-fn fk_win_file(path, access, flags) = let w = fk_wide(path) in let wa = buf_addr(w) in (unsafe fk_wcall("kernel32.dll", "CreateFileW", fk_l7(wa, access, 3, 0, 3, flags, 0)))
-fn fk_win_is_fido(path) = let h = fk_win_file(path, 0, 0) in if h == 0 - 1 or h == 0 then 0 else
+fn fk_win_file(path: str, access, flags) = let w = fk_wide(path) in let wa = buf_addr(w) in (unsafe fk_wcall("kernel32.dll", "CreateFileW", fk_l7(wa, access, 3, 0, 3, flags, 0)))
+fn fk_win_is_fido(path: str) -> int = let h = fk_win_file(path, 0, 0) in if h == 0 - 1 or h == 0 then 0 else
     let pp = buf_new(8) in
     let pa = buf_addr(pp) in
     let g = fk_w32("hid.dll", "HidD_GetPreparsedData", fk_l2(h, pa)) in
@@ -183,7 +103,7 @@ fn fk_win_is_fido(path) = let h = fk_win_file(path, 0, 0) in if h == 0 - 1 or h 
     let f = (if g == 0 then 0 else fk_w32("hid.dll", "HidD_FreePreparsedData", fk_l1(buf_get_u64le(pp, 0)))) in
     let c = fk_w32("kernel32.dll", "CloseHandle", fk_l1(h)) in
     if g != 0 and buf_get(caps, 0) == 1 and buf_get(caps, 1) == 0 and buf_get(caps, 2) == 208 and buf_get(caps, 3) == 241 then 1 else 0
-fn fk_win_scan(hs, ga, i, acc) = if i > 255 then acc else
+fn fk_win_scan(hs, ga, i: int, acc) = if i > 255 then acc else
     let ifd = buf_set_u64le(buf_new(32), 0, 32) in
     let ia = buf_addr(ifd) in
     if fk_w32("setupapi.dll", "SetupDiEnumDeviceInterfaces", fk_l5(hs, 0, ga, i, ia)) == 0 then acc else
@@ -194,7 +114,7 @@ fn fk_win_scan(hs, ga, i, acc) = if i > 255 then acc else
         fk_win_scan(hs, ga, i + 1, if path != "" and fk_win_is_fido(path) == 1 then Cons(path, acc) else acc)
 fn fk_win_devices() = let g = buf_new(16) in let ga = buf_addr(g) in let z = (unsafe fk_wcall("hid.dll", "HidD_GetHidGuid", fk_l1(ga))) in let hs = (unsafe fk_wcall("setupapi.dll", "SetupDiGetClassDevsW", fk_l4(ga, 0, 0, 18))) in if hs == 0 - 1 or hs == 0 then Nil else let xs = fk_win_scan(hs, ga, 0, Nil) in let d = fk_w32("setupapi.dll", "SetupDiDestroyDeviceInfoList", fk_l1(hs)) in cb_rev(xs, Nil)
 ## overlapped I/O, so a read ends after its time: an event, the operation, the wait, then the result or the cancel
-fn fk_win_io(h, name, b, timeout_ms) =
+fn fk_win_io(h, name: str, b, timeout_ms) -> int =
     let ev = (unsafe fk_wcall("kernel32.dll", "CreateEventW", fk_l4(0, 1, 0, 0))) in
     let ov = buf_set_u64le(buf_new(32), 24, ev) in
     let nb = buf_new(8) in
@@ -208,12 +128,12 @@ fn fk_win_io(h, name, b, timeout_ms) =
     let g = (if pending == 2 then 0 else fk_w32("kernel32.dll", "GetOverlappedResult", fk_l4(h, oa, na, if pending == 1 and w != 0 then 1 else 0))) in
     let c = fk_w32("kernel32.dll", "CloseHandle", fk_l1(ev)) in
     if pending == 2 or g == 0 or (pending == 1 and w != 0) then 0 else bit_and(buf_get_u64le(nb, 0), 4294967295)
-fn fk_win_write(h, pkt) = if fk_win_io(h, "WriteFile", buf_copy(buf_new(65), 1, buf_from_str(pkt), 0, 64), 2000) == 65 then 1 else 0
+fn fk_win_write(h, pkt: str) -> int = if fk_win_io(h, "WriteFile", buf_copy(buf_new(65), 1, buf_from_str(pkt), 0, 64), 2000) == 65 then 1 else 0
 fn fk_win_read(h, timeout_ms) = let b = buf_new(65) in if fk_win_io(h, "ReadFile", b, timeout_ms) != 65 then "" else buf_to_str(b, 1, 64)
 fn ctap_devices() = let p = os_platform() in if p == "linux" then fk_lin_scan(31, Nil) else if p == "windows" then fk_win_devices() else Nil
-fn fk_write(dev, pkt) = if dev.kind == "hidraw" then fk_lin_write(dev.h, pkt) else if dev.kind == "winhid" then fk_win_write(dev.h, pkt) else 0
+fn fk_write(dev, pkt: str) -> int = if dev.kind == "hidraw" then fk_lin_write(dev.h, pkt) else if dev.kind == "winhid" then fk_win_write(dev.h, pkt) else 0
 fn fk_read(dev, timeout_ms) = if dev.kind == "hidraw" then fk_lin_read(dev.h, timeout_ms) else if dev.kind == "winhid" then fk_win_read(dev.h, timeout_ms) else ""
-fn fk_write_all(dev, pkts) = match pkts
+fn fk_write_all(dev, pkts) -> int = match pkts
     Nil        => 1
     Cons(h, t) => if fk_write(dev, h) == 0 then 0 else fk_write_all(dev, t)
 fn fk_nodev() = {kind: "", h: 0 - 1, cid: ""}
@@ -221,20 +141,20 @@ fn fk_fail(err) = {ok: 0, err: err, cmd: 0, data: ""}
 ## the answer to one message: keep-alive reports (the key works, or waits for a touch) are passed over
 fn fk_collect(dev, st, deadline) = if ctaphid_done(st) then {ok: 1, err: "", cmd: st.cmd, data: slice(st.data, 0, st.total)} else let left = deadline - fk_now() in if left <= 0 then fk_fail("the key did not answer in time") else let p = fk_read(dev, left) in if p == "" then fk_fail("the key did not answer in time") else let m = ctaphid_more(dev.cid, st, p) in if m.ok == 0 then fk_collect(dev, st, deadline) else fk_collect(dev, m, deadline)
 fn fk_await(dev, deadline) = let left = deadline - fk_now() in if left <= 0 then fk_fail("the key did not answer in time") else let p = fk_read(dev, left) in if p == "" then fk_fail("the key did not answer in time") else let st = ctaphid_start(dev.cid, p) in if st.ok == 0 then fk_await(dev, deadline) else if st.cmd == 59 then fk_await(dev, deadline) else fk_collect(dev, st, deadline)
-fn fk_transact(dev, cmd, data, timeout_ms) = let pkts = ctaphid_packets(dev.cid, cmd, data) in if cb_len(pkts, 0) == 0 then fk_fail("the message does not fit a CTAPHID transaction") else if fk_write_all(dev, pkts) == 0 then fk_fail("the key refused the report") else let r = fk_await(dev, fk_now() + timeout_ms) in if r.ok == 1 and r.cmd == 63 then fk_fail("CTAPHID error " + str(if count(r.data) > 0 then ord_at(r.data, 0) else 0)) else r
+fn fk_transact(dev, cmd: int, data: str, timeout_ms: int) = let pkts = ctaphid_packets(dev.cid, cmd, data) in if cb_len(pkts, 0) == 0 then fk_fail("the message does not fit a CTAPHID transaction") else if fk_write_all(dev, pkts) == 0 then fk_fail("the key refused the report") else let r = fk_await(dev, fk_now() + timeout_ms) in if r.ok == 1 and r.cmd == 63 then fk_fail("CTAPHID error " + str(if count(r.data) > 0 then ord_at(r.data, 0) else 0)) else r
 fn fk_open_fail(err) = {ok: 0, err: err, dev: fk_nodev()}
-fn fk_close_h(kind, h) = if kind == "hidraw" then (unsafe sys_call(3, h, 0, 0, 0, 0)) else if kind == "winhid" then fk_w32("kernel32.dll", "CloseHandle", fk_l1(h)) else 0
+fn fk_close_h(kind: str, h) = if kind == "hidraw" then (unsafe sys_call(3, h, 0, 0, 0, 0)) else if kind == "winhid" then fk_w32("kernel32.dll", "CloseHandle", fk_l1(h)) else 0
 ## CTAPHID_INIT on the broadcast channel: the key answers the nonce and the channel it gives this program
 fn fk_init(kind, h) = let nonce = fk_rand(8) in let bc = {kind: kind, h: h, cid: chr(255) + chr(255) + chr(255) + chr(255)} in if count(nonce) != 8 then fk_open_fail("no system randomness") else let r = fk_transact(bc, 6, nonce, 3000) in if r.ok == 0 then fk_open_fail(r.err) else if count(r.data) < 12 or slice(r.data, 0, 8) != nonce then fk_open_fail("the key answered another program's request") else {ok: 1, err: "", dev: {kind: kind, h: h, cid: slice(r.data, 8, 12)}}
-fn ctap_open(path) = let p = os_platform() in
+fn ctap_open(path: str) = let p = os_platform() in
     if p == "linux" then (let fd = fk_lin_open(path) in if fd < 0 then fk_open_fail("cannot open " + path + " (access to the hidraw node)") else let r = fk_init("hidraw", fd) in if r.ok == 0 then (let c = fk_close_h("hidraw", fd) in r) else r) else
     if p == "windows" then (let h = fk_win_file(path, 3221225472, 1073741824) in if h == 0 - 1 or h == 0 then fk_open_fail("cannot open the key (Windows lets only an elevated process open a FIDO key)") else let r = fk_init("winhid", h) in if r.ok == 0 then (let c = fk_close_h("winhid", h) in r) else r) else
         fk_open_fail("no HID transport on this system")
-fn ctap_close(dev) = if dev.kind == "" then 0 else let c = fk_close_h(dev.kind, dev.h) in 1
+fn ctap_close(dev) -> int = if dev.kind == "" then 0 else let c = fk_close_h(dev.kind, dev.h) in 1
 
 ## --- CTAP2 commands ---------------------------------------------------------------------------------------------------
 fn fk_cfail(err) = {ok: 0, err: err, status: 0 - 1, data: ""}
-fn ctap_cbor(dev, message, timeout_ms) = if dev.kind == "" then fk_cfail("no key") else if count(message) == 0 then fk_cfail("empty message") else let r = fk_transact(dev, 16, message, timeout_ms) in if r.ok == 0 then fk_cfail(r.err) else if r.cmd != 16 or count(r.data) == 0 then fk_cfail("the key answered another command") else {ok: 1, err: "", status: ord_at(r.data, 0), data: slice(r.data, 1, count(r.data))}
+fn ctap_cbor(dev, message: str, timeout_ms: int) = if dev.kind == "" then fk_cfail("no key") else if count(message) == 0 then fk_cfail("empty message") else let r = fk_transact(dev, 16, message, timeout_ms) in if r.ok == 0 then fk_cfail(r.err) else if r.cmd != 16 or count(r.data) == 0 then fk_cfail("the key answered another command") else {ok: 1, err: "", status: ord_at(r.data, 0), data: slice(r.data, 1, count(r.data))}
 fn fk_texts(xs, acc) = match xs
     Nil        => cb_rev(acc, Nil)
     Cons(h, t) => fk_texts(t, match h
@@ -249,9 +169,9 @@ fn ctap_get_info(dev) = let r = ctap_cbor(dev, chr(4), 3000) in if r.ok == 0 the
 fn fk_pin_req(sub) = CbMap(Cons({k: CbInt(1), v: CbInt(1)}, Cons({k: CbInt(2), v: CbInt(sub)}, Nil)))
 fn ctap_pin_retries(dev) = let r = ctap_cbor(dev, chr(6) + cbor_encode(fk_pin_req(1)), 3000) in if r.ok == 0 or r.status != 0 then 0 - 1 else let d = cbor_decode(r.data) in if d.ok == 0 then 0 - 1 else cb_int_of(cb_get(d.v, 3), 0 - 1)
 fn fk_tok_fail(err, status) = {ok: 0, err: err, status: status, token: ""}
-fn fk_pin_err(status) = if status == 49 then "wrong PIN" else if status == 50 then "the PIN is blocked" else if status == 52 then "too many wrong PINs: unplug the key and plug it again" else if status == 53 then "the key has no PIN" else "CTAP status " + str(status)
+fn fk_pin_err(status) -> str = if status == 49 then "wrong PIN" else if status == 50 then "the PIN is blocked" else if status == 52 then "too many wrong PINs: unplug the key and plug it again" else if status == 53 then "the key has no PIN" else "CTAP status " + str(status)
 ## the message that asks for the PIN token, given the key's agreement key and this side's private key
-fn ctap_pin_token_message(priv, key_pub, pin) = let shared = ctap_pin_shared(priv, key_pub) in if shared == "" then "" else chr(6) + cbor_encode(cb_put(cb_put(fk_pin_req(5), 3, fk_cose(lcs_p256_public(priv))), 6, CbBytes(ctap_pin_hash_enc(shared, pin))))
+fn ctap_pin_token_message(priv: str, key_pub: str, pin) -> str = let shared = ctap_pin_shared(priv, key_pub) in if shared == "" then "" else chr(6) + cbor_encode(cb_put(cb_put(fk_pin_req(5), 3, fk_cose(lcs_p256_public(priv))), 6, CbBytes(ctap_pin_hash_enc(shared, pin))))
 fn ctap_pin_token(dev, pin) = if count(pin) < 4 or count(pin) > 63 then fk_tok_fail("a PIN has 4 to 63 bytes", 0 - 1) else
     let ka = ctap_cbor(dev, chr(6) + cbor_encode(fk_pin_req(2)), 3000) in
     if ka.ok == 0 then fk_tok_fail(ka.err, 0 - 1) else if ka.status != 0 then fk_tok_fail(fk_pin_err(ka.status), ka.status) else
@@ -267,16 +187,12 @@ fn ctap_pin_token(dev, pin) = if count(pin) < 4 or count(pin) > 63 then fk_tok_f
                 let token = (if count(enc) == 0 or count(enc) % 16 != 0 then "" else ctap_pin_token_dec(ctap_pin_shared(priv, key_pub), enc)) in
                 if token == "" then fk_tok_fail("the key sent no PIN token", 0 - 1) else {ok: 1, err: "", status: 0, token: token}
 fn fk_req_fail(err) = {ok: 0, err: err, status: 0 - 1, response: ""}
-fn ctap_request(dev, kind, request, token, timeout_ms) = let msg = ctap_request_bytes(kind, request, token) in if msg == "" then fk_req_fail("the request is not a CTAP2 " + kind + " map with a 32-byte client data hash") else let r = ctap_cbor(dev, msg, timeout_ms) in if r.ok == 0 then fk_req_fail(r.err) else {ok: 1, err: "", status: r.status, response: r.data}
+fn ctap_request(dev, kind: str, request: str, token, timeout_ms: int) = let msg = ctap_request_bytes(kind, request, token) in if msg == "" then fk_req_fail("the request is not a CTAP2 " + kind + " map with a 32-byte client data hash") else let r = ctap_cbor(dev, msg, timeout_ms) in if r.ok == 0 then fk_req_fail(r.err) else {ok: 1, err: "", status: r.status, response: r.data}
 
 ## --- tests ------------------------------------------------------------------------------------------------------------
-fn fk_t_hex(s) = lcs_hex(s)
+fn fk_t_hex(s: str) = lcs_hex(s)
 ## RFC 8949 appendix A
-fn test_cbor_encodes_rfc8949_examples() = fk_t_hex(cbor_encode(CbInt(0))) == "00" and fk_t_hex(cbor_encode(CbInt(23))) == "17" and fk_t_hex(cbor_encode(CbInt(24))) == "1818" and fk_t_hex(cbor_encode(CbInt(1000))) == "1903e8" and fk_t_hex(cbor_encode(CbInt(1000000))) == "1a000f4240" and fk_t_hex(cbor_encode(CbInt(1000000000000))) == "1b000000e8d4a51000" and fk_t_hex(cbor_encode(CbInt(0 - 1))) == "20" and fk_t_hex(cbor_encode(CbInt(0 - 100))) == "3863" and fk_t_hex(cbor_encode(CbInt(0 - 1000))) == "3903e7" and fk_t_hex(cbor_encode(CbBytes(lcs_unhex("01020304")))) == "4401020304" and fk_t_hex(cbor_encode(CbText("IETF"))) == "6449455446" and fk_t_hex(cbor_encode(CbArr(Cons(CbInt(1), Cons(CbArr(Cons(CbInt(2), Cons(CbInt(3), Nil))), Cons(CbArr(Cons(CbInt(4), Cons(CbInt(5), Nil))), Nil)))))) == "8301820203820405" and fk_t_hex(cbor_encode(CbMap(Cons({k: CbInt(1), v: CbInt(2)}, Cons({k: CbInt(3), v: CbInt(4)}, Nil))))) == "a201020304" and fk_t_hex(cbor_encode(CbBool(0)) + cbor_encode(CbBool(1)) + cbor_encode(CbNull)) == "f4f5f6"
-fn fk_t_round(h) = let d = cbor_decode(lcs_unhex(h)) in d.ok == 1 and d.next == count(h) / 2 and fk_t_hex(cbor_encode(d.v)) == h
-fn test_cbor_decodes_what_it_encodes() = fk_t_round("00") and fk_t_round("1903e8") and fk_t_round("1b000000e8d4a51000") and fk_t_round("3903e7") and fk_t_round("4401020304") and fk_t_round("6449455446") and fk_t_round("8301820203820405") and fk_t_round("a26161016162820203") and fk_t_round("a56161614161626142616361436164614461656145") and fk_t_round("f4") and fk_t_round("f6") and fk_t_round("80") and fk_t_round("a0")
-fn test_cbor_refuses_bad_input() = (cbor_decode("")).ok == 0 and (cbor_decode(lcs_unhex("19"))).ok == 0 and (cbor_decode(lcs_unhex("4401"))).ok == 0 and (cbor_decode(lcs_unhex("82"))).ok == 0 and (cbor_decode(lcs_unhex("a101"))).ok == 0 and (cbor_decode(lcs_unhex("5f"))).ok == 0 and (cbor_decode(lcs_unhex("fb3ff199999999999a"))).ok == 0 and (cbor_decode(lcs_unhex("9a00ffffff"))).ok == 0
-fn test_cbor_map_keeps_ctap_order() = let m = cb_put(cb_put(cb_put(CbMap(Nil), 9, CbInt(1)), 1, CbText("a")), 8, CbBytes("x")) in fk_t_hex(cbor_encode(m)) == "a30161610841780901" and fk_t_hex(cbor_encode(cb_put(m, 8, CbBytes("y")))) == "a30161610841790901" and cb_int_of(cb_get(m, 9), 0) == 1 and cb_bytes_of(cb_get(m, 8)) == "x" and cb_int_of(cb_get(m, 7), 0 - 5) == 0 - 5
+fn fk_t_round(h) -> bool = let d = cbor_decode(lcs_unhex(h)) in d.ok == 1 and d.next == count(h) / 2 and fk_t_hex(cbor_encode(d.v)) == h
 ## FIPS 197 appendix C.3 (AES-256) and NIST SP 800-38A F.2.5 (CBC-AES256, first two blocks)
 fn test_aes256_inverse_cipher_fips197() = let key = lcs_unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") in let ks = lcs_aes_key(key) in fk_t_hex(lcs_ad_aes_dec_block(ks, lcs_ad_inv_sbox(ks.sb, 0, buf_new(256)), lcs_unhex("8ea2b7ca516745bfeafc49904b496089"))) == "00112233445566778899aabbccddeeff"
 fn test_aes256_cbc_sp800_38a() = let key = lcs_unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4") in let iv = lcs_unhex("000102030405060708090a0b0c0d0e0f") in let pt = lcs_unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51") in let ct = lcs_unhex("f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d") in ctap_aes256_cbc_encrypt(key, iv, pt) == ct and ctap_aes256_cbc_decrypt(key, iv, ct) == pt and ctap_aes256_cbc_encrypt(key, iv, "short") == "" and ctap_aes256_cbc_decrypt("k", iv, ct) == ""
@@ -304,11 +220,11 @@ fn test_request_gets_the_pin_proof() =
     let g = ctap_request_bytes("get", cbor_encode(cb_put(cb_put(CbMap(Nil), 1, CbText("lume.example")), 2, CbBytes(lcs_sha256("c")))), token) in
     let gd = cbor_decode(slice(g, 1, count(g))) in
     plain == chr(1) + fk_t_make() and withc == plain and ord_at(signed, 0) == 1 and d.ok == 1 and cb_bytes_of(cb_get(d.v, 8)) == ctap_pin_auth(token, lcs_sha256("client data")) and cb_int_of(cb_get(d.v, 9), 0) == 1 and ord_at(g, 0) == 2 and cb_bytes_of(cb_get(gd.v, 6)) == ctap_pin_auth(token, lcs_sha256("c")) and cb_int_of(cb_get(gd.v, 7), 0) == 1 and ctap_request_bytes("make", "junk", token) == "" and ctap_request_bytes("sign", fk_t_make(), "") == "" and ctap_request_bytes("get", fk_t_make(), token) == ""
-fn fk_t_join(cid, pkts, st) = match pkts
+fn fk_t_join(cid: str, pkts, st) = match pkts
     Nil        => st
     Cons(h, t) => fk_t_join(cid, t, if st.total < 0 then ctaphid_start(cid, h) else ctaphid_more(cid, st, h))
-fn fk_t_rep(s, n, acc) = if n <= 0 then acc else fk_t_rep(s, n - 1, acc + s)
-fn fk_t_frames(n) = let cid = lcs_unhex("01020304") in let data = slice(fk_t_rep("0123456789abcdef", 480, ""), 0, n) in let pkts = ctaphid_packets(cid, 16, data) in let st = fk_t_join(cid, pkts, {ok: 0, cmd: 0, total: 0 - 1, data: "", seq: 0}) in ctaphid_done(st) and st.cmd == 16 and slice(st.data, 0, st.total) == data and cb_len(pkts, 0) == (if n <= 57 then 1 else 1 + (n - 57 + 58) / 59)
+fn fk_t_rep(s, n: int, acc) = if n <= 0 then acc else fk_t_rep(s, n - 1, acc + s)
+fn fk_t_frames(n: int) -> bool = let cid = lcs_unhex("01020304") in let data = slice(fk_t_rep("0123456789abcdef", 480, ""), 0, n) in let pkts = ctaphid_packets(cid, 16, data) in let st = fk_t_join(cid, pkts, {ok: 0, cmd: 0, total: 0 - 1, data: "", seq: 0}) in ctaphid_done(st) and st.cmd == 16 and slice(st.data, 0, st.total) == data and cb_len(pkts, 0) == (if n <= 57 then 1 else 1 + (n - 57 + 58) / 59)
 fn test_ctaphid_frames_round_trip() = fk_t_frames(0) and fk_t_frames(1) and fk_t_frames(57) and fk_t_frames(58) and fk_t_frames(116) and fk_t_frames(117) and fk_t_frames(1000) and fk_t_frames(7609) and cb_len(ctaphid_packets(lcs_unhex("01020304"), 16, fk_t_rep("x", 7610, "")), 0) == 0 and cb_len(ctaphid_packets("abc", 16, "x"), 0) == 0
 fn test_ctaphid_refuses_strangers() = let cid = lcs_unhex("01020304") in let p = ctaphid_packets(cid, 16, fk_t_rep("y", 100, "")) in let first = ctaphid_start(cid, match p
     Cons(h, t) => h

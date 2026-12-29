@@ -45,8 +45,11 @@ and bytes, so no text of a user can become a request.
 - `scripts/web_selftest.src` builds the examples and the pages of `tests/web`, serves them and opens `tests/web/runner.lume`
   in each browser of LUME_TEST_BROWSERS without a window: the runner, itself a Lume page, opens each example in a frame,
   clicks, types, presses keys, reads the colours of the canvas and sends its report.
-- `lume test FILE --target wasm32-web-dom` runs the tests of a file in Node. Over the 176 test files of the repository,
+- `std/webtest` keeps a page in memory: a test presses, types, reads the texts and answers what the program asked of the
+  browser (`tests/web/webtest_ok.src`, the two halves of a passkey among them). It runs in plain `lume test`.
+- `lume test FILE --target wasm32-web-dom` runs the tests of a file in Node, and in a browser of the machine without a
+  window when they start a page (`web_app`). Over the 176 test files of the repository,
   those that need a process, a socket or the hardware are refused when building ([T0902]); the others give the native
   counts.
-- Not run by a test: the clipboard, notifications and passkeys (a person, or a tool that answers for one, must allow them;
+- Not run in a browser by a test: the clipboard, notifications and passkeys (a person, or a tool that answers for one, must allow them;
   tried by hand with the developer protocol of Chrome and Edge), Safari.

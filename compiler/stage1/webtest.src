@@ -1,0 +1,326 @@
+## webtest.src -- a page of std/web in a test (`use std/webtest`), without a browser: `lume test` runs it on any system. The page is kept in
+## memory; a test does what a person does and reads what the page says.
+##
+##   let t = web_test(0, update, view) in web_said(web_press(t, "More")) == "n 1"
+##
+##   web_test(init, update, view)         the page, after its first commands. The three are those of web_app
+##   web_state(t)                         the state of the program
+##   web_said(t) -> str                   the texts of the page, a blank between two elements
+##   web_shown(t) -> str                  the page as HTML
+##   web_there(t, name) -> bool           is something on the page called that
+## A name is the text of the element, its label, aria-label, placeholder, title, name, id or h_ref. No such element ends the test and
+## the message has what the page says.
+##   web_press(t, name)                   a click; the button of a form sends the form too. What is disabled is refused
+##   web_type(t, name, text)              the field has this text now (h_input_to, h_change_to)
+##   web_check(t, name, on)               a box is checked or not (h_check_to)
+##   web_key(t, name, key)                a key goes down there ("Enter", "ArrowLeft")
+##   web_fire(t, name, event, vals)       any other event; vals: a list of {key, val}, key the path the program reads ("clientX"), val a JsValue
+## What the program asks of the browser waits until the test answers it; nothing leaves the test.
+##   web_asked(t) -> [{name, args}]       what waits for an answer, oldest first: name is the function of the browser ("fetch",
+##                                        "setTimeout", "navigator.credentials.create"), args its arguments (JsValue)
+##   web_told(t) -> [{name, args}]        what was asked with no answer wanted ("localStorage.setItem", "title"), oldest first
+##   web_answer(t, name, vals)            the oldest with this name (or the name the program gave it: web_every, web_socket) is answered with
+##                                        these values, one for each path that is read. An interval or a socket goes on waiting
+##   web_answer_fetch(t, status, body)    the oldest `fetch` is answered
+##   web_refuse(t, name, kind, message)   the browser says no: the function gets ok 0 and err
+## js_get and js_call speak to a real page at once: a view and an update that use them need the browser.
+use text
+use web
+
+type WebAsked = {name: str, args: [JsValue]}
+type WebWait[M] = {name: str, given: str, once: int, promise: int, args: [JsValue], f: fn([JsValue]) -> M}
+type WebTest[S, M] = {update: fn(S, M) -> any, view: fn(S) -> WebNode[M], state: S, waits: [WebWait[M]], told: [WebAsked]}
+type WebOp = {op: str, name: str, args: [JsValue]}
+type WebOps = {ops: [WebOp], i: int}
+type WebHand[M] = {how: int, paths: [str], f: fn([JsValue]) -> M}
+
+fn web_test[S, M](init: any, update: fn(S, M) -> any, view: fn(S) -> WebNode[M]) -> WebTest[S, M] =
+    wt_do_all({update: update, view: view, state: wb_state(init), waits: Nil, told: Nil}, wb_cmds(init))
+fn web_state[S, M](t: WebTest[S, M]) -> S = t.state
+fn wt_page[S, M](t: WebTest[S, M]) -> WebNode[M] = let f = t.view in f(t.state)
+fn web_shown[S, M](t: WebTest[S, M]) -> str = web_html(wt_page(t))
+fn web_said[S, M](t: WebTest[S, M]) -> str = wt_text(wt_page(t))
+fn web_asked[S, M](t: WebTest[S, M]) -> [WebAsked] = wt_askeds(t.waits)
+fn wt_askeds[M](xs: [WebWait[M]]) -> [WebAsked] = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({name: h.name, args: h.args}, wt_askeds(t))
+fn web_told[S, M](t: WebTest[S, M]) -> [WebAsked] = t.told
+
+## --- the program: messages and commands, as web_app does them -------------------------------------------------------------------
+fn wt_msg[S, M](t: WebTest[S, M], msg: any) -> WebTest[S, M] = match msg
+    WebIgnore     => t
+    WebThen(cmds) => wt_do_all(t, cmds)
+    _             => wt_msg2(t, msg)
+fn wt_msg2[S, M](t: WebTest[S, M], msg: M) -> WebTest[S, M] =
+    let f = t.update in
+    let r = f(t.state, msg) in
+    wt_do_all({t with state: wb_state(r)}, wb_cmds(r))
+fn wt_do_all[S, M](t: WebTest[S, M], cmds: [WebCmd[M]]) -> WebTest[S, M] = match cmds
+    Nil         => t
+    Cons(h, t2) => wt_do_all(wt_do1(t, h), t2)
+fn wt_do1[S, M](t: WebTest[S, M], cmd: WebCmd[M]) -> WebTest[S, M] = match cmd
+    WebSend(msg)               => wt_msg(t, msg)
+    WebRun(q)                  => {t with told: app2(t.told, wt_tells(wt_ops(q, 0, Nil)))}
+    WebEnd(name, q)            => {t with waits: wt_unname(t.waits, name), told: app2(t.told, wt_tells(wt_ops(q, 0, Nil)))}
+    WebWith(name, once, mk, f) => wt_wait(t, name, once, wt_main(wt_ops(mk(1), 0, Nil)), f)
+    _                          => ctfail("web: this is not a command (use web_fetch, web_after ...): " + str(cmd) + "\n")
+fn wt_wait[S, M](t: WebTest[S, M], name: str, once: int, o: WebOp, f: fn([JsValue]) -> M) -> WebTest[S, M] =
+    {t with waits: app2(wt_unname(t.waits, name), [{name: o.name, given: name, once: once, promise: if o.op == "Q" then 1 else 0, args: o.args, f: f}])}
+fn wt_unname[M](xs: [WebWait[M]], name: str) -> [WebWait[M]] = match xs
+    Nil        => Nil
+    Cons(h, t) => if name != "" and h.given == name then wt_unname(t, name) else Cons(h, wt_unname(t, name))
+
+## --- the requests of std/web, read back -----------------------------------------------------------------------------------------
+fn wt_ops(s: str, i: int, acc: [WebOp]) -> [WebOp] =
+    if i >= count(s) then
+        wb_rev(acc, Nil)
+    else
+        let r = wt_op(s, at(s, i), i + 1) in
+        wt_ops(s, r.i, app2(r.ops, acc))
+fn wt_one(op: str, name: JsValue, args: [JsValue], i: int) -> WebOps = {ops: [{op: op, name: js_text(name), args: args}], i: i}
+fn wt_op(s: str, op: str, i: int) -> WebOps =
+    if op == "M" then
+        {ops: Nil, i: i}
+    else
+        let a = wt_val(s, i) in
+        if op == "R" then
+            {ops: Nil, i: a.i}
+        else
+            let b = wt_val(s, a.i) in
+            if op == "K" then
+                {ops: Nil, i: b.i}
+            else if op == "N" or op == "S" then
+                (let c = wt_val(s, b.i) in if op == "N" then wt_one(op, b.v, wb_items(c.v), c.i) else wt_one(op, b.v, [c.v], c.i))
+            else if op == "G" then
+                {ops: Nil, i: (wt_val(s, b.i)).i}
+            else if op == "C" then
+                (let c = wt_val(s, b.i) in let d = wt_val(s, c.i) in wt_one(op, c.v, wb_items(d.v), d.i))
+            else if op == "L" then
+                (let c = wt_val(s, b.i) in wt_one(op, b.v, [a.v, c.v], wb_to(s, wb_to(s, c.i, 59) + 1, 59) + 1))
+            else if op == "Q" then
+                (let c = wt_val(s, wb_to(s, b.i, 59) + 1) in let d = wt_val(s, c.i) in wt_one(op, a.v, wb_items(b.v), d.i))
+            else
+                ctfail("webtest: this request of the page is not known here: " + op + "\n")
+## a value as the page reads it: wb_dec, and what only a request has (a name, a path of the window, a function, a drawing)
+fn wt_val(s: str, i: int) -> WebRead =
+    let c = at(s, i) in
+    if c == "c" then
+        let a = wb_to(s, i + 1, 59) in
+        let b = wb_to(s, a + 1, 59) in
+        let p = wt_val(s, b + 1) in
+        {v: JsFn(toint(slice(s, i + 1, a)), toint(slice(s, a + 1, b)), Nil), i: p.i}
+    else if c == "a" or c == "o" then
+        let e = wb_to(s, i + 1, 59) in
+        let n = toint(slice(s, i + 1, e)) in
+        if c == "a" then wt_vals(s, e + 1, n, Nil) else wt_fields(s, e + 1, n, Nil)
+    else
+        let r = wb_dec(s, i) in
+        if c == "k" then
+            {v: JsName(js_text(r.v)), i: r.i}
+        else if c == "g" then
+            {v: JsGlobal(js_text(r.v)), i: r.i}
+        else if c == "v" then
+            {v: JsDraw(js_text(r.v)), i: r.i}
+        else
+            r
+fn wt_vals(s: str, i: int, n: int, acc: [JsValue]) -> WebRead = if n == 0 then {v: JsList(wb_rev(acc, Nil)), i: i} else let r = wt_val(s, i) in wt_vals(s, r.i, n - 1, Cons(r.v, acc))
+fn wt_fields(s: str, i: int, n: int, acc: [JsField]) -> WebRead =
+    if n == 0 then
+        {v: JsObj(wb_rev(acc, Nil)), i: i}
+    else
+        let k = wt_val(s, i) in
+        let r = wt_val(s, k.i) in
+        wt_fields(s, r.i, n - 1, Cons({key: js_text(k.v), val: r.v}, acc))
+fn wt_tells(ops: [WebOp]) -> [WebAsked] = match ops
+    Nil        => Nil
+    Cons(h, t) => Cons({name: h.name, args: h.args}, wt_tells(t))
+## of the requests of one command, the one the answer comes from: a promise, an object that is made, or what is given the function
+fn wt_main(ops: [WebOp]) -> WebOp = let a = wt_pick(ops, 0) in if a.op != "" then a else let b = wt_pick(ops, 1) in if b.op != "" then b else match ops
+    Nil        => {op: "", name: "", args: Nil}
+    Cons(h, t) => h
+fn wt_pick(ops: [WebOp], how: int) -> WebOp = match ops
+    Nil        => {op: "", name: "", args: Nil}
+    Cons(h, t) => if how == 0 and (h.op == "Q" or h.op == "N") or how == 1 and wt_hasfn(h.args) then h else wt_pick(t, how)
+fn wt_hasfn(xs: [JsValue]) -> bool = match xs
+    Nil        => false
+    Cons(h, t) => if wt_isfn(h) then true else wt_hasfn(t)
+fn wt_isfn(v: JsValue) -> bool = match v
+    JsFn(id, how, ps) => true
+    _                 => false
+
+## --- answers -----------------------------------------------------------------------------------------------------------------------
+fn web_answer[S, M](t: WebTest[S, M], name: str, vals: [JsValue]) -> WebTest[S, M] = wt_give(t, name, vals, wt_waiting(t.waits, name, 0))
+fn web_answer_fetch[S, M](t: WebTest[S, M], status: int, body: str) -> WebTest[S, M] = web_answer(t, "fetch", [JsBool(if status >= 200 and status < 300 then 1 else 0), JsInt(status), JsStr(body)])
+fn web_refuse[S, M](t: WebTest[S, M], name: str, kind: str, message: str) -> WebTest[S, M] =
+    let i = wt_waiting(t.waits, name, 0) in
+    if i >= 0 and (wt_at(t.waits, i)).promise == 0 then
+        ctfail("web_refuse: '" + name + "' gives no yes or no; web_answer sends what it gives\n")
+    else
+        wt_give2(t, name, [JsInt(0), JsStr(kind), JsStr(message)], i)
+fn wt_give[S, M](t: WebTest[S, M], name: str, vals: [JsValue], i: int) -> WebTest[S, M] = wt_give2(t, name, if i >= 0 and (wt_at(t.waits, i)).promise == 1 then Cons(JsInt(1), vals) else vals, i)
+fn wt_give2[S, M](t: WebTest[S, M], name: str, vals: [JsValue], i: int) -> WebTest[S, M] =
+    if i < 0 then
+        ctfail("webtest: nothing called '" + name + "' waits for an answer. What waits: " + wt_names(t.waits) + "\n")
+    else
+        let w = wt_at(t.waits, i) in
+        wt_msg(if w.once == 1 then {t with waits: wt_without(t.waits, i)} else t, wb_apply(w.f, vals))
+fn wt_waiting[M](xs: [WebWait[M]], name: str, i: int) -> int = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h.name == name or h.given == name then i else wt_waiting(t, name, i + 1)
+fn wt_at[M](xs: [WebWait[M]], i: int) -> WebWait[M] = match xs
+    Nil        => ctfail("webtest: no such place\n")
+    Cons(h, t) => if i == 0 then h else wt_at(t, i - 1)
+fn wt_without[M](xs: [WebWait[M]], i: int) -> [WebWait[M]] = match xs
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then t else Cons(h, wt_without(t, i - 1))
+fn wt_names[M](xs: [WebWait[M]]) -> str = match xs
+    Nil        => "nothing"
+    Cons(h, t) => h.name + (match t
+        Nil => ""
+        _   => ", " + wt_names(t))
+
+## --- what the page says --------------------------------------------------------------------------------------------------------------
+fn wt_text[M](n: WebNode[M]) -> str = match n
+    WebText(s)              => s
+    WebEl(tag, attrs, kids) => if tag == "style" or tag == "script" then "" else wt_texts(kids, "", 1)
+    _                       => ""
+## last = 1: the piece before was an element, or there is none; two texts side by side are one text
+fn wt_texts[M](kids: [WebNode[M]], acc: str, last: int) -> str = match kids
+    Nil        => acc
+    Cons(h, t) =>
+        let s = wt_text(h) in
+        let el = (if wb_isnodetext(h) then 0 else 1) in
+        if s == "" then wt_texts(t, acc, last) else wt_texts(t, acc + (if acc != "" and (el == 1 or last == 1) then " " else "") + s, el)
+
+## --- finding an element: the way to it, itself first ------------------------------------------------------------------------------
+fn wt_attr[M](n: WebNode[M], k: str) -> str = match n
+    WebEl(tag, attrs, kids) => wt_attr2(attrs, k)
+    _                       => ""
+fn wt_attr2[M](attrs: [WebAttr[M]], k: str) -> str = match attrs
+    Nil        => ""
+    Cons(h, t) => let v = wt_attr1(h, k) in if v != "" then v else wt_attr2(t, k)
+fn wt_attr1[M](a: WebAttr[M], k: str) -> str = match a
+    WebAt(n, s)   => if n == k then s else ""
+    WebRef(s)     => if k == "ref" then s else ""
+    WebFlag(n, on) => if n == k and on == 1 then "on" else ""
+    WebProp(n, v) => if n == k then (if js_bool(v) then "on" else "") else ""
+    _             => ""
+fn wt_tag[M](n: WebNode[M]) -> str = match n
+    WebEl(tag, attrs, kids) => tag
+    _                       => ""
+fn wt_kids[M](n: WebNode[M]) -> [WebNode[M]] = match n
+    WebEl(tag, attrs, kids) => kids
+    _                       => Nil
+fn wt_attrs[M](n: WebNode[M]) -> [WebAttr[M]] = match n
+    WebEl(tag, attrs, kids) => attrs
+    _                       => Nil
+## how: 0 the id, 1 the h_ref, 2 aria-label, 3 its text, 4 placeholder, 5 title, 6 name, 7 a field to write in
+fn wt_is[M](n: WebNode[M], how: int, name: str) -> bool =
+    if wt_tag(n) == "" then
+        false
+    else if how == 7 then
+        wt_tag(n) == "input" or wt_tag(n) == "textarea" or wt_tag(n) == "select"
+    else if how == 3 then
+        wt_text(n) == name
+    else
+        wt_attr(n, if how == 0 then "id" else if how == 1 then "ref" else if how == 2 then "aria-label" else if how == 4 then "placeholder" else if how == 5 then "title" else "name") == name
+## the innermost of the first that fits: a button and the text inside of it say the same
+fn wt_way[M](n: WebNode[M], how: int, name: str, up: [WebNode[M]]) -> [WebNode[M]] =
+    let r = wt_wayk(wt_kids(n), how, name, Cons(n, up)) in
+    match r
+        Nil => if wt_is(n, how, name) then Cons(n, up) else Nil
+        _   => r
+fn wt_wayk[M](kids: [WebNode[M]], how: int, name: str, up: [WebNode[M]]) -> [WebNode[M]] = match kids
+    Nil        => Nil
+    Cons(h, t) => wt_wayk2(wt_way(h, how, name, up), t, how, name, up)
+fn wt_wayk2[M](r: [WebNode[M]], t: [WebNode[M]], how: int, name: str, up: [WebNode[M]]) -> [WebNode[M]] = match r
+    Nil => wt_wayk(t, how, name, up)
+    _   => r
+fn wt_named[M](page: WebNode[M], name: str, how: int) -> [WebNode[M]] =
+    if name == "" or how > 6 then
+        Nil
+    else
+        let r = wt_way(page, how, name, Nil) in
+        match r
+            Nil => wt_named(page, name, how + 1)
+            _   => wt_label(page, r)
+## a label stands for its field: the one it names, or the one inside of it
+fn wt_label[M](page: WebNode[M], r: [WebNode[M]]) -> [WebNode[M]] = match r
+    Nil         => r
+    Cons(h, up) =>
+        if wt_tag(h) != "label" then
+            r
+        else
+            let id = wt_attr(h, "for") in
+            let f = (if id != "" then wt_way(page, 0, id, Nil) else wt_wayk(wt_kids(h), 7, "", r)) in
+            match f
+                Nil => r
+                _   => f
+fn web_there[S, M](t: WebTest[S, M], name: str) -> bool = count(wt_named(wt_page(t), name, 0)) > 0
+fn wt_must[S, M](t: WebTest[S, M], name: str) -> [WebNode[M]] =
+    let r = wt_named(wt_page(t), name, 0) in
+    match r
+        Nil => ctfail("webtest: nothing on the page is called '" + name + "'. The page says: " + web_said(t) + "\n")
+        _   => if wt_off(r) then ctfail("webtest: '" + name + "' is disabled\n") else r
+fn wt_off[M](way: [WebNode[M]]) -> bool = match way
+    Nil        => false
+    Cons(h, t) => if wt_attr(h, "disabled") != "" then true else wt_off(t)
+
+## --- events ------------------------------------------------------------------------------------------------------------------------------
+## the functions that hear the event, from the element outwards, as in a page; web_stop() ends the way
+fn wt_hears[M](way: [WebNode[M]], ev: str) -> [WebHand[M]] = match way
+    Nil        => Nil
+    Cons(h, t) =>
+        let here = wt_on(wt_attrs(h), ev) in
+        if wt_stops(here) or not wt_bubbles(ev) then here else app2(here, wt_hears(t, ev))
+fn wt_bubbles(ev: str) -> bool = not (ev == "focus" or ev == "blur" or ev == "close" or ev == "load" or ev == "error" or ev == "scroll" or ev == "mouseenter" or ev == "mouseleave" or ev == "pointerenter" or ev == "pointerleave")
+fn wt_stops[M](hs: [WebHand[M]]) -> bool = match hs
+    Nil        => false
+    Cons(h, t) => if h.how / 2 % 2 == 1 then true else wt_stops(t)
+fn wt_holds[M](hs: [WebHand[M]]) -> bool = match hs
+    Nil        => false
+    Cons(h, t) => if h.how % 2 == 1 then true else wt_holds(t)
+fn wt_on[M](attrs: [WebAttr[M]], ev: str) -> [WebHand[M]] = match attrs
+    Nil        => Nil
+    Cons(h, t) => wt_on1(h, ev, wt_on(t, ev))
+fn wt_on1[M](a: WebAttr[M], ev: str, rest: [WebHand[M]]) -> [WebHand[M]] = match a
+    WebOn(e, how, paths, f) => if e == ev then Cons({how: how, paths: paths, f: f}, rest) else rest
+    _                       => rest
+fn wt_run[S, M](t: WebTest[S, M], hs: [WebHand[M]], vals: [JsField]) -> WebTest[S, M] = match hs
+    Nil         => t
+    Cons(h, t2) => wt_run(wt_msg(t, wb_apply(h.f, wt_read(h.paths, vals))), t2, vals)
+fn wt_read(paths: [str], vals: [JsField]) -> [JsValue] = match paths
+    Nil        => Nil
+    Cons(h, t) => if at(h, 0) == "!" then wt_read(t, vals) else Cons(wt_val_of(vals, if slice(h, 0, 2) == "0." then slice(h, 2, count(h)) else h), wt_read(t, vals))
+fn wt_val_of(vals: [JsField], k: str) -> JsValue = match vals
+    Nil        => JsUndef
+    Cons(h, t) => if h.key == k then h.val else wt_val_of(t, k)
+fn wt_mute[S, M](t: WebTest[S, M], name: str, what: str) -> WebTest[S, M] = ctfail("webtest: nothing hears " + what + " on '" + name + "'\n")
+fn wt_none[M](hs: [WebHand[M]]) -> bool = match hs
+    Nil => true
+    _   => false
+fn web_fire[S, M](t: WebTest[S, M], name: str, event: str, vals: [JsField]) -> WebTest[S, M] =
+    let hs = wt_hears(wt_must(t, name), event) in
+    if wt_none(hs) then wt_mute(t, name, "'" + event + "'") else wt_run(t, hs, vals)
+fn web_key[S, M](t: WebTest[S, M], name: str, key: str) -> WebTest[S, M] = web_fire(t, name, "keydown", [{key: "key", val: JsStr(key)}])
+fn web_check[S, M](t: WebTest[S, M], name: str, on: bool) -> WebTest[S, M] = web_fire(t, name, "change", [{key: "target.checked", val: JsBool(if on then 1 else 0)}])
+fn web_type[S, M](t: WebTest[S, M], name: str, text: str) -> WebTest[S, M] =
+    let way = wt_must(t, name) in
+    let vals = [{key: "target.value", val: JsStr(text)}, {key: "data", val: JsStr(text)}] in
+    let a = wt_hears(way, "input") in
+    let b = wt_hears(way, "change") in
+    if wt_none(a) and wt_none(b) then wt_mute(t, name, "what is written") else wt_run(wt_run(t, a, vals), b, vals)
+fn web_press[S, M](t: WebTest[S, M], name: str) -> WebTest[S, M] =
+    let way = wt_must(t, name) in
+    let a = wt_hears(way, "click") in
+    let b = (if wt_holds(a) then Nil else wt_sends(way)) in
+    if wt_none(a) and wt_none(b) then wt_mute(t, name, "a click") else wt_run(wt_run(t, a, Nil), b, Nil)
+## the click of a button that sends its form
+fn wt_sends[M](way: [WebNode[M]]) -> [WebHand[M]] = match way
+    Nil        => Nil
+    Cons(h, t) =>
+        let ty = wt_attr(h, "type") in
+        if wt_tag(h) == "button" and (ty == "" or ty == "submit") or wt_tag(h) == "input" and ty == "submit" then wt_form(t) else wt_sends(t)
+fn wt_form[M](way: [WebNode[M]]) -> [WebHand[M]] = match way
+    Nil        => Nil
+    Cons(h, t) => if wt_tag(h) == "form" then wt_hears(way, "submit") else wt_form(t)

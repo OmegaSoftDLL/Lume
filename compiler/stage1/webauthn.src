@@ -23,12 +23,18 @@
 ##       public_key}                             cred_id and public_key are "" when the data carries no credential
 ##   webauthn_verify_registration(rp_id, challenge, origin, auth_data, client_data_json) -> {ok, err, cred_id, public_key,
 ##       sign_count}                             the new credential belongs to rp_id and answers this challenge
+##   webauthn_verify_attestation(rp_id, challenge, origin, attestation_object, client_data_json) -> {ok, err, cred_id,
+##       public_key, sign_count, fmt}            the same for what a browser gives: response.attestationObject (field `data` of
+##                                               web_passkey_create of std/web), a map in CBOR with the authenticator data inside.
+##                                               fmt: the form of the statement of the maker of the key, "none" when there is
+##                                               none. The statement itself is NOT checked: who made the key is not proven
 ##   webauthn_verify_assertion(public_key, rp_id, challenge, origin, auth_data, client_data_json, signature)
 ##       -> {ok, err, sign_count, user_present, user_verified}   the signature is the key's, over this challenge, for
 ##                                               this rp_id and origin, with the user present
 use winsys
 use encoding
 use lcrypto_tls
+use cbor
 
 fn wa_origin(rp_id) = "https://" + rp_id
 fn wa_q() = chr(34)
@@ -65,7 +71,9 @@ fn wa_cd_ok(cd, kind, challenge, origin) = wa_has(cd, wa_member("type", kind)) a
 fn wa_reg_bad(err) = {ok: 0, err: err, cred_id: "", public_key: "", sign_count: 0}
 fn webauthn_verify_registration(rp_id, challenge, origin, auth_data, client_data_json) =
     let p = webauthn_parse_auth_data(auth_data) in
-    if p.ok == 0 then
+    if slice(auth_data, 0, 5) == chr(163) + "cfmt" then
+        wa_reg_bad("this is an attestation object, not authenticator data: webauthn_verify_attestation takes it")
+    else if p.ok == 0 then
         wa_reg_bad("malformed authenticator data")
     else if not wa_cd_ok(client_data_json, "webauthn.create", challenge, origin) then
         wa_reg_bad("client data does not match the type, challenge or origin")
@@ -77,6 +85,19 @@ fn webauthn_verify_registration(rp_id, challenge, origin, auth_data, client_data
         wa_reg_bad("no ES256 credential in the authenticator data")
     else
         {ok: 1, err: "", cred_id: p.cred_id, public_key: p.public_key, sign_count: p.sign_count}
+fn wa_att_bad(err) = {ok: 0, err: err, cred_id: "", public_key: "", sign_count: 0, fmt: ""}
+fn webauthn_verify_attestation(rp_id: str, challenge: str, origin: str, attestation_object: str, client_data_json: str) =
+    let d = cbor_decode(attestation_object) in
+    if d.ok == 0 or d.next != count(attestation_object) then
+        wa_att_bad("the attestation object is not CBOR")
+    else
+        let fmt = cbor_text(cbor_get(d.v, "fmt")) in
+        let ad = cbor_bytes(cbor_get(d.v, "authData")) in
+        if fmt == "" or ad == "" then
+            wa_att_bad("the attestation object has no fmt or no authData")
+        else
+            let r = webauthn_verify_registration(rp_id, challenge, origin, ad, client_data_json) in
+            {ok: r.ok, err: r.err, cred_id: r.cred_id, public_key: r.public_key, sign_count: r.sign_count, fmt: fmt}
 fn wa_ver_bad(err) = {ok: 0, err: err, sign_count: 0, user_present: 0, user_verified: 0}
 fn webauthn_verify_assertion(public_key, rp_id, challenge, origin, auth_data, client_data_json, signature) =
     let p = webauthn_parse_auth_data(auth_data) in
@@ -188,6 +209,13 @@ fn wa_t_chal() = "0123456789abcdef0123456789abcdef"
 fn test_client_data_json() = webauthn_client_data("webauthn.get", "abc", "https://lume.example") == "{{" + wa_q() + "type" + wa_q() + ":" + wa_q() + "webauthn.get" + wa_q() + "," + wa_q() + "challenge" + wa_q() + ":" + wa_q() + "YWJj" + wa_q() + "," + wa_q() + "origin" + wa_q() + ":" + wa_q() + "https://lume.example" + wa_q() + "," + wa_q() + "crossOrigin" + wa_q() + ":false}}"
 fn test_parse_auth_data() = let pub = lcs_p256_public(wa_t_priv()) in let p = webauthn_parse_auth_data(wa_t_reg_ad("lume.example", "cred-1", pub)) in let q = webauthn_parse_auth_data(wa_t_ad("lume.example", 5, 258)) in p.ok == 1 and p.cred_id == "cred-1" and p.public_key == pub and p.user_present == 1 and p.user_verified == 1 and q.ok == 1 and q.sign_count == 258 and q.cred_id == "" and q.user_verified == 1 and (webauthn_parse_auth_data("short")).ok == 0 and (webauthn_parse_auth_data(wa_t_ad("x", 65, 0))).ok == 0
 fn test_registration_verifies() = let pub = lcs_p256_public(wa_t_priv()) in let ad = wa_t_reg_ad("lume.example", "cred-1", pub) in let cd = webauthn_client_data("webauthn.create", wa_t_chal(), "https://lume.example") in let r = webauthn_verify_registration("lume.example", wa_t_chal(), "https://lume.example", ad, cd) in r.ok == 1 and r.cred_id == "cred-1" and r.public_key == pub and (webauthn_verify_registration("other.example", wa_t_chal(), "https://lume.example", ad, cd)).ok == 0 and (webauthn_verify_registration("lume.example", "another challenge!", "https://lume.example", ad, cd)).ok == 0 and (webauthn_verify_registration("lume.example", wa_t_chal(), "https://evil.example", ad, cd)).ok == 0
+fn wa_t_att(ad: str) -> str = cbor_encode(CbMap([{k: CbText("fmt"), v: CbText("none")}, {k: CbText("attStmt"), v: CbMap(Nil)}, {k: CbText("authData"), v: CbBytes(ad)}]))
+fn wa_t_new(att: str) = webauthn_verify_attestation("lume.example", wa_t_chal(), "https://lume.example", att, webauthn_client_data("webauthn.create", wa_t_chal(), "https://lume.example"))
+fn test_what_a_browser_gives_verifies() =
+    let pub = lcs_p256_public(wa_t_priv()) in
+    let att = wa_t_att(wa_t_reg_ad("lume.example", "cred-1", pub)) in
+    let r = wa_t_new(att) in
+    r.ok == 1 and r.cred_id == "cred-1" and r.public_key == pub and r.fmt == "none" and (wa_t_new(att + "x")).ok == 0 and (wa_t_new(slice(att, 0, count(att) - 1))).ok == 0 and (wa_t_new(wa_t_reg_ad("lume.example", "cred-1", pub))).ok == 0 and (wa_t_new(wa_t_att(wa_t_reg_ad("other.example", "cred-1", pub)))).err == "authenticator data is for another relying party" and (wa_t_new(cbor_encode(CbMap(Nil)))).ok == 0
 fn wa_t_sign(ad, cd) = lcs_p256_sign(wa_t_priv(), ad + lcs_sha256(cd))
 fn test_assertion_verifies() = let pub = lcs_p256_public(wa_t_priv()) in let ad = wa_t_ad("lume.example", 5, 7) in let cd = webauthn_client_data("webauthn.get", wa_t_chal(), "https://lume.example") in let sig = wa_t_sign(ad, cd) in let r = webauthn_verify_assertion(pub, "lume.example", wa_t_chal(), "https://lume.example", ad, cd, sig) in r.ok == 1 and r.sign_count == 7 and r.user_verified == 1
 fn test_assertion_refusals() = let pub = lcs_p256_public(wa_t_priv()) in let ad = wa_t_ad("lume.example", 5, 7) in let cd = webauthn_client_data("webauthn.get", wa_t_chal(), "https://lume.example") in let sig = wa_t_sign(ad, cd) in let ad0 = wa_t_ad("lume.example", 4, 7) in let cdc = webauthn_client_data("webauthn.create", wa_t_chal(), "https://lume.example") in (webauthn_verify_assertion(pub, "lume.example", "a different challenge", "https://lume.example", ad, cd, sig)).ok == 0 and (webauthn_verify_assertion(pub, "other.example", wa_t_chal(), "https://lume.example", ad, cd, sig)).ok == 0 and (webauthn_verify_assertion(pub, "lume.example", wa_t_chal(), "https://lume.example", wa_t_ad("lume.example", 5, 8), cd, sig)).ok == 0 and (webauthn_verify_assertion(pub, "lume.example", wa_t_chal(), "https://lume.example", ad0, cd, wa_t_sign(ad0, cd))).ok == 0 and (webauthn_verify_assertion(pub, "lume.example", wa_t_chal(), "https://lume.example", ad, cdc, wa_t_sign(ad, cdc))).ok == 0 and (webauthn_verify_assertion(pub, "lume.example", wa_t_chal(), "https://lume.example", ad, cd, "")).ok == 0
