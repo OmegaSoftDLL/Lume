@@ -2420,6 +2420,8 @@ of the class, then the methods by their place in the interface.
     `replace_with` in place of the text from line:col up to, not with, end_line:end_col. `safe` is true
     when it is what the compiler asks for word for word (`own`, an effect in the row, the name of an
     attribute), false when it is a guess of what was meant (a name that looks like the one written).
+    A warning is in `diagnostics` too, with `severity` "warning", and leaves `ok` true (check, build, run, test). What the project asks in
+    `[check]` of its lume.toml (types, braces, the delivery) refuses the program here as without --json.
   lume check --lex <file>...             Lexical check only (strings, escapes, comments), FILE:LINE:COL
   lume fix --words [--check] [<file|dir>...]  A name that became a form of the language (`when`, `macro`, `embed`)
                                          is renamed NAME_ in every source of the folders given (the current one by

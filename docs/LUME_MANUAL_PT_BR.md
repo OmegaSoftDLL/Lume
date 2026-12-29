@@ -2417,6 +2417,8 @@ da classe, depois os metodos pelo lugar deles na interface.
     `replace_with` no lugar do texto de line:col ate, sem incluir, end_line:end_col. `safe` e true quando e o
     que o compilador pede palavra por palavra (`own`, um efeito na linha de efeitos, o nome de um atributo), e
     false quando e um palpite do que se quis (um nome parecido com o escrito).
+    Um aviso tambem vem em `diagnostics`, com `severity` "warning", e deixa `ok` true (check, build, run, test). O que o projeto pede em
+    `[check]` do seu lume.toml (tipos, chaves, a entrega) recusa o programa aqui como sem --json.
   lume check --lex <arquivo>...          Checagem lexica apenas (textos, escapes, comentarios), ARQ:LINHA:COL
   lume fix --words [--check] [<arquivo|pasta>...]  Um nome que virou forma da linguagem (`when`, `macro`, `embed`)
                                          passa a NOME_ em todos os fontes das pastas dadas (a atual por padrao)

@@ -7,7 +7,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 ## 2026.52.9
 
 - `lume check --json` has the warnings in `diagnostics`, with `severity` "warning" and `ok` true: a script that takes every entry for an error must look at `severity` or at `ok`. It answers `"ok":false` where `lume check` ends with an error for [W0006] or for the `[check]` of lume.toml; it said `true`.
-- `lume test` refuses what `[check]` of the lume.toml of the project refuses (types, braces, delivery), as check and build do.
+- `lume test` refuses what `[check]` of the lume.toml of the project refuses (types, braces, delivery), as check and build do. `lume prove` refuses them too, with status 3.
 - A process made by `loop_aside` of std/evloop has the variable LUME_SUPERVISOR and sees when the program that made it ended: `httpd_run` and `jobs_run` in it end then. They went on alone on Windows and macOS. On Linux it gets SIGTERM in the place of SIGKILL.
 - A contract or a law over a text, a record, a list or a variant that a value of the code breaks is refused by `lume check` and `lume prove` ([V0001], with the value). It was let through and stopped the program when the value came.
 - A comparison of decimals with zero was wrong in a program that uses std/decimal, std/table, std/persist or std/query: `0.00 < 0.05` was false there. It is right now; a filter, `money_cmp` and an order of rows that had a zero in them can answer otherwise than before.
