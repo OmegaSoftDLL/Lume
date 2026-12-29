@@ -6,6 +6,12 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- A function of the program or of the library with no result type written, whose body always gives a text or always gives a number, has that type for who calls it: `half(str_trim(s))` with `half(n: int)` is refused with `[T2001]`. It compiled, and stopped at run time. A function that gives 0 or 1 as an answer yes / no keeps both uses.
+- `count`, `slice`, `ord_at` and the other builtins that read a text or a list refuse a parameter written `int` or `bool` with `[T0604]`. It compiled, and stopped at run time.
+- std/text, std/csv, std/hash and std/json declare the types of what their functions take and give: `StrBuilder`, `CsvRead`, `JsonRead`. A program with a type of one of these names keeps its own.
+- A condition that is wrong in several functions is told for each of them (up to eight), not only for the first. A script that expects one error a run must read them all.
+- `lume build` of an example inside the installation leaves out what it does not reach, as anywhere else: the program made is smaller.
+
 - `lume build --cert` of a program with std/deflate or std/http ends with status 0 when the rest is proven, and `lume verify-binary` answers `verified` without `--except`: the two laws of std/deflate that are not proven are marked `@tested(test_name)` and have the status `tested` in the certificate, a new word there. `tested_laws` in the answers names them. A reader of certificates that knows only the old words must learn it, and one that wants proofs only must refuse a certificate with `tested_laws`. A command with `--except=` and their names still works, and answers `verified`.
 - `@tested` is a new attribute, above a `law` ([V0025], [K0029]).
 - std/web, std/html and std/pgsql declare types: names begun with `Js`, `Web`, `Html` and `Pg`. The node, the attribute and the command of a page carry the type of the program's messages (`WebNode[M]`, `WebAttr[M]`, `WebCmd[M]`), so `h_on("click", 3)` beside `h_on("click", Add)` in one view is refused; the header of a request is `{key, val}`; a value for `$1` of a statement stays free (`[any]`), the text of the statement does not. A program that declares a type of one of these names keeps its own.
