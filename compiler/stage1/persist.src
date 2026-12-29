@@ -36,50 +36,57 @@ use table
 use decimal
 use map
 ## the shapes of what this module takes and answers
-@shape type PersistRepair = {ok: any, kept: int, lost: int, err: str}
-@shape type PersistRow = {ok: any, row: any}
+type PersistRepair = {ok: int, kept: int, lost: int, err: str}
+type PersistRow = {ok: int, row: [str]}
 ## the table persist_table opens and every change answers, and a row of it: the texts of its columns, in their order
 type PersistTable = {ok: int, err: str, path: str, cols: [PersistColumn], keys: int, rows: map[str, [str]], off: int, gen: str, ops: int, new: [str], owed: int}
 type PersistColumn = {name: str, type: str}
+## what the functions of this file say to one another: the lock and whether it was waited for, a text of Windows, a record found, cells read, a row looked at
+type PersistLock = {fd: int, waited: int}
+type PersistWide = {b: buf, n: int, src: buf}
+type PersistPiece = {st: int, from: int, to: int}
+type PersistCells = {xs: [str], i: int}
+type PersistChecked = {ok: int, xs: [str], err: str}
+type PersistLoaded = {t: PersistTable, st: int}
 use fs_sha256_file
 
 ## --- the file -----------------------------------------------------------------------------------------------------------
 fn pf_cz(s: str) -> buf = buf_from_str(s + chr(0))
-fn pf_open(path: str, flags) = let p = pf_cz(path) in (unsafe sys_call(2, buf_addr(p), flags, 384, 0, 0))
-fn pf_close(fd) = if fd < 0 then 0 else (unsafe sys_call(3, fd, 0, 0, 0, 0))
+fn pf_open(path: str, flags: int) -> int = let p = pf_cz(path) in (unsafe sys_call(2, buf_addr(p), flags, 384, 0, 0))
+fn pf_close(fd: int) -> int = if fd < 0 then 0 else (unsafe sys_call(3, fd, 0, 0, 0, 0))
 ## waits until no other program holds the lock of this table; -1 when its file cannot be made
-fn pf_lock(path: str) = let fd = pf_open(path + ".lock", 66) in if fd < 0 then fd else pf_lockgo(fd)
-fn pf_lockgo(fd) = let r = (unsafe sys_call(73, fd, 2, 0, 0, 0)) in if r == 0 - 4 then pf_lockgo(fd) else if r < 0 then (let z = pf_close(fd) in r) else fd
+fn pf_lock(path: str) -> int = let fd = pf_open(path + ".lock", 66) in if fd < 0 then fd else pf_lockgo(fd)
+fn pf_lockgo(fd: int) -> int = let r = (unsafe sys_call(73, fd, 2, 0, 0, 0)) in if r == 0 - 4 then pf_lockgo(fd) else if r < 0 then (let z = pf_close(fd) in r) else fd
 ## the lock, and whether another program had it: who waited shares the flush with the others who wait (pf_settle)
-fn pf_lockw(path: str) =
+fn pf_lockw(path: str) -> PersistLock =
     let fd = pf_open(path + ".lock", 66)
     let r = if fd < 0 then fd else (unsafe sys_call(73, fd, 6, 0, 0, 0))
     if fd < 0 or r >= 0 then {fd: fd, waited: 0} else {fd: pf_lockgo(fd), waited: 1}
-fn pf_size(fd) = (unsafe sys_call(8, fd, 0, 2, 0, 0))
+fn pf_size(fd: int) -> int = (unsafe sys_call(8, fd, 0, 2, 0, 0))
 ## a range that is not in the buffer is not read into or written from
-fn pf_readgo(fd, b: buf, at0: int, n: int) = if at0 >= n or at0 < 0 or n > buf_len(b) then at0 else let r = (unsafe sys_call(0, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_readgo(fd, b, at0, n) else if r <= 0 then at0 else pf_readgo(fd, b, at0 + r, n)
+fn pf_readgo(fd: int, b: buf, at0: int, n: int) -> int = if at0 >= n or at0 < 0 or n > buf_len(b) then at0 else let r = (unsafe sys_call(0, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_readgo(fd, b, at0, n) else if r <= 0 then at0 else pf_readgo(fd, b, at0 + r, n)
 ## the n bytes from `from`; fewer at the end of the file
-fn pf_read(fd, from, n: int) = if n <= 0 then "" else let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then "" else let b = buf_new(n) in let got = pf_readgo(fd, b, 0, n) in buf_to_str(b, 0, got)
-fn pf_writego(fd, b: buf, at0: int, n: int) = if at0 >= n then 1 else if at0 < 0 or n > buf_len(b) then 0 else let r = (unsafe sys_call(1, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_writego(fd, b, at0, n) else if r <= 0 then 0 else pf_writego(fd, b, at0 + r, n)
+fn pf_read(fd: int, from: int, n: int) -> str = if n <= 0 then "" else let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then "" else let b = buf_new(n) in let got = pf_readgo(fd, b, 0, n) in buf_to_str(b, 0, got)
+fn pf_writego(fd: int, b: buf, at0: int, n: int) -> int = if at0 >= n then 1 else if at0 < 0 or n > buf_len(b) then 0 else let r = (unsafe sys_call(1, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_writego(fd, b, at0, n) else if r <= 0 then 0 else pf_writego(fd, b, at0 + r, n)
 ## on macOS fsync leaves the data in the cache of the disk; fcntl F_FULLFSYNC asks the disk to write it
-fn pf_flush(fd) = if os_platform() == "macos" and (unsafe sys_call(33554524, fd, 51, 0, 0, 0)) >= 0 then 1 else if (unsafe sys_call(74, fd, 0, 0, 0, 0)) >= 0 then 1 else 0
-fn pf_write(fd, from, data: str) = if pf_writeonly(fd, from, data) != 1 then 0 else pf_flush(fd)
-fn pf_writeonly(fd, from, data: str) = let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then 0 else let b = buf_from_str(data) in pf_writego(fd, b, 0, count(data))
-fn pf_cut(fd, size) = let r = (unsafe sys_call(77, fd, size, 0, 0, 0)) in let f = pf_flush(fd) in if r >= 0 then 1 else 0
+fn pf_flush(fd: int) -> int = if os_platform() == "macos" and (unsafe sys_call(33554524, fd, 51, 0, 0, 0)) >= 0 then 1 else if (unsafe sys_call(74, fd, 0, 0, 0, 0)) >= 0 then 1 else 0
+fn pf_write(fd: int, from: int, data: str) -> int = if pf_writeonly(fd, from, data) != 1 then 0 else pf_flush(fd)
+fn pf_writeonly(fd: int, from: int, data: str) -> int = let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then 0 else let b = buf_from_str(data) in pf_writego(fd, b, 0, count(data))
+fn pf_cut(fd: int, size: int) -> int = let r = (unsafe sys_call(77, fd, size, 0, 0, 0)) in let f = pf_flush(fd) in if r >= 0 then 1 else 0
 fn pf_dir(p: str, i: int) -> str = if i < 0 then "." else if at(p, i) == "/" or at(p, i) == "\\" then (if i == 0 then "/" else slice(p, 0, i)) else pf_dir(p, i - 1)
 ## the name of a new file is in its folder only after the folder is flushed (Windows does that with the file)
-fn pf_flushdir(path: str) = if os_platform() == "windows" then 1 else let fd = pf_open(pf_dir(path, count(path) - 1), 0) in if fd < 0 then 0 else let r = pf_flush(fd) in let z = pf_close(fd) in r
+fn pf_flushdir(path: str) -> int = if os_platform() == "windows" then 1 else let fd = pf_open(pf_dir(path, count(path) - 1), 0) in if fd < 0 then 0 else let r = pf_flush(fd) in let z = pf_close(fd) in r
 ## A file takes the name of another. On Windows MoveFileEx refuses while a program has the other one open, even to read; the second way, the rename of
 ## POSIX (Windows 10 1607 and later, NTFS and ReFS), leaves the old file to who has it open, as on Linux and macOS.
-fn pf_rename(a: str, b: str) = let x = pf_cz(a) in let y = pf_cz(b) in let r = (unsafe sys_call(82, buf_addr(x), buf_addr(y), 0, 0, 0)) in if r >= 0 or os_platform() != "windows" then r else pf_renamew(a, b)
-fn pf_winfn(name: str) = let d = pf_cz("kernel32.dll") in let n = pf_cz(name) in (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0))
+fn pf_rename(a: str, b: str) -> int = let x = pf_cz(a) in let y = pf_cz(b) in let r = (unsafe sys_call(82, buf_addr(x), buf_addr(y), 0, 0, 0)) in if r >= 0 or os_platform() != "windows" then r else pf_renamew(a, b)
+fn pf_winfn(name: str) -> int = let d = pf_cz("kernel32.dll") in let n = pf_cz(name) in (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0))
 fn pf_put64(b: buf, o: int, v: int, i: int) -> buf = if i >= 8 then b else pf_put64(buf_set(b, o + i, bit_and(bit_shr(v, 8 * i), 255)), o, v, i + 1)
-fn pf_words(b: buf, xs, o: int) -> buf = match xs
+fn pf_words(b: buf, xs: [int], o: int) -> buf = match xs
     Nil        => b
     Cons(h, t) => pf_words(pf_put64(b, o, h, 0), t, o + 8)
-fn pf_wincall(name: str, xs) = let f = pf_winfn(name) in if f <= 0 then 0 else let n = pf_len(xs, 0) in let a = pf_words(buf_new(8 * n + 8), xs, 0) in (unsafe sys_call(1011, f, buf_addr(a), n, 0, 0))
+fn pf_wincall(name: str, xs: [int]) -> int = let f = pf_winfn(name) in if f <= 0 then 0 else let n = pf_len(xs, 0) in let a = pf_words(buf_new(8 * n + 8), xs, 0) in (unsafe sys_call(1011, f, buf_addr(a), n, 0, 0))
 ## the text as UTF-16: {b, n}, n units and a 0 after them
-fn pf_wide(s: str) =
+fn pf_wide(s: str) -> PersistWide =
     let c = pf_cz(s)
     let b = buf_new(2 * count(s) + 8)
     let n = bit_and(pf_wincall("MultiByteToWideChar", [65001, 0, (unsafe buf_addr(c)), 0 - 1, (unsafe buf_addr(b)), count(s) + 2]), 4294967295)
@@ -101,17 +108,17 @@ fn pf_renamew(a: str, b: str) -> int =
 ## --- records ------------------------------------------------------------------------------------------------------------
 fn pf_hexd(v: int) -> str = at("0123456789abcdef", v)
 fn pf_hex(v: int, n: int) -> str = if n == 0 then "" else pf_hex(v / 16, n - 1) + pf_hexd(v % 16)
-fn pf_unhex(s: str, i: int, n: int, acc: int) = if n == 0 then acc else let c = ord_at(s, i) in let v = (if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else 0 - 1) in if v < 0 then 0 - 1 else pf_unhex(s, i + 1, n - 1, acc * 16 + v)
+fn pf_unhex(s: str, i: int, n: int, acc: int) -> int = if n == 0 then acc else let c = ord_at(s, i) in let v = (if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else 0 - 1) in if v < 0 then 0 - 1 else pf_unhex(s, i + 1, n - 1, acc * 16 + v)
 fn pf_hash(s: str) -> str = lc_sha256_16(s)
 ## LPT1, 8 digits of length, 16 of the hash of the header with its place, 16 of the hash of the content with its place
 fn pf_headlen() -> int = 44
 fn pf_maxlen() -> int = 1073741824
-fn pf_head1(off, n: int) -> str = "LPT1" + pf_hex(n, 8)
-fn pf_place(off) -> str = "|" + pf_hex(off, 15) + "|"
-fn pf_record(off, content) -> str = let h = pf_head1(off, count(content)) in h + pf_hash(h + pf_place(off)) + pf_hash(pf_place(off) + content) + content
-fn pf_zeros(s: str, i: int) = if i >= count(s) then true else ord_at(s, i) == 0 and pf_zeros(s, i + 1)
+fn pf_head1(off: int, n: int) -> str = "LPT1" + pf_hex(n, 8)
+fn pf_place(off: int) -> str = "|" + pf_hex(off, 15) + "|"
+fn pf_record(off: int, content: str) -> str = let h = pf_head1(off, count(content)) in h + pf_hash(h + pf_place(off)) + pf_hash(pf_place(off) + content) + content
+fn pf_zeros(s: str, i: int) -> bool = if i >= count(s) then true else ord_at(s, i) == 0 and pf_zeros(s, i + 1)
 ## the record at i of s, which starts at `base` of the file: {st, from, to}; st 1 whole, 0 not finished, 2 damaged
-fn pf_rec(s: str, i: int, base: int) =
+fn pf_rec(s: str, i: int, base: int) -> PersistPiece =
     let left = count(s) - i in
     let h = slice(s, i, i + 12) in
     let n = pf_unhex(s, i + 4, 8, 0) in
@@ -128,28 +135,28 @@ fn pf_rec(s: str, i: int, base: int) =
         {st: 1, from: from, to: from + n}
 
 ## --- cells and rows ----------------------------------------------------------------------------------------------------------
-fn pf_len(xs, n: int) = match xs
+fn pf_len[T](xs: [T], n: int) -> int = match xs
     Nil        => n
     Cons(h, t) => pf_len(t, n + 1)
-fn pf_rev(xs, acc) = match xs
+fn pf_rev[T](xs: [T], acc: [T]) -> [T] = match xs
     Nil        => acc
     Cons(h, t) => pf_rev(t, Cons(h, acc))
-fn pf_take(xs, n) = match xs
+fn pf_take[T](xs: [T], n: int) -> [T] = match xs
     Nil        => Nil
     Cons(h, t) => if n <= 0 then Nil else Cons(h, pf_take(t, n - 1))
-fn pf_cells(xs) = match xs
+fn pf_cells(xs: [str]) -> str = match xs
     Nil        => ""
     Cons(h, t) => pf_hex(count(h), 8) + h + pf_cells(t)
 ## n cells from i: {xs, i}; the content passed its hash, so it is what this module wrote
-fn pf_cellsat(s: str, i: int, n, acc) = if n <= 0 then {xs: pf_rev(acc, Nil), i: i} else let k = pf_unhex(s, i, 8, 0) in if k < 0 or i + 8 + k > count(s) then {xs: Nil, i: 0 - 1} else pf_cellsat(s, i + 8 + k, n - 1, Cons(slice(s, i + 8, i + 8 + k), acc))
-fn pf_schema(cols) = match cols
+fn pf_cellsat(s: str, i: int, n: int, acc: [str]) -> PersistCells = if n <= 0 then {xs: pf_rev(acc, Nil), i: i} else let k = pf_unhex(s, i, 8, 0) in if k < 0 or i + 8 + k > count(s) then {xs: Nil, i: 0 - 1} else pf_cellsat(s, i + 8 + k, n - 1, Cons(slice(s, i + 8, i + 8 + k), acc))
+fn pf_schema(cols: [PersistColumn]) -> [str] = match cols
     Nil        => Nil
     Cons(h, t) => Cons(h.name, Cons(h.type, pf_schema(t)))
 ## {ok, xs, err}: the cells as they are kept. A number has one way to be written, so that "07" and "7" are one key
-fn pf_row(cells, cols, acc) = match cols
+fn pf_row(cells: [str], cols: [PersistColumn], acc: [str]) -> PersistChecked = match cols
     Nil        => {ok: (if pf_len(cells, 0) == 0 then 1 else 0), xs: pf_rev(acc, Nil), err: "a row with more values than the table has columns"}
     Cons(c, t) => pf_row1(cells, c, t, acc)
-fn pf_row1(cells, c, rest, acc) = match cells
+fn pf_row1(cells: [str], c: PersistColumn, rest: [PersistColumn], acc: [str]) -> PersistChecked = match cells
     Nil        => {ok: 0, xs: Nil, err: "a row without a value for the column " + c.name}
     Cons(h, t) =>
         let v = csv_convert(h, c.type) in
@@ -159,20 +166,20 @@ fn pf_row1(cells, c, rest, acc) = match cells
             pf_row(t, rest, Cons((if c.type == "int" then str(v.value.value) else if c.type == "decimal" then decimal_format(v.value.value) else h), acc))
 ## the key of a row: 1.5 and 1.50 are the same one
 fn pf_bare(s: str) -> str = let n = count(s) in if n > 1 and at(s, n - 1) == "0" then pf_bare(slice(s, 0, n - 1)) else if n > 1 and at(s, n - 1) == "." then slice(s, 0, n - 1) else s
-fn pf_keyof(xs, cols, n) = match xs
+fn pf_keyof(xs: [str], cols: [PersistColumn], n: int) -> str = match xs
     Nil        => ""
     Cons(h, t) => if n <= 0 then "" else let c = list_head(cols) in let k = (if c.type == "decimal" and pf_point(h, 0) then pf_bare(h) else h) in pf_hex(count(k), 8) + k + pf_keyof(t, list_tail(cols), n - 1)
 fn pf_point(s: str, i: int) -> bool = i < count(s) and (at(s, i) == "." or pf_point(s, i + 1))
-fn pf_key(t, cells) = let r = pf_row(cells, pf_take(t.cols, t.keys), Nil) in {r with err: (if r.ok == 1 then "" else "the key: " + r.err)}
+fn pf_key(t: PersistTable, cells: [str]) -> PersistChecked = let r = pf_row(cells, pf_take(t.cols, t.keys), Nil) in {r with err: (if r.ok == 1 then "" else "the key: " + r.err)}
 
 ## --- the table ---------------------------------------------------------------------------------------------------------------
 ## off: how much of the file is in `rows`; gen: the name this writing of the file has (another one after persist_compact);
 ## ops: the rows written and removed in the file; new: the content of the change being made; owed: the end of a record that is in the file and
 ## that the disk has not confirmed yet (pf_settle), 0 for none; while the lock is held, -1 says that this program had to wait for it
-fn pf_none(path, cols, keys, err) = {ok: 0, err: err, path: path, cols: cols, keys: keys, rows: map_new(), off: 0, gen: "", ops: 0, new: Nil, owed: 0}
-fn pf_bad(t, err) = {t with ok: 0, err: err, new: Nil}
-fn pf_fresh(t) = {t with rows: map_new(), off: 0, gen: "", ops: 0}
-fn pf_apply(t, s: str, i: int) =
+fn pf_none(path: str, cols: [PersistColumn], keys: int, err: str) -> PersistTable = {ok: 0, err: err, path: path, cols: cols, keys: keys, rows: map_new(), off: 0, gen: "", ops: 0, new: Nil, owed: 0}
+fn pf_bad(t: PersistTable, err: str) -> PersistTable = {t with ok: 0, err: err, new: Nil}
+fn pf_fresh(t: PersistTable) -> PersistTable = {t with rows: map_new(), off: 0, gen: "", ops: 0}
+fn pf_apply(t: PersistTable, s: str, i: int) -> PersistTable =
     if i >= count(s) or t.ok != 1 then
         t
     else
@@ -182,11 +189,11 @@ fn pf_apply(t, s: str, i: int) =
         else
             let k = pf_keyof(c.xs, t.cols, t.keys) in
             pf_apply({t with ops: t.ops + 1, rows: (if at(s, i) == "P" then map_put(t.rows, k, c.xs) else map_remove(t.rows, k))}, s, c.i)
-fn pf_first(t, gen: str) -> str = "S" + gen + pf_hex(t.keys, 8) + pf_cells(pf_schema(t.cols))
+fn pf_first(t: PersistTable, gen: str) -> str = "S" + gen + pf_hex(t.keys, 8) + pf_cells(pf_schema(t.cols))
 fn pf_gen(i: int, acc: str) -> str = if i >= 8 then acc else let b = fs_read_byte("/dev/urandom", 0) in pf_gen(i + 1, acc + pf_hex((if b < 0 then 0 else b), 2))
-fn pf_schemaof(t, s: str) = if at(s, 0) != "S" then pf_bad(t, "it does not start with the columns") else if slice(s, 17, count(s)) != slice(pf_first(t, ""), 1, count(s)) then pf_bad(t, "the file has other columns or another key") else {t with gen: slice(s, 1, 17)}
+fn pf_schemaof(t: PersistTable, s: str) -> PersistTable = if at(s, 0) != "S" then pf_bad(t, "it does not start with the columns") else if slice(s, 17, count(s)) != slice(pf_first(t, ""), 1, count(s)) then pf_bad(t, "the file has other columns or another key") else {t with gen: slice(s, 1, 17)}
 ## every whole record of s from i on
-fn pf_load(t, s: str, i: int, base: int) =
+fn pf_load(t: PersistTable, s: str, i: int, base: int) -> PersistLoaded =
     if t.ok != 1 or i >= count(s) then
         {t: {t with off: base + i}, st: 1}
     else
@@ -198,7 +205,7 @@ fn pf_load(t, s: str, i: int, base: int) =
             pf_load((if base + i == 0 then pf_schemaof(t, c) else pf_apply(t, c, 0)), s, r.to, base)
 fn pf_genof(s: str) -> str = if slice(s, 0, 4) == "LPT1" and count(s) >= 61 then slice(s, 45, 61) else ""
 ## what is new in the file, under the lock; a record that was not finished goes away
-fn pf_catch(t0, fd) =
+fn pf_catch(t0: PersistTable, fd: int) -> PersistTable =
     let size = pf_size(fd) in
     let same = t0.gen != "" and size >= t0.off and pf_genof(pf_read(fd, 0, 61)) == t0.gen in
     let t = (if same then t0 else pf_fresh(t0)) in
@@ -215,11 +222,11 @@ fn pf_catch(t0, fd) =
         pf_start(l.t, fd)
     else
         l.t
-fn pf_start(t, fd) = let g = pf_gen(0, "") in let r = pf_record(0, pf_first(t, g)) in if pf_write(fd, 0, r) != 1 then (let z = pf_cut(fd, 0) in pf_bad(t, "cannot write " + t.path)) else let z = pf_flushdir(t.path) in {t with gen: g, off: count(r)}
+fn pf_start(t: PersistTable, fd: int) -> PersistTable = let g = pf_gen(0, "") in let r = pf_record(0, pf_first(t, g)) in if pf_write(fd, 0, r) != 1 then (let z = pf_cut(fd, 0) in pf_bad(t, "cannot write " + t.path)) else let z = pf_flushdir(t.path) in {t with gen: g, off: count(r)}
 ## f(t, fd) with the lock held and t up to date, then after(t) with the file closed: Windows does not give the name of an open
 ## file to another one
-fn pf_locked(t, f) = pf_lockedas(t, f, fn(u) => pf_tidy(u))
-fn pf_lockedas(t, f, after) =
+fn pf_locked(t: PersistTable, f: fn(PersistTable, int) -> PersistTable) -> PersistTable = pf_lockedas(t, f, fn(u) => pf_tidy(u))
+fn pf_lockedas(t: PersistTable, f: fn(PersistTable, int) -> PersistTable, after: fn(PersistTable) -> PersistTable) -> PersistTable =
     let k = pf_lockw(t.path) in
     let l = k.fd in
     if l < 0 then
@@ -236,17 +243,17 @@ fn pf_lockedas(t, f, after) =
 ## it lets the lock go, and waits its turn on PATH.sync, which says how far the disk has confirmed. Who finds its own record already there is done:
 ## another program confirmed it together with its own. Nobody answers before its record is on the disk. The two marks are a hint with a hash: after a
 ## file was cut they are made blank (pf_unsure), and one that cannot be read counts as nothing.
-fn pf_mark(fd, gen: str, off: int) = let c = gen + pf_hex(off, 15) in pf_writeonly(fd, 0, c + pf_hash(c))
-fn pf_marked(fd, gen: str) = let s = pf_read(fd, 0, 47) in if count(s) != 47 or slice(s, 0, 16) != gen or pf_hash(slice(s, 0, 31)) != slice(s, 31, 47) then 0 else pf_unhex(s, 16, 15, 0)
-fn pf_unsure(path: str) = let fd = (if fs_path_exists(path + ".sync") == 1 then pf_open(path + ".sync", 66) else 0 - 1) in if fd < 0 then 0 else let w = pf_writeonly(fd, 0, chr(48)) in let z = pf_close(fd) in w - 1
-fn pf_settle(t) =
+fn pf_mark(fd: int, gen: str, off: int) -> int = let c = gen + pf_hex(off, 15) in pf_writeonly(fd, 0, c + pf_hash(c))
+fn pf_marked(fd: int, gen: str) -> int = let s = pf_read(fd, 0, 47) in if count(s) != 47 or slice(s, 0, 16) != gen or pf_hash(slice(s, 0, 31)) != slice(s, 31, 47) then 0 else pf_unhex(s, 16, 15, 0)
+fn pf_unsure(path: str) -> int = let fd = (if fs_path_exists(path + ".sync") == 1 then pf_open(path + ".sync", 66) else 0 - 1) in if fd < 0 then 0 else let w = pf_writeonly(fd, 0, chr(48)) in let z = pf_close(fd) in w - 1
+fn pf_settle(t: PersistTable) -> PersistTable =
     let q = pf_open(t.path + ".sync", 66)
     let y = if q < 0 then q else pf_lockgo(q)
     let had = if y < 0 then 0 else pf_marked(y, t.gen)
     let ok = if had >= t.owed then 1 else pf_settle1(t, y)
     let z = if y < 0 then 0 else pf_close(y)
     if ok == 1 then {t with owed: 0} else {t with owed: 0, ok: 0, err: "the disk did not confirm the change in " + t.path + ": it is in the file, and may be lost if the machine stops now"}
-fn pf_settle1(t, y) =
+fn pf_settle1(t: PersistTable, y: int) -> int =
     let l = pf_open(t.path + ".lock", 66)
     let m = if l < 0 then 0 else pf_marked(l, t.gen)
     let z = pf_close(l)
@@ -260,10 +267,10 @@ fn pf_settle1(t, y) =
         r
     else
         r
-fn pf_badcols(cols, seen) -> str = match cols
+fn pf_badcols(cols: [PersistColumn], seen: map[str, int]) -> str = match cols
     Nil        => ""
     Cons(h, t) => if h.name == "" or map_has(seen, h.name) == 1 then "two columns '" + h.name + "', or one without a name" else if h.type != "str" and h.type != "int" and h.type != "decimal" then "the column " + h.name + " has the type " + h.type + " (there are str, int and decimal)" else pf_badcols(t, map_put(seen, h.name, 1))
-fn persist_table(path, schema, keys: int) =
+fn persist_table(path: str, schema: [PersistColumn], keys: int) -> PersistTable =
     let t = pf_none(path, schema, keys, "") in
     let e = pf_badcols(schema, map_new()) in
     if e != "" then
@@ -272,12 +279,12 @@ fn persist_table(path, schema, keys: int) =
         pf_bad(t, "the key is at least one column, and columns of the table")
     else
         pf_locked(t, fn(u, fd) => u)
-fn pf_opened(t) -> bool = t.gen != ""
-fn persist_refresh(t) = if pf_opened(t) then pf_locked(t, fn(u, fd) => u) else t
+fn pf_opened(t: PersistTable) -> bool = t.gen != ""
+fn persist_refresh(t: PersistTable) -> PersistTable = if pf_opened(t) then pf_locked(t, fn(u, fd) => u) else t
 
 ## --- changes ---------------------------------------------------------------------------------------------------------------------
-fn persist_refuse(d, why) = if d.ok != 1 then d else pf_bad(d, why)
-fn persist_put(d, row) =
+fn persist_refuse(d: PersistTable, why: str) -> PersistTable = if d.ok != 1 then d else pf_bad(d, why)
+fn persist_put(d: PersistTable, row: [str]) -> PersistTable =
     let r = pf_row(row, d.cols, Nil) in
     if d.ok != 1 then
         d
@@ -285,7 +292,7 @@ fn persist_put(d, row) =
         pf_bad(d, r.err)
     else
         let c = "P" + pf_cells(r.xs) in {d with new: Cons(c, d.new), ops: d.ops + 1, rows: map_put(d.rows, pf_keyof(r.xs, d.cols, d.keys), r.xs)}
-fn persist_del(d, key) =
+fn persist_del(d: PersistTable, key: [str]) -> PersistTable =
     let k = pf_key(d, key) in
     let c = pf_keyof(k.xs, d.cols, d.keys) in
     if d.ok != 1 then
@@ -296,13 +303,13 @@ fn persist_del(d, key) =
         d
     else
         {d with new: Cons("D" + pf_cells(k.xs), d.new), ops: d.ops + 1, rows: map_remove(d.rows, c)}
-fn pf_split(xs, n, a) = if n <= 0 then {a: a, b: xs} else match_split(xs, n, a)
-fn match_split(xs, n, a) = match xs
+fn pf_split[T](xs: [T], n: int, a: [T]) = if n <= 0 then {a: a, b: xs} else match_split(xs, n, a)
+fn match_split[T](xs: [T], n: int, a: [T]) = match xs
     Nil        => {a: a, b: Nil}
     Cons(h, t) => pf_split(t, n - 1, Cons(h, a))
 ## the texts one after another, joined in pairs; n: how many
-fn pf_joined(xs, n) = if n == 0 then "" else if n == 1 then list_head(xs) else let s = pf_split(xs, n / 2, Nil) in pf_joined(pf_rev(s.a, Nil), n / 2) + pf_joined(s.b, n - n / 2)
-fn pf_commit(t, d, fd) =
+fn pf_joined(xs: [str], n: int) -> str = if n == 0 then "" else if n == 1 then list_head(xs) else let s = pf_split(xs, n / 2, Nil) in pf_joined(pf_rev(s.a, Nil), n / 2) + pf_joined(s.b, n - n / 2)
+fn pf_commit(t: PersistTable, d: PersistTable, fd: int) -> PersistTable =
     let c = pf_joined(pf_rev(d.new, Nil), pf_len(d.new, 0)) in
     if d.ok != 1 then
         {t with ok: 0, err: d.err}
@@ -316,16 +323,16 @@ fn pf_commit(t, d, fd) =
             (let z = pf_cut(fd, t.off) in {t with ok: 0, err: "cannot write " + t.path})
         else
             {d with new: Nil, off: t.off + count(r), owed: (if t.owed < 0 then t.off + count(r) else 0)}
-fn persist_change(t, body) = if not pf_opened(t) then pf_bad(t, if t.err == "" then "the table is not open" else t.err) else pf_locked(t, fn(u, fd) => pf_commit(u, body(u), fd))
-fn persist_set(t, row) = persist_change(t, fn(d) => persist_put(d, row))
-fn persist_remove(t, key) = persist_change(t, fn(d) => persist_del(d, key))
+fn persist_change(t: PersistTable, body: fn(PersistTable) -> PersistTable) -> PersistTable = if not pf_opened(t) then pf_bad(t, if t.err == "" then "the table is not open" else t.err) else pf_locked(t, fn(u, fd) => pf_commit(u, body(u), fd))
+fn persist_set(t: PersistTable, row: [str]) -> PersistTable = persist_change(t, fn(d) => persist_put(d, row))
+fn persist_remove(t: PersistTable, key: [str]) -> PersistTable = persist_change(t, fn(d) => persist_del(d, key))
 
 ## --- what is there -----------------------------------------------------------------------------------------------------------------
-fn persist_count(t) = map_size(t.rows)
-fn persist_get(t, key) -> PersistRow = let k = pf_key(t, key) in let c = pf_keyof(k.xs, t.cols, t.keys) in if k.ok != 1 or map_has(t.rows, c) == 0 then {ok: 0, row: Nil} else {ok: 1, row: map_get(t.rows, c)}
-fn pf_textless(a, b, i: int) = if i >= count(b) then 0 else if i >= count(a) then 1 else let x = ord_at(a, i) in let y = ord_at(b, i) in if x == y then pf_textless(a, b, i + 1) else if x < y then 1 else 0
+fn persist_count(t: PersistTable) -> int = map_size(t.rows)
+fn persist_get(t: PersistTable, key: [str]) -> PersistRow = let k = pf_key(t, key) in let c = pf_keyof(k.xs, t.cols, t.keys) in if k.ok != 1 or map_has(t.rows, c) == 0 then {ok: 0, row: Nil} else {ok: 1, row: map_get(t.rows, c)}
+fn pf_textless(a: str, b: str, i: int) -> int = if i >= count(b) then 0 else if i >= count(a) then 1 else let x = ord_at(a, i) in let y = ord_at(b, i) in if x == y then pf_textless(a, b, i + 1) else if x < y then 1 else 0
 ## 1 when row a comes before row b, by the key columns
-fn pf_before(a, b, cols, n) = match cols
+fn pf_before(a: [str], b: [str], cols: [PersistColumn], n: int) -> int = match cols
     Nil        => 1
     Cons(c, t) =>
         let x = list_head(a) in
@@ -340,29 +347,29 @@ fn pf_before(a, b, cols, n) = match cols
             (let o = decimal_compare(decimal_parse(x), decimal_parse(y)) in if o == 0 then pf_before(list_tail(a), list_tail(b), t, n - 1) else if o < 0 then 1 else 0)
         else
             pf_textless(x, y, 0)
-fn pf_merge(a, b, t, acc) = match a
+fn pf_merge(a: [[str]], b: [[str]], t: PersistTable, acc: [[str]]) -> [[str]] = match a
     Nil        => pf_rev(acc, b)
     Cons(h, r) => pf_merge1(a, h, r, b, t, acc)
-fn pf_merge1(a, h, r, b, t, acc) = match b
+fn pf_merge1(a: [[str]], h: [str], r: [[str]], b: [[str]], t: PersistTable, acc: [[str]]) -> [[str]] = match b
     Nil        => pf_rev(acc, a)
     Cons(g, s) => if pf_before(h, g, t.cols, t.keys) == 1 then pf_merge(r, b, t, Cons(h, acc)) else pf_merge(a, s, t, Cons(g, acc))
-fn pf_sort(xs, n, t) = if n <= 1 then xs else let s = pf_split(xs, n / 2, Nil) in pf_merge(pf_sort(s.a, n / 2, t), pf_sort(s.b, n - n / 2, t), t, Nil)
-fn persist_rows(t) = pf_sort(map_fold(t.rows, Nil, fn(acc, k, v) => Cons(v, acc)), map_size(t.rows), t)
-fn pf_typed(cells, cols, acc) = match cells
+fn pf_sort(xs: [[str]], n: int, t: PersistTable) -> [[str]] = if n <= 1 then xs else let s = pf_split(xs, n / 2, Nil) in pf_merge(pf_sort(s.a, n / 2, t), pf_sort(s.b, n - n / 2, t), t, Nil)
+fn persist_rows(t: PersistTable) -> [[str]] = pf_sort(map_fold(t.rows, Nil, fn(acc, k, v) => Cons(v, acc)), map_size(t.rows), t)
+fn pf_typed(cells: [str], cols: [PersistColumn], acc: [any]) = match cells
     Nil        => pf_rev(acc, Nil)
     Cons(h, t) => let c = list_head(cols) in pf_typed(t, list_tail(cols), Cons((csv_convert(h, c.type)).value, acc))
-fn pf_typedrows(rows, cols, acc) = match rows
+fn pf_typedrows(rows: [[str]], cols: [PersistColumn], acc: [any]) = match rows
     Nil        => pf_rev(acc, Nil)
     Cons(h, t) => pf_typedrows(t, cols, Cons(pf_typed(h, cols, Nil), acc))
-fn persist_to_table(t) = if not pf_opened(t) then table_error(t.err) else table_success(t.cols, pf_typedrows(persist_rows(t), t.cols, Nil))
+fn persist_to_table(t: PersistTable) = if not pf_opened(t) then table_error(t.err) else table_success(t.cols, pf_typedrows(persist_rows(t), t.cols, Nil))
 
 ## --- the file written again ----------------------------------------------------------------------------------------------------------
-fn pf_image(rows, acc) = match rows
+fn pf_image(rows: [[str]], acc: [str]) -> [str] = match rows
     Nil        => pf_rev(acc, Nil)
     Cons(h, t) => pf_image(t, Cons("P" + pf_cells(h), acc))
-fn pf_tidy(t) = if t.ops > 1000 + 4 * map_size(t.rows) then (let c = pf_rewrite(t) in if c.ok == 1 then c else t) else t
+fn pf_tidy(t: PersistTable) -> PersistTable = if t.ops > 1000 + 4 * map_size(t.rows) then (let c = pf_rewrite(t) in if c.ok == 1 then c else t) else t
 ## a new file beside the old one, whole on the disk before it takes its name
-fn pf_rewrite(t) =
+fn pf_rewrite(t: PersistTable) -> PersistTable =
     let tmp = t.path + ".new" in
     let g = pf_gen(0, "") in
     let a = pf_record(0, pf_first(t, g)) in
@@ -377,8 +384,8 @@ fn pf_rewrite(t) =
         (let x = fs_remove(tmp) in {t with ok: 0, err: "cannot put " + tmp + " in the place of " + t.path})
     else
         let x = pf_flushdir(t.path) in {t with gen: g, off: count(r), ops: n, owed: 0}
-fn persist_compact(t) = if pf_opened(t) then pf_lockedas(t, fn(u, fd) => u, fn(u) => pf_rewrite(u)) else pf_bad(t, if t.err == "" then "the table is not open" else t.err)
-fn pf_good(s: str, i: int) = if i >= count(s) then i else let r = pf_rec(s, i, 0) in if r.st != 1 then i else pf_good(s, r.to)
+fn persist_compact(t: PersistTable) -> PersistTable = if pf_opened(t) then pf_lockedas(t, fn(u, fd) => u, fn(u) => pf_rewrite(u)) else pf_bad(t, if t.err == "" then "the table is not open" else t.err)
+fn pf_good(s: str, i: int) -> int = if i >= count(s) then i else let r = pf_rec(s, i, 0) in if r.st != 1 then i else pf_good(s, r.to)
 fn persist_repair(path: str) -> PersistRepair =
     let l = (if fs_path_exists(path) == 1 then pf_lock(path) else 0 - 1) in
     if l < 0 then

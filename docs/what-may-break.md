@@ -6,6 +6,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- std/httpd, std/session and std/persist: what a program gives them is checked by type. A list of functions where a list of routes goes, a function where the list of `httpd_app` goes, a number as a cell of `persist_set` are refused by `lume check` (they stopped at run time, or served nothing). A handler is `fn(HttpdRequest) -> HttpdAnswer`.
 - `lume check --json` has the warnings in `diagnostics`, with `severity` "warning" and `ok` true: a script that takes every entry for an error must look at `severity` or at `ok`. It answers `"ok":false` where `lume check` ends with an error for [W0006] or for the `[check]` of lume.toml; it said `true`.
 - `lume test` refuses what `[check]` of the lume.toml of the project refuses (types, braces, delivery), as check and build do. `lume prove` refuses them too, with status 3.
 - A process made by `loop_aside` of std/evloop has the variable LUME_SUPERVISOR and sees when the program that made it ended: `httpd_run` and `jobs_run` in it end then. They went on alone on Windows and macOS. On Linux it gets SIGTERM in the place of SIGKILL.
