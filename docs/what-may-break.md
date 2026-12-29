@@ -6,6 +6,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- `lume build --cert` of a program with std/deflate or std/http ends with status 0 when the rest is proven, and `lume verify-binary` answers `verified` without `--except`: the two laws of std/deflate that are not proven are marked `@tested(test_name)` and have the status `tested` in the certificate, a new word there. `tested_laws` in the answers names them. A reader of certificates that knows only the old words must learn it, and one that wants proofs only must refuse a certificate with `tested_laws`. A command with `--except=` and their names still works, and answers `verified`.
+- `@tested` is a new attribute, above a `law` ([V0025], [K0029]).
 - std/web, std/html and std/pgsql declare types: names begun with `Js`, `Web`, `Html` and `Pg`. The node, the attribute and the command of a page carry the type of the program's messages (`WebNode[M]`, `WebAttr[M]`, `WebCmd[M]`), so `h_on("click", 3)` beside `h_on("click", Add)` in one view is refused; the header of a request is `{key, val}`; a value for `$1` of a statement stays free (`[any]`), the text of the statement does not. A program that declares a type of one of these names keeps its own.
 - `let a: any = if .. then 5 else "five"` and a function with `-> any` may give two types in two branches. They were refused with [T0001] or [T0606].
 - A program built for macOS is position independent (`MH_PIE`): the system places it at another address each time, and its constants cannot be written. A debugger script with a fixed address of the program needs the place of this run.

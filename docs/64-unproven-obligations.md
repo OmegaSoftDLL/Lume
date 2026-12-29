@@ -1,5 +1,7 @@
 # 64. The obligations `lume certify` does not prove, one by one
 
+Since 2026.52.9 the two laws of std/deflate below have the status `tested` (`@tested`, docs/46), not `runtime_checked`.
+
 Ledger 517, 518, 536, 547a and 620 to 629. Made on 2026-12-23 on Windows from the tree of 2026.51.28 plus the prover and kernel steps
 that this page names (they go in 2026.51.29; the run before is the one of the tools of 2026.51.27). The list is every tracked source under `compiler/stage1`, `examples`, `tests` and
 `formal/lean/tests` with a `requires`, an `ensures` or a `law` that `lume certify FILE` answers for: 87 files.
