@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 2026.52.9: the cryptography runs against Project Wycheproof and ACVP of NIST (`scripts/crypto_vectors.src`, a job of the CI, docs/71). They found that `ecdsa_verify` of std/tlspki took a signature that is not in the one form of DER; it is refused now.
 - 2026.52.9: a delivery is signed with ML-DSA-65 (`MANIFEST.sig`): `lume self verify` says by whom, `lume self update` refuses an unsigned package over a signed installation; `lume self new-key`, `lume self sign`, `lume package user --sign`. `lume parts` lists all that goes into a program (CycloneDX 1.5).
+- 2026.52.9: `lume new client .. --target web`, the typed client of a service for a page of std/web, over std/webclient (LumeForge 52, ledger 1118).
 - 2026.52.9: std/webtest, a page of std/web in a test without a browser; `lume test --target=wasm32-web-dom` runs the tests that start a page in a browser of the machine (LumeForge 55, ledger 1121). `webauthn_verify_attestation` takes what `web_passkey_create` gives, and the reader of CBOR is a module, std/cbor (LumeForge 54, ledger 1120).
 - 2026.52.9: `lume fix --types` writes the types a program already shows in its signatures.
 - 2026.52.9: std/regex: a search is about 8 times faster in a long text (a table of the bytes a match can begin with; a repetition of one character is a loop). `scripts/measures.src`: seven measures for each delivery.

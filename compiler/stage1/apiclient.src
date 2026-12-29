@@ -18,121 +18,12 @@
 ##   api_maybe(x, f)  api_and(a, b)        f(v) for Some(v), nothing for None; two lists of pairs, one after the other     api_names(value, names, out)
 ##   ApiJson                               {v}: a value of std/json, for what the description leaves open
 use http
-use json
-use encoding
-use text
-use serde
-use session
+use apibase
 
-type ApiError = {status: int, text: str, body: str}
-type ApiAnswer = {status: int, headers: any, body: str}
-type ApiJson = {v: any}
-## a client (api_client makes it), a name with its text (a header, a member of a form), and a part of a form with files
-type ApiClient = {url: str, heads: [ApiPair], query: [ApiPair], ms: int, max: int, transport: str, tls12: bool}
-type ApiPair = {k: str, v: str}
-type ApiPart = {name: str, file: str, kind: str, data: str}
-impl Serde for ApiJson
-    fn to_value(self) -> any = self.v
-    fn from_value(v: any) -> ApiJson ! str = ApiJson(v: v)
+fn api_send(c: ApiClient, method: str, path: str, query: [ApiPair], heads: [ApiPair], kind: str, body: str) -> ApiAnswer ! ApiError =
+    let r = http_request_policy(method, ap_url(c, path, query), api_heads(c, heads, kind), body, {http_policy(c.ms, c.max, c.transport) with tls12: c.tls12}) in
+    if r.ok != 1 then Err(api_unreached(method, path, r.err)) else api_told(method, path, r.status, r.headers, r.body)
 
-fn api_client(url) = {url: url, heads: Nil, query: Nil, ms: 30000, max: 67108864, transport: "https+loopback", tls12: false}
-fn api_key(c, header, key) = {c with heads: Cons({k: header, v: key}, c.heads)}
-fn api_key_query(c, name, key) = {c with query: Cons({k: name, v: key}, c.query)}
-fn api_bearer(c, token) = api_key(c, "Authorization", "Bearer " + token)
-fn api_basic(c, user, password) = api_key(c, "Authorization", "Basic " + base64_encode(user + ":" + password))
-fn api_bool(b) = if b then "true" else "false"
-
-fn ap_enc(s, i, b) =
-    if i >= count(s) then
-        strb_text(b)
-    else
-        let c = ord_at(s, i) in
-        ap_enc(s, i + 1, strb_add(b, if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126 then at(s, i) else "%" + at("0123456789ABCDEF", c / 16) + at("0123456789ABCDEF", c % 16)))
-## `.` and `..` alone would climb the path of the service
-fn api_seg(s) = if s == "." then "%2E" else if s == ".." then "%2E%2E" else ap_enc(s, 0, strb_new())
-fn api_q(name, s) = [{k: name, v: s}]
-fn api_qs(name, xs) = [{k: name, v: x} for x in xs]
-fn api_ql(name, xs) = if xs == Nil then Nil else [{k: name, v: str_join(xs, ",")}]
-fn api_and(a, b) = ap_cat(a, b)
-fn api_maybe(x, f) = match x
-    Some(v) => f(v)
-    None    => Nil
-## the members of an object, from the names of the fields to those of the service (out), or back
-fn api_names(v, names, out) = if json_kind(v) != "obj" then v else jv_obj([jv_field(ap_name(f.key, names, out), f.value) for f in v.fields])
-fn ap_name(k, names, out) = match names
-    Nil        => k
-    Cons(h, t) => if out and h.k == k then h.v else if not out and h.v == k then h.k else ap_name(k, t, out)
-## the members of an object as those of a form: a list repeats its name, an object goes as JSON, and what has no value is not sent
-fn api_fields(v) = ap_fields(v.fields)
-fn ap_fields(fs) = match fs
-    Nil        => Nil
-    Cons(f, t) =>
-        let k = json_kind(f.value) in
-        ap_cat(if k == "null" then Nil else if k == "arr" then [{k: f.key, v: ap_fval(x)} for x in f.value.items] else [{k: f.key, v: ap_fval(f.value)}], ap_fields(t))
-fn ap_fval(v) = let k = json_kind(v) in if k == "obj" or k == "arr" then json_write(v) else v.s
-fn api_form(ps) = str_join([ap_enc(p.k, 0, strb_new()) + "=" + ap_enc(p.v, 0, strb_new()) for p in ps], "&")
-fn ap_cat(a, b) = match a
-    Nil        => b
-    Cons(h, t) => Cons(h, ap_cat(t, b))
-fn ap_url(c, path, query) =
-    let q = api_form(ap_cat(query, c.query)) in
-    let base = (if count(c.url) > 0 and at(c.url, count(c.url) - 1) == "/" then slice(c.url, 0, count(c.url) - 1) else c.url) in
-    base + path + (if q == "" then "" else (if str_find(path, "?", 0) >= 0 then "&" else "?") + q)
-
-fn api_part(name, text) = {name: name, file: "", kind: "", data: text}
-fn api_file(name, file, kind, bytes) = {name: name, file: file, kind: if kind == "" then "application/octet-stream" else kind, data: bytes}
-## a name between quotes, as browsers write it
-fn ap_quoted(s, i, b) = if i >= count(s) then strb_text(b) else let c = ord_at(s, i) in ap_quoted(s, i + 1, strb_add(b, if c == 34 then "%22" else if c == 13 then "%0D" else if c == 10 then "%0A" else at(s, i)))
-fn api_parts(ps) =
-    let mark = "lume" + base64url_encode(se_rand(24)) in
-    let one = [["--", mark, "\r\nContent-Disposition: form-data; name=\"", ap_quoted(p.name, 0, strb_new()), "\"", if p.file == "" then "" else "; filename=\"" + ap_quoted(p.file, 0, strb_new()) + "\"", if p.kind == "" then "" else "\r\nContent-Type: " + p.kind, "\r\n\r\n", p.data, "\r\n"] for p in ps] in
-    {kind: "multipart/form-data; boundary=" + mark, body: str_join([str_join(x, "") for x in one], "") + "--" + mark + "--\r\n"}
-
-fn ap_in(x, xs) = match xs
-    Nil        => false
-    Cons(h, t) => h == x or ap_in(x, t)
-fn api_lean(v, keep) =
-    if json_kind(v) == "obj" then jv_obj([jv_field(f.key, api_lean(f.value, keep)) for f in v.fields if json_kind(f.value) != "null" or ap_in(f.key, keep)])
-    else if json_kind(v) == "arr" then jv_arr([api_lean(x, keep) for x in v.items])
-    else v
-
-fn api_send(c, method, path, query, heads, kind, body) -> ApiAnswer ! ApiError =
-    let h1 = ap_cat(heads, c.heads) in
-    let h2 = (if kind == "" then h1 else Cons({k: "Content-Type", v: kind}, h1)) in
-    let r = http_request_policy(method, ap_url(c, path, query), Cons({k: "Accept", v: "application/json"}, h2), body, {http_policy(c.ms, c.max, c.transport) with tls12: c.tls12}) in
-    if r.ok != 1 then Err(ApiError(status: 0, text: method + " " + path + ": " + r.err, body: ""))
-    else if r.status < 200 or r.status > 299 then Err(ApiError(status: r.status, text: method + " " + path + ": status " + str(r.status) + ap_why(r.body), body: r.body))
-    else Ok(ApiAnswer(status: r.status, headers: r.headers, body: r.body))
-## what the service says of the error, when it says it where services do (RFC 9457 and the usual names)
-fn ap_why(body) =
-    let p = json_parse(if count(body) < 65536 then body else "") in
-    let v = (if not p.ok then jv_null() else if json_kind(json_get(p.value, "error")) == "obj" then json_get(p.value, "error") else p.value) in
-    let s = ap_first(v, ["detail", "message", "error_description", "error", "title"]) in
-    if s == "" then "" else ", " + slice(s, 0, 300)
-fn ap_first(v, names) = match names
-    Nil        => ""
-    Cons(h, t) => let s = json_str(json_get(v, h)) in if s != "" then s else ap_first(v, t)
-fn api_read(r: ApiAnswer, f) -> any ! ApiError =
-    let p = json_parse(if r.body == "" then "null" else r.body) in
-    if not p.ok then Err(ApiError(status: r.status, text: "the answer is not JSON: " + p.err, body: r.body)) else match f(sd_root(p.value))
-        Ok(x)  => Ok(x)
-        Err(e) => Err(ApiError(status: r.status, text: "the answer is not as described: " + e, body: r.body))
-
-fn test_api_addresses() =
-    let c = api_key_query(api_client("https://a.example/v1/"), "key", "k&1") in
-    ap_url(c, "/x/" + api_seg("a/b é") + "/" + api_seg(".."), ap_cat(api_q("q", "1 2"), ap_cat(api_qs("t", ["a", "b"]), api_ql("l", ["c", "d"])))) == "https://a.example/v1/x/a%2Fb%20%C3%A9/%2E%2E?q=1%202&t=a&t=b&l=c%2Cd&key=k%261" and
-    ap_url(api_client("https://a.example"), "/x", Nil) == "https://a.example/x" and api_ql("l", Nil) == Nil
-fn test_api_fields() = api_form(api_fields((json_parse("\{\"a\":\"x y\",\"n\":3,\"b\":true,\"z\":null,\"l\":[1,\"2\"]\}")).value)) == "a=x%20y&n=3&b=true&l=1&l=2"
-fn test_api_lean() = json_write(api_lean((json_parse("\{\"a\":null,\"b\":[\{\"c\":null,\"d\":1\}],\"e\":null\}")).value, ["e"])) == "\{\"b\":[\{\"d\":1\}],\"e\":null\}"
-fn test_api_parts() =
-    let p = api_parts([api_part("a", "1"), api_file("f", "x\"y.txt", "text/plain", "body")]) in
-    let mark = slice(p.kind, 30, count(p.kind)) in
-    p.body == "--" + mark + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--" + mark + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x%22y.txt\"\r\nContent-Type: text/plain\r\n\r\nbody\r\n--" + mark + "--\r\n"
-fn test_api_reads() =
-    let a = api_read(ApiAnswer(status: 200, headers: Nil, body: "\{\"n\":3\}"), fn(p) => sd_gint(sd_fld(p, "n"), "0", "9")) in
-    let b = api_read(ApiAnswer(status: 200, headers: Nil, body: "[]"), fn(p) => sd_gstr(p)) in
-    let e = api_read(ApiAnswer(status: 204, headers: Nil, body: ""), fn(p) => sd_gopt(p, fn(q) => sd_gstr(q))) in
-    a == Ok(3) and e == Ok(None) and (match b
-        Ok(x)  => false
-        Err(w) => str_find(w.text, "the answer is not as described: $: a text is wanted", 0) == 0)
-fn test_api_why() = ap_why("\{\"error\":\{\"message\":\"no\"\}\}") == ", no" and ap_why("\{\"title\":\"T\",\"detail\":\"D\"\}") == ", D" and ap_why("<html>") == ""
+fn test_a_service_that_is_not_there() = match api_send({api_client("http://127.0.0.1:1") with ms: 2000}, "GET", "/x", Nil, Nil, "", "")
+    Ok(a)  => false
+    Err(e) => e.status == 0 and str_find(e.text, "GET /x: ", 0) == 0
