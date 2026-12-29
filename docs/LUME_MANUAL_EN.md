@@ -126,7 +126,9 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
   refused. A routine of the runtime that is no builtin begins with two underscores: every other name is yours.
 - `ct_` at the start of a function name makes all its parameters secrets (only `secret` / `secret_*` ones when it
   has some): an `if`, `match`, `/`, `%`, `and` / `or` or table index on them is [C0009]. Parameters named `secret` or
-  `secret_*` are secrets in any function.
+  `secret_*` are secrets in any function. The name counts for a parameter only: a field of a record or a `let` called
+  `secret` is a secret when its value came from a secret parameter, and a plain value when it did not. For a value that is
+  a secret wherever it goes, whatever its name, there is `secret[T]` (`secret_seal`).
 - `test_*` functions are what `lume test` runs; a `pub fn` without a `test_` of the same name gets warning P35.
 - `grad`, `value_and_grad`, `jvp`, `vjp` are the autodiff operators: a call of one of them on a function is
   differentiated ([N0400]), so do not name your own functions after them.
@@ -644,8 +646,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume cert-attach [--thin] <bin> <src.src>`  (Re)generate <bin>.lcert for an ALREADY-built binary (e.g. one signed with Authenticode AFTER the build) so the certificate binds to the final bytes.
   What is not proven is written too, as `runtime_checked` in `not_proven`, and `verify-binary` refuses the certificate. Who checks may accept
   obligations by name: `--except=NAME,NAME`; the answer is then `verified-except` with `kernel_verified: false` and the names, and all else must be proven.
-  A program with std/http or std/deflate has two: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`. When all of it is of the
-  library of Lume the build ends with 0 and names it; when some is of the program, the file or a module of its own, it ends with 3 and prints the certificate.
+  The build ends with 3 when a contract or a law is not proven. A law marked `@tested(test_name)` is no such one: it is written as `tested`, the answers
+  name it in `tested_laws`, never as proven, and the certificate stands. std/deflate, and so a program with std/http, has two of them.
 - `lume build --cert-thin <src.src>`   Thin certificate: embeds the source HASH instead of the source (source stays private; verify-binary reports source_bound:false).
 - `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples: a function whose
   `ensures result >= B` (or `>`, `<=`, `<`, `== B`) is refuted is rewritten so that its result meets the bound (`let healed = <body> in if healed < B
@@ -661,7 +663,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   (`fs`, `net`, `io`, `sys` are asked for; the others are free); without the line nothing is limited.
   `comptime embed("file")` needs `@capability fs` in the module that writes it, or in the program.
   In an imported module the line counts for that module's `embed` only: it limits nobody and lends nothing.
-- The effects stay with the built program: `lume build --effects` (x86_64-linux, a static program) writes in its ELF a note with the
+- The effects stay with the built program: `lume build --effects` (x86_64-linux, a program or a library `.so`) writes in its ELF a note with the
   effects of all that its top level and what it gives to C reach, as this check sees them, and `lume effects <program>` reads it back. A
   kernel that loads the program reads the note (PT_NOTE, name `Lume`, type 1, six lines of text, seven with `names`) before it gives the program anything.
   `unsafe` and `asm` hide nothing there: each one is counted, and `checked` says `no` when there is one, or when `sys` or `ffi` is reached.
@@ -669,6 +671,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   (`rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, `rcx`, `r11`) and does `syscall`, no pointer and no `extern` is written, the line
   `calls` has no `any` and `jumps` is `no`. Then the check looked away only where a call of the system is made, and all the program
   can ask of the system is the line `calls`.
+  In a library the effects are those of what it exports. A program that loads libraries has one line more, `loads NAME ..`: their code
+  was not read, so `calls` has `any`, `jumps` is `yes` and `checked` is `no`.
   A call of the system with a name needs no `unsafe` in the program: `@syscall_of(lumeos, 1100, "channel.send")` on the line before
   `fn send(ch: int, at: int, n: int) -> int` (no body, up to six `int`) makes the function: the number is written before `syscall`,
   the arguments go in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, the answer is what the system leaves in `rax`. The note then has
@@ -1210,6 +1214,21 @@ written by its last segment (`use net/http`, then `http.get(u)`); of two folders
 segment, all but one need an alias (`use a/http` + `use b/http as hb`: `http.get`, `hb.get`), and two
 without one stop at `file:line:col` with that fix. Each `use m` resolves next to the file that writes
 it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are never renamed.
+### How a name is found
+`x.f(a)` and `f(x, a)` are the same call. The first of these that is there is meant:
+1. `m.f(a)`, m a module this file names in `use` (or its alias): the function f of that module, also where a local is called m.
+2. After a dot, a field f of x that holds a function, when the type of x says so.
+3. A method f of the type of x (`impl .. for T`), taken with that number of arguments.
+4. `f(x, a)` without a dot: a local f (a parameter, a `let`). After a dot a local is never meant.
+5. A function f of this file. When Lume has an operation f too (`get`, `trim`, `first`) and the first parameter
+   of the function has a type, `x.f(a)` is the function only for a value of that type: `fn get(b: Box, k: str)`
+   leaves `.get` of a map as it is. Nothing known of the type of x: the function.
+6. A function f of a module the file names in `use`, then of a module those import. Two at the same step are [W0003], which
+   asks for `m.f`. A module nobody on that way imports is never seen, and its names do not count.
+7. The operation f of Lume for lists, maps, texts, options and numbers.
+A constructor (`Some`, `Saved`) and a type follow 5 and 6, and `m.Saved(..)` names one in a pattern too. A field without a call
+(`x.f`) is always the field.
+
 - Recursion depth: the runtime reserves a large stack at start (Linux and Windows): plain recursion of a
                        million levels runs (a list of a million items), tens of millions of small frames too; past
                        that the program stops with `lume: stack overflow (recursion too deep)` (exit 12), never silently
@@ -1613,8 +1632,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `chameleon_run_flags(lang, flags, source, stdin_text, timeout_ms)` is chameleon_run with flags for the
      compiler or runtime before the source (`["-O2"]` for C, `["-C", "opt-level=3"]` for Rust);
      `scripts/bench_vs.src` uses it: the same eleven kernels in Lume, C, Rust and Go, timed on your machine.
-     `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
-     err, timed_out` runs a whole program. The 50 names of `chameleon_languages()` and the program each needs
+     `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, code, out,
+     err, timed_out` runs a whole program (`code` is the exit code; `status` is the code times 256 plus the signal,
+     as wait() of Unix gives it, on every system; the same in `confine_run`). The 50 names of `chameleon_languages()` and the program each needs
      on PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node 22.6 or newer, else deno or
      bun), `deno`, `bun`, `dotnet` (C# through pwsh / powershell), `fsharp` (dotnet), `java`, `kotlin` (kotlinc,
      kotlin), `scala` (scala, scala-cli), `groovy`, `clojure` (clojure, clj), `ruby`, `php`, `perl`, `lua` (lua,
@@ -1973,12 +1993,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                                     Lume's tests.
 - `lume package iso <kernel.src> -o <out.iso> [--protect none|standard|hardened|max]`  A disc that starts by a BIOS and
                                                     by UEFI, of any size the kernel has; `max` when nothing is said.
-- `lume package user [--from <tree>] -o <folder | file.tgz> [--delivery <text>] [--level 1..9]`  The installation of a person
+- `lume package user [--from <tree>] -o <folder | file.tgz> [--delivery <text>] [--level 1..9] [--sign <key>]`  The installation of a person
                                                     who writes programs: the tools, the library (`use std/..`), stdlib, the
                                                     examples, the manual and DELIVERY.txt, with MANIFEST.sha256 and
                                                     VERSION.sha256; the gate commands (`lume tv-gate`, `lume soak` ..) and what
                                                     they read; no test of the library, no seed, no maintenance script. The package
-                                                    is not signed: give its SHA-256 to `lume self update` with `--sha256`.
+                                                    is signed with `--sign <key>` (a key of `lume self new-key`); without it
+                                                    give its SHA-256 to `lume self update` with `--sha256`.
 - `lume package docker <src> -o <image.tar>`        A container image with the program, compiled for Linux on any system; no
                                                     Docker is needed to make it. `docker load -i image.tar`, `podman load` and
                                                     `skopeo copy oci-archive:image.tar ...` read it. `--name shop:1.0`,
@@ -2014,7 +2035,10 @@ web_app("#app", 0, update, view)
   lume serve app.lume                                  build, open http://127.0.0.1:8080 and build again at every change
   lume build app.lume --target wasm32-web-dom -o site/ the files to publish: index.html, app.wasm, lume.js, sw.js
   lume build app.lume --target wasm32-web-dom -o a.wasm   the module alone
-  lume run app.lume --target wasm32-web-dom            a program without a page, run in Node (also `lume test`)
+  lume run app.lume --target wasm32-web-dom            a program without a page, run in Node
+  lume test app.lume --target wasm32-web-dom           the tests, in Node; those that start a page (`web_app`) in a browser
+                                                       without a window: Chrome, Edge, Chromium or Firefox of this machine,
+                                                       or those of LUME_TEST_BROWSERS, with `;` between them
   lume run a.wasm                                      a module already built, also of wasm32-wasi, in Node
 
 The program is a state, a function that answers the next state and a function that shows it. After every message
@@ -2076,8 +2100,17 @@ from a page of another site. For a connection of your own, such as TLS, `use std
 
 ## Examples
 `examples/web`: counter, table, login (with its server, `login_server.lume`) and remote (a screen drawn on a server, sent
-as H.264 video over a WebSocket, moved by the keys and the mouse). `scripts/web_selftest.src` tries them in the browsers
-named by LUME_TEST_BROWSERS.
+as H.264 video over a WebSocket, moved by the keys and the mouse).
+
+A page is tested without a browser with `std/webtest`, in plain `lume test`:
+
+```lume
+use std/webtest
+fn test_one_more() = web_said(web_press(web_test(0, update, view), "+")) == "- 1 +"
+```
+
+`web_type`, `web_check`, `web_key` and `web_fire` do what a person does; `web_asked` tells what the program asked of the
+browser (`fetch`, a timer, a passkey) and `web_answer`, `web_answer_fetch` and `web_refuse` answer it.
 
 # TALKING TO OTHER SERVICES: ONE WORKED EXAMPLE OF EACH KIND
 
@@ -2116,6 +2149,9 @@ A field that the description does not require is `T?`. An answer that is not 2xx
 an `Err` with the text of the service. What Lume has no type for (`oneOf`, `anyOf`, an object with no properties) is `ApiJson`,
 and the command says so in a note. The same command writes the file again when the description changes; it writes over no file
 it did not make. The address, the time limit and headers are in `c`: `{c with ms: 60000}`.
+
+A page of std/web opens no socket: `lume new client shop.yaml shop.src --target web` writes the same types, and functions that give
+a command: `web_do(state, [shop_get_order(c, 7, fn(r) => Got(r))])`, with `r` an `Order ! ApiError` (std/webclient).
 
 ## 2. JSON OVER HTTP, BY HAND
 
@@ -2370,6 +2406,9 @@ of the class, then the methods by their place in the interface.
                                          --json) the check stops after the compiler's checks: the same
                                          diagnostics except the few only code generation raises (C0001, I0004,
                                          C0011), which `lume build` reports; a large program checks much faster.
+                                         Of the compiler itself, which std/embed_c and std/lkfront bring in, the
+                                         check reads the first line of the functions that have their effects written;
+                                         `--full` reads their bodies too, and takes minutes there.
                                          `--full` does everything again each time, without the kept answer, and
                                          a large program is divided among up to three processes here too.
   --json on check, prove, build, run, test and verify: one shape for every command, {"ok":bool,
@@ -2401,7 +2440,9 @@ of the class, then the methods by their place in the interface.
                                          directory must be new or empty; the package takes its name.
   lume new client <openapi file> <client.src>  A typed client of a service from its OpenAPI 3 or Swagger 2 description, JSON or
                                          YAML: a record for each object, a function for each operation that answers
-                                         `T ! ApiError` (std/apiclient). Written again over a file of its own only
+                                         `T ! ApiError` (std/apiclient). Written again over a file of its own only.
+                                         `--target web`: for a page of std/web; each function gives a command for
+                                         web_do and takes the function that makes the message (std/webclient)
   lume channel [list]                    The versions of Lume kept side by side and the channels that name one.
   lume +stable <command> ...             The command by the tools of the version that `stable` names (any channel or
                                          version; LUME_CHANNEL=stable does it for every command). A version is never
@@ -2418,7 +2459,8 @@ of the class, then the methods by their place in the interface.
                                          function of that name keeps its own.
   An installation never changes under a command that uses it: the installer says who does, waits up to 600 s
                                          (LUME_INSTALL_WAIT=<s>, or `no`), and a command started meanwhile waits too.
-  lume channel add <version> [--from=DIR]   Copies an installation (this one by default) as a version, each file
+  lume channel add <version> [--from=DIR] [--no-notes]
+                                         Copies an installation (this one by default) as a version, each file
                                          read back; docs/what-may-break.md must have a text for it.
   lume channel set <channel> <version>   Moves a channel. `stable` asks for the reports of two whole batteries of
                                          that version without a failure (--linux=FILE --windows=FILE), once a week
@@ -2433,7 +2475,13 @@ of the class, then the methods by their place in the interface.
                                          fails nothing is changed. Without a package the update still needs
                                          scripts/install.src of a checkout. LUME_INSTALL_WAIT: seconds to wait for
                                          commands that run from the folder (600), or `no`.
-  lume self verify                       Checks an installation against its MANIFEST.sha256, with no outside program.
+  lume self verify                       Checks an installation against its MANIFEST.sha256, with no outside program, and
+                                         MANIFEST.sig when it has one: `signed_by` is `lume`, `nobody` or the name of a key.
+  lume self new-key <file>               Makes a key that signs deliveries (ML-DSA-65, FIPS 204), in a file only you read,
+                                         and answers its name (the SHA-256 of the public key).
+  lume self sign --key <file> [--prefix <dir>]   Signs the list of an installation (MANIFEST.sig). `lume package user
+                                         --sign <file>` signs the package it makes. A signed installation is changed
+                                         only by a package of the same key or of Lume; `--unsigned` takes another.
   lume self share                        Windows: lets the application containers read the compiler, so that std/confine can run the compiler in a box.
                                          In a source checkout it answers `sha256 mismatch` for the driver: not looked into.
                                          `native_installer --user --prefix <dir>` makes the package and puts it in place.
@@ -2460,6 +2508,10 @@ of the class, then the methods by their place in the interface.
                                          `--corpus=<dir>` inputs to begin with, where the new ones are kept,
                                          `--replay=<file>` runs one input again, `--coverage=<mod>,..` the
                                          modules of the library that lead it too
+  lume fix --types [--check] [<file|dir>...]   Write in each signature the types that the code of the program shows: a
+                                         parameter given to `slice` is a `str`. Where two types are asked, or nothing is,
+                                         the signature stays. `lume check` runs after, and a file it refuses is given back
+                                         as it was. --check writes nothing and ends with 1 when there is something to write
   lume fix --unsafe [--check] [<file|dir>...]  Write `(unsafe name(..))` around every call of what asks `unsafe` (a builtin
                                          that reads or writes at an address, a function of C, a function that says
                                          `unsafe`) and is outside of one, in the sources of the folders given (the
@@ -2489,7 +2541,7 @@ of the class, then the methods by their place in the interface.
   lume build <src> -o <out> --no-lines   No line number of the sources in the program: a stack trace names the function and its
                                          file, with no line. A comment more or a blank line less in a source then changes no
                                          byte of the output (a kernel that signs or compares its image). LUME_LINES=none is the same.
-  lume build <src> -o <out> --effects    x86_64-linux, a static program: a note in the ELF (PT_NOTE, name `Lume`,
+  lume build <src> -o <out> --effects    x86_64-linux, a program or a library: a note in the ELF (PT_NOTE, name `Lume`,
                                          type 1) with the effects of all the program reaches. Six lines of text:
                                          `lume-effects 1`, `effects io fs net ..` (a fixed order), `unsafe N` (the
                                          words `unsafe` and `asm` of its text), `checked yes|calls|no` (yes: no `unsafe`,
@@ -2506,6 +2558,11 @@ of the class, then the methods by their place in the interface.
                                          `cpu_rdtsc`; `cpuid` only when it calls a `crypto_` or colour builtin.
   lume effects <program>                 That note, then `note-sha256` and `program-sha256`: the note is inside
                                          the program, so who signs the digest of the file signs the note.
+  lume parts <source.src> [--bin <program>] [-o <list.json>]   All that goes into a program, each with its SHA-256: the
+                                         modules of Lume, of the project and of packages, the files they embed, the
+                                         libraries of the system they name, and the tools that make it. CycloneDX 1.5; the
+                                         same sources give the same text. A library named only
+                                         in `lume build --link` is not in a source, nor in the list.
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
@@ -2518,6 +2575,8 @@ of the class, then the methods by their place in the interface.
   lume explain <name>                    One name: the row of the reference when it is a builtin, and for every
                                          standard-library module that defines it the module to `use`, the
                                          signature and the comment. Read from the sources, so it cannot go stale.
+                                         The name of a module gives its first line and a whole program that uses it
+                                         (examples/library/NAME.src, run on every release); `lume manual ai MODULE` ends with it.
                                          An undefined function ([R0200]) names the module that really defines it
                                          the same way (fix-it: add `use std/netctl`).
                                          `lume explain reserved` lists the reserved words and the names with a meaning
@@ -2532,6 +2591,8 @@ of the class, then the methods by their place in the interface.
                                          (a parameter, a result) and the check could not tell the type of the
                                          value (an item of a list, a parameter without a type). A wrong value
                                          there is found when the program runs. Writing the type decides it.
+  lume check --no-any [<file|dir>...]    [W0022], only here: each public function whose signature says `any` or says no type;
+                                         exit 1 when there is one. A comment above it that says why, with the word `any`, is enough. `std`: the library
   lume run --watch <src.src> [args]      Run the program; when the file or a module it imports is written it is
                                          built beside and only a build that passes takes its place: a server of
                                          `std/httpd` changes to it without refusing a request, any other
@@ -2669,7 +2730,9 @@ of the class, then the methods by their place in the interface.
                                              file is built again, and its bytes have to be the same
   lume tv <src.src> [--fn <f>] [--exec]      Translation validation (`ltv`): per function, the lowered AST against the x86-64 text `lumec` emitted
                                              A function that calls itself is taken too (the claim is of the runs that end), and one that reads or writes a device
-                                             (mmio_volatile_*, port_*): the same operations, on the same places, in the same order
+                                             (mmio_volatile_*, port_*, mem_copy, mem_set, krn_slot_*): the same operations, on the same places, in the same order
+                                             Status 0: every function it takes is the same; 1: the code of one differs; 2: none differs, and one could not be
+                                             followed to its end (`rejected_not_followed`)
   lume mcdc <src.src> [--fn <f>] [--exec]    Decision + masking MC/DC obligations (`lmcdc`); every witness is run on the real binary
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
                                              2oo2 lockstep: native x86-64 (channel A) against the LumePuter RV32IM monitor (channel B)
@@ -3036,12 +3099,13 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume describe|--describe [--json]    [tested]
   lume targets|--targets [--json]    [tested]
   lume exports <source.src>    [stable]
+  lume parts [--bin <value>] [-o <value>] <source.src>    [tested]
   lume effects <program>    [tested]
   lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [tested]
   lume expand [--target] <source.src>    [tested]
   lume explain <name>    [stable]
-  lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
-  lume new app|saas <directory> | client <openapi file> <client.src> (values: app|saas|client)    [tested]
+  lume fix [--types] [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
+  lume new [--target] app|saas <directory> | client <openapi file> <client.src> [--target web] (values: app|saas|client)    [tested]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
@@ -3050,7 +3114,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [tested]
-  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
+  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--no-any] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [tested]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [tested]
@@ -3077,12 +3141,12 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal] [-- arguments-of-the-test-programs]    [research]
-  lume self <status|verify|update|share|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
+  lume self <status|verify|update|share|new-key|sign|prove|prove-all> [--json] [--unsigned] [--prefix <value>] [--from <value>] [--sha256 <value>] [--key <value>] [file]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [tested]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [tested]
   lume pack|unpack [-o <value>] <in>    [tested]
-  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--other <value>] [--size <value>] <source.src>    [tested]
+  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--sign <value>] [--other <value>] [--size <value>] <source.src>    [tested]
   lume mir <target> <source.src>    [tested]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

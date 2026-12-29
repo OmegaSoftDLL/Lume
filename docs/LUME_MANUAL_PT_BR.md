@@ -124,7 +124,9 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
   recusada. Uma rotina do runtime que não é builtin começa com dois sublinhados: qualquer outro nome é seu.
 - `ct_` no inicio do nome de uma funcao torna todos os parametros segredos (so os `secret` / `secret_*`, se houver):
   `if`, `match`, `/`, `%`, `and` / `or` ou indice de tabela sobre eles da [C0009]. Parametros chamados `secret` ou
-  `secret_*` sao segredos em qualquer funcao.
+  `secret_*` sao segredos em qualquer funcao. O nome so vale para um parametro: um campo de registro ou um `let` chamado
+  `secret` e segredo quando o valor veio de um parametro secreto, e um valor comum quando nao veio. Para um valor que e
+  segredo onde for, qualquer que seja o nome, ha `secret[T]` (`secret_seal`).
 - Funcoes `test_*` sao as que o `lume test` roda; uma `pub fn` sem `test_` de mesmo nome recebe o aviso P35.
 - `grad`, `value_and_grad`, `jvp`, `vjp` sao os operadores de autodiff: uma chamada deles sobre uma funcao e
   derivada ([N0400]); nao de esses nomes as suas funcoes.
@@ -641,7 +643,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   (`fs`, `net`, `io`, `sys` precisam ser pedidos; os outros sao livres); sem a linha, nada e limitado.
   `comptime embed("arquivo")` precisa de `@capability fs` no modulo que o escreve, ou no programa.
   Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
-- Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa estatico) grava no ELF uma nota com os
+- Os efeitos ficam no programa construido: `lume build --effects` (x86_64-linux, programa ou biblioteca `.so`) grava no ELF uma nota com os
   efeitos de tudo que o nivel de topo e o que ele entrega ao C alcancam, como esta verificacao os ve, e `lume effects <programa>` le de
   volta. O kernel que carrega o programa le a nota (PT_NOTE, nome `Lume`, tipo 1, seis linhas de texto, sete com `names`) antes de dar algo a ele.
   `unsafe` e `asm` nao escondem nada ali: cada um e contado, e `checked` diz `no` quando ha algum, ou quando `sys` ou `ffi` e alcancado.
@@ -649,6 +651,8 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   (`rax`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, `rcx`, `r11`) e faz `syscall`, nenhum ponteiro e nenhum `extern` esta escrito, a
   linha `calls` nao tem `any` e `jumps` e `no`. Entao a verificacao so deixou de olhar onde uma chamada de sistema e feita, e tudo
   que o programa pode pedir ao sistema e a linha `calls`.
+  Numa biblioteca os efeitos sao os do que ela exporta. O programa que carrega bibliotecas tem uma linha a mais, `loads NOME ..`: o
+  codigo delas nao foi lido, entao `calls` tem `any`, `jumps` e `yes` e `checked` e `no`.
   Uma chamada do sistema com nome nao precisa de `unsafe` no programa: `@syscall_of(lumeos, 1100, "channel.send")` na linha antes de
   `fn send(ch: int, at: int, n: int) -> int` (sem corpo, ate seis `int`) cria a funcao: o numero e escrito antes do `syscall`, os
   argumentos vao em `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, a resposta e o que o sistema deixa em `rax`. A nota fica com
@@ -1198,6 +1202,21 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   net/http` -> `http.get(u)`); de duas pastas com o mesmo ultimo segmento, todas menos uma precisam de alias
   (`use a/http` + `use b/http as hb`), e duas sem alias param em `arquivo:linha:coluna` com a correcao; cada
   `use m` e resolvido ao lado do arquivo que o escreve; nomes repetidos ficam separados (NOME__modulo)
+### Como um nome e encontrado
+`x.f(a)` e `f(x, a)` sao a mesma chamada. Vale o primeiro destes que existir:
+1. `m.f(a)`, m um modulo que este arquivo nomeia em `use` (ou seu apelido): a funcao f desse modulo, mesmo onde uma variavel se chama m.
+2. Depois de um ponto, um campo f de x que guarda uma funcao, quando o tipo de x diz isso.
+3. Um metodo f do tipo de x (`impl .. for T`), com esse numero de argumentos.
+4. `f(x, a)` sem ponto: um f local (um parametro, um `let`). Depois de um ponto uma variavel nunca e a escolhida.
+5. Uma funcao f deste arquivo. Quando a Lume tambem tem uma operacao f (`get`, `trim`, `first`) e o primeiro parametro
+   da funcao tem tipo, `x.f(a)` e a funcao so para um valor desse tipo: `fn get(b: Box, k: str)`
+   deixa o `.get` de um mapa como e. Quando nada se sabe do tipo de x: a funcao.
+6. Uma funcao f de um modulo que o arquivo nomeia em `use`, depois de um modulo que esses importam. Duas no mesmo passo sao
+   [W0003], que pede `m.f`. Um modulo que ninguem nesse caminho importa nunca e visto, e os nomes dele nao contam.
+7. A operacao f da Lume para listas, mapas, textos, opcoes e numeros.
+Um construtor (`Some`, `Saved`) e um tipo seguem 5 e 6, e `m.Saved(..)` nomeia um deles tambem num padrao. Um campo sem chamada
+(`x.f`) e sempre o campo.
+
 - `use seq`            Repeticao sem recursao escrita a mao: `seq_map`, `seq_filter`, `seq_fold`, `seq_foldr`,
                        `seq_any`, `seq_all`, `seq_find`, `seq_range`, `seq_loop(a, b, acc, f)`, `seq_while(estado, cond, passo)`,
                        `seq_count`, `seq_bytes`, `seq_loop_inv(a, b, acc, passo, inv)` (`lume prove` prova o contrato por
@@ -1605,7 +1624,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      compilador ou runtime antes da fonte (`["-O2"]` para C, `["-C", "opt-level=3"]` para Rust);
      `scripts/bench_vs.src` usa: os mesmos onze nucleos em Lume, C, Rust e Go, medidos na sua maquina.
      `chameleon_run(ling, fonte, entrada, limite_ms)` ->
-     `ok, status, out, err, timed_out` roda um programa inteiro. Os 50 nomes de `chameleon_languages()` e o
+     `ok, status, code, out, err, timed_out` roda um programa inteiro (`code` e o codigo de saida; `status` e o codigo
+     vezes 256 mais o sinal, como o wait() do Unix da, em todo sistema; o mesmo em `confine_run`). Os 50 nomes de `chameleon_languages()` e o
      programa que cada um precisa no PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node
      22.6 ou mais novo, senao deno ou bun), `deno`, `bun`, `dotnet` (C# pelo pwsh / powershell), `fsharp`
      (dotnet), `java`, `kotlin` (kotlinc, kotlin), `scala` (scala, scala-cli), `groovy`, `clojure` (clojure,
@@ -1966,12 +1986,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                                   inicia nos testes de Lume.
 - `lume package iso <kernel.src> -o <saida.iso> [--protect none|standard|hardened|max]`  Um disco que inicia por BIOS e
                                                   por UEFI, com o tamanho que o kernel tiver; `max` quando nada e dito.
-- `lume package user [--from <arvore>] -o <pasta | arquivo.tgz> [--delivery <texto>] [--level 1..9]`  A instalacao de quem
+- `lume package user [--from <arvore>] -o <pasta | arquivo.tgz> [--delivery <texto>] [--level 1..9] [--sign <chave>]`  A instalacao de quem
                                                   escreve programas: as ferramentas, a biblioteca (`use std/..`), stdlib, os
                                                   exemplos, o manual e DELIVERY.txt, com MANIFEST.sha256 e VERSION.sha256;
                                                   os comandos de gate (`lume tv-gate`, `lume soak` ..) e o que eles leem;
-                                                  sem testes da biblioteca, sem semente, sem scripts de manutencao. O pacote nao e
-                                                  assinado: de o SHA-256 dele a `lume self update` com `--sha256`.
+                                                  sem testes da biblioteca, sem semente, sem scripts de manutencao. O pacote e
+                                                  assinado com `--sign <chave>` (uma chave de `lume self new-key`); sem isso de o
+                                                  SHA-256 dele a `lume self update` com `--sha256`.
 - `lume package docker <src> -o <image.tar>`      Uma imagem de container com o programa, compilado para Linux em qualquer
                                                   sistema; nao e preciso ter Docker para gera-la. `docker load -i image.tar`,
                                                   `podman load` e `skopeo copy oci-archive:image.tar ...` leem. `--name shop:1.0`,
@@ -2007,7 +2028,10 @@ web_app("#app", 0, update, view)
   lume serve app.lume                                  constroi, serve em http://127.0.0.1:8080 e refaz a cada mudanca
   lume build app.lume --target wasm32-web-dom -o site/ os arquivos a publicar: index.html, app.wasm, lume.js, sw.js
   lume build app.lume --target wasm32-web-dom -o a.wasm   so o modulo
-  lume run app.lume --target wasm32-web-dom            um programa sem pagina, executado no Node (tambem `lume test`)
+  lume run app.lume --target wasm32-web-dom            um programa sem pagina, executado no Node
+  lume test app.lume --target wasm32-web-dom           os testes, no Node; os que iniciam uma pagina (`web_app`) em um navegador
+                                                       sem janela: Chrome, Edge, Chromium ou Firefox desta maquina,
+                                                       ou os de LUME_TEST_BROWSERS, separados por `;`
   lume run a.wasm                                      um modulo ja pronto, tambem de wasm32-wasi, no Node
 
 O programa e um estado, uma funcao que responde o proximo estado e uma funcao que o mostra. Depois de cada mensagem
@@ -2071,8 +2095,17 @@ uma pagina de outro site. Para uma conexao sua, como TLS, `use std/websocket` e 
 
 ## Exemplos
 `examples/web`: counter, table, login (com o servidor dele, `login_server.lume`) e remote (uma tela desenhada num
-servidor, enviada como video H.264 por WebSocket e movida pelas teclas e pelo mouse). `scripts/web_selftest.src` os
-executa nos navegadores indicados por LUME_TEST_BROWSERS.
+servidor, enviada como video H.264 por WebSocket e movida pelas teclas e pelo mouse).
+
+Uma pagina e testada sem navegador com `std/webtest`, no `lume test` comum:
+
+```lume
+use std/webtest
+fn test_one_more() = web_said(web_press(web_test(0, update, view), "+")) == "- 1 +"
+```
+
+`web_type`, `web_check`, `web_key` e `web_fire` fazem o que uma pessoa faz; `web_asked` diz o que o programa pediu ao
+navegador (`fetch`, um tempo, uma passkey) e `web_answer`, `web_answer_fetch` e `web_refuse` respondem.
 
 # FALAR COM OUTROS SERVICOS: UM EXEMPLO COMPLETO DE CADA TIPO
 
@@ -2111,6 +2144,9 @@ Campo que a descricao nao exige e `T?`. Resposta que nao e 2xx, ou que nao e o q
 servico. O que nao tem tipo na Lume (`oneOf`, `anyOf`, um objeto sem propriedades) e `ApiJson`, e o comando avisa numa nota. O
 mesmo comando grava o arquivo de novo quando a descricao muda; ele nao grava por cima de arquivo que nao fez. O endereco, o
 limite de tempo e os cabecalhos ficam em `c`: `{c with ms: 60000}`.
+
+Uma pagina de std/web nao abre soquete: `lume new client loja.yaml loja.src --target web` escreve os mesmos tipos, e funcoes que
+dao um comando: `web_do(estado, [loja_get_order(c, 7, fn(r) => Got(r))])`, com `r` do tipo `Order ! ApiError` (std/webclient).
 
 ## 2. JSON SOBRE HTTP, A MAO
 
@@ -2367,6 +2403,9 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          a checagem para depois das checagens do compilador: os mesmos
                                          diagnosticos, menos os poucos que so a geracao de codigo levanta (C0001,
                                          I0004, C0011), que o `lume build` relata; programa grande checa bem mais rapido.
+                                         Do proprio compilador, que std/embed_c e std/lkfront trazem, a checagem
+                                         le a primeira linha das funcoes que tem os efeitos escritos; `--full` le
+                                         tambem os corpos, e ali leva minutos.
                                          `--full` refaz tudo a cada vez, sem a resposta guardada, e um programa
                                          grande tambem e dividido em ate tres processos.
   --json em check, prove, build, run, test e verify: um formato so para todos os comandos, {"ok":bool,
@@ -2398,7 +2437,9 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          tem de ser nova ou vazia; o pacote leva o nome dela.
   lume new client <arquivo openapi> <cliente.src>  Um cliente com tipos de um servico, da descricao OpenAPI 3 ou Swagger 2 dele, em
                                          JSON ou YAML: um registro por objeto, uma funcao por operacao, que responde
-                                         `T ! ApiError` (std/apiclient). So grava de novo por cima de arquivo seu
+                                         `T ! ApiError` (std/apiclient). So grava de novo por cima de arquivo seu.
+                                         `--target web`: para uma pagina de std/web; cada funcao da um comando para
+                                         web_do e recebe a funcao que faz a mensagem (std/webclient)
   lume channel [list]                    As versoes do Lume guardadas lado a lado e os canais que nomeiam uma delas.
   lume +stable <comando> ...             O comando pelas ferramentas da versao que `stable` nomeia (qualquer canal ou
                                          versao; LUME_CHANNEL=stable faz isso em todo comando). Uma versao nunca e
@@ -2415,7 +2456,8 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          uma funcao com esse nome fica com a dele.
   Uma instalacao nunca muda debaixo de um comando que a usa: o instalador diz quem usa, espera ate 600 s
                                          (LUME_INSTALL_WAIT=<s>, ou `no`), e um comando iniciado nesse tempo espera.
-  lume channel add <versao> [--from=PASTA]  Copia uma instalacao (esta, se nada for dito) como versao, cada
+  lume channel add <versao> [--from=PASTA] [--no-notes]
+                                         Copia uma instalacao (esta, se nada for dito) como versao, cada
                                          arquivo relido; docs/what-may-break.md precisa ter um texto para ela.
   lume channel set <canal> <versao>      Move um canal. `stable` pede os relatorios de duas baterias completas
                                          daquela versao sem falha (--linux=ARQ --windows=ARQ), uma vez por semana
@@ -2430,7 +2472,13 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          nada muda. Sem pacote, a atualizacao ainda precisa de scripts/install.src de um
                                          checkout. LUME_INSTALL_WAIT: segundos de espera pelos comandos que rodam da
                                          pasta (600), ou `no`.
-  lume self verify                       Confere uma instalacao com o MANIFEST.sha256 dela, sem programa de fora.
+  lume self verify                       Confere uma instalacao com o MANIFEST.sha256 dela, sem programa de fora, e com o
+                                         MANIFEST.sig quando ha um: `signed_by` e `lume`, `nobody` ou o nome de uma chave.
+  lume self new-key <arquivo>            Faz uma chave que assina entregas (ML-DSA-65, FIPS 204), em um arquivo que so voce
+                                         le, e responde o nome dela (o SHA-256 da chave publica).
+  lume self sign --key <arquivo> [--prefix <pasta>]   Assina a lista de uma instalacao (MANIFEST.sig). `lume package user
+                                         --sign <arquivo>` assina o pacote que faz. Uma instalacao assinada so e trocada
+                                         por um pacote da mesma chave ou da Lume; `--unsigned` aceita outro.
   lume self share                        Windows: deixa os conteineres de aplicativo lerem o compilador, para o std/confine rodar o compilador numa caixa.
                                          Num checkout de fontes responde `sha256 mismatch` para o driver: nao investigado.
                                          `native_installer --user --prefix <pasta>` faz o pacote e o coloca no lugar.
@@ -2457,6 +2505,10 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          `--corpus=<pasta>` entradas do comeco, onde as novas ficam,
                                          `--replay=<arquivo>` roda uma entrada de novo, `--coverage=<mod>,..` os
                                          modulos da biblioteca que tambem guiam
+  lume fix --types [--check] [<arquivo|pasta>...]   Escreve em cada assinatura os tipos que o codigo do programa mostra: um
+                                         parametro dado a `slice` e um `str`. Onde dois tipos sao pedidos, ou nenhum, a
+                                         assinatura fica como esta. `lume check` roda depois, e um arquivo que ele recusa
+                                         volta como estava. --check nao escreve e termina com 1 quando ha o que escrever
   lume fix --unsafe [--check] [<arquivo|pasta>...]  Escreve `(unsafe nome(..))` em volta de cada chamada do que pede `unsafe`
                                          (um builtin que le ou escreve em um endereco, uma funcao de C, uma funcao que diz
                                          `unsafe`) e esta fora de um, nos fontes das pastas dadas (a atual por padrao); o
@@ -2486,7 +2538,7 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume build <fonte> -o <saida> --no-lines Nenhum numero de linha dos fontes no programa: o rastro de pilha diz a funcao e o
                                          arquivo, sem linha. Um comentario a mais ou uma linha em branco a menos num fonte nao
                                          muda nenhum byte da saida (um kernel que assina ou compara a imagem). LUME_LINES=none e o mesmo.
-  lume build <fonte> -o <saida> --effects x86_64-linux, programa estatico: uma nota no ELF (PT_NOTE, nome `Lume`,
+  lume build <fonte> -o <saida> --effects x86_64-linux, programa ou biblioteca: uma nota no ELF (PT_NOTE, nome `Lume`,
                                          tipo 1) com os efeitos de tudo que o programa alcanca. Seis linhas:
                                          `lume-effects 1`, `effects io fs net ..` (ordem fixa), `unsafe N` (as
                                          palavras `unsafe` e `asm` do texto), `checked yes|calls|no` (yes: sem `unsafe`,
@@ -2503,6 +2555,11 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          `cpu_rdtsc`; `cpuid` so quando chama um builtin `crypto_` ou de cor.
   lume effects <programa>                Essa nota, e depois `note-sha256` e `program-sha256`: a nota esta dentro
                                          do programa, entao quem assina o digest do arquivo assina a nota.
+  lume parts <fonte.src> [--bin <programa>] [-o <lista.json>]   Tudo o que entra em um programa, cada parte com o SHA-256
+                                         dela: os modulos da Lume, do projeto e dos pacotes, os arquivos que eles embutem,
+                                         as bibliotecas do sistema que eles nomeiam e as ferramentas que o fazem. CycloneDX
+                                         1.5; os mesmos fontes dao o mesmo texto. Uma biblioteca nomeada so em
+                                         `lume build --link` nao esta em fonte nenhum, nem na lista.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -2517,6 +2574,8 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          comentario. Lido dos fontes, entao nao envelhece. Uma funcao indefinida
                                          ([R0200]) aponta do mesmo jeito o modulo que realmente a define
                                          (fix-it: add `use std/netctl`).
+                                         O nome de um modulo da a primeira linha dele e um programa inteiro que o usa
+                                         (examples/library/NOME.src, rodado em cada versao); `lume manual ai MODULO` termina com ele.
                                          `lume explain reserved` mostra as palavras reservadas e os nomes com significado
                                          proprio (`secret_*`, `ct_*`, `test_*`); `lume explain own` diz que `own` e uma delas.
   [W0006] (recusa, no check e no build)  `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
@@ -2529,6 +2588,8 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          (um parametro, um resultado) e o check nao soube o tipo do valor (um
                                          item de lista, um parametro sem tipo). Um valor errado ali so aparece
                                          quando o programa roda. Escrever o tipo decide.
+  lume check --no-any [<file|dir>...]    [W0022], so aqui: cada funcao publica cuja assinatura diz `any` ou nao diz o tipo;
+                                         status 1 quando ha uma. Um comentario acima dela com o motivo e a palavra `any` basta. `std`: a biblioteca
   lume run --watch <src.src> [args]      Roda o programa; quando o arquivo ou um modulo que ele importa e gravado,
                                          compila ao lado e so uma compilacao que passa toma o lugar: um servidor
                                          de `std/httpd` muda para ela sem recusar nenhum pedido; qualquer outro
@@ -2668,7 +2729,9 @@ da classe, depois os metodos pelo lugar deles na interface.
                                              tambem): o arquivo e feito de novo, e os bytes tem de ser os mesmos
   lume tv <src.src> [--fn <f>] [--exec]      Validacao de traducao (`ltv`): por funcao, a AST rebaixada contra o x86-64 que o `lumec` emitiu
                                              Vale tambem para a funcao que chama a si mesma (o que se afirma e das execucoes que terminam) e para a que le ou
-                                             escreve num dispositivo (mmio_volatile_*, port_*): as mesmas operacoes, nos mesmos lugares, na mesma ordem
+                                             escreve num dispositivo (mmio_volatile_*, port_*, mem_copy, mem_set, krn_slot_*): as mesmas operacoes, nos mesmos lugares, na mesma ordem
+                                             Status 0: toda funcao que ele aceita e igual; 1: o codigo de uma difere; 2: nenhuma difere, e uma nao pode ser
+                                             acompanhada ate o fim (`rejected_not_followed`)
   lume mcdc <src.src> [--fn <f>] [--exec]    Obrigacoes de decisao + MC/DC por mascaramento (`lmcdc`); cada testemunha roda no binario real
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
                                              Lockstep 2oo2: x86-64 nativo (canal A) contra o monitor LumePuter RV32IM (canal B)
@@ -3031,12 +3094,13 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [tested]
   lume targets|--targets [--json]    [tested]
   lume exports <source.src>    [stable]
+  lume parts [--bin <value>] [-o <value>] <source.src>    [tested]
   lume effects <program>    [tested]
   lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [tested]
   lume expand [--target] <source.src>    [tested]
   lume explain <name>    [stable]
-  lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
-  lume new app|saas <directory> | client <openapi file> <client.src> (values: app|saas|client)    [tested]
+  lume fix [--types] [--imports] [--words] [--unsafe] [--check] [file|dir]...    [tested]
+  lume new [--target] app|saas <directory> | client <openapi file> <client.src> [--target web] (values: app|saas|client)    [tested]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [tested]
   lume serve [--port <value>] [-o <value>] <app.src>    [tested]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [tested]
@@ -3045,7 +3109,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [tested]
-  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
+  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--no-any] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [tested]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [tested]
@@ -3072,12 +3136,12 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal] [-- arguments-of-the-test-programs]    [research]
-  lume self <status|verify|update|share|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
+  lume self <status|verify|update|share|new-key|sign|prove|prove-all> [--json] [--unsigned] [--prefix <value>] [--from <value>] [--sha256 <value>] [--key <value>] [file]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [tested]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [tested]
   lume pack|unpack [-o <value>] <in>    [tested]
-  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--other <value>] [--size <value>] <source.src>    [tested]
+  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--sign <value>] [--other <value>] [--size <value>] <source.src>    [tested]
   lume mir <target> <source.src>    [tested]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]
