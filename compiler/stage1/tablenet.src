@@ -1,0 +1,281 @@
+## tablenet.src -- one table for programs on several machines (`use std/tablenet`): a machine keeps the file of std/disktable and lends it, the others read and
+## change it. They know each other by key and nothing travels open (std/cellnet). No database server; a lock, a queue of jobs, and values with an end
+## (sessions, a cache) are here too, over any such table.
+##
+## The machine that keeps the table:
+##   tablenet_serve({cells_serve_options() with key: my_key, port: 7650, allow: [their_public]}, [tablenet_kind("stock", "stock.tbl", schema, 1)])
+##        stays, until the program is asked to stop. schema and the count of key columns are the ones of disktable_open
+## The programs that use it:
+##   let t = tablenet_there("stock", my_key, [cells_at("10.0.0.7", 7650, its_public)])      on another machine
+##   let t = tablenet_here("stock.tbl", schema, 1)                                          on this one, with no network: the same functions
+##   tablenet_get(t, key) -> {ok, row, err}             tablenet_next(t, key, n), tablenet_from(t, key, n) -> {ok, rows, err}, as in std/disktable
+##   tablenet_count(t) -> {ok, n, err}
+##   tablenet_change(t, body) -> {ok, err, known}       several changes as one: body(d) -> d, with tablenet_put(d, row), tablenet_del(d, key), tablenet_get(d, key),
+##        tablenet_next, tablenet_from and tablenet_refuse(d, why). What the body read goes along with what it writes; when another program changed any of it
+##        meanwhile nothing is written and the body runs again: so a body does nothing but read and change the table. known is 0 when the connection
+##        ended before the answer came: the change was made or it was not
+##   tablenet_set(t, row), tablenet_remove(t, key)      one row
+##   tablenet_close(t)
+##
+## Over a table made with tablenet_shared() as its schema and 2 key columns (one table serves for all of these):
+##   tablenet_lock(t, name, seconds) -> {ok, got, token, err}     got 1: it is ours for that long. The token grows with each owner: give it along with what is
+##        written under the lock, and who receives it refuses a smaller one than it has seen; that is what keeps out an owner that slept past its time
+##   tablenet_extend(t, name, token, seconds), tablenet_unlock(t, name, token) -> {ok, got, err}
+##   tablenet_keep(t, key, value, seconds) -> {ok, err}           tablenet_kept(t, key) -> {ok, got, value, err}: a value that ends; seconds 0: it does not
+##   tablenet_push(t, queue, data) -> {ok, id, err}               a job at the end of a queue
+##   tablenet_take(t, queue, seconds) -> {ok, got, id, data, tries, token, err}    the oldest job that nobody has; when it is not ended in that time another
+##        one gets it, so a job may run twice: tries says how often it was given out
+##   tablenet_done(t, queue, id, token) -> {ok, got, err}         it is ended and goes away; got 0: it was given to another one since
+##   tablenet_clean(t) -> {ok, n, err}                            takes away what has ended; call it now and then
+## The clock is the one of the machine that keeps the table.
+use disktable
+use persist
+use cells
+use cellnet
+use map
+use time
+
+type TableRow = {cells: [str]}
+type TableSeen = enum SawRow(key: [str], was: str) | SawRows(key: [str], n: int, at: bool, was: str) | SawCount(n: int)
+type TableOp = enum OpPut(row: [str]) | OpDel(key: [str])
+type TableAsk = enum AskShape | AskRow(key: [str]) | AskRows(key: [str], n: int, at: bool) | AskCount | AskChange(seen: [TableSeen], ops: [TableOp], turn: bool) | AskTurn | AskNow
+type TableSaid = {ok: int, rows: [TableRow], n: int, err: str, again: int, cols: [PersistColumn]}
+
+## --- the side that keeps the table ----------------------------------------------------------------------------------------------------------------
+fn tn_said(ok: int, err: str) -> TableSaid = {ok: ok, rows: Nil, n: 0, err: err, again: 0, cols: Nil}
+fn tn_wrap(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({cells: h}, tn_wrap(t))
+fn tn_open(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.cells, tn_open(t))
+## what a body saw, as one text that is compared: equal texts are equal rows
+fn tn_rowtext(ok: int, row) -> str = if ok == 1 then "1" + pf_cells(row) else "0"
+fn tn_rowstext(rows) -> str = lc_sha256(pf_joined(tn_lines(rows), pf_len(rows, 0)))
+fn tn_lines(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => let c = pf_cells(h) in Cons(pf_hex(count(c), 8) + c, tn_lines(t))
+## "" when all that was seen is so still, "changed", or an error
+fn tn_still(d: DiskTable, seen) -> str = match seen
+    Nil        => ""
+    Cons(h, t) =>
+        let r = (match h
+            SawRow(key, was)          => (let g = disktable_get(d, key) in {err: g.err, same: tn_rowtext(g.ok, g.row) == was})
+            SawRows(key, n, at_, was) => (let g = (if at_ then disktable_from(d, key, n) else disktable_next(d, key, n)) in {err: g.err, same: tn_rowstext(g.rows) == was})
+            SawCount(n)               => {err: "", same: disktable_count(d) == n}) in
+        if r.err != "" then r.err else if r.same then tn_still(d, t) else "changed"
+fn tn_apply(d: DiskTable, ops) -> DiskTable = match ops
+    Nil        => d
+    Cons(h, t) => tn_apply((match h
+        OpPut(row) => disktable_put(d, row)
+        OpDel(key) => disktable_del(d, key)), t)
+## The turn: a program whose change was refused several times asks for it, and the changes of the others wait for a moment. It is a courtesy and has an
+## end: what makes a change right is that what it read is looked at again.
+fn tn_turnwait(path: str, ms: int) -> int =
+    let fd = pf_open(path + ".turn", 66) in
+    if fd < 0 then fd else tn_turngo(fd, ms)
+fn tn_turngo(fd: int, ms: int) -> int = if (unsafe sys_call(73, fd, 6, 0, 0, 0)) >= 0 then fd else if ms <= 0 then (let z = pf_close(fd) in 0 - 1) else let z = os_sleep_ms(2) in tn_turngo(fd, ms - 2)
+type TableHome = {t: DiskTable, turn: int}
+fn tn_do(s: TableHome, m: TableAsk) -> CellReply[TableHome, TableSaid] = match m
+    AskShape           => cells_reply(s, {tn_said(s.t.ok, s.t.err) with cols: s.t.p.cols, n: s.t.p.keys})
+    AskNow             => cells_reply(s, {tn_said(1, "") with n: time_unix_ms()})
+    AskTurn            => cells_reply({s with turn: (if s.turn >= 0 then s.turn else tn_turnwait(s.t.p.path, 5000))}, tn_said(1, ""))
+    AskRow(key)        => (let t = disktable_refresh(s.t) in let g = disktable_get(t, key) in cells_reply({s with t: t}, {tn_said((if g.err == "" then 1 else 0), g.err) with n: g.ok, rows: (if g.ok == 1 then [{cells: g.row}] else Nil)}))
+    AskRows(key, n, b) => (let t = disktable_refresh(s.t) in let g = (if b then disktable_from(t, key, n) else disktable_next(t, key, n)) in cells_reply({s with t: t}, {tn_said(g.ok, g.err) with rows: tn_wrap(g.rows)}))
+    AskCount           => (let t = disktable_refresh(s.t) in cells_reply({s with t: t}, {tn_said(t.ok, t.err) with n: disktable_count(t)}))
+    AskChange(seen, ops, turn) =>
+        let w = (if s.turn < 0 then tn_turnwait(s.t.p.path, 5000) else 0 - 1) in
+        let t = disktable_change(s.t, fn(d) => (let e = tn_still(d, seen) in if e != "" then disktable_refuse(d, e) else tn_apply(d, ops))) in
+        let z = pf_close(w) + pf_close(s.turn) in
+        cells_reply({t: {t with ok: 1, err: ""}, turn: 0 - 1}, {tn_said(t.ok, t.err) with again: (if t.ok != 1 and t.err == "changed" then 1 else 0)})
+fn tn_home(path: str, schema: [PersistColumn], keys: int) -> TableHome = {t: disktable_hold(disktable_open(path, schema, keys)), turn: 0 - 1}
+fn tablenet_kind(name: str, path: str, schema: [PersistColumn], keys: int) = cells_kind(name, |z| tn_home(path, schema, keys), |s: TableHome, m: TableAsk| tn_do(s, m))
+fn tablenet_serve(o: any, kinds: any) -> str = cells_serve(o, kinds)
+
+## --- the side that uses it ---------------------------------------------------------------------------------------------------------------------------
+## ask: a question to the table and its answer. In a change `log` has what was read, `ops` and `over` what is written
+type TableFar = {ok: int, err: str, ask: any, shut: any, cols: [PersistColumn], keys: int, log: any, ops: [TableOp], over: map[str, str], inside: int}
+fn tn_far(ask: any, shut: any) -> TableFar =
+    let s = ask(AskShape) in
+    {ok: s.ok, err: s.err, ask: ask, shut: shut, cols: s.cols, keys: s.n, log: cell(Nil), ops: Nil, over: map_new(), inside: 0}
+fn tablenet_here(path: str, schema: [PersistColumn], keys: int) -> TableFar =
+    let home = cell(tn_home(path, schema, keys)) in
+    tn_far(|m: TableAsk| tn_local(home, m), |z| (let h = disktable_release((home.get()).t) in 0))
+fn tn_local(home: any, m: TableAsk) -> TableSaid = match tn_do(home.get(), m)
+    CellReply(s, a) => let z = home.set(s) in a
+fn tablenet_there(name: str, key: str, places: any) -> TableFar =
+    let kind = cells_kind(name, |z| {t: disktable_open("", Nil, 0), turn: 0 - 1}, |s: TableHome, m: TableAsk| tn_do(s, m)) in
+    let body = cells_open(cells_options(), [{kind with far: cells_there(key, places)}]) in
+    tn_far(|m: TableAsk| (let r = cells_ask(body, name, m, 60000) in if r.ok then r.v else {tn_said(0, r.err) with n: 0 - 1}), |z| cells_close(body))
+fn tablenet_close(t: TableFar) = (t.shut)(0)
+fn tn_note(d: TableFar, s: TableSeen) = if d.inside == 1 then d.log.set(Cons(s, d.log.get())) else true
+fn tn_keyof(d: TableFar, key: [str]) = let r = pf_row(key, pf_take(d.cols, d.keys), Nil) in {ok: r.ok, err: (if r.ok == 1 then "" else "the key: " + r.err), k: dk_key(r.xs, d.cols, d.keys), xs: r.xs}
+fn tablenet_get(d: TableFar, key: [str]) =
+    let k = tn_keyof(d, key)
+    if d.ok != 1 then
+        {ok: 0, row: Nil, err: d.err}
+    else if k.ok != 1 then
+        {ok: 0, row: Nil, err: k.err}
+    else if map_has(d.over, k.k) == 1 then
+        let s = map_get(d.over, k.k)
+        if s == "" then {ok: 0, row: Nil, err: ""} else {ok: 1, row: tn_cellsof(d, s), err: ""}
+    else
+        let r = (d.ask)(AskRow(k.xs))
+        let row = (match r.rows
+            Cons(h, t) => h.cells
+            _          => Nil)
+        let z = if r.ok == 1 then tn_note(d, SawRow(k.xs, tn_rowtext(r.n, row))) else tn_fail(d, r.err)
+        if r.ok != 1 then {ok: 0, row: Nil, err: r.err} else {ok: r.n, row: row, err: ""}
+## a read that failed inside a change: the change is not made, whatever the body does with it
+fn tn_fail(d: TableFar, err: str) = tn_note(d, SawCount(0 - 1))
+fn tn_cellsof(d: TableFar, s: str) = (pf_cellsat(s, 0, pf_len(d.cols, 0), Nil)).xs
+fn tablenet_next(d: TableFar, key: [str], n: int) = if dk_none(key) then tn_rows(d, key, n, true) else tn_rows(d, key, n, false)
+fn tablenet_from(d: TableFar, key: [str], n: int) = tn_rows(d, key, n, true)
+fn tn_rows(d: TableFar, key: [str], n: int, from: bool) =
+    let more = n + map_size(d.over)
+    let r = if d.ok == 1 then (d.ask)(AskRows(key, more, from)) else tn_said(0, d.err)
+    let rows = tn_open(r.rows)
+    let z = if r.ok == 1 then tn_note(d, SawRows(key, more, from, tn_rowstext(rows))) else tn_fail(d, r.err)
+    if r.ok != 1 then
+        {ok: 0, rows: Nil, err: r.err}
+    else if map_size(d.over) == 0 then
+        {ok: 1, rows: rows, err: ""}
+    else
+        # what this change wrote lies over what the table has
+        let m = pf_len(key, 0)
+        let c = pf_row(key, pf_take(d.cols, if m < d.keys then m else d.keys), Nil)
+        let start = dk_key(c.xs, d.cols, d.keys) + (if from then "" else chr(0))
+        let last = if pf_len(rows, 0) < more then "" else tn_last(d, rows, "")
+        let a = dk_iterlist(tn_over(dk_pairs(d.over), start, last))
+        let g = dk_gather([dk_step(a), dk_step(dk_iterlist(tn_pairs(d, rows)))], n, Nil)
+        {ok: 1, rows: tn_texts(d, g.xs), err: ""}
+fn tn_last(d: TableFar, rows, k: str) -> str = match rows
+    Nil        => k
+    Cons(h, t) => tn_last(d, t, dk_key(h, d.cols, d.keys))
+fn tn_over(xs, start: str, last: str) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.k < start or last != "" and last < h.k then tn_over(t, start, last) else Cons({k: h.k, p: (if h.p == "" then dk_gone() else "=" + h.p)}, tn_over(t, start, last))
+fn tn_pairs(d: TableFar, rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => Cons({k: dk_key(h, d.cols, d.keys), p: "=" + pf_cells(h)}, tn_pairs(d, t))
+fn tn_texts(d: TableFar, xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(tn_cellsof(d, slice(h.p, 1, count(h.p))), tn_texts(d, t))
+fn tablenet_count(d: TableFar) =
+    let r = if d.ok == 1 then (d.ask)(AskCount) else tn_said(0, d.err)
+    let z = if r.ok == 1 then tn_note(d, SawCount(r.n)) else tn_fail(d, r.err)
+    {ok: r.ok, n: r.n, err: r.err}
+
+fn tablenet_refuse(d: TableFar, why: str) -> TableFar = if d.ok != 1 then d else {d with ok: 0, err: why}
+fn tablenet_put(d: TableFar, row: [str]) -> TableFar =
+    let r = pf_row(row, d.cols, Nil)
+    if d.ok != 1 then
+        d
+    else if r.ok != 1 then
+        tablenet_refuse(d, r.err)
+    else
+        {d with ops: Cons(OpPut(r.xs), d.ops), over: map_put(d.over, dk_key(r.xs, d.cols, d.keys), pf_cells(r.xs))}
+fn tablenet_del(d: TableFar, key: [str]) -> TableFar =
+    let k = tn_keyof(d, key)
+    if d.ok != 1 then
+        d
+    else if k.ok != 1 then
+        tablenet_refuse(d, k.err)
+    else
+        {d with ops: Cons(OpDel(k.xs), d.ops), over: map_put(d.over, k.k, "")}
+fn tablenet_change(t: TableFar, body) = if t.ok != 1 then {ok: 0, err: t.err, known: 1} else if t.inside == 1 then {ok: 0, err: "a change inside a change", known: 1} else tn_changego(t, body, 0)
+fn tn_changego(t: TableFar, body, tries: int) =
+    let z = (if tries >= 4 then (t.ask)(AskTurn) else tn_said(1, "")) in
+    let d = body({t with inside: 1, log: cell(Nil), ops: Nil, over: map_new()}) in
+    if d.ok != 1 then
+        (let y = (if tries >= 4 then (t.ask)(AskChange(Nil, Nil, true)) else tn_said(1, "")) in {ok: 0, err: d.err, known: 1})
+    else
+        let r = (t.ask)(AskChange(d.log.get(), pf_rev(d.ops, Nil), tries >= 4)) in
+        if r.ok == 1 then
+            {ok: 1, err: "", known: 1}
+        else if r.again == 1 and tries < 40 then
+            (let y = os_sleep_ms((os_monotonic_ns() / 1000 + os_getpid()) % (2 + 3 * tries)) in tn_changego(t, body, tries + 1))
+        else
+            {ok: 0, err: (if r.again == 1 then "other programs changed what this change reads, 40 times" else if r.n < 0 then r.err + "; it is not known whether the change was made" else r.err), known: (if r.n < 0 then 0 else 1)}
+fn tablenet_set(t: TableFar, row: [str]) = tablenet_change(t, |d| tablenet_put(d, row))
+fn tablenet_remove(t: TableFar, key: [str]) = tablenet_change(t, |d| tablenet_del(d, key))
+
+## --- a lock, values with an end, a queue --------------------------------------------------------------------------------------------------------------
+## kind and key; until: the moment it ends, in milliseconds (0: never); n: a token or how often; v: what is kept
+fn tablenet_shared() = [{name: "kind", type: "str"}, {name: "key", type: "str"}, {name: "until", type: "int"}, {name: "n", type: "int"}, {name: "v", type: "str"}]
+fn tn_num(row, i: int) -> int = match row
+    Nil        => 0
+    Cons(h, t) => if i == 0 then toint(h) else tn_num(t, i - 1)
+fn tn_str(row, i: int) -> str = match row
+    Nil        => ""
+    Cons(h, t) => if i == 0 then h else tn_str(t, i - 1)
+fn tn_now(t: TableFar) = let r = (t.ask)(AskNow) in {ok: r.ok, ms: r.n, err: r.err}
+## A change that answers something: f(d, now) -> {d, v}. The body may run again: the last v is the one of the change that was made
+fn tn_with(t: TableFar, none, f) =
+    let out = cell(none) in
+    let now = (if t.ok == 1 then tn_now(t) else {ok: 0, ms: 0, err: t.err}) in
+    let r = (if now.ok != 1 then {ok: 0, err: now.err, known: 1} else tablenet_change(t, |d| (let g = f(d, now.ms) in let z = out.set(g.v) in g.d))) in
+    {ok: r.ok, err: r.err, v: (if r.ok == 1 then out.get() else none)}
+fn tablenet_lock(t: TableFar, name: str, seconds: int) =
+    let r = tn_with(t, {got: 0, token: 0}, |d, now| (
+        let g = tablenet_get(d, ["lock", name]) in
+        let n = tn_num(g.row, 3) + 1 in
+        if g.ok == 1 and tn_num(g.row, 2) > now then {d: d, v: {got: 0, token: 0}} else {d: tablenet_put(d, ["lock", name, str(now + seconds * 1000), str(n), ""]), v: {got: 1, token: n}}))
+    {ok: r.ok, got: r.v.got, token: r.v.token, err: r.err}
+fn tn_mine(t: TableFar, name: str, token: int, f) =
+    let r = tn_with(t, 0, |d, now| (
+        let g = tablenet_get(d, ["lock", name]) in
+        if g.ok == 1 and tn_num(g.row, 3) == token and tn_num(g.row, 2) > now then {d: tablenet_put(d, ["lock", name, str(f(now)), str(token), ""]), v: 1} else {d: d, v: 0}))
+    {ok: r.ok, got: r.v, err: r.err}
+fn tablenet_extend(t: TableFar, name: str, token: int, seconds: int) = tn_mine(t, name, token, |now| now + seconds * 1000)
+## the row stays, with its token: the next owner has a larger one
+fn tablenet_unlock(t: TableFar, name: str, token: int) = tn_mine(t, name, token, |now| 1)
+fn tablenet_keep(t: TableFar, key: str, value: str, seconds: int) = let r = tn_with(t, 0, |d, now| {d: tablenet_put(d, ["keep", key, (if seconds <= 0 then "0" else str(now + seconds * 1000)), "0", value]), v: 0}) in {ok: r.ok, err: r.err}
+fn tablenet_kept(t: TableFar, key: str) =
+    let now = tn_now(t)
+    let g = tablenet_get(t, ["keep", key])
+    let ends = tn_num(g.row, 2)
+    if now.ok != 1 or g.err != "" then {ok: 0, got: 0, value: "", err: now.err + g.err} else if g.ok == 0 or ends != 0 and ends <= now.ms then {ok: 1, got: 0, value: "", err: ""} else {ok: 1, got: 1, value: tn_str(g.row, 4), err: ""}
+## a job is the row ("q" + queue, its number in 16 digits): the oldest is the first of its queue
+fn tn_qname(queue: str) -> str = "q " + queue
+fn tn_pad(n: int) -> str = pf_hex(n, 16)
+fn tablenet_push(t: TableFar, queue: str, data: str) =
+    let r = tn_with(t, "", |d, now| (
+        let g = tablenet_get(d, ["last", queue]) in
+        let id = tn_pad(tn_num(g.row, 3) + 1) in
+        {d: tablenet_put(tablenet_put(d, ["last", queue, "0", str(tn_num(g.row, 3) + 1), ""]), [tn_qname(queue), id, "0", "0", data]), v: id}))
+    {ok: r.ok, id: r.v, err: r.err}
+fn tn_free(d: TableFar, q: str, after: str, now: int) =
+    let r = (if after == "" then tablenet_from(d, [q], 20) else tablenet_next(d, [q, after], 20)) in
+    let f = tn_freeof(r.rows, q, now) in
+    if r.ok != 1 or f.st == 1 or pf_len(r.rows, 0) < 20 or f.st == 2 then f else tn_free(d, q, f.last, now)
+## st 1: a job nobody has; 2: the queue ends here; 0: go on after `last`
+fn tn_freeof(rows, q: str, now: int) = match rows
+    Nil        => {st: 0, row: Nil, last: ""}
+    Cons(h, t) => if tn_str(h, 0) != q then {st: 2, row: Nil, last: ""} else if tn_num(h, 2) <= now then {st: 1, row: h, last: ""} else let r = tn_freeof(t, q, now) in if r.st == 0 and r.last == "" then {r with last: tn_str(h, 1)} else r
+fn tablenet_take(t: TableFar, queue: str, seconds: int) =
+    let none = {got: 0, id: "", data: "", tries: 0}
+    let q = tn_qname(queue)
+    let r = tn_with(t, none, |d, now| (
+        let f = tn_free(d, q, "", now) in
+        let n = tn_num(f.row, 3) + 1 in
+        if f.st != 1 then {d: d, v: none} else {d: tablenet_put(d, [q, tn_str(f.row, 1), str(now + seconds * 1000), str(n), tn_str(f.row, 4)]), v: {got: 1, id: tn_str(f.row, 1), data: tn_str(f.row, 4), tries: n}}))
+    {ok: r.ok, got: r.v.got, id: r.v.id, data: r.v.data, tries: r.v.tries, token: r.v.tries, err: r.err}
+fn tablenet_done(t: TableFar, queue: str, id: str, token: int) =
+    let r = tn_with(t, 0, |d, now| (
+        let g = tablenet_get(d, [tn_qname(queue), id]) in
+        if g.ok == 1 and tn_num(g.row, 3) == token then {d: tablenet_del(d, [tn_qname(queue), id]), v: 1} else {d: d, v: 0}))
+    {ok: r.ok, got: r.v, err: r.err}
+fn tablenet_clean(t: TableFar) = let now = tn_now(t) in if now.ok != 1 then {ok: 0, n: 0, err: now.err} else tn_cleango(t, now.ms, Nil, 0)
+fn tn_cleango(t: TableFar, now: int, after, n: int) =
+    let r = (if dk_none(after) then tablenet_from(t, ["keep"], 500) else tablenet_next(t, after, 500)) in
+    let g = tn_ended(r.rows, now, Nil, after) in
+    let c = (if dk_none(g.xs) then {ok: 1, err: ""} else tn_cleanthese(t, g.xs, now)) in
+    if r.ok != 1 or c.ok != 1 then {ok: 0, n: n, err: r.err + c.err} else if g.end or pf_len(r.rows, 0) < 500 then {ok: 1, n: n + pf_len(g.xs, 0), err: ""} else tn_cleango(t, now, g.last, n + pf_len(g.xs, 0))
+fn tn_ended(rows, now: int, xs, last) = match rows
+    Nil        => {xs: xs, last: last, end: false}
+    Cons(h, t) => if tn_str(h, 0) != "keep" then {xs: xs, last: last, end: true} else tn_ended(t, now, (if tn_num(h, 2) != 0 and tn_num(h, 2) <= now then Cons(tn_str(h, 1), xs) else xs), ["keep", tn_str(h, 1)])
+fn tn_cleanthese(t: TableFar, ks, now: int) = tablenet_change(t, |d| tn_cleanone(d, ks, now))
+fn tn_cleanone(d: TableFar, ks, now: int) -> TableFar = match ks
+    Nil        => d
+    Cons(k, t) => let g = tablenet_get(d, ["keep", k]) in tn_cleanone((if g.ok == 1 and tn_num(g.row, 2) != 0 and tn_num(g.row, 2) <= now then tablenet_del(d, ["keep", k]) else d), t, now)
