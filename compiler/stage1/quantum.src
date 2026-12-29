@@ -1,0 +1,167 @@
+## quantum.src -- qubits with one owner, and the machine that runs them on this computer (`use std/quantum`).
+##
+## A `Qubit` is a resource, with one owner. That is the rule of the physics, kept by the compiler before the program runs: a qubit cannot be copied, nor used after
+## it was measured ([O0001]), nor forgotten ([O0004]). A gate only borrows it. It ends in `q_measure(m, own q)`, or in `drop(q)`, which leaves it to
+## itself: nobody will ever see it, and what is known of the others is the same.
+##
+## The machine is exact: it keeps every amplitude (2 to the number of qubits, 16 bytes each) and works them out with the f64 of the processor. It is a
+## simulation on this computer, and no quantum computer is asked. 20 qubits are 16 MiB, and one machine takes no more.
+##
+##   quantum_new(seed) -> Quantum         a machine with no qubit; the same seed gives the same measurements, 0 takes the randomness of the system
+##   q_new(m) -> Qubit                    one more qubit, in the state |0>
+##   q_x q_y q_z q_h q_s q_sdg q_t q_tdg (m, q) -> int   a gate changes the machine, and answers 0
+##   q_rx q_ry q_rz (m, q, angle) -> int  the angle in radians
+##   q_cx q_cz (m, a, b) -> int           a says whether b turns over
+##   q_ccx(m, a, b, c) -> int
+##   q_swap(m, a, b) -> int               each has the state the other had
+##   q_measure(m, own q) -> int           0 or 1; the state falls to what was seen
+##   q_prob(m, q) -> f64                  the chance of a 1, which only a simulation can look at: the qubit stays as it is
+##   quantum_amplitude(m, k) -> {re, im}  the amplitude of the basis state k, the first qubit being the lowest bit
+##   quantum_qasm(m) -> str               what was done, as a program in OpenQASM 3.0
+
+use bits
+use lcrypto_tls
+
+type Quantum = {tag: buf, n: cell[int], amp: cell[buf], gates: cell[[str]], rng: cell[int], system: bool}
+type Amplitude = {re: f64, im: f64}
+## a gate over one qubit: [[a, b], [c, d]], each a complex number
+type QuantumGate = {ar: f64, ai: f64, br: f64, bi: f64, cr: f64, ci: f64, dr: f64, di: f64}
+## a qubit is a number and the machine it is of, known by where its `tag` is
+pub resource type Qubit = record i: int, of: int
+impl Drop for Qubit
+    fn drop(self)
+        0
+
+fn quantum_new(seed: int) -> Quantum = {tag: buf_new(1), n: cell(0), amp: cell(qm_put(qm_put(buf_new(16), 0, f64(1)), 8, f64(0))), gates: cell(Nil), rng: cell(seed), system: seed == 0}
+fn quantum_max() -> int = 20
+fn q_new(m: Quantum) -> Qubit =
+    let i = m.n.get()
+    let full = if i >= quantum_max() then ctfail("lume: q_new: a machine of std/quantum has at most " + str(quantum_max()) + " qubits\n") else 0
+    let old = m.amp.get()
+    let a = m.amp.set(buf_copy(buf_new(2 * buf_len(old)), 0, old, 0, buf_len(old)))
+    let b = m.n.set(i + 1)
+    Qubit{i: i, of: qm_tag(m)}
+
+fn qm_get(b: buf, o: int) -> f64 = f64_from_bits(buf_get_u64le(b, o))
+fn qm_put(b: buf, o: int, x: f64) -> buf = let z = buf_set_u64le(b, o, f64_bits(x)) in b
+fn qm_bit(i: int) -> int = bit_shl(1, i)
+fn qm_real(a: f64, b: f64, c: f64, d: f64) -> QuantumGate = {ar: a, ai: f64(0), br: b, bi: f64(0), cr: c, ci: f64(0), dr: d, di: f64(0)}
+## diag(1, e^(i t))
+fn qm_phase(re: f64, im: f64) -> QuantumGate = {ar: f64(1), ai: f64(0), br: f64(0), bi: f64(0), cr: f64(0), ci: f64(0), dr: re, di: im}
+fn qm_root() -> f64 = f64_sqrt(f64(1) / f64(2))
+## the gate over each pair of basis states that differ in the bit t and have all the bits of c
+fn qm_each(b: buf, k: int, size: int, c: int, t: int, u: QuantumGate) -> int =
+    if k >= size then 0
+    else if bit_and(k, t) != 0 or bit_and(k, c) != c then qm_each(b, k + 1, size, c, t, u)
+    else let z = qm_pair(b, 16 * k, 16 * (k + t), u) in qm_each(b, k + 1, size, c, t, u)
+fn qm_pair(b: buf, p: int, q: int, u: QuantumGate) -> int =
+    let xr = qm_get(b, p)
+    let xi = qm_get(b, p + 8)
+    let yr = qm_get(b, q)
+    let yi = qm_get(b, q + 8)
+    let a = qm_put(b, p, u.ar * xr - u.ai * xi + u.br * yr - u.bi * yi)
+    let c = qm_put(b, p + 8, u.ar * xi + u.ai * xr + u.br * yi + u.bi * yr)
+    let d = qm_put(b, q, u.cr * xr - u.ci * xi + u.dr * yr - u.di * yi)
+    let e = qm_put(b, q + 8, u.cr * xi + u.ci * xr + u.dr * yi + u.di * yr)
+    0
+fn qm_said(m: Quantum, line: str) -> int = let z = m.gates.set(Cons(line, m.gates.get())) in 0
+fn qm_name(i: int) -> str = "q[" + str(i) + "]"
+fn qm_run(m: Quantum, c: int, i: int, u: QuantumGate) -> int = let b = m.amp.get() in qm_each(b, 0, buf_len(b) / 16, c, qm_bit(i), u)
+fn qm_one(m: Quantum, q: Qubit, name: str, u: QuantumGate) -> int =
+    let a = qm_run(m, 0, qm_of(m, q), u)
+    qm_said(m, name + " " + qm_name(q.i) + ";")
+fn qm_two(m: Quantum, a: Qubit, b: Qubit, what: str) -> int = if qm_of(m, a) == qm_of(m, b) then ctfail("lume: " + what + ": the same qubit is given twice\n") else 0
+## where the tag of a machine is: two machines are never at one place
+fn qm_tag(m: Quantum) -> int = let b = m.tag in unsafe buf_addr(b)
+fn qm_of(m: Quantum, q: Qubit) -> int = if q.of == qm_tag(m) then q.i else ctfail("lume: a qubit is given to a machine of std/quantum that is not its own\n")
+
+fn q_x(m: Quantum, q: Qubit) -> int = qm_one(m, q, "x", qm_real(f64(0), f64(1), f64(1), f64(0)))
+fn q_y(m: Quantum, q: Qubit) -> int = qm_one(m, q, "y", {ar: f64(0), ai: f64(0), br: f64(0), bi: f64(0 - 1), cr: f64(0), ci: f64(1), dr: f64(0), di: f64(0)})
+fn q_z(m: Quantum, q: Qubit) -> int = qm_one(m, q, "z", qm_phase(f64(0 - 1), f64(0)))
+fn q_h(m: Quantum, q: Qubit) -> int = let r = qm_root() in qm_one(m, q, "h", qm_real(r, r, r, f64(0) - r))
+fn q_s(m: Quantum, q: Qubit) -> int = qm_one(m, q, "s", qm_phase(f64(0), f64(1)))
+fn q_sdg(m: Quantum, q: Qubit) -> int = qm_one(m, q, "sdg", qm_phase(f64(0), f64(0 - 1)))
+fn q_t(m: Quantum, q: Qubit) -> int = let r = qm_root() in qm_one(m, q, "t", qm_phase(r, r))
+fn q_tdg(m: Quantum, q: Qubit) -> int = let r = qm_root() in qm_one(m, q, "tdg", qm_phase(r, f64(0) - r))
+fn q_rx(m: Quantum, q: Qubit, angle: f64) -> int =
+    let c = f64_cos(angle / f64(2))
+    let s = f64(0) - f64_sin(angle / f64(2))
+    qm_one(m, q, "rx(" + str(angle) + ")", {ar: c, ai: f64(0), br: f64(0), bi: s, cr: f64(0), ci: s, dr: c, di: f64(0)})
+fn q_ry(m: Quantum, q: Qubit, angle: f64) -> int =
+    let c = f64_cos(angle / f64(2))
+    let s = f64_sin(angle / f64(2))
+    qm_one(m, q, "ry(" + str(angle) + ")", qm_real(c, f64(0) - s, s, c))
+fn q_rz(m: Quantum, q: Qubit, angle: f64) -> int =
+    let c = f64_cos(angle / f64(2))
+    let s = f64_sin(angle / f64(2))
+    qm_one(m, q, "rz(" + str(angle) + ")", {ar: c, ai: f64(0) - s, br: f64(0), bi: f64(0), cr: f64(0), ci: f64(0), dr: c, di: s})
+
+fn qm_not() -> QuantumGate = qm_real(f64(0), f64(1), f64(1), f64(0))
+fn q_cx(m: Quantum, a: Qubit, b: Qubit) -> int =
+    let s = qm_two(m, a, b, "q_cx")
+    let r = qm_run(m, qm_bit(a.i), b.i, qm_not())
+    qm_said(m, "cx " + qm_name(a.i) + ", " + qm_name(b.i) + ";")
+fn q_cz(m: Quantum, a: Qubit, b: Qubit) -> int =
+    let s = qm_two(m, a, b, "q_cz")
+    let r = qm_run(m, qm_bit(a.i), b.i, qm_phase(f64(0 - 1), f64(0)))
+    qm_said(m, "cz " + qm_name(a.i) + ", " + qm_name(b.i) + ";")
+fn q_swap(m: Quantum, a: Qubit, b: Qubit) -> int =
+    let s = qm_two(m, a, b, "q_swap")
+    let x = qm_run(m, qm_bit(a.i), b.i, qm_not())
+    let y = qm_run(m, qm_bit(b.i), a.i, qm_not())
+    let w = qm_run(m, qm_bit(a.i), b.i, qm_not())
+    qm_said(m, "swap " + qm_name(a.i) + ", " + qm_name(b.i) + ";")
+fn q_ccx(m: Quantum, a: Qubit, b: Qubit, c: Qubit) -> int =
+    let s = qm_two(m, a, b, "q_ccx") + qm_two(m, a, c, "q_ccx") + qm_two(m, b, c, "q_ccx")
+    let r = qm_run(m, qm_bit(a.i) + qm_bit(b.i), c.i, qm_not())
+    qm_said(m, "ccx " + qm_name(a.i) + ", " + qm_name(b.i) + ", " + qm_name(c.i) + ";")
+
+fn qm_square(b: buf, k: int) -> f64 = let r = qm_get(b, 16 * k) in let i = qm_get(b, 16 * k + 8) in r * r + i * i
+fn qm_chance(b: buf, k: int, size: int, t: int, acc: f64) -> f64 =
+    if k >= size then
+        acc
+    else
+        qm_chance(b, k + 1, size, t, if bit_and(k, t) == 0 then acc else acc + qm_square(b, k))
+fn qm_ones(m: Quantum, i: int) -> f64 = let b = m.amp.get() in qm_chance(b, 0, buf_len(b) / 16, qm_bit(i), f64(0))
+fn q_prob(m: Quantum, q: Qubit) -> f64 = qm_ones(m, qm_of(m, q))
+## a number from 0 to 1, 1 left out, in steps of 2 to the minus 48: splitmix64, or the randomness of the system
+fn qm_random(m: Quantum) -> f64 =
+    let bits = if m.system then qm_six(lct_os_random(6), 0) else let s = m.rng.get() +% (0 - 7046029254386353131) in let z = m.rng.set(s) in bit_and(qm_mix(s), 281474976710655)
+    f64(bits) / f64(281474976710656)
+fn qm_six(r, acc: int) -> int =
+    if r.ok == 0 then
+        ctfail("lume: q_measure: the system gave no random numbers\n")
+    else
+        qm_join(r.bytes, acc)
+fn qm_join(bs: [int], acc: int) -> int = match bs
+    Nil        => acc
+    Cons(h, t) => qm_join(t, acc * 256 + h)
+fn qm_mix(s: int) -> int =
+    let a = bit_xor(s, bits_shr_u(s, 30)) *% (0 - 4658895280553007687)
+    let b = bit_xor(a, bits_shr_u(a, 27)) *% (0 - 7723592293110705685)
+    bit_xor(b, bits_shr_u(b, 31))
+## what was not seen goes, and the rest is made to have the length 1 again
+fn qm_keep(b: buf, k: int, size: int, t: int, want: int, by: f64) -> int =
+    if k >= size then
+        0
+    else
+        let z = qm_scale(b, 16 * k, if (bit_and(k, t) == 0) == (want == 0) then by else f64(0)) in
+        qm_keep(b, k + 1, size, t, want, by)
+fn qm_scale(b: buf, o: int, f: f64) -> int = buf_len(qm_put(qm_put(b, o, f * qm_get(b, o)), o + 8, f * qm_get(b, o + 8)))
+fn qm_fall(m: Quantum, i: int) -> int =
+    let p = qm_ones(m, i)
+    let r = if qm_random(m) < p then 1 else 0
+    let b = m.amp.get()
+    let z = qm_keep(b, 0, buf_len(b) / 16, qm_bit(i), r, f64(1) / f64_sqrt(if r == 1 then p else f64(1) - p))
+    let w = qm_said(m, "c[" + str(i) + "] = measure " + qm_name(i) + ";")
+    r
+fn q_measure(m: Quantum, own q: Qubit) -> int = let i = qm_of(m, q) in let z = drop(q) in qm_fall(m, i)
+
+fn quantum_amplitude(m: Quantum, k: int) -> Amplitude = let b = m.amp.get() in {re: qm_get(b, 16 * k), im: qm_get(b, 16 * k + 8)}
+fn qm_text(ls: [str], acc: [str]) -> [str] = match ls
+    Nil        => acc
+    Cons(h, t) => qm_text(t, Cons(h, acc))
+fn quantum_qasm(m: Quantum) -> str =
+    let n = str(m.n.get())
+    let head = ["OPENQASM 3.0;", "include \"stdgates.inc\";", "qubit[" + n + "] q;", "bit[" + n + "] c;"]
+    str_join(head, "\n") + "\n" + str_join(qm_text(m.gates.get(), Nil), "\n") + "\n"

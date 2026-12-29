@@ -134,7 +134,7 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
   differentiated ([N0400]), so do not name your own functions after them.
 - In `ensures`: `result` is the returned value and `old(x)` the value of x at entry. `_` as a body is a hole for
   synthesis by the intent command. `kernel_boot_entry` is the entry of a `@freestanding` kernel ([K0006]).
-- Attributes: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@interrupt`, `@freestanding`, `@repr(c)`.
+- Attributes: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@realtime(max_us = T, mhz = F)`, `@interrupt`, `@freestanding`, `@repr(c)`.
 - Modules: `use m as a` makes `a.name` refer to m's `name`; a name defined in two imported modules is kept apart
   as `name__m`, and an unqualified use of it is an ambiguity error with file:line:col.
 - `use m (a, b)` (also `use m as x (a, b)`): only the listed names of m are visible without a qualifier in this
@@ -565,6 +565,9 @@ law clamp_implication(x: int, lo: int, hi: int) =
 ## 4.3 Worst-Case Execution Time Bounds (`@bound(cycles: N)`)
 For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budgets:
 `@bound(cycles: 256) fn irq_timer() = ...` (violations emit `[V0002]`).
+`@realtime(max_us = 50, mhz = 1000) fn step(x: int) -> int = ..` is the same budget said as a time: T * F cycles, and the
+function takes no memory. The clock is asked for, since a time says no number of cycles without it. The cycles are those of
+the cost model of the compiler, operation by operation: a miss of the cache or an interrupt of the machine is not in them.
 
 ## 4.4 Autonomous Verification & Self-Healing Commands
 - `lume prove <file.src>`              Prove all contracts and laws (`QF_LIA` / `QF_ALIA`).

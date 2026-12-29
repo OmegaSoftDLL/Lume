@@ -132,7 +132,7 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
   derivada ([N0400]); nao de esses nomes as suas funcoes.
 - Em `ensures`: `result` e o valor devolvido e `old(x)` o valor de x na entrada. `_` como corpo e um buraco para
   sintese pelo comando intent. `kernel_boot_entry` e a entrada de um kernel `@freestanding` ([K0006]).
-- Atributos: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@interrupt`, `@freestanding`, `@repr(c)`.
+- Atributos: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@realtime(max_us = T, mhz = F)`, `@interrupt`, `@freestanding`, `@repr(c)`.
 - Modulos: `use m as a` faz `a.nome` ser o `nome` de m; um nome definido em dois modulos importados fica separado
   como `nome__m`, e o uso sem qualificar e erro de ambiguidade com arquivo:linha:coluna.
 - `use m (a, b)` (tambem `use m as x (a, b)`): so os nomes listados de m ficam visiveis sem qualificador neste
@@ -557,6 +557,9 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
 
 ## 4.3 Limite de Ciclos de Tempo Real (`@bound(cycles: N)`)
 Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
+`@realtime(max_us = 50, mhz = 1000) fn step(x: int) -> int = ..` e o mesmo orcamento dito em tempo: T * F ciclos, e a
+funcao nao pega memoria. O clock e pedido, porque sem ele um tempo nao diz quantos ciclos sao. Os ciclos sao os do modelo
+de custo do compilador, operacao por operacao: uma falha de cache ou uma interrupcao da maquina nao entram na conta.
 
 ## 4.4 Comandos de Prova e Autocura
 - `lume prove <arquivo.src>`           Prova todos os contratos e leis.

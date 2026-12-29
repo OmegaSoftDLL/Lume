@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026.52.9: `std/quantum`, qubits the compiler does not let a program copy or forget, with an exact machine of at most 20 qubits and OpenQASM 3.0; `@realtime(max_us = T, mhz = F)`, a budget of time by the cost model of `@bound` (LumeClaw P4.3, ledger 1006).
+- 2026.52.9, Windows: a library written in Go is called on a stack of its own, by the first thread of a program too (1132); `lume registry` finds the tools of an installation (1142). A file with no `use` may write `@shape`.
 - 2026.52.9: `lume build X.src -o X.wat` and `lume agent c-export` write the module the program is: `and`, `or` and the operators that wrap came out as an addition, a called function was missing, an overflow did not stop, and `wasm_hex` was the same for every function (ledger 1138).
 - 2026.52.9: a decimal is equal to the integer of the same value (`5.00 == 5`), in lists and records too, and a program with an `impl Ord` compares the two rightly: `5.00 <= 5` was false there, with nothing said (ledger 1129).
 - 2026.52.9, Windows: `os_kill` ends a child that became another program (1130); `lume run --watch` and `next` of std/httpd change the program of a server (1133); `lume repl`, `lume qualify` and `lume registry publish` run what they build (1134); a library written in Go starts inside a Lume program (1132).
