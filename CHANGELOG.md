@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026.52.9: the cryptography runs against Project Wycheproof and ACVP of NIST (`scripts/crypto_vectors.src`, a job of the CI, docs/71). They found that `ecdsa_verify` of std/tlspki took a signature that is not in the one form of DER; it is refused now.
+- 2026.52.9: a delivery is signed with ML-DSA-65 (`MANIFEST.sig`): `lume self verify` says by whom, `lume self update` refuses an unsigned package over a signed installation; `lume self new-key`, `lume self sign`, `lume package user --sign`. `lume parts` lists all that goes into a program (CycloneDX 1.5).
+- 2026.52.9: `lume fix --types` writes the types a program already shows in its signatures.
+- 2026.52.9: std/regex: a search is about 8 times faster in a long text (a table of the bytes a match can begin with; a repetition of one character is a loop). `scripts/measures.src`: seven measures for each delivery.
 - 2026.52.9: `fn show(x) = print x` on one line (LumeForge 5). `lume check` and `--json` tell the errors of names and of types together (LumeForge 4). [W0023] for a long decimal in a product (LumeClaw P3.3).
 - 2026.52.9: std/disktable, a table on the disk with an index: it opens at once and reads one key without loading the rest, over the same file as std/persist (LumeForge 9). std/tablenet lends such a table to programs on other machines, with a lock, a queue of jobs, values that end, and cells that go on from their state when their machine is gone. Programs that change a table at the same time share the flush of the disk. Fixed: the connections of cells_serve end when it is killed; `net_wait` over a pipe on Windows. Fixed: decimals compared with zero in programs that use std/decimal.
 - 2026.52.9: `lume channel add <version> --no-notes`; `lume self update` changes each file by itself; `lume run` takes away what a killed run left.

@@ -380,8 +380,50 @@ fn rxq_alt(alts, r, s, i, caps, c) = match alts
         else
             let x = rxq(rx_app(a, r), s, i, caps, c - 1) in
             if x.e >= 0 - 1 then x else rxq_alt(t, r, s, i, caps, 0 - 1 - x.e)
-## one more iteration of the body (when allowed and it advances) then the rest, or the rest; lazy tries the rest first
+## --- a repetition of one character over ASCII text, `[0-9]+` or `.*`: the run is counted in a loop and the rest is tried from its end down, which is
+## the order of the choices one by one, without a list and a record for each. A run that comes to a byte of a longer character takes the way of old.
+fn rx_inclsb(items, b) = match items
+    Nil        => false
+    Cons(h, t) => if ord_at(h.lo, 0) == b or b >= ord_at(h.lo, 0) and count(h.hi) > 0 and b <= ord_at(h.hi, 0) then true else rx_inclsb(t, b)
+fn rx_lowb(b) = if b >= 65 and b <= 90 then b + 32 else b
+fn rx_uppb(b) = if b >= 97 and b <= 122 then b - 32 else b
+## does the node of one character take the byte b (under 128)?
+fn rx_takes(n, b) =
+    if n.k == "cls" then rx_inclsb(n.items, b) != n.neg
+    else if n.k == "c" then ord_at(n.c, 0) == b
+    else if n.k == "any" then b != 10
+    else if n.k == "ci" then ord_at(n.c, 0) == rx_lowb(b)
+    else (rx_inclsb(n.items, b) or rx_inclsb(n.items, rx_lowb(b)) or rx_inclsb(n.items, rx_uppb(b))) != n.neg
+fn rx_isone(ns) = match ns
+    Cons(n, r) => rx_isnil(r) and (n.k == "cls" or n.k == "any" or n.k == "clsi" or (n.k == "c" or n.k == "ci") and count(n.c) == 1)
+    Nil        => false
+fn rx_run(n, s, i, e) = if i >= e then i else let b = ord_at(s, i) in if b >= 128 then i else if rx_takes(n, b) then rx_run(n, s, i + 1, e) else i
+fn rxq_run(r, s, least, j, caps, c) =
+    let x = rxq(r, s, j, caps, c) in
+    if x.e >= 0 - 1 or j <= least then
+        x
+    else
+        let left = 0 - 1 - x.e in
+        if left <= 0 then rxq_spent(caps) else rxq_run(r, s, least, j - 1, caps, left - 1)
 fn rxq_rep(n, r, s, i, caps, c) =
+    if n.lazy or not rx_isone(n.body) then
+        rxq_repg(n, r, s, i, caps, c)
+    else
+        let e = (if n.hi < count(s) - i then i + n.hi else count(s)) in
+        let j = rx_run(rx_first1(n.body), s, i, e) in
+        if j < e and ord_at(s, j) >= 128 then
+            rxq_repg(n, r, s, i, caps, c)
+        else if j < i + n.lo then
+            rxq_out(caps, c)
+        else if c - (j - i) <= 0 then
+            rxq_spent(caps)
+        else
+            rxq_run(r, s, i + n.lo, j, caps, c - (j - i))
+fn rx_first1(ns) = match ns
+    Cons(n, r) => n
+    Nil        => {k: "any"}
+## one more iteration of the body (when allowed and it advances) then the rest, or the rest; lazy tries the rest first
+fn rxq_repg(n, r, s, i, caps, c) =
     let more = if n.hi > 0 and i != n.at then rx_app(n.body, Cons({k: "rep", id: n.id, body: n.body, lo: if n.lo > 0 then n.lo - 1 else 0, hi: n.hi - 1, lazy: n.lazy, at: i}, r)) else Nil in
     if n.lo > 0 then
         (if rx_isnil(more) then rxq_out(caps, c) else rxq(more, s, i, caps, c))
@@ -468,8 +510,28 @@ fn rx_rep(n, r, s, i, caps, d) =
 ## --- the API ----------------------------------------------------------------------------------------------------------
 ## the first match at i or after it. A start that makes more choices than rx_c0 is begun again with the places kept, and what is
 ## known to fail then goes from one start to the next. A pattern with a backreference keeps nothing: a place there is not the whole state.
-fn rx_from(ns, s, i) = rx_scan(ns, s, i, rx_hasref(ns))
-fn rx_scan(ns, s, i, ref) =
+## Where a match can begin is told by its first byte (rx_can: never no where it could): a long text is walked by a table of the 256, and only
+## the places it lets through are tried. A search in a short text, or one that finds at once, makes no table (t "").
+fn rx_can(ns, b) = match ns
+    Nil        => true
+    Cons(n, r) =>
+        if n.k == "cls" or n.k == "clsi" or n.k == "any" then b >= 128 or rx_takes(n, b)
+        else if n.k == "c" or n.k == "ci" then count(n.c) == 0 or rx_takes(n, b)
+        else if n.k == "rep" then n.hi == 0 or rx_can(n.body, b) or n.lo == 0 and rx_can(r, b)
+        else if n.k == "alt" then rx_canalt(n.alts, b)
+        else if n.k == "bref" or n.k == "brefi" then true
+        else rx_can(r, b)
+fn rx_canalt(alts, b) = match alts
+    Nil        => false
+    Cons(a, t) => rx_can(a, b) or rx_canalt(t, b)
+fn rx_tabgo(ns, b, acc) = if b == 256 then acc else rx_tabgo(ns, b + 1, acc + (if rx_can(ns, b) then "1" else "0"))
+fn rx_tab(ns, s) = if count(s) < 512 then "" else rx_tabgo(ns, 0, "")
+fn rx_skip(t, s, i) = if i >= count(s) then i else if ord_at(t, ord_at(s, i)) == 49 then i else rx_skip(t, s, i + rx_clen(s, i))
+fn rx_from(ns, s, i) = rx_fromt(ns, "", s, i)
+fn rx_fromt(ns, t, s, i) = rx_scan(ns, s, i, rx_hasref(ns), t, 0)
+## n: how many places were tried with no table
+fn rx_scan(ns, s, i0, ref, t, n) =
+    let i = (if t == "" then i0 else rx_skip(t, s, i0)) in
     if i > count(s) then
         {st: 0 - 1, e: 0 - 1, caps: Nil}
     else
@@ -481,7 +543,7 @@ fn rx_scan(ns, s, i, ref) =
         else if i >= count(s) then
             {st: 0 - 1, e: 0 - 1, caps: Nil}
         else
-            rx_scan(ns, s, i + rx_clen(s, i), ref)
+            rx_scan(ns, s, i + rx_clen(s, i), ref, if n == 64 and t == "" and count(s) - i > 512 then rx_tabgo(ns, 0, "") else t, n + 1)
 fn rx_scand(ns, s, i, d) =
     if i > count(s) then
         {st: 0 - 1, e: 0 - 1, caps: Nil}
@@ -498,15 +560,15 @@ fn rx_whole(ns, s) = let x = rxq(ns, s, 0, Nil, if rx_hasref(ns) then rx_never()
 fn re_match(p, s) = (rx_whole(rx_app(rx_compile(p), Cons({k: "eol"}, Nil)), s)).e == count(s)
 fn re_search(p, s) = let r = rx_from(rx_compile(p), s, 0) in {start: r.st, end: r.e}
 fn re_find(p, s) = let r = rx_from(rx_compile(p), s, 0) in if r.st < 0 then "" else slice(s, r.st, r.e)
-fn re_find_all(p, s) = rx_all(rx_compile(p), s, 0)
+fn re_find_all(p, s) = let ns = rx_compile(p) in rx_all(ns, rx_tab(ns, s), s, 0)
 ## where the next search starts: after the match, or one character on after an empty one (past the end at the end)
 fn rx_step(s, r) = if r.e > r.st then r.e else if r.e >= count(s) then r.e + 1 else r.e + rx_clen(s, r.e)
-fn rx_all(ns, s, i) =
-    let r = rx_from(ns, s, i) in
+fn rx_all(ns, t, s, i) =
+    let r = rx_fromt(ns, t, s, i) in
     if r.st < 0 then
         Nil
     else
-        Cons(slice(s, r.st, r.e), rx_all(ns, s, rx_step(s, r)))
+        Cons(slice(s, r.st, r.e), rx_all(ns, t, s, rx_step(s, r)))
 fn rx_cap(caps, k, s) = match caps
     Nil        => ""
     Cons(h, t) => if h.n == k and h.en >= 0 then slice(s, h.st, h.en) else rx_cap(t, k, s)
@@ -542,13 +604,13 @@ fn re_named(p, s, name) =
     else
         rx_cap(r.caps, k, s)
 fn re_group_names(p) = rx_gnames(p, 0, false, Nil)
-fn re_find_all_groups(p, s) = rx_allg(rx_compile(p), s, 0, rx_ngroups(p, 0, 0))
-fn rx_allg(ns, s, i, ng) =
-    let r = rx_from(ns, s, i) in
+fn re_find_all_groups(p, s) = let ns = rx_compile(p) in rx_allg(ns, rx_tab(ns, s), s, 0, rx_ngroups(p, 0, 0))
+fn rx_allg(ns, t, s, i, ng) =
+    let r = rx_fromt(ns, t, s, i) in
     if r.st < 0 then
         Nil
     else
-        Cons(Cons(slice(s, r.st, r.e), rx_glist(r.caps, s, 1, ng)), rx_allg(ns, s, rx_step(s, r), ng))
+        Cons(Cons(slice(s, r.st, r.e), rx_glist(r.caps, s, 1, ng)), rx_allg(ns, t, s, rx_step(s, r), ng))
 fn rx_glist(caps, s, k, n) = if k > n then Nil else Cons(rx_cap(caps, k, s), rx_glist(caps, s, k + 1, n))
 fn re_groups(p, s) =
     let r = rx_from(rx_compile(p), s, 0) in
@@ -563,26 +625,26 @@ fn rx_subst(rep, i, s, r, acc) =
         rx_subst(rep, i + 2, s, r, acc + (if at(rep, i + 1) == "0" then slice(s, r.st, r.e) else rx_cap(r.caps, ord(at(rep, i + 1)) - 48, s)))
     else
         rx_subst(rep, i + 1, s, r, acc + at(rep, i))
-fn re_replace(p, s, rep) = rx_repl(rx_compile(p), s, rep, 0, "")
-fn rx_repl(ns, s, rep, i, acc) =
-    let r = rx_from(ns, s, i) in
+fn re_replace(p, s, rep) = let ns = rx_compile(p) in rx_repl(ns, rx_tab(ns, s), s, rep, 0, "")
+fn rx_repl(ns, t, s, rep, i, acc) =
+    let r = rx_fromt(ns, t, s, i) in
     if r.st < 0 then
         acc + slice(s, i, count(s))
     else if r.e > r.st then
-        rx_repl(ns, s, rep, r.e, acc + slice(s, i, r.st) + rx_subst(rep, 0, s, r, ""))
+        rx_repl(ns, t, s, rep, r.e, acc + slice(s, i, r.st) + rx_subst(rep, 0, s, r, ""))
     else if r.st >= count(s) then
         acc + slice(s, i, count(s)) + rx_subst(rep, 0, s, r, "")
     else
-        rx_repl(ns, s, rep, r.st + rx_clen(s, r.st), acc + slice(s, i, r.st) + rx_subst(rep, 0, s, r, "") + rx_ch(s, r.st))
-fn re_split(p, s) = rx_split(rx_compile(p), s, 0, 0)
-fn rx_split(ns, s, from, i) =
-    let r = rx_from(ns, s, i) in
+        rx_repl(ns, t, s, rep, r.st + rx_clen(s, r.st), acc + slice(s, i, r.st) + rx_subst(rep, 0, s, r, "") + rx_ch(s, r.st))
+fn re_split(p, s) = let ns = rx_compile(p) in rx_split(ns, rx_tab(ns, s), s, 0, 0)
+fn rx_split(ns, t, s, from, i) =
+    let r = rx_fromt(ns, t, s, i) in
     if r.st < 0 or r.e == r.st and r.st >= count(s) then
         Cons(slice(s, from, count(s)), Nil)
     else if r.e == r.st then
-        rx_split(ns, s, from, r.st + rx_clen(s, r.st))
+        rx_split(ns, t, s, from, r.st + rx_clen(s, r.st))
     else
-        Cons(slice(s, from, r.st), rx_split(ns, s, r.e, r.e))
+        Cons(slice(s, from, r.st), rx_split(ns, t, s, r.e, r.e))
 
 ## --- a search with a limit of work, and a pattern tested before it is used (LumeForge 19, ledger 1058) ------------------------------------
 ## `steps` counts the places the matcher tries; a pattern as `(a+)+$` on 24 letters asks for millions. With `limit` true the answer is not one:
@@ -727,9 +789,9 @@ fn re_rev(xs) = rx_rev(xs, Nil)
 fn re_cap(r, k: int, s: str) = rx_cap(r.caps, k, s)
 fn re_opt(r, k: int, s: str) = let c = rx_capof(r.caps, k) in if c.st < 0 then None else Some(slice(s, c.st, c.en))
 fn re_groups_of(c, r, s: str) = rx_glist(r.caps, s, 1, rx_len(c.names, 0))
-fn re_split_in(c, s: str) = rx_split(c.ns, s, 0, 0)
+fn re_split_in(c, s: str) = rx_split(c.ns, rx_tab(c.ns, s), s, 0, 0)
 ## `$1` and `$<name>` in `by` are the groups
-fn re_replace_in(c, s: str, by: str) = rx_repl(c.ns, s, rx_bynames(c.names, by, 0, ""), 0, "")
+fn re_replace_in(c, s: str, by: str) = rx_repl(c.ns, rx_tab(c.ns, s), s, rx_bynames(c.names, by, 0, ""), 0, "")
 fn rx_bynames(names, by, i, acc) =
     if i >= count(by) then
         acc

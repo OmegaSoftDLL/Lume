@@ -1,0 +1,175 @@
+## crypto_vectors.src -- the cryptography of the library against vectors that others wrote (ledger 1013): Project Wycheproof (C2SP, testvectors_v1: the
+## edges where implementations have failed) and ACVP of NIST (gen-val/json-files/*/internalProjection.json: FIPS 180, 197, 198, 202, 203, 204, 205).
+## The files are data of those projects and are not kept here:
+##
+##     https://github.com/C2SP/wycheproof/tree/main/testvectors_v1
+##     https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files
+##
+##     LUME_VECTORS=<folder with the .json files> lume run scripts/crypto_vectors.src [name of a file ..]
+##
+## One line for each file: how many vectors ran, how many ask for what the library does not offer (with why), how many gave another answer. Ends with 1 when
+## one did. Nothing is left out in silence.
+use std/json
+use std/pq
+use std/hash
+use std/tlspki
+use std/tlskx
+use std/lcrypto_tls
+use std/text
+use std/hostio
+
+type VecSum = record
+    ran: int
+    bad: int
+    skip: int
+    why: [str]
+    first: str
+fn vc_h(v, k: str) = lcs_unhex(json_str(json_get(v, k)))
+fn vc_s(v, k: str) = json_str(json_get(v, k))
+fn vc_i(v, k: str) = json_int(json_get(v, k))
+fn vc_b(v, k: str) = json_bool(json_get(v, k))
+## the answers of a check: "" right, "skip: why", or what went wrong
+fn vc_is(ok) = if ok then "" else "another answer"
+## Wycheproof says valid, invalid or acceptable (either is right)
+fn vc_w(t, took) = let r = vc_s(t, "result") in if r == "acceptable" then "" else if took == (r == "valid") then "" else "it is " + r + " and was " + (if took then "taken" else "refused") + " (" + vc_s(t, "comment") + ")"
+fn vc_aead(g, t, chacha) =
+    let key = vc_h(t, "key") in let iv = vc_h(t, "iv") in
+    if vc_i(g, "tagSize") != 128 then "skip: a tag shorter than 128 bits"
+    else if vc_i(g, "keySize") == 192 then "skip: AES-192"
+    else if count(iv) != 12 and vc_s(t, "result") == "valid" then "skip: a nonce that is not of 96 bits"
+    else
+        let sealed = vc_h(t, "ct") + vc_h(t, "tag") in
+        let o = (if chacha then lcs_aead_open(key, iv, vc_h(t, "aad"), sealed) else lcs_aes_gcm_open(key, iv, vc_h(t, "aad"), sealed)) in
+        if o.ok != 1 then vc_w(t, false)
+        else if o.plain != vc_h(t, "msg") then "the text is another one"
+        else if vc_s(t, "result") == "valid" and (if chacha then lcs_aead_seal(key, iv, vc_h(t, "aad"), vc_h(t, "msg")) else lcs_aes_gcm_seal(key, iv, vc_h(t, "aad"), vc_h(t, "msg"))) != sealed then "it seals to other bytes"
+        else vc_w(t, true)
+fn vc_rsa(g, t, pss) =
+    let pk = json_get(g, "publicKey") in
+    let n = vc_h(pk, "modulus") in let e = vc_h(pk, "publicExponent") in
+    let sh = vc_s(g, "sha") in let h = (if sh == "SHA-256" then "sha256" else if sh == "SHA-384" then "sha384" else if sh == "SHA-512" then "sha512" else "") in
+    if h == "" then "skip: " + sh
+    else if pss and (vc_i(g, "sLen") * 8 != toint(slice(sh, 4, 7)) or vc_s(g, "mgfSha") != sh) then "skip: a salt that is not as long as the digest"
+    else vc_w(t, if pss then rsa_verify_pss(n, e, h, vc_h(t, "msg"), vc_h(t, "sig")) == 1 else rsa_verify_pkcs1(n, e, h, vc_h(t, "msg"), vc_h(t, "sig")) == 1)
+fn vc_ecdsa(g, t) =
+    let k = json_get(g, "publicKey") in let c = vc_s(k, "curve") in let pub = vc_h(k, "uncompressed") in
+    let took = (if c == "secp256r1" then lcs_p256_verify(pub, vc_h(t, "msg"), vc_h(t, "sig")) == 1 else ecdsa_verify("p384", pub, "sha384", vc_h(t, "msg"), vc_h(t, "sig")) == true) in
+    let both = (if c == "secp256r1" then (ecdsa_verify("p256", pub, "sha256", vc_h(t, "msg"), vc_h(t, "sig")) == true) == took else true) in
+    if both then vc_w(t, took) else "the two verifiers of P-256 do not agree (" + vc_s(t, "comment") + ")"
+fn vc_ecdh(t) =
+    let k0 = vc_h(t, "private") in let k = (if count(k0) > 32 then slice(k0, count(k0) - 32, count(k0)) else lcs_zeros(32 - count(k0)) + k0) in
+    let p = vc_h(t, "public") in
+    let s = lcs_p256_shared(k, p) in
+    if count(p) == 33 then "skip: a compressed point" else if s.ok != 1 then vc_w(t, false) else if s.secret != vc_h(t, "shared") then "another secret" else vc_w(t, true)
+fn vc_kem(g, t) =
+    let bits = toint(slice(vc_s(g, "parameterSet"), 7, 11)) in
+    let seed = vc_h(t, "seed") in
+    if count(seed) != 64 then vc_w(t, false)
+    else
+        let k = mlkem_keygen_from(bits, seed) in
+        let d = mlkem_decaps(bits, k.dk, vc_h(t, "c")) in
+        if not d.ok then vc_w(t, false) else if json_has(t, "ek") and vc_s(t, "ek") != "" and k.ek != vc_h(t, "ek") then "another public key" else if d.key != vc_h(t, "K") then "another key" else vc_w(t, true)
+fn vc_dsa(alg: str, g, t) =
+    let p = toint(slice(alg, 7, 9)) in
+    let took = mldsa_verify(p, vc_h(g, "publicKey"), vc_h(t, "msg"), vc_h(t, "ctx"), vc_h(t, "sig")) in
+    vc_w(t, took)
+fn vc_dsa_sign(alg: str, g, t) =
+    let p = toint(slice(alg, 7, 9)) in let k = mldsa_from_seed(p, vc_h(g, "privateSeed")) in
+    if not k.ok then vc_w(t, false)
+    else if vc_s(t, "msg") == "" and vc_s(t, "mu") != "" and vc_s(t, "comment") != "" and not json_has(t, "msg") then "skip: the digest given in the place of the message"
+    else
+        let rnd = (if vc_s(t, "rnd") == "" then lcs_zeros(32) else vc_h(t, "rnd")) in
+        let s = mldsa_sign_with(p, k.sk, vc_h(t, "msg"), vc_h(t, "ctx"), rnd) in
+        if s == "" then vc_w(t, false) else if vc_s(t, "result") == "valid" and s != vc_h(t, "sig") then "another signature" else vc_w(t, true)
+fn vc_wyche(alg: str, g, t) =
+    if alg == "AES-GCM" then vc_aead(g, t, false)
+    else if alg == "CHACHA20-POLY1305" then vc_aead(g, t, true)
+    else if alg == "XDH" then (let s = lcs_x25519_shared(vc_h(t, "private"), vc_h(t, "public")) in if vc_h(t, "shared") == lcs_zeros(32) then vc_is(s.ok == 0) else vc_is(s.ok == 1 and s.secret == vc_h(t, "shared")))
+    else if alg == "EDDSA" then vc_w(t, lcs_ed25519_verify(vc_h(json_get(g, "publicKey"), "pk"), vc_h(t, "msg"), vc_h(t, "sig")) == 1)
+    else if alg == "ECDSA" then vc_ecdsa(g, t)
+    else if alg == "ECDH" then (if vc_s(g, "encoding") == "ecpoint" then vc_ecdh(t) else "skip: the key as a SubjectPublicKeyInfo")
+    else if alg == "RSASSA-PKCS1-v1_5" then vc_rsa(g, t, false)
+    else if alg == "RSASSA-PSS" then vc_rsa(g, t, true)
+    else if slice(alg, 0, 7) == "HMACSHA" then (let m = slice(hmac_raw("sha" + slice(alg, 7, count(alg)), vc_h(t, "key"), vc_h(t, "msg")), 0, vc_i(g, "tagSize") / 8) in vc_w(t, m == vc_h(t, "tag")))
+    else if alg == "HKDF-SHA-256" then (let n = vc_i(t, "size") in if n > 255 * 32 then vc_w(t, false) else vc_w(t, lcs_l2s(lct_hkdf(lcs_s2l(vc_h(t, "salt")), lcs_s2l(vc_h(t, "ikm")), lcs_s2l(vc_h(t, "info")), n)) == vc_h(t, "okm")))
+    else if alg == "PBKDF2-HMACSHA256" then (if vc_i(t, "iterationCount") > 100000 then "skip: more than 100000 turns" else vc_w(t, pbkdf2_sha256(vc_h(t, "password"), vc_h(t, "salt"), vc_i(t, "iterationCount"), vc_i(t, "dkLen")) == vc_s(t, "dk")))
+    else if alg == "AES-CBC-PKCS5" then vc_cbc(g, t)
+    else if alg == "ML-KEM" then vc_kem(g, t)
+    else if vc_s(g, "type") == "MlDsaVerify" then vc_dsa(alg, g, t)
+    else if vc_s(g, "type") == "MlDsaSign" then vc_dsa_sign(alg, g, t)
+    else "skip: " + alg + " is not in the library"
+## the padding is of who calls (`lcs_aes_cbc_*` take whole blocks): a text that is valid seals to the bytes and comes back
+fn vc_cbc(g, t) =
+    let k = vc_h(t, "key") in let m = vc_h(t, "msg") in let n = 16 - count(m) % 16 in let pad = m + vc_rep(chr(n), n) in
+    if vc_i(g, "keySize") == 192 then "skip: AES-192" else if vc_s(t, "result") != "valid" then "skip: the padding is looked at by who calls" else vc_is(lcs_aes_cbc_encrypt(k, vc_h(t, "iv"), pad) == vc_h(t, "ct") and lcs_aes_cbc_decrypt(k, vc_h(t, "iv"), vc_h(t, "ct")) == pad)
+fn vc_rep(c: str, n: int) -> str = if n == 0 then "" else c + vc_rep(c, n - 1)
+## --- ACVP ---
+fn vc_sha(name: str, m: str) = if name == "SHA3-256" then sha3_256(m) else if name == "SHA2-256" then sha256(m) else if name == "SHA2-384" then sha384(m) else sha512(m)
+fn vc_acvp(alg: str, mode: str, g, t) =
+    let ty = vc_s(g, "testType") in
+    if slice(alg, 0, 3) == "SHA" then
+        if ty != "AFT" and ty != "VOT" then "skip: a chain (MCT) or a very long message (LDT)"
+        else if vc_i(t, "len") % 8 != 0 or alg == "SHAKE-256" and vc_i(t, "outLen") % 8 != 0 then "skip: a length that is not of whole bytes"
+        else
+            let m = slice(vc_h(t, "msg"), 0, vc_i(t, "len") / 8) in
+            vc_is(lcs_unhex(if alg == "SHAKE-256" then shake256(m, vc_i(t, "outLen") / 8) else vc_sha(alg, m)) == vc_h(t, "md"))
+    else if slice(alg, 0, 9) == "HMAC-SHA2" then (let mac = vc_h(t, "mac") in vc_is(slice(hmac_raw("sha" + slice(alg, 10, 13), vc_h(t, "key"), vc_h(t, "msg")), 0, count(mac)) == mac))
+    else if alg == "ACVP-AES-GCM" then (if vc_i(g, "tagLen") != 128 then "skip: a tag shorter than 128 bits" else if vc_i(g, "ivLen") != 96 then "skip: a nonce that is not of 96 bits" else if vc_i(g, "keyLen") == 192 then "skip: AES-192" else let o = lcs_aes_gcm_open(vc_h(t, "key"), vc_h(t, "iv"), vc_h(t, "aad"), vc_h(t, "ct") + vc_h(t, "tag")) in if json_has(t, "testPassed") and not vc_b(t, "testPassed") then vc_is(o.ok == 0) else vc_is(o.ok == 1 and o.plain == vc_h(t, "pt")))
+    else if alg == "ACVP-AES-CTR" then (if ty != "AFT" then "skip: a test of the counter alone (CTR)" else if vc_i(g, "keyLen") == 192 then "skip: AES-192" else if vc_i(t, "payloadLen") % 8 != 0 then "skip: a length that is not of whole bytes" else vc_is(crypto_aes_ctr(vc_h(t, "key"), vc_h(t, "iv"), vc_h(t, "pt")) == vc_h(t, "ct") and crypto_aes_ctr(vc_h(t, "key"), vc_h(t, "iv"), vc_h(t, "ct")) == vc_h(t, "pt")))
+    else if alg == "ML-KEM" and mode == "keyGen" then (let k = mlkem_keygen_from(vc_set(g), vc_h(t, "d") + vc_h(t, "z")) in vc_is(k.ok and k.ek == vc_h(t, "ek") and k.dk == vc_h(t, "dk")))
+    else if alg == "ML-KEM" then vc_kem_acvp(vc_s(g, "function"), g, t)
+    else if alg == "ML-DSA" and mode == "keyGen" then (let k = mldsa_from_seed(vc_set2(g), vc_h(t, "seed")) in vc_is(k.ok and k.pk == vc_h(t, "pk") and k.sk == vc_h(t, "sk")))
+    else if alg == "ML-DSA" or alg == "SLH-DSA" then vc_dsa_acvp(alg, mode, g, t)
+    else "skip: " + alg + " is not in the library"
+fn vc_set(g) = toint(slice(vc_s(g, "parameterSet"), 7, 11))
+fn vc_set2(g) = toint(slice(vc_s(g, "parameterSet"), 7, 9))
+fn vc_kem_acvp(f: str, g, t) =
+    let b = vc_set(g) in
+    if f == "encapsulation" then (let e = mlkem_encaps_with(b, vc_h(t, "ek"), vc_h(t, "m")) in vc_is(e.ok and e.key == vc_h(t, "k") and e.ct == vc_h(t, "c")))
+    else if f == "decapsulation" then (let d = mlkem_decaps(b, if vc_s(t, "dk") == "" then vc_h(g, "dk") else vc_h(t, "dk"), vc_h(t, "c")) in vc_is(d.ok and d.key == vc_h(t, "k")))
+    else if f == "encapsulationKeyCheck" then (let e = mlkem_encaps_with(b, vc_h(t, "ek"), lcs_zeros(32)) in vc_is(e.ok == vc_b(t, "testPassed")))
+    else (let d = mlkem_decaps(b, vc_h(t, "dk"), lcs_zeros((mlkem_sizes(b)).ct)) in vc_is(d.ok == vc_b(t, "testPassed")))
+fn vc_dsa_acvp(alg: str, mode: str, g, t) =
+    let slh = alg == "SLH-DSA" in
+    let set = vc_s(g, "parameterSet") in let nm = slice(set, 8, count(set)) in
+    if slh and mode == "keyGen" then (let k = slhdsa_keygen_from(nm, vc_h(t, "skSeed") + vc_h(t, "skPrf") + vc_h(t, "pkSeed")) in vc_is(k.ok and k.pk == vc_h(t, "pk") and k.sk == vc_h(t, "sk")))
+    else if vc_s(g, "signatureInterface") != "external" then "skip: the internal interface (no context before the message)"
+    else if vc_s(g, "preHash") != "pure" then "skip: the message as a digest (HashML-DSA, HashSLH-DSA)"
+    else if mode == "sigVer" then vc_is((if slh then slhdsa_verify(nm, vc_h(t, "pk"), vc_h(t, "message"), vc_h(t, "context"), vc_h(t, "signature")) else mldsa_verify(vc_set2(g), vc_h(t, "pk"), vc_h(t, "message"), vc_h(t, "context"), vc_h(t, "signature"))) == vc_b(t, "testPassed"))
+    else if slh then (let sk = vc_h(t, "sk") in let n = count(sk) / 4 in vc_is(slhdsa_sign_with(nm, sk, vc_h(t, "message"), vc_h(t, "context"), if vc_b(g, "deterministic") then slice(sk, 2 * n, 3 * n) else vc_h(t, "additionalRandomness")) == vc_h(t, "signature")))
+    else vc_is(mldsa_sign_with(vc_set2(g), vc_h(t, "sk"), vc_h(t, "message"), vc_h(t, "context"), if vc_b(g, "deterministic") then lcs_zeros(32) else vc_h(t, "rnd")) == vc_h(t, "signature"))
+## --- a file ---
+fn vc_in(xs, w) = match xs
+    Nil        => false
+    Cons(h, t) => h == w or vc_in(t, w)
+fn vc_add(s: VecSum, r: str, id: str) -> VecSum =
+    if r == "" then {s with ran: s.ran + 1}
+    else if slice(r, 0, 6) == "skip: " then (let w = slice(r, 6, count(r)) in {s with skip: s.skip + 1, why: if vc_in(s.why, w) then s.why else Cons(w, s.why)})
+    else {s with ran: s.ran + 1, bad: s.bad + 1, first: if s.first == "" then id + ": " + r else s.first}
+fn vc_tests(ts, g, alg, mode, wy, s: VecSum) -> VecSum = match ts
+    Nil        => s
+    Cons(t, r) => vc_tests(r, g, alg, mode, wy, vc_add(s, if wy then vc_wyche(alg, g, t) else vc_acvp(alg, mode, g, t), "test " + str(vc_i(t, "tcId"))))
+fn vc_items(v, i: int, acc) = if i < 0 then acc else vc_items(v, i - 1, Cons(json_at(v, i), acc))
+fn vc_list(v) = vc_items(v, json_len(v) - 1, Nil)
+fn vc_groups(gs, alg, mode, wy, s: VecSum) -> VecSum = match gs
+    Nil        => s
+    Cons(g, r) => vc_groups(r, alg, mode, wy, vc_tests(vc_list(json_get(g, "tests")), g, alg, mode, wy, s))
+fn vc_file(p: str) -> int =
+    let j = json_parse(fs_read_file(p)) in
+    if not j.ok then (let z = emit("BAD  " + p + ": " + j.err + "\n") in 1)
+    else
+        let v = j.value in
+        let r = vc_groups(vc_list(json_get(v, "testGroups")), vc_s(v, "algorithm"), vc_s(v, "mode"), json_has(v, "numberOfTests") or json_has(v, "schema"), VecSum{ran: 0, bad: 0, skip: 0, why: Nil, first: ""}) in
+        let z = emit((if r.bad == 0 then "ok   " else "BAD  ") + hio_base(p) + ": " + str(r.ran) + " ran, " + str(r.bad) + " wrong" + (if r.first == "" then "" else " (first, " + r.first + ")") + (if r.skip == 0 then "" else "; " + str(r.skip) + " not run: " + str_join(r.why, ", ")) + "\n") in
+        let f = flush() in
+        r.bad
+fn vc_all(d: str, ns, only, n: int) -> int = match ns
+    Nil        => n
+    Cons(h, t) => vc_all(d, t, only, n + (if slice(h, count(h) - 5, count(h)) == ".json" and (count(only) == 0 or vc_in(only, slice(h, 0, count(h) - 5))) then vc_file(d + "/" + h) else 0))
+fn vc_args(i: int) = if i >= os_arg_count() then Nil else Cons(os_arg_at(i), vc_args(i + 1))
+fn vc_main() =
+    let d = os_getenv("LUME_VECTORS") in
+    if d == "" then ctfail("LUME_VECTORS names the folder of the vectors (the head of this file says where they are)\n")
+    else let bad = vc_all(d, hio_sort(hio_entries(d)), vc_args(1), 0) in
+        let z = emit(if bad == 0 then "vectors: every answer is the one expected\n" else "vectors: " + str(bad) + " wrong\n") in let f = flush() in os_exit(if bad == 0 then 0 else 1)
+let zmain = vc_main()

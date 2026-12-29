@@ -17,6 +17,7 @@
 ## another name), the new files are moved in, and the result is checked against the list again; when anything fails the old files
 ## come back. `versions`, `previous` of before, caches and every file that is not of a version are not touched.
 use hostio
+use std/delivery
 use fs_sha256_file
 use deflate
 use text
@@ -232,7 +233,9 @@ fn up_safe_go(s, a, i) =
         else if c == 47 then up_seg_ok(slice(s, a, i)) and up_safe_go(s, i + 1, i + 1)
         else up_safe_go(s, a, i + 1)
 fn up_seg_ok(g) = g != "" and g != "." and g != ".."
-fn up_lists(n) = n == "MANIFEST.sha256" or n == "VERSION.sha256"
+fn up_lists(n) = n == "MANIFEST.sha256" or n == "VERSION.sha256" or n == "MANIFEST.sig"
+## MANIFEST.sig, when the package has one (delivery.src): it signs the list, so the list does not name it
+fn up_sig(d) = if fs_path_exists(d + "/MANIFEST.sig") == 1 then ["MANIFEST.sig"] else Nil
 
 ## --- making it ---
 fn up_copy(to, fs, acc) = match fs
@@ -248,19 +251,32 @@ fn up_copy(to, fs, acc) = match fs
 fn up_is_tgz(p) = up_ends(p, ".tgz") or up_ends(p, ".tar.gz")
 fn up_delivery(f, given) = if given != "" then given else up_chomp(fs_read_file(f + "/DELIVERY.txt"))
 fn up_made_bad(e) = {err: e, n: 0, sha: "", mods: Nil, via: Nil}
-fn up_make(from, out, delivery, level) =
+fn up_make(from, out, delivery, level) = up_make_signed(from, out, delivery, level, "")
+## key: the text of the key that signs the package (delivery.src), "" for none
+fn up_make_signed(from, out, delivery, level, key) =
     let o = up_path(out) in
     if o == "" then up_made_bad("no output named")
     else if fs_path_exists(o) == 1 then up_made_bad(out + " exists already: a package is written to a new name")
     else if up_is_tgz(o) then
         let tree = o + ".tree-" + str(os_getpid()) in
-        let m = up_make_dir(from, tree, delivery) in
+        let m = up_make_dir(from, tree, delivery, key) in
         let r = (if m.err != "" then m else let z = up_tar(tree, o, level) in if z.err != "" then up_made_bad(z.err) else m) in
         let c = hio_remove_tree(tree) in
         let c2 = (if r.err != "" and fs_path_exists(o) == 1 then fs_remove(o) else 1) in
         r
-    else up_make_dir(from, o, delivery)
-fn up_make_dir(from, o, delivery) =
+    else up_make_dir(from, o, delivery, key)
+## writes MANIFEST.sig beside the list of a folder; "" when it is there and holds
+fn up_sign(d: str, key: str) -> str =
+    let list = fs_read_file(d + "/MANIFEST.sha256") in
+    let s = (if list == "" then "" else dlv_sign(list, key)) in
+    if list == "" then "MANIFEST.sha256 not found"
+    else if s == "" then (dlv_open(key)).err
+    else if (dlv_check(list, s)).err != "" then "the signature made does not hold"
+    else if fs_write_sync(d + "/MANIFEST.sig", s) != 1 then "cannot write MANIFEST.sig"
+    else ""
+## who signed the installation in a folder: the name of the key, "" when nobody did
+fn up_signer(d: str) = if fs_path_exists(d + "/MANIFEST.sig") != 1 then DlvSigned{err: "", key: ""} else dlv_check(fs_read_file(d + "/MANIFEST.sha256"), fs_read_file(d + "/MANIFEST.sig"))
+fn up_make_dir(from, o, delivery, key) =
     let f = up_path(from) in
     let p = up_plan(from) in
     let dl = up_delivery(f, delivery) in
@@ -278,6 +294,7 @@ fn up_make_dir(from, o, delivery) =
             let text = up_text(Cons(up_line(fs_sha256_file(o + "/DELIVERY.txt"), "DELIVERY.txt"), plines)) in
             if pt.err != "" then (let z = hio_remove_tree(o) in up_made_bad(pt.err))
             else if fs_write_sync(o + "/MANIFEST.sha256", text) != 1 or fs_write_sync(o + "/VERSION.sha256", text) != 1 then (let z = hio_remove_tree(o) in up_made_bad("cannot write the lists"))
+            else if key != "" and up_sign(o, key) != "" then (let z = hio_remove_tree(o) in up_made_bad("the package could not be signed: " + (dlv_open(key)).err))
             else
                 let v = up_verify(o) in
                 if v.err != "" then (let z = hio_remove_tree(o) in up_made_bad("the package made is not whole: " + v.err))
@@ -352,8 +369,8 @@ fn up_tar(tree, o, level) =
     if e.err != "" then up_bad(e.err)
     else if fs_write_sync(o, "") != 1 then up_bad("cannot write " + o)
     else
-        let r = up_tar_go(tree, o, up_cat(hio_sort(up_rels(e.names, Nil)), ["MANIFEST.sha256", "VERSION.sha256"]), strb_new(), if level < 1 then 1 else if level > 9 then 9 else level) in
-        if r != "" then up_bad(r) else {err: "", n: up_len(e.names, 0) + 2}
+        let r = up_tar_go(tree, o, up_cat(hio_sort(up_rels(e.names, Nil)), up_cat(["MANIFEST.sha256", "VERSION.sha256"], up_sig(tree))), strb_new(), if level < 1 then 1 else if level > 9 then 9 else level) in
+        if r != "" then up_bad(r) else {err: "", n: up_len(e.names, 0) + 2 + up_len(up_sig(tree), 0)}
 
 ## reading: the state of the tar between two pieces. mode 0 a header is next, 1 the bytes of a file, 2 bytes to pass over,
 ## 3 the bytes of a long name (GNU `L`) or of the fields of the next file (pax `x`)
@@ -437,7 +454,7 @@ fn up_system(dir) =
     let b = fs_read_byte(p, 1) in
     if a == 77 and b == 90 then "windows" else if a == 127 and b == 69 then "linux" else if a == 207 and b == 250 then "macos" else "unknown"
 ## what belongs to a version in an installation: these names of its first level, the tools of bin and build/bin, and the two lists
-fn up_top() = ["bin", "compiler", "stdlib", "skills", "scripts", "bootstrap", "docs", "examples", "formal", "evolve", "lume", "lume.exe", "VERSION", "DELIVERY.txt", "MANIFEST.sha256", "VERSION.sha256"]
+fn up_top() = ["bin", "compiler", "stdlib", "skills", "scripts", "bootstrap", "docs", "examples", "formal", "evolve", "lume", "lume.exe", "VERSION", "DELIVERY.txt", "MANIFEST.sha256", "MANIFEST.sig", "VERSION.sha256"]
 fn up_tool_file(n) = str_find(n, ".old-", 0) < 0 and (up_ends(n, ".exe") or not up_has(n, 46, 0) or n == up_parity_name() or up_ends(n, ".bundled.src") and up_in(up_bundles(), slice(n, 0, count(n) - 12)))
 fn up_old_walk(dir, rel, names, tools, acc) = match names
     Nil        => acc
@@ -494,7 +511,9 @@ fn up_hold(prefix) =
 fn up_free(prefix) = if os_getenv("LUME_INSTALL_HELD") != "" then 1 else iu_free(prefix)
 fn up_inst_bad(e) = {err: e, n: 0, sha: "", previous: "", delivery: ""}
 fn up_inst_ok(prefix, n, previous) = {err: "", n: n, sha: fs_sha256_file(prefix + "/MANIFEST.sha256"), previous: previous, delivery: up_chomp(fs_read_file(prefix + "/DELIVERY.txt"))}
-fn up_install(pkg, prefix) =
+fn up_install(pkg, prefix) = up_install_as(pkg, prefix, false)
+## unsigned: a package with no signature, or of another key, may take the place of a signed installation
+fn up_install_as(pkg, prefix, unsigned) =
     let p = up_path(prefix) in
     let k = up_path(pkg) in
     let stage = p + ".new-" + str(os_getpid()) in
@@ -508,8 +527,11 @@ fn up_install(pkg, prefix) =
     else
         let u = (if hio_is_dir(k) then (if hio_copy_tree(k, stage) == 1 then {err: "", n: 1} else up_bad("cannot copy the package to " + stage)) else up_unpack(k, stage)) in
         let v = (if u.err != "" then u else up_verify(stage)) in
+        let who = up_signer(p) in
+        let may = (if v.err != "" then "" else dlv_may(who.key, fs_read_file(stage + "/MANIFEST.sha256"), fs_read_file(stage + "/MANIFEST.sig"), unsigned)) in
         let sys = (if v.err != "" then "" else up_system(stage)) in
         if v.err != "" then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: " + v.err))
+        else if may != "" then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: " + may))
         else if sys != os_platform() then (let z = hio_remove_tree(stage) in up_inst_bad("nothing was changed: the tools of the package are of " + sys + ", this system is " + os_platform()))
         else if fs_path_exists(p) != 1 or hio_entries(p) == Nil then
             (let z = (if fs_path_exists(p) == 1 then fs_rmdir(p) else 1) in
@@ -520,7 +542,7 @@ fn up_install(pkg, prefix) =
             else let r = up_swap(p, stage, v.n) in let f = up_free(p) in let z = hio_remove_tree(stage) in r
 fn up_swap(p, stage, n) =
     let prev = p + "/previous" in
-    let news = up_cat(hio_sort(up_rels((up_entries(stage)).names, Nil)), ["VERSION.sha256", "MANIFEST.sha256"]) in
+    let news = up_cat(hio_sort(up_rels((up_entries(stage)).names, Nil)), up_cat(up_sig(stage), ["VERSION.sha256", "MANIFEST.sha256"])) in
     let olds = up_old_files(p) in
     let c = (if hio_remove_tree(prev) == 1 then 1 else up_gone(prev)) in
     if c != 1 or fs_path_exists(prev) == 1 then up_inst_bad("nothing was changed: cannot clear " + prev)
@@ -621,6 +643,25 @@ fn test_up_unpack_refuses_names_outside() =
     m == 1 and w == 1 and u.err != "" and evil == 0 and u2.err != ""
 fn up_t_sys() = if os_platform() == "windows" then "MZ" else if os_platform() == "macos" then chr(207) + chr(250) else chr(127) + "E"
 fn up_t_tree_sys(d, mark) = up_t_tree(d, "") and fs_write_sync(d + "/build/bin/lumec", up_t_sys() + mark) == 1 and fs_write_sync(d + "/bin/lumec", up_t_sys() + mark) == 1 and fs_write_sync(d + "/DELIVERY.txt", mark + "\n") == 1
+## a signed installation takes a package signed by its key, and no other unless the user says so (ledger 1011)
+fn test_up_a_signed_installation() =
+    let d = up_t_dir("sg") in
+    let ka = dlv_t_key("a") in
+    let m = up_t_tree_sys(d + "/v1", "one") and up_t_tree_sys(d + "/v2", "two") in
+    let a = up_make_signed(d + "/v1", d + "/p1.tgz", "", 1, ka) in
+    let b = up_make(d + "/v2", d + "/p2", "", 1) in
+    let c = up_make_signed(d + "/v2", d + "/p3.tgz", "", 1, ka) in
+    let e = up_make_signed(d + "/v2", d + "/p4", "", 1, dlv_t_key("b")) in
+    let i1 = up_install(d + "/p1.tgz", d + "/inst") in
+    let who = up_signer(d + "/inst") in
+    let i2 = up_install(d + "/p2", d + "/inst") in
+    let i3 = up_install(d + "/p4", d + "/inst") in
+    let i4 = up_install(d + "/p3.tgz", d + "/inst") in
+    let who4 = up_signer(d + "/inst") in
+    let i5 = up_install_as(d + "/p2", d + "/inst", true) in
+    let who5 = up_signer(d + "/inst") in
+    let z = hio_remove_tree(d) in
+    m and a.err == "" and b.err == "" and c.err == "" and e.err == "" and i1.err == "" and who.err == "" and who.key != "" and str_find(i2.err, "no signature", 0) > 0 and str_find(i3.err, "another key", 0) > 0 and i4.err == "" and who4.key == who.key and i5.err == "" and who5.key == "" and who5.err == ""
 ## a new place gets the tree; an installation gets the new version, keeps the old one whole in previous and keeps what is not of a version;
 ## a package of another system and a package with a changed file change nothing, and a checkout of the repository is never taken for an installation
 fn test_up_install_puts_in_place_and_keeps_the_old() =
