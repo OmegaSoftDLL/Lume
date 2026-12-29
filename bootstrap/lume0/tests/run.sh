@@ -1295,7 +1295,7 @@ PY
     LUME_BIN_DIR="$ntmp" ../../lume prove "$ntmp/sb_c2.src" >"$ntmp/sb_c2.json" 2>/dev/null || true
     if [ "$sbc1" = 3 ] && [ ! -s "$ntmp/sb_c1.s" ] && grep -q "\[V0001\]" "$ntmp/sb_c1.err" && grep -q "x = 11 (result = -1)" "$ntmp/sb_c1.err" && grep -q '"status":"refuted"' "$ntmp/sb_c1.json" && grep -q '"counterexample":"x = 11 (result = -1)"' "$ntmp/sb_c1.json" && ! grep -q '"status":"proven"' "$ntmp/sb_c1.json" && [ "$sbc2" = 3 ] && [ ! -s "$ntmp/sb_c2.s" ] && grep -q "\[V0001\]" "$ntmp/sb_c2.err" && grep -q "x = 1000000 (result = 0)" "$ntmp/sb_c2.err" && grep -q '"status":"refuted"' "$ntmp/sb_c2.json" && grep -q '"counterexample":"x = 1000000 (result = 0)"' "$ntmp/sb_c2.json" && ! grep -q '"status":"proven"' "$ntmp/sb_c2.json"; then ok "inflection Stage B (#173 cases 1 & 2): v0 breaker (10 - x >= 0) and far-from-samples (x - 1000000 != 0) are refuted at compile time with exact counterexamples"; else bad "inflection Stage B (#173 cases 1 & 2): off-sample linear refutation"; cat "$ntmp/sb_c1.err" "$ntmp/sb_c1.json" "$ntmp/sb_c2.err" "$ntmp/sb_c2.json" 2>/dev/null; fi
     # Case 4 (out-of-fragment nonlinear contract keeps runtime guard and traps if violated at runtime):
-    printf 'fn sq_bad(x: int) -> int requires x >= 0 ensures result < 100 = x * x\nprint sq_bad(20)\n' >"$ntmp/v_off.src"
+    printf 'fn sq_bad(x: int) -> int requires x >= 0 ensures result != 1522756 = x * x\nprint sq_bad(1234)\n' >"$ntmp/v_off.src"
     "$ntmp/lc" <"$ntmp/v_off.src" >"$ntmp/v_off.s" 2>"$ntmp/v_off.err"
     if [ -s "$ntmp/v_off.s" ]; then "$ntmp/lasm" <"$ntmp/v_off.s" >"$ntmp/v_off.elf" 2>/dev/null; chmod +x "$ntmp/v_off.elf"; fi
     "$ntmp/v_off.elf" >"$ntmp/v_off.out" 2>"$ntmp/v_off.rterr"; v_off_rc=$?
@@ -1571,7 +1571,7 @@ EOF
     # (no print here: a library runs its top level at its first call, and the text would come before that of the host)
     cat >"$ntmp/ffi_91/lume_lib.src" <<'EOF'
 @export("C")
-pub fn lume_clamp_add(x: int, hi: int, bonus: int) -> int requires hi >= 0 ensures result >= bonus = let c = if x > hi then hi else x in c + bonus
+pub fn lume_clamp_add(x: int, hi: int, bonus: int) -> int requires x >= 0 and hi >= 0 ensures result >= bonus = let c = if x > hi then hi else x in c + bonus
 EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/lume_lib.src" -o "$ntmp/ffi_91/liblumecore.a" 2>"$ntmp/ffi_91/exp.err" || true
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/lume_lib.src" -o "$ntmp/ffi_91/liblumecore.so" 2>>"$ntmp/ffi_91/exp.err" || true
