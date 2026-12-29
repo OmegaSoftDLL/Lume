@@ -1968,7 +1968,8 @@ A constructor (`Some`, `Saved`) and a type follow 5 and 6, and `m.Saved(..)` nam
                   `--protect max` P33 Anti-REA `XOR 0xB2 = 178`, `PYXH` MBA prologue, and `.lsym` vault)
 - Mobile/Store:   `aarch64-android-elf`, `aarch64-ios-macho`
 - Bare-Metal/OS:  `x86_64-uefi-pe`, `x86_64-none-raw`, `x86_64-none-mbr`, `x86_64-none-ihex`
-- Web/Bytecode:   `wasm32-wasi` (with `@wasm-sandbox` `[I0275]`), `lumb`, `wasm32-web-dom` (the whole
+- Web/Bytecode:   `wasm32-wasi` (with `@wasm-sandbox` `[I0275]`), `lumb` (the whole
+                  language on a machine written in Lume, nothing installed), `wasm32-web-dom` (the whole
                   language in a page: `lume manual web`)
 - GPU/Accelerators: `nvptx64-nvidia-cuda` (PTX 8.0), `spirv64-vulkan-compute` (SPIR-V 1.6)
 - Silicon/Hardware: `verilog-rtl` (IEEE 1364), `vhdl-rtl` (IEEE 1076)
@@ -2527,8 +2528,12 @@ of the class, then the methods by their place in the interface.
                                          `unsafe`) and is outside of one, in the sources of the folders given (the
                                          current one by default); the number is printed for each file. --check changes
                                          nothing (status 1 when a source would change). Review each line it changed
-  lume run <file.lumb>                   Run a bytecode file made by `lume build -o X.lumb`; a contract that does not
-                                         hold ends with status 3, a file that cannot be read is [T0902]
+  lume run <file.lumb> [args]            Run a bytecode file made by `lume build -o X.lumb`, the whole language: the same
+                                         file runs on every system, on the machine of std/wasmrun, with nothing
+                                         installed. The program has its arguments, the clocks, random bytes and the
+                                         three streams; no file and no network. A contract that does not hold ends
+                                         with status 3, a file that cannot be read is [T0902]. The code inside is
+                                         the one of wasm32-wasi: comparing the two compares the machines only
   lume expand <source.src>               The program after its macros, its `when` and its `comptime` blocks (`--target <target>`)
   lume audit unsafe <source.src> [--all] [--json] [--deny]  Every line of the program with unsafe code (`unsafe`, `asm`,
                                          functions of C, calls of the system, addresses, the chameleon, memory at an
@@ -2596,7 +2601,8 @@ of the class, then the methods by their place in the interface.
                                          the standard library are not scanned, and a package under lume_modules is told only.
                                          What the two characters write depends on the rest of the text, so the program is refused
                                          (status 3). LUME_W0006=warn, or `braces = "warn"` under `[check]` in lume.toml, makes it a
-                                         warning as it was before 2026.52.9; `off` says nothing.
+                                         warning as it was before 2026.52.9; `off` says nothing. With one `{` open before it
+                                         (`"{ }}"`) the two write TWO: a warning in this version, refused from the next on.
   lume check --undecided <src.src>       [W0007], only here: each place where a value goes to a declared type
                                          (a parameter, a result) and the check could not tell the type of the
                                          value (an item of a list, a parameter without a type). A wrong value

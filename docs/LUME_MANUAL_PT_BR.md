@@ -1961,7 +1961,8 @@ Um construtor (`Some`, `Saved`) e um tipo seguem 5 e 6, e `m.Saved(..)` nomeia u
                     `--protect max` P33 Anti-REA `XOR 0xB2 = 178`, prologo `PYXH` MBA e cofre `.lsym`)
 - Mobile (Lojas):   `aarch64-android-elf`, `aarch64-ios-macho`
 - Bare-Metal / SO:  `x86_64-uefi-pe`, `x86_64-none-raw`, `x86_64-none-mbr`, `x86_64-none-ihex`
-- Web / Bytecode:   `wasm32-wasi` (com `@wasm-sandbox` `[I0275]`), `lumb`, `wasm32-web-dom` (a
+- Web / Bytecode:   `wasm32-wasi` (com `@wasm-sandbox` `[I0275]`), `lumb` (a
+                    linguagem inteira numa maquina escrita em Lume, sem nada instalado), `wasm32-web-dom` (a
                     linguagem inteira numa pagina: `lume manual --pt web`)
 - GPUs / IA:        `nvptx64-nvidia-cuda` (CUDA PTX 8.0), `spirv64-vulkan-compute` (SPIR-V 1.6)
 - Silicio / FPGA:   `verilog-rtl` (IEEE 1364), `vhdl-rtl` (IEEE 1076)
@@ -2524,8 +2525,12 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          `unsafe`) e esta fora de um, nos fontes das pastas dadas (a atual por padrao); o
                                          numero e mostrado para cada arquivo. --check nao muda nada (status 1 quando um
                                          fonte mudaria). Revise cada linha que ele mudou
-  lume run <arquivo.lumb>                Executa um arquivo de bytecode feito por `lume build -o X.lumb`; um contrato que
-                                         nao vale termina com status 3, um arquivo que nao se le e [T0902]
+  lume run <arquivo.lumb> [args]         Executa um arquivo de bytecode feito por `lume build -o X.lumb`, a linguagem
+                                         inteira: o mesmo arquivo roda em todo sistema, na maquina de std/wasmrun, sem
+                                         nada instalado. O programa tem os argumentos, os relogios, bytes aleatorios e
+                                         os tres canais; nenhum arquivo e nenhuma rede. Um contrato que nao vale
+                                         termina com status 3, um arquivo que nao se le e [T0902]. O codigo dentro e o
+                                         de wasm32-wasi: comparar os dois compara so as maquinas
   lume expand <fonte.src>                O programa depois das macros, dos `when` e dos blocos `comptime` (`--target <alvo>`)
   lume audit unsafe <fonte.src> [--all] [--json] [--deny]  Cada linha do programa com codigo nao seguro (`unsafe`,
                                          `asm`, funcoes de C, chamadas do sistema, enderecos, o camaleao, memoria num
@@ -2593,7 +2598,8 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          da biblioteca padrao nao sao varridos, e um pacote em lume_modules so e avisado.
                                          O que os dois caracteres escrevem depende do resto do texto, por isso o programa e recusado
                                          (status 3). LUME_W0006=warn, ou `braces = "warn"` em `[check]` no lume.toml, volta a ser
-                                         aviso como era antes da 2026.52.9; `off` nao diz nada.
+                                         aviso como era antes da 2026.52.9; `off` nao diz nada. Com um `{` aberto antes
+                                         (`"{ }}"`) os dois escrevem DUAS: aviso nesta versao, recusa a partir da proxima.
   lume check --undecided <src.src>       [W0007], so aqui: cada lugar onde um valor vai para um tipo declarado
                                          (um parametro, um resultado) e o check nao soube o tipo do valor (um
                                          item de lista, um parametro sem tipo). Um valor errado ali so aparece
