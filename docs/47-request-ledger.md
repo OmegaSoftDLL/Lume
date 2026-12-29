@@ -1338,4 +1338,8 @@ thing: E6 is 490, "Lean in the battery" is 502, "the code of lcert" is 503, "not
 | 1115 | 1 | Found by 1015: the value of `s.spawn f()` has no type, so `t + 1` with a task that was not awaited passes `lume check` and stops when it runs (`arithmetic needs integers`). A task is a type of its own, with the type of what it gives | open |
 | 1116 | 1 | Found by 1015: std/regex took 1.1 microseconds a byte to find the dates of a text | done, 2026.52.9: 0.14; 6000 random patterns answer as before |
 | 1117 | 1 | Found by 1013: `ecdsa_verify` of std/tlspki took a signature that is not strict DER (20 vectors of Wycheproof) | done, 2026.52.9: tlspki_ok test_a_signature_has_one_form |
+| 1118 | 1 | LumeForge 52, 2026-12-29: `lume new client` writes a client that cannot be used in a page (`wasm32-web-dom`): it stands on a socket. A form for the page, whose functions give a command and answer with a message | open |
+| 1119 | 1 | LumeForge 53, 2026-12-29: `lume prove`: a promise false for every text, or about a `@model` of a record, is left `runtime_checked` with no counterexample, where the opposite promise is proven | open |
+| 1120 | 1 | LumeForge 54, 2026-12-29: what `web_passkey_create` gives (the attestation object) goes to no function of std/webauthn; the CBOR reader is not found by `lume manual ai for cbor` | open |
+| 1121 | 1 | LumeForge 55, 2026-12-29: a page of std/web has no test: `lume test --target=wasm32-web-dom` runs in Node, its help says in a browser | open |
 <!-- {% endraw %} -->
