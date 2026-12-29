@@ -36,13 +36,16 @@ use h2wire
 use deflate
 use text
 ## the shapes of what this module takes and answers
-@shape type Http2Answer = {ok: int, err: str, conn: any, status: int, headers: [any], data: str, trailers: [any]}
-@shape type GrpcReceived = {got: int, data: any, st: any}
+@shape type GrpcHeader = {k: str, v: str}
+@shape type Http2Conn = {ok: int, err: str, tr: any, buf: str, hp: any, swin: int, iws: int, maxf: int, next: int, host: str, scheme: str}
+@shape type Http2Answer = {ok: int, err: str, conn: Http2Conn, status: int, headers: [GrpcHeader], data: str, trailers: [GrpcHeader]}
+@shape type GrpcReceived = {got: int, data: str, st: GrpcStream}
 @shape type GrpcStream = {c: any, r: any, w: any, front: [any], held: any, gz: int, shut: any, till: any, code: int, err: str}
-@shape type GrpcAnswer = {ok: int, err: str, conn: any, status: int, message: str, data: any, messages: [any], headers: any, trailers: any}
-@shape type PbFields = {ok: any, fields: any}
-@shape type GrpcSent = {ok: any, err: any, st: any}
-@shape type GrpcOpened = {ok: any, err: any, conn: any}
+@shape type GrpcAnswer = {ok: int, err: str, conn: Http2Conn, status: int, message: str, data: str, messages: [str], headers: [GrpcHeader], trailers: [GrpcHeader]}
+@shape type PbField = {num: int, wire: int, n: int, s: str}
+@shape type PbFields = {ok: int, fields: [PbField]}
+@shape type GrpcSent = {ok: int, err: str, st: GrpcStream}
+@shape type GrpcOpened = {ok: int, err: str, conn: Http2Conn}
 
 ## --- HTTP/2 (RFC 9113): one connection, one request at a time ---------------------------------------------------------
 ## conn: {ok, err, tr, buf, hp, swin, iws, maxf, next, host, scheme}
@@ -273,7 +276,7 @@ fn h2_open_tcp(u, ms) -> GrpcOpened =
         let a = epoll_add(ep, fd, 1, 1) in
         let c = h2_start({kind: "tcp", c: buf_new(0), fd: fd, ep: ep}, u.auth, "http") in
         {ok: c.ok, err: c.err, conn: c}
-fn http2_open(url: str, ms) -> GrpcOpened =
+fn http2_open(url: str, ms: int) -> GrpcOpened =
     let u = h2_url(url) in
     if u.ok != 1 or u.port < 1 or u.port > 65535 then
         {ok: 0, err: "not an http:// or https:// address: " + url, conn: h2_none("not an http:// or https:// address: " + url)}
@@ -281,27 +284,27 @@ fn http2_open(url: str, ms) -> GrpcOpened =
         h2_open_tls(u, ms)
     else
         h2_open_tcp(u, ms)
-fn http2_request(conn, method, path: str, hs, body: str, ms) -> Http2Answer = h2_exchange(conn, Cons({k: ":method", v: method}, Cons({k: ":scheme", v: conn.scheme}, Cons({k: ":path", v: (if path == "" then "/" else path)}, Cons({k: ":authority", v: conn.host}, hs)))), body, ms)
-fn http2_header(resp, name: str) = h2_header(resp.headers, h2_lower(name, 0, ""))
-fn http2_close(conn) = if conn.tr.kind == "" then 0 else let s = (if conn.ok == 1 then h2_tr_send(conn.tr, h2_frame_bytes(7, 0, 0, h2_u32(0) + h2_u32(0))) else 0) in let z = h2_tr_close(conn.tr) in 1
+fn http2_request(conn: Http2Conn, method: str, path: str, hs: [GrpcHeader], body: str, ms: int) -> Http2Answer = h2_exchange(conn, Cons({k: ":method", v: method}, Cons({k: ":scheme", v: conn.scheme}, Cons({k: ":path", v: (if path == "" then "/" else path)}, Cons({k: ":authority", v: conn.host}, hs)))), body, ms)
+fn http2_header(resp: Http2Answer, name: str) -> str = h2_header(resp.headers, h2_lower(name, 0, ""))
+fn http2_close(conn: Http2Conn) = if conn.tr.kind == "" then 0 else let s = (if conn.ok == 1 then h2_tr_send(conn.tr, h2_frame_bytes(7, 0, 0, h2_u32(0) + h2_u32(0))) else 0) in let z = h2_tr_close(conn.tr) in 1
 
 ## --- Protocol Buffers: the wire format ----------------------------------------------------------------------------------
 fn pb_varint_u(v, k: int) -> str = if k >= 9 then h2_b(1) else h2_b(128 + v % 128) + pb_varint_u(v / 128, k + 1)
 ## a negative number is the 64-bit two's complement: ten bytes
 fn pb_varint(v: int) -> str = if v < 0 then pb_varint_u((v + 9223372036854775807) + 1, 0) else if v < 128 then h2_b(v) else h2_b(128 + v % 128) + pb_varint(v / 128)
 fn pb_tag(field, wire: int) -> str = pb_varint(field * 8 + wire)
-fn pb_int(field, v: int) -> str = pb_tag(field, 0) + pb_varint(v)
-fn pb_bool(field, v: bool) -> str = pb_int(field, (if v then 1 else 0))
+fn pb_int(field: int, v: int) -> str = pb_tag(field, 0) + pb_varint(v)
+fn pb_bool(field: int, v: bool) -> str = pb_int(field, (if v then 1 else 0))
 ## zigzag of m with the sign bit low, written 7 bits at a time so that 2 * m never has to fit in 63 bits
 fn pb_varint_zz(m, low) -> str = let g = (m % 64) * 2 + low in let rest = m / 64 in if rest == 0 then h2_b(g) else h2_b(128 + g) + pb_varint(rest)
-fn pb_sint(field, v) = pb_tag(field, 0) + (if v >= 0 then pb_varint_zz(v, 0) else pb_varint_zz(0 - (v + 1), 1))
-fn pb_bytes(field, s: str) -> str = pb_tag(field, 2) + pb_varint(count(s)) + s
-fn pb_str(field, s: str) -> str = pb_bytes(field, s)
-fn pb_msg(field, s: str) -> str = pb_bytes(field, s)
+fn pb_sint(field: int, v: int) -> str = pb_tag(field, 0) + (if v >= 0 then pb_varint_zz(v, 0) else pb_varint_zz(0 - (v + 1), 1))
+fn pb_bytes(field: int, s: str) -> str = pb_tag(field, 2) + pb_varint(count(s)) + s
+fn pb_str(field: int, s: str) -> str = pb_bytes(field, s)
+fn pb_msg(field: int, s: str) -> str = pb_bytes(field, s)
 fn pb_le(v: int, n: int) -> str = if n <= 0 then "" else h2_b(bit_and(v, 255)) + pb_le(bit_shr(v, 8), n - 1)
-fn pb_fixed64(field, v: int) -> str = pb_tag(field, 1) + pb_le(v, 8)
-fn pb_fixed32(field, v: int) -> str = pb_tag(field, 5) + pb_le(v, 4)
-fn pb_double(field, x) -> str = pb_fixed64(field, f64_bits(x))
+fn pb_fixed64(field: int, v: int) -> str = pb_tag(field, 1) + pb_le(v, 8)
+fn pb_fixed32(field: int, v: int) -> str = pb_tag(field, 5) + pb_le(v, 4)
+fn pb_double(field: int, x: f64) -> str = pb_fixed64(field, f64_bits(x))
 fn pb_rd_varint(s: str, i: int, acc: int, mult: int, k: int) =
     if i >= count(s) or k >= 10 then
         {ok: 0, v: 0, i: i}
@@ -334,21 +337,21 @@ fn pb_decode_go(s: str, i: int, acc) -> PbFields =
             pb_bad()
 fn pb_decode(s: str) -> PbFields = pb_decode_go(s, 0, Nil)
 ## the last value of a field wins, as the format says; a field that is absent gives the default
-fn pb_get_int(fields, num, default) = match fields
+fn pb_get_int(fields: [PbField], num: int, default: int) -> int = match fields
     Nil        => default
     Cons(h, t) => pb_get_int(t, num, (if h.num == num and h.wire != 2 then h.n else default))
 fn pb_get_last(fields, num, acc) = match fields
     Nil        => acc
     Cons(h, t) => pb_get_last(t, num, (if h.num == num and h.wire == 2 then h.s else acc))
-fn pb_get_bytes(fields, num) = pb_get_last(fields, num, "")
-fn pb_get_all(fields, num) = match fields
+fn pb_get_bytes(fields: [PbField], num: int) -> str = pb_get_last(fields, num, "")
+fn pb_get_all(fields: [PbField], num: int) -> [str] = match fields
     Nil        => Nil
     Cons(h, t) => if h.num == num and h.wire == 2 then Cons(h.s, pb_get_all(t, num)) else pb_get_all(t, num)
 fn pb_unzigzag(n: int) -> int = let m = bit_and(bit_shr(n, 1), 9223372036854775807) in if bit_and(n, 1) == 0 then m else 0 - m - 1
 
 ## --- gRPC over HTTP/2 ------------------------------------------------------------------------------------------------
-fn grpc_open(url: str, ms) -> GrpcOpened = http2_open(url, ms)
-fn grpc_close(conn) = http2_close(conn)
+fn grpc_open(url: str, ms: int) -> GrpcOpened = http2_open(url, ms)
+fn grpc_close(conn: Http2Conn) = http2_close(conn)
 fn grpc_frames(msgs, acc: str) -> str = match msgs
     Nil        => acc
     Cons(m, t) => grpc_frames(t, acc + h2_b(0) + h2_u32(count(m)) + m)
@@ -406,8 +409,8 @@ fn grpc_first(xs) = match xs
 fn grpc_result(ok, err, a, status, message, msgs) -> GrpcAnswer = {ok: ok, err: err, conn: a.conn, status: status, message: message, data: grpc_first(msgs), messages: msgs, headers: a.headers, trailers: a.trailers}
 fn grpc_either(a, name) = if h2_header(a.trailers, name) != "" then h2_header(a.trailers, name) else h2_header(a.headers, name)
 ## path is "/package.Service/Method"; messages are the bytes of each request message; metadata is a list of {k, v}
-fn grpc_call_many(conn, path: str, messages, metadata, ms) -> GrpcAnswer = grpc_send(conn, path, messages, metadata, ms, 0)
-fn grpc_call_many_gzip(conn, path: str, messages, metadata, ms) -> GrpcAnswer = grpc_send(conn, path, messages, metadata, ms, 1)
+fn grpc_call_many(conn: Http2Conn, path: str, messages: [str], metadata: [GrpcHeader], ms: int) -> GrpcAnswer = grpc_send(conn, path, messages, metadata, ms, 0)
+fn grpc_call_many_gzip(conn: Http2Conn, path: str, messages: [str], metadata: [GrpcHeader], ms: int) -> GrpcAnswer = grpc_send(conn, path, messages, metadata, ms, 1)
 ## at most 8 digits (the specification): milliseconds, or seconds when they are too many
 fn grpc_time(ms) -> str = if ms <= 99999999 then str(ms) + "m" else str(h2_min(ms / 1000, 99999999)) + "S"
 fn grpc_heads(metadata, ms, gz) =
@@ -436,14 +439,14 @@ fn grpc_verdict(a, sp) -> GrpcAnswer =
         grpc_result(0, "grpc-status " + st + (if gm == "" then "" else ": " + gm), a, toint(st), gm, sp.msgs)
     else
         grpc_result(1, "", a, 0, gm, sp.msgs)
-fn grpc_call(conn, path: str, message, metadata, ms) -> GrpcAnswer = grpc_call_many(conn, path, Cons(message, Nil), metadata, ms)
-fn grpc_call_gzip(conn, path: str, message, metadata, ms) -> GrpcAnswer = grpc_call_many_gzip(conn, path, Cons(message, Nil), metadata, ms)
+fn grpc_call(conn: Http2Conn, path: str, message: str, metadata: [GrpcHeader], ms: int) -> GrpcAnswer = grpc_call_many(conn, path, Cons(message, Nil), metadata, ms)
+fn grpc_call_gzip(conn: Http2Conn, path: str, message: str, metadata: [GrpcHeader], ms: int) -> GrpcAnswer = grpc_call_many_gzip(conn, path, Cons(message, Nil), metadata, ms)
 
 ## --- a call where both sides speak when they want ------------------------------------------------------------------------
 ## st: {c, r (the request), w (the bytes that come), front (messages to be received, the oldest first), held (bytes in them), gz, shut (1: the last
 ## message was sent), till (when the time is over, in ns), code (-1, or the status this side ended the call with), err}
-fn grpc_stream(conn, path, metadata, ms) -> GrpcStream = gs_open(conn, path, metadata, ms, 0)
-fn grpc_stream_gzip(conn, path, metadata, ms) -> GrpcStream = gs_open(conn, path, metadata, ms, 1)
+fn grpc_stream(conn: Http2Conn, path: str, metadata: [GrpcHeader], ms: int) -> GrpcStream = gs_open(conn, path, metadata, ms, 0)
+fn grpc_stream_gzip(conn: Http2Conn, path: str, metadata: [GrpcHeader], ms: int) -> GrpcStream = gs_open(conn, path, metadata, ms, 1)
 fn gs_open(c0, path, metadata, ms, gz: int) -> GrpcStream =
     let sid = c0.next in
     let ok = c0.ok == 1 and sid <= 2147483000 in
@@ -502,13 +505,13 @@ fn gs_body(st, s: str, i: int) -> GrpcSent =
             let c = st.c in
             let k = h2_tr_send(c.tr, h2_frame_bytes(0, 0, st.r.sid, slice(s, i, i + n))) in
             gs_body({st with c: if k == 1 then h2_conn(c, c.buf, c.hp, c.swin - n, c.iws, c.maxf, c.next) else h2_dead(c, "send failed"), r: {st.r with win: st.r.win - n}}, s, i + n)
-fn grpc_stream_send(st, message) -> GrpcSent = gs_body(gs_over(gs_here(st)), if st.gz == 1 then grpc_frames_gzip([message], "") else grpc_frames([message], ""), 0)
-fn grpc_stream_shut(st) =
+fn grpc_stream_send(st: GrpcStream, message: str) -> GrpcSent = gs_body(gs_over(gs_here(st)), if st.gz == 1 then grpc_frames_gzip([message], "") else grpc_frames([message], ""), 0)
+fn grpc_stream_shut(st: GrpcStream) -> GrpcStream =
     if st.shut == 1 or st.c.ok != 1 or st.r.done == 1 then
         {st with shut: if st.r.done == 1 then st.shut else 1}
     else
         {st with shut: 1, c: if h2_tr_send(st.c.tr, h2_frame_bytes(0, 1, st.r.sid, "")) == 1 then st.c else h2_dead(st.c, "send failed")}
-fn grpc_stream_recv(st, ms) -> GrpcReceived = gs_recv(st, if ms > 9000000000000 then 9223372036854775807 else os_monotonic_ns() + ms * 1000000)
+fn grpc_stream_recv(st: GrpcStream, ms: int) -> GrpcReceived = gs_recv(st, if ms > 9000000000000 then 9223372036854775807 else os_monotonic_ns() + ms * 1000000)
 fn gs_recv(st, till) -> GrpcReceived = match st.front
     Cons(m, t) => {got: 1, data: m, st: gs_give({st with front: t, held: st.held - count(m)})}
     Nil        =>
@@ -520,7 +523,7 @@ fn gs_recv(st, till) -> GrpcReceived = match st.front
             let p = gs_pull(st, h2_min(till, st.till)) in
             let g = gs_over(p.st) in
             if p.got == 0 and g.c.ok == 1 and g.code < 0 then {got: 0, data: "", st: g} else gs_recv(g, till)
-fn grpc_stream_end(st) -> GrpcAnswer = gs_end(grpc_stream_shut(st), Nil, 0)
+fn grpc_stream_end(st: GrpcStream) -> GrpcAnswer = gs_end(grpc_stream_shut(st), Nil, 0)
 fn gs_end(st, acc, n: int) -> GrpcAnswer =
     let a = gs_recv(st, st.till) in
     if a.got == 1 and n + count(a.data) > 268435456 then
@@ -539,4 +542,4 @@ fn gs_result(st, msgs) -> GrpcAnswer =
         grpc_result(0, st.err, {a with conn: st.c}, st.code, "", msgs)
     else
         grpc_verdict(a, if st.w.have > 0 and st.r.reset == 0 then {ok: 0, err: "a message of the answer is cut short", msgs: Nil} else {ok: 1, err: "", msgs: msgs})
-fn grpc_stream_cancel(st) -> GrpcAnswer = gs_result(gs_stop(st, 1, "cancelled"), Nil)
+fn grpc_stream_cancel(st: GrpcStream) -> GrpcAnswer = gs_result(gs_stop(st, 1, "cancelled"), Nil)

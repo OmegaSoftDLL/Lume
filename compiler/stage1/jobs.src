@@ -37,6 +37,12 @@ use pgsql
 use cron
 use supervise
 
+@shape type JobAsk = {name: str, body: str, queue: str, after: int, key: str, tries: int, prio: int}
+@shape type JobsOptions = {url: str, workers: int, queues: str, lease: int, limit: int, grace: int, wait: int, poll: int, keep: int, log: bool}
+@shape type JobAnswer = {ok: int, err: str, dead: int, closed: int, state: str}
+@shape type JobHandler = {kind: str, name: str, run: any, spec: str, zone: str, body: str}
+@shape type JobPut = {ok: int, id: str, err: str}
+@shape type JobTable = {ok: int, rows: [[str]], err: str}
 fn jobs_sql() -> str =
     "create table lume_job (id bigint generated always as identity primary key, queue text not null, name text not null, body text not null, prio int not null, tries int not null, attempt int not null default 0, state text not null default 'ready' check (state in ('ready', 'running', 'done', 'dead')), due timestamptz not null, run_at timestamptz not null, lease_until timestamptz, key text, error text not null default '', made timestamptz not null default now(), ended timestamptz);\n" +
     "create index lume_job_next on lume_job (queue, prio, run_at, id) where state = 'ready';\n" +
@@ -49,16 +55,16 @@ fn jobs_sql() -> str =
     "create index lume_message_next on lume_message (kind, key, id) where not dead;\n" +
     "create index lume_message_order on lume_message (id) where not dead;\n"
 
-fn jobs_new(name, body) = {name: name, body: body, queue: "default", after: 0, key: "", tries: 5, prio: 0}
-fn jobs_options(address) = {url: address, workers: 4, queues: "default", lease: 60, limit: 0, grace: 30, wait: 5, poll: 1000, keep: 604800, log: true}
+fn jobs_new(name: str, body: str) -> JobAsk = {name: name, body: body, queue: "default", after: 0, key: "", tries: 5, prio: 0}
+fn jobs_options(address: str) -> JobsOptions = {url: address, workers: 4, queues: "default", lease: 60, limit: 0, grace: 30, wait: 5, poll: 1000, keep: 604800, log: true}
 fn jb_answer(ok, err, dead, closed, state) = {ok: ok, err: err, dead: dead, closed: closed, state: state}
-fn jobs_ok() = jb_answer(1, "", 0, 0, "")
-fn jobs_fail(why) = jb_answer(0, why, 0, 0, "")
-fn jobs_stop(why) = jb_answer(0, why, 1, 0, "")
-fn jobs_state(s) = jb_answer(1, "", 0, 0, s)
-fn jobs_on(name: str, run) = {kind: "job", name: jb_name(name), run: run, spec: "", zone: "", body: ""}
-fn jobs_actor(kind: str, run) = {kind: "actor", name: jb_name(kind), run: run, spec: "", zone: "", body: ""}
-fn jobs_at(name: str, spec: str, zone: str, body) =
+fn jobs_ok() -> JobAnswer = jb_answer(1, "", 0, 0, "")
+fn jobs_fail(why: str) -> JobAnswer = jb_answer(0, why, 0, 0, "")
+fn jobs_stop(why: str) -> JobAnswer = jb_answer(0, why, 1, 0, "")
+fn jobs_state(s: str) -> JobAnswer = jb_answer(1, "", 0, 0, s)
+fn jobs_on(name: str, run) -> JobHandler = {kind: "job", name: jb_name(name), run: run, spec: "", zone: "", body: ""}
+fn jobs_actor(kind: str, run) -> JobHandler = {kind: "actor", name: jb_name(kind), run: run, spec: "", zone: "", body: ""}
+fn jobs_at(name: str, spec: str, zone: str, body: str) -> JobHandler =
     let c = cron_parse(spec) in
     let z = tz_zone(zone) in
     if not c.ok then
@@ -73,19 +79,19 @@ fn jb_name(s: str) -> str = if jb_word(s, 0) then s else ctfail("jobs: \"" + s +
 
 ## --- what any program may ask -----------------------------------------------------------------------------------------------------------------
 fn jb_one(q) = if q.ok == 1 then {ok: 1, id: (if q.rows == Nil then "" else q.rows[0][0]), err: ""} else {ok: 0, id: "", err: q.err}
-fn jobs_put(db: PgDb, j) =
+fn jobs_put(db: PgDb, j: JobAsk) -> JobPut =
     let n = jb_name(j.name) + jb_name(j.queue) in
     jb_one(pgsql_query(db, "with i as (insert into lume_job (queue, name, body, prio, tries, due, run_at, key) values ($1, $2, $3, $4::int, greatest($5::int, 1), now() + make_interval(secs => $6::int), now() + make_interval(secs => $6::int), nullif($7, '')) on conflict (queue, key) where key is not null and state in ('ready', 'running') do nothing returning id) select id, pg_notify('lume_jobs', '') from i", [j.queue, j.name, j.body, str(j.prio), str(j.tries), str(j.after), j.key]))
-fn jobs_tell(db: PgDb, kind: str, key, body) =
+fn jobs_tell(db: PgDb, kind: str, key: str, body: str) -> JobPut =
     let a = pgsql_query(db, "insert into lume_actor (kind, key) values ($1, $2) on conflict do nothing", [jb_name(kind), key]) in
     if a.ok != 1 then
         {ok: 0, id: "", err: a.err}
     else
         jb_one(pgsql_query(db, "with i as (insert into lume_message (kind, key, body) values ($1, $2, $3) returning id) select id, pg_notify('lume_jobs', '') from i", [kind, key, body]))
 fn jb_table(q) = {ok: q.ok, rows: q.rows, err: q.err}
-fn jobs_count(db: PgDb) = jb_table(pgsql_query(db, "select queue, state, count(*), greatest(0, coalesce(extract(epoch from now() - min(run_at) filter (where state = 'ready'))::bigint, 0)) from lume_job group by queue, state union all select 'actors', case when dead then 'dead' else 'ready' end, count(*), greatest(0, extract(epoch from now() - min(run_at))::bigint) from lume_message group by dead order by 1, 2", Nil))
-fn jobs_dead(db: PgDb, n) = jb_table(pgsql_query(db, "select id::text, queue, name, attempt, error from (select id, queue, name, attempt, error from lume_job where state = 'dead' order by id desc limit $1::int) a union all select 'm' || id, 'actors', kind || ' ' || key, attempt, error from (select * from lume_message where dead order by id desc limit $1::int) b", [str(n)]))
-fn jobs_again(db: PgDb, id: str) =
+fn jobs_count(db: PgDb) -> JobTable = jb_table(pgsql_query(db, "select queue, state, count(*), greatest(0, coalesce(extract(epoch from now() - min(run_at) filter (where state = 'ready'))::bigint, 0)) from lume_job group by queue, state union all select 'actors', case when dead then 'dead' else 'ready' end, count(*), greatest(0, extract(epoch from now() - min(run_at))::bigint) from lume_message group by dead order by 1, 2", Nil))
+fn jobs_dead(db: PgDb, n: int) -> JobTable = jb_table(pgsql_query(db, "select id::text, queue, name, attempt, error from (select id, queue, name, attempt, error from lume_job where state = 'dead' order by id desc limit $1::int) a union all select 'm' || id, 'actors', kind || ' ' || key, attempt, error from (select * from lume_message where dead order by id desc limit $1::int) b", [str(n)]))
+fn jobs_again(db: PgDb, id: str) -> JobPut =
     if at(id, 0) == "m" then
         jb_one(pgsql_query(db, "with u as (update lume_message set dead = false, attempt = 0, run_at = now() where id = $1::bigint and dead returning id) select 'm' || id, pg_notify('lume_jobs', '') from u", [slice(id, 1, count(id))]))
     else
@@ -338,7 +344,7 @@ fn jb_ask(ws) = match ws
 fn jb_endall(ws) = match ws
     Nil        => Nil
     Cons(h, t) => let w = (if h.pid > 0 then jb_end(h, "stopped: the program ended") else h) in Cons(w, jb_endall(t))
-fn jobs_run(o, hs) -> str =
+fn jobs_run(o: JobsOptions, hs: [JobHandler]) -> str =
     let qs = jb_queues(str_split(o.queues, ",")) in
     if o.workers < 1 or o.lease < 1 then
         ctfail("jobs: at least one worker and a lease of one second\n")
