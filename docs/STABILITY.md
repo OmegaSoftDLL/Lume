@@ -18,6 +18,11 @@ Versions are `MAJOR.MINOR.PATCH` (`lume --version`).
   this version".
 - A fix that changes an answer which was wrong (a result that contradicts the reference, the standard a builtin
   implements, or a documented contract) is a defect fix, not a break; it is listed under **Changed**.
+- The one thing that may refuse a program that compiled is a defect the compiler did not see before: a program that stops when it runs, that
+  writes something else than its text says, or that breaks a rule of ownership or of types it was already under. Each new refusal is in
+  [what-may-break.md](what-may-break.md) with its code, an example and the way out. Where the program could still be right, a setting gives the
+  old answer back (`LUME_W0006=warn`, `braces = "warn"` of `lume.toml`), and it stays for all of 1.x. Before a refusal goes out it is tried on the whole
+  repository and on the programs of the projects whose source is at hand, and what it found there is written with it.
 
 ## 2. Deprecation before removal
 

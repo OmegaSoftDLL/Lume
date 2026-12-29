@@ -35,6 +35,8 @@ lume channel set daily 2026.51
 lume channel set stable 2026.51 --linux=l.txt --windows=w.txt
 ```
 
+`lume channel add 1.2.0 --from=FOLDER --no-notes` takes a package that was made before that text was asked for.
+
 `add` asks for a text under `## 2026.51` in [what-may-break.md](what-may-break.md); when nothing is known, that is what it says. It also compares
 the library with the version before: a builtin, or a function that the manual names, that is gone or takes another number of arguments has to be named in that text,
 or the version is refused. `set stable`
