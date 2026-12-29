@@ -1,0 +1,112 @@
+## cbor.src -- CBOR, RFC 8949 (`use std/cbor`): the binary form passkeys, security keys and many devices speak, read and written.
+##
+##   cbor_decode(bytes) -> {ok, v, next}    the first value of a byte string and where it ends; ok 0 when it is not CBOR, when it is cut short, or
+##                                          when it has something this reader does not take (below)
+##   cbor_encode(v) -> str                  the shortest form of each number and length; a map keeps the order it was given
+##   cbor_get(v, name) -> Cbor              the value of a text key of a map; CbNull when the key is not there or v is no map
+##   cbor_get_int(v, n) -> Cbor             the same for a key that is a number (COSE, CTAP)
+##   cbor_bytes(v) -> str                   the bytes of a CbBytes, "" of anything else
+##   cbor_text(v) -> str                    the text of a CbText, "" of anything else
+## A value: CbInt(n), CbBytes(s), CbText(s), CbArr(list), CbMap(list of {k, v}), CbBool(0 / 1), CbNull.
+## Not taken: numbers with a fraction, tags, lengths that are not known in advance, integers of more than 62 bits, more than 16 levels.
+use encoding
+
+type Cbor = enum CbInt(int) | CbBytes(str) | CbText(str) | CbArr([Cbor]) | CbMap([CborPair]) | CbBool(int) | CbNull
+type CborPair = {k: Cbor, v: Cbor}
+type CborRead = {ok: int, v: Cbor, next: int}
+
+## --- CBOR (RFC 8949): integers, byte and text strings, arrays, maps, true / false / null ------------------------------
+fn cb_be(n, k: int, acc: str) -> str = if k <= 0 then acc else cb_be(n / 256, k - 1, chr(n % 256) + acc)
+fn cb_head(major: int, n: int) -> str = let m = major * 32 in if n < 24 then chr(m + n) else if n < 256 then chr(m + 24) + chr(n) else if n < 65536 then chr(m + 25) + cb_be(n, 2, "") else if n < 4294967296 then chr(m + 26) + cb_be(n, 4, "") else chr(m + 27) + cb_be(n, 8, "")
+fn cb_len(xs, n: int) -> int = match xs
+    Nil        => n
+    Cons(h, t) => cb_len(t, n + 1)
+fn cb_enc_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cb_enc_items(t, acc + cbor_encode(h))
+fn cb_enc_pairs(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cb_enc_pairs(t, acc + cbor_encode(h.k) + cbor_encode(h.v))
+fn cbor_encode(v: Cbor) -> str = match v
+    CbInt(n)   => if n >= 0 then cb_head(0, n) else cb_head(1, 0 - 1 - n)
+    CbBytes(s) => cb_head(2, count(s)) + s
+    CbText(s)  => cb_head(3, count(s)) + s
+    CbArr(xs)  => cb_head(4, cb_len(xs, 0)) + cb_enc_items(xs, "")
+    CbMap(xs)  => cb_head(5, cb_len(xs, 0)) + cb_enc_pairs(xs, "")
+    CbBool(b)  => if b == 0 then chr(244) else chr(245)
+    CbNull     => chr(246)
+fn cb_bad() = {ok: 0, v: CbNull, next: 0}
+fn cb_num(s: str, i: int, k: int, acc: int) -> int = if k <= 0 then acc else cb_num(s, i + 1, k - 1, acc * 256 + ord_at(s, i))
+## the argument of a head: {ok, n, next}; indefinite lengths and 64-bit values past 2^62 are refused
+fn cb_arg(s: str, i: int) = let n = count(s) in if i >= n then {ok: 0, n: 0, next: 0} else let a = ord_at(s, i) % 32 in if a < 24 then {ok: 1, n: a, next: i + 1} else if a == 24 and i + 2 <= n then {ok: 1, n: ord_at(s, i + 1), next: i + 2} else if a == 25 and i + 3 <= n then {ok: 1, n: cb_num(s, i + 1, 2, 0), next: i + 3} else if a == 26 and i + 5 <= n then {ok: 1, n: cb_num(s, i + 1, 4, 0), next: i + 5} else if a == 27 and i + 9 <= n and ord_at(s, i + 1) < 64 then {ok: 1, n: cb_num(s, i + 1, 8, 0), next: i + 9} else {ok: 0, n: 0, next: 0}
+fn cb_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cb_rev(t, Cons(h, acc))
+fn cb_dec_items(s: str, i: int, k, depth, acc) = if k <= 0 then {ok: 1, v: CbArr(cb_rev(acc, Nil)), next: i} else let e = cb_dec(s, i, depth) in if e.ok == 0 then cb_bad() else cb_dec_items(s, e.next, k - 1, depth, Cons(e.v, acc))
+fn cb_dec_pairs(s: str, i: int, k, depth, acc) = if k <= 0 then {ok: 1, v: CbMap(cb_rev(acc, Nil)), next: i} else let a = cb_dec(s, i, depth) in if a.ok == 0 then cb_bad() else let b = cb_dec(s, a.next, depth) in if b.ok == 0 then cb_bad() else cb_dec_pairs(s, b.next, k - 1, depth, Cons({k: a.v, v: b.v}, acc))
+fn cb_dec(s: str, i: int, depth: int) = if depth > 16 or i >= count(s) then cb_bad() else
+    let major = ord_at(s, i) / 32 in
+    let b = ord_at(s, i) in
+    if major == 7 then (if b == 244 then {ok: 1, v: CbBool(0), next: i + 1} else if b == 245 then {ok: 1, v: CbBool(1), next: i + 1} else if b == 246 then {ok: 1, v: CbNull, next: i + 1} else cb_bad()) else
+        let a = cb_arg(s, i) in
+        if a.ok == 0 then cb_bad() else
+        if major == 0 then {ok: 1, v: CbInt(a.n), next: a.next} else
+        if major == 1 then {ok: 1, v: CbInt(0 - 1 - a.n), next: a.next} else
+        if major == 2 then (if a.next + a.n > count(s) then cb_bad() else {ok: 1, v: CbBytes(slice(s, a.next, a.next + a.n)), next: a.next + a.n}) else
+        if major == 3 then (if a.next + a.n > count(s) then cb_bad() else {ok: 1, v: CbText(slice(s, a.next, a.next + a.n)), next: a.next + a.n}) else
+        if major == 4 then (if a.n > count(s) then cb_bad() else cb_dec_items(s, a.next, a.n, depth + 1, Nil)) else
+        if major == 5 then (if a.n > count(s) then cb_bad() else cb_dec_pairs(s, a.next, a.n, depth + 1, Nil)) else cb_bad()
+## a map read by integer key
+fn cb_pairs(v) = match v
+    CbMap(xs) => xs
+    _         => Nil
+fn cb_key_is(k, n) -> int = match k
+    CbInt(m) => if m == n then 1 else 0
+    _        => 0
+fn cb_get_go(xs, n) = match xs
+    Nil        => CbNull
+    Cons(h, t) => if cb_key_is(h.k, n) == 1 then h.v else cb_get_go(t, n)
+fn cb_get(v, n) = cb_get_go(cb_pairs(v), n)
+fn cb_text_key_is(k, name) -> int = match k
+    CbText(s) => if s == name then 1 else 0
+    _         => 0
+fn cb_get_text_go(xs, name) = match xs
+    Nil        => CbNull
+    Cons(h, t) => if cb_text_key_is(h.k, name) == 1 then h.v else cb_get_text_go(t, name)
+fn cb_get_text(v, name) = cb_get_text_go(cb_pairs(v), name)
+fn cb_bytes_of(v) = match v
+    CbBytes(s) => s
+    _          => ""
+fn cb_int_of(v, dflt) = match v
+    CbInt(n) => n
+    _        => dflt
+fn cb_bool_of(v) = match v
+    CbBool(b) => b
+    _         => 0 - 1
+fn cb_key_int(k) = match k
+    CbInt(n) => n
+    _        => 1000000
+## a map with key n set to v, integer keys kept in ascending order (CTAP2 canonical form)
+fn cb_put_go(xs, n, v) = match xs
+    Nil        => Cons({k: CbInt(n), v: v}, Nil)
+    Cons(h, t) => let m = cb_key_int(h.k) in if m == n then Cons({k: CbInt(n), v: v}, t) else if m > n then Cons({k: CbInt(n), v: v}, xs) else Cons(h, cb_put_go(t, n, v))
+fn cb_put(mapv, n, v) = CbMap(cb_put_go(cb_pairs(mapv), n, v))
+## --- what a program calls ----------------------------------------------------------------------------------------------------
+fn cbor_decode(s: str) -> CborRead = cb_dec(s, 0, 0)
+fn cbor_get(v: Cbor, name: str) -> Cbor = cb_get_text(v, name)
+fn cbor_get_int(v: Cbor, n: int) -> Cbor = cb_get(v, n)
+fn cbor_bytes(v: Cbor) -> str = cb_bytes_of(v)
+fn cbor_text(v: Cbor) -> str = match v
+    CbText(s) => s
+    _         => ""
+
+## --- tests --------------------------------------------------------------------------------------------------------------------
+fn cb_t_un(h: str) -> str = (hex_decode(h)).bytes
+fn cb_t_round(h: str) -> bool = let d = cbor_decode(cb_t_un(h)) in d.ok == 1 and d.next == count(h) / 2 and hex_encode(cbor_encode(d.v)) == h
+fn test_cbor_encodes_rfc8949_examples() = hex_encode(cbor_encode(CbInt(0))) == "00" and hex_encode(cbor_encode(CbInt(23))) == "17" and hex_encode(cbor_encode(CbInt(24))) == "1818" and hex_encode(cbor_encode(CbInt(1000))) == "1903e8" and hex_encode(cbor_encode(CbInt(1000000))) == "1a000f4240" and hex_encode(cbor_encode(CbInt(1000000000000))) == "1b000000e8d4a51000" and hex_encode(cbor_encode(CbInt(0 - 1))) == "20" and hex_encode(cbor_encode(CbInt(0 - 100))) == "3863" and hex_encode(cbor_encode(CbInt(0 - 1000))) == "3903e7" and hex_encode(cbor_encode(CbBytes(cb_t_un("01020304")))) == "4401020304" and hex_encode(cbor_encode(CbText("IETF"))) == "6449455446" and hex_encode(cbor_encode(CbArr(Cons(CbInt(1), Cons(CbArr(Cons(CbInt(2), Cons(CbInt(3), Nil))), Cons(CbArr(Cons(CbInt(4), Cons(CbInt(5), Nil))), Nil)))))) == "8301820203820405" and hex_encode(cbor_encode(CbMap(Cons({k: CbInt(1), v: CbInt(2)}, Cons({k: CbInt(3), v: CbInt(4)}, Nil))))) == "a201020304" and hex_encode(cbor_encode(CbBool(0)) + cbor_encode(CbBool(1)) + cbor_encode(CbNull)) == "f4f5f6"
+fn test_cbor_decodes_what_it_encodes() = cb_t_round("00") and cb_t_round("1903e8") and cb_t_round("1b000000e8d4a51000") and cb_t_round("3903e7") and cb_t_round("4401020304") and cb_t_round("6449455446") and cb_t_round("8301820203820405") and cb_t_round("a26161016162820203") and cb_t_round("a56161614161626142616361436164614461656145") and cb_t_round("f4") and cb_t_round("f6") and cb_t_round("80") and cb_t_round("a0")
+fn test_cbor_refuses_bad_input() = (cbor_decode("")).ok == 0 and (cbor_decode(cb_t_un("19"))).ok == 0 and (cbor_decode(cb_t_un("4401"))).ok == 0 and (cbor_decode(cb_t_un("82"))).ok == 0 and (cbor_decode(cb_t_un("a101"))).ok == 0 and (cbor_decode(cb_t_un("5f"))).ok == 0 and (cbor_decode(cb_t_un("fb3ff199999999999a"))).ok == 0 and (cbor_decode(cb_t_un("9a00ffffff"))).ok == 0
+fn test_cbor_map_keeps_ctap_order() = let m = cb_put(cb_put(cb_put(CbMap(Nil), 9, CbInt(1)), 1, CbText("a")), 8, CbBytes("x")) in hex_encode(cbor_encode(m)) == "a30161610841780901" and hex_encode(cbor_encode(cb_put(m, 8, CbBytes("y")))) == "a30161610841790901" and cb_int_of(cb_get(m, 9), 0) == 1 and cb_bytes_of(cb_get(m, 8)) == "x" and cb_int_of(cb_get(m, 7), 0 - 5) == 0 - 5
+fn test_cbor_reads_a_map_by_its_keys() =
+    let m = (cbor_decode(cbor_encode(CbMap([{k: CbText("fmt"), v: CbText("none")}, {k: CbText("raw"), v: CbBytes("ab")}, {k: CbInt(3), v: CbInt(-7)}])))).v in
+    cbor_text(cbor_get(m, "fmt")) == "none" and cbor_bytes(cbor_get(m, "raw")) == "ab" and cbor_get_int(m, 3) == CbInt(-7) and cbor_get(m, "x") == CbNull and cbor_text(m) == ""

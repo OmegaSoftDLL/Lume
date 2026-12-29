@@ -1,0 +1,143 @@
+## lwebrun.src -- `lume test --target=wasm32-web-dom` of a file whose tests start a page (web_app): the module runs in a browser of this machine,
+## without a window. The browser asks this process for the page on 127.0.0.1 and sends back what the tests wrote and their status.
+use text
+use hostio
+use process
+use sysinfo
+use netctl
+use webserve
+use lwebjs
+
+type WrSt = {pid: int, since: int, rc: int, out: int}
+
+## the browsers: LUME_TEST_BROWSERS (several with ; between them), or the first one found where each system has them
+fn wr_cut(s: str, i: int, k: int) -> [str] =
+    if i >= count(s) then
+        (if k < i then [slice(s, k, i)] else Nil)
+    else if at(s, i) == ";" then
+        (if k < i then Cons(slice(s, k, i), wr_cut(s, i + 1, i + 1)) else wr_cut(s, i + 1, i + 1))
+    else
+        wr_cut(s, i + 1, k)
+fn wr_places(sys: str) -> [str] =
+    if sys == "windows" then
+        [os_getenv("ProgramFiles") + "/Google/Chrome/Application/chrome.exe", os_getenv("ProgramFiles(x86)") + "/Google/Chrome/Application/chrome.exe", os_getenv("LOCALAPPDATA") + "/Google/Chrome/Application/chrome.exe", os_getenv("ProgramFiles(x86)") + "/Microsoft/Edge/Application/msedge.exe", os_getenv("ProgramFiles") + "/Microsoft/Edge/Application/msedge.exe", os_getenv("ProgramFiles") + "/Mozilla Firefox/firefox.exe"]
+    else if sys == "macos" then
+        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Firefox.app/Contents/MacOS/firefox"]
+    else
+        [hio_which("google-chrome"), hio_which("google-chrome-stable"), hio_which("chromium"), hio_which("chromium-browser"), hio_which("microsoft-edge"), hio_which("firefox")]
+fn wr_first(xs: [str]) -> [str] = match xs
+    Nil        => Nil
+    Cons(h, t) => if h != "" and fs_path_exists(h) == 1 then [h] else wr_first(t)
+fn wr_browsers() -> [str] = let e = wr_cut(os_getenv("LUME_TEST_BROWSERS"), 0, 0) in if count(e) > 0 then e else wr_first(wr_places(os_platform()))
+fn wr_has(s: str, w: str, i: int) -> bool = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else wr_has(s, w, i + 1)
+## a folder with its whole path, as a program of the system reads it: a browser is given no other
+fn wr_path(p: str) -> str =
+    let q = (if at(p, 0) == "/" or count(p) > 1 and at(p, 1) == ":" then p else str_trim(fs_current_dir()) + "/" + p) in
+    if os_platform() == "windows" and count(q) > 2 and at(q, 0) == "/" and at(q, 2) == "/" then at(q, 1) + ":" + slice(q, 2, count(q)) else q
+fn wr_flags(b: str, prof: str, url: str) -> [str] =
+    if wr_has(b, "irefox", 0) then
+        ["--headless", "--no-remote", "--profile", prof, url]
+    else
+        let f = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--user-data-dir=" + prof, url] in
+        ## Chrome refuses to start as root with its box; the only page it opens is the one of this process
+        if os_platform() == "linux" and (unsafe sys_call(102, 0, 0, 0, 0, 0)) == 0 then Cons("--no-sandbox", f) else f
+
+fn wr_js(s: str, i: int, acc: str) -> str =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord_at(s, i) in
+        wr_js(s, i + 1, acc + (if c == 34 or c == 92 then chr(92) + chr(c) else if c < 32 or c == 60 then "\\x" + wr_hex(c / 16) + wr_hex(c % 16) else chr(c)))
+fn wr_hex(n: int) -> str = slice("0123456789abcdef", n, n + 1)
+fn wr_list(xs: [str]) -> str = match xs
+    Nil        => ""
+    Cons(h, t) => "\"" + wr_js(h, 0, "") + "\"," + wr_list(t)
+fn wr_env(xs: [str]) -> str = match xs
+    Nil        => ""
+    Cons(h, t) => (if os_getenv(h) == "" then "" else h + ":\"" + wr_js(os_getenv(h), 0, "") + "\",") + wr_env(t)
+## the page has one empty element, #app, and nothing else in its body: a test may read the text of all of it
+fn wr_index() -> str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>lume test</title><script type=\"module\" src=\"/run.js\"></script></head><body><div id=\"app\"></div></body></html>"
+fn wr_boot(args: [str]) -> str = str_join([
+    "import {{ lume }} from \"/lume.js\";",
+    "const out = [];",
+    "const write = (fd, b) => {{ const l = out[out.length - 1]; if (l && l.fd === fd && l.n < 400000) {{ l.p.push(b.slice()); l.n += b.length; }} else out.push({{ fd, p: [b.slice()], n: b.length }}); }};",
+    "const send = async (path, body) => {{ await fetch(path, {{ method: \"POST\", body }}); }};",
+    "let rc = 1;",
+    "try {{",
+    "  const l = lume({{ args: [\"test\"," + wr_list(args) + "], env: {{" + wr_env(["LUME_TEST_FILTER", "LUME_TEST_NO_SKIP", "LUME_TEST_NET"]) + "}}, write }});",
+    "  const m = await WebAssembly.instantiate(await (await fetch(\"/app.wasm\")).arrayBuffer(), l.imports);",
+    "  rc = l.start(m.instance);",
+    "}} catch (x) {{ write(2, new TextEncoder().encode(\"lume: \" + (x && x.stack || x) + \"\\n\")); rc = 70; }}",
+    "for (const o of out) for (let b = new Uint8Array(await new Blob(o.p).arrayBuffer()), i = 0; i < b.length; i += 500000) await send(\"/out\" + o.fd, b.slice(i, i + 500000));",
+    "await send(\"/done\", String(rc));"], "\n")
+fn wr_answer(st: WrSt, req: any, wasm: str, args: [str]) -> any =
+    if req.method == "POST" and (req.path == "/out1" or req.path == "/out2") then
+        (let z = os_fd_write(if req.path == "/out1" then 1 else 2, req.body) in {st: {st with out: 1}, status: "200 OK", kind: "text/plain", body: ""})
+    else if req.method == "POST" and req.path == "/done" then
+        {st: {st with rc: toint(req.body)}, status: "200 OK", kind: "text/plain", body: ""}
+    else if req.path == "/" then
+        {st: st, status: "200 OK", kind: "text/html", body: wr_index()}
+    else if req.path == "/run.js" then
+        {st: st, status: "200 OK", kind: "text/javascript", body: wr_boot(args)}
+    else if req.path == "/lume.js" then
+        {st: st, status: "200 OK", kind: "text/javascript", body: web_js_loader()}
+    else if req.path == "/app.wasm" then
+        {st: st, status: "200 OK", kind: "application/wasm", body: fs_read_file(wasm)}
+    else
+        {st: st, status: "404 Not Found", kind: "text/plain", body: ""}
+## a port the system gives
+fn wr_port() -> int = let l = net_tcp_listen_addr("127.0.0.1", 0) in let p = net_local_port(l) in let z = net_close(l) in p
+fn wr_secs(since: int) -> int = (os_monotonic_ns() - since) / 1000000000
+fn wr_wipe(dir: str, n: int) -> int = let z = hio_remove_tree(dir) in if fs_path_exists(dir) == 0 or n == 0 then 0 else let w = os_sleep_ms(200) in wr_wipe(dir, n - 1)
+
+fn wr_one(b: str, wasm: str, args: [str], stem: str) -> int =
+    let prof = stem + ".browser" in
+    let mk = fs_mkdir(prof) in
+    let port = wr_port() in
+    let pid = os_spawn_capture(b, wr_flags(b, wr_path(prof), "http://127.0.0.1:" + str(port) + "/"), stem + ".browser.out", stem + ".browser.err") in
+    let cell = buf_new(8) in
+    let zc = buf_set_u64le(cell, 0, 200) in
+    let tick = (fn(s: WrSt) =>
+        let n = (if s.rc >= 0 then s.rc else if wr_secs(s.since) > 300 then 198 else 199) in
+        let z = (if n == 199 then 0 else let q = buf_set_u64le(cell, 0, n) in 0) in
+        {st: s, say: if n == 199 then "" else "stop"}) in
+    let err = (if pid <= 0 then "" else web_serve_with(port, Nil, fn(s, req) => wr_answer(s, req, wasm, args), tick, {pid: pid, since: os_monotonic_ns(), rc: 0 - 1, out: 0})) in
+    let k = (if pid <= 0 then 0 else os_kill_tree(pid)) in
+    let w = (if pid <= 0 then 0 else (let q = os_waitpid_status(pid) in 0)) in
+    let rc = buf_get_u64le(cell, 0) in
+    let said = (if fs_path_exists(stem + ".browser.err") == 1 then fs_read_file(stem + ".browser.err") else "") in
+    let z = wr_wipe(prof, 25) in
+    let z1 = fs_remove(stem + ".browser.out") in
+    let z2 = fs_remove(stem + ".browser.err") in
+    if pid <= 0 then
+        wr_no("the browser " + b + " does not start")
+    else if err != "" then
+        wr_no(err)
+    else if rc == 198 or rc == 200 then
+        wr_no("no answer of " + b + " in 300 s\n" + said)
+    else
+        rc
+fn wr_no(s: str) -> int = let z = os_fd_write(2, "lume test: " + s + "\n") in 1
+fn wr_all(bs: [str], wasm: str, args: [str], stem: str, rc: int) -> int = match bs
+    Nil        => rc
+    Cons(h, t) =>
+        let z = os_fd_write(2, "lume test: in " + h + "\n") in
+        let r = wr_one(h, wasm, args, stem) in
+        wr_all(t, wasm, args, stem, if rc != 0 then rc else r)
+## does the module start a page: only the functions a program reaches are in it, with their names
+fn wr_page(wasm: str) -> bool = wr_named(fs_read_file(wasm), 0)
+fn wr_named(s: str, i: int) -> bool =
+    if i + 9 > count(s) then
+        false
+    else if ord_at(s, i) == 119 and slice(s, i, i + 9) == "wb_start2" then
+        true
+    else
+        wr_named(s, i + 1)
+fn wr_run(wasm: str, args: [str], stem: str) -> int =
+    let bs = wr_browsers() in
+    match bs
+        Nil => wr_no("these tests start a page (web_app) and no browser was found: name one in LUME_TEST_BROWSERS (Chrome, Edge, Chromium or Firefox). std/webtest tests a page without a browser")
+        _   => wr_all(bs, wasm, args, stem, 0)
+
+fn test_the_browsers_named_by_the_person_come_first() = wr_cut("a b;/c;;d", 0, 0) == ["a b", "/c", "d"] and wr_first(["", "/no/such/one"]) == Nil
+fn test_the_arguments_stay_texts() = wr_list(["a\"b", "</script>"]) == "\"a\\\"b\",\"\\x3c/script>\","

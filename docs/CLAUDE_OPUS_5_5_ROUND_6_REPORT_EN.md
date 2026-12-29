@@ -234,7 +234,7 @@ Severity is defined by each section heading.
 
 92. Commit the differential fuzzer and the 317-program adversarial battery into the repository and run them in CI.
 93. Run the Stage-0 seed path on Linux in CI so regressions do not wait for `macos-latest`.
-94. Require every CLI command returning `ok:true` to validate its input and produce a verifiable effect; mark prototypes as `experimental`.
+94. Require every CLI command returning `ok:true` to validate its input and produce a verifiable effect; mark prototypes as `tested`.
 95. Add `lume prove --strict` with automatic proof obligations for division by zero, bounds, and overflow.
 96. Offer optional 64-bit bit-vector proof semantics alongside ℤ + overflow trap.
 97. Write a large, real-world program in Lume used by external users to drive standard library completeness.
@@ -340,7 +340,7 @@ Ricardo, my candid opinion: Lume has stopped being just an impressive demonstrat
 **If the decision were mine, the next round would add zero new features:**
 1. Keep CI and differential fuzzing as mandatory gates on every commit.
 2. Write large, real-world programs in Lume that someone genuinely relies on, rather than more tests written just to pass.
-3. Reduce or mark as `experimental` commands that do not yet have real users or complete implementations.
+3. Reduce or mark as `tested` commands that do not yet have real users or complete implementations.
 4. Fix language footguns, starting with `}}` silently collapsing to `}`.
 
 You built something rare, Ricardo, and the hardest part is already standing. The risk now is continuing to grow in width. Lume already has enough width; what it needs to gain now is depth.

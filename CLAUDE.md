@@ -27,7 +27,80 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-26, morning (read this first; what is below is older)
+## State on 2026-12-28, 06:40 (read this first; what is below is older)
+
+- INSTALLED: 2026.52.8 = 8044764f in C:\Lume of this PC (channel `daily`, 0 differ) and on the Dell G3 (Windows and Linux, `self share` run there) and in the two homes
+  of this PC. HEAD of L:\lume-k is after the delivery: `formal/` as the auditor left it at 05:22, and,
+  LumeForge 30 (a parameter whose type is written gets no mark of `tnu_marks`: `check` says T2001 again, not [T0604]) and LumeSCADA D2 (lmod.src
+  `dup_visible`, `dup_seen_at`: [W0003] names only the modules the file of the use sees). They are 2026.52.9.
+- THE CODES OF `lume check` DO NOT CHANGE: LumeForge keeps the code and the text of each failure it expects. 1043 (T2001 in check, T0001 in build) is closed
+  by `lume explain`, where each names the other; a change of check to T0001 was made and taken back.
+- OWNER'S ORDER OF 07:10: NO NEW DELIVERY before the whole open list below is finished; the homes are updated by me after every install
+  (`chain528.sh` does it; both homes are at 8044764f).
+- IN 52.8, LumeOS 39 whole (ledger 1072): `mem.give_back()`; the bits of where each value begins exist from the outermost `mem.turns` / `mem.within` on
+  (`__kg_bon`), so the first `kernel.ctx_new` inside one keeps the loops as they are (`__kg_on3`); `mem.heap_size()` and `heap_used` with threads;
+  `crypto_chacha20_xor`, `crypto_poly1305`, `crypto_sha256_blocks` take a byte buffer (`kernel.buf_at`) as data.
+- THE FULL HEAP IN `mem.within` WITH THREADS WAS AN OLD DEFECT OF THE COLLECTOR: the end of a pinned value has a bit too (`__kg_bits`), and a word left of a
+  value that was given back, pointing right after a pinned one, took that bit for a value of unknown size: all from there to the end of the heap was pinned for
+  ever, and a new loop (it begins after all there is, `__kg_last`) found no room. `__kg_nowhere` answers that a word in a free stretch nothing was made in names
+  no value. To see the table of the pinned in a kernel, add three ops to `__rt_kloop` for a moment and print `[start end kind]` at each turn: it showed it at once.
+- KERNEL TESTS RUN ON THE ACER: `/tmp/e2/k/kq39all.sh` builds the 25 of tests/kernel and sends them, `/tmp/e2/k/kqallrun.sh` (stdin of `wsl -u root -- bash -s`)
+  runs them under QEMU with the words of `## run:` and checks `## expects:` / `## refuses:`. A process started with nohup dies with its WSL session there: keep
+  the ssh open in a background task. The Lean certifier was built again there from the `formal` of 05:22 (`/root/lume-langs/lean/run/formal`, BUILT).
+- OPEN: LumeOS 37, 36, 30, 35 item 3; LumeForge 17, 19 (matcher without backtracking), 22 (one rule for braces), 2; LumeSCADA 51, D1, D3 to D5; LumeClaw
+  P2 / P4; the auditor's 7, 2, 4a, 5, 6.
+
+## State on 2026-12-28, 04:00 (older)
+
+- INSTALLED: 2026.52.7 = 3a52ad18 in C:\Lume of this PC (channel `daily`, 0 differ). The Dell G3 has 2026.52.6 = 58d70d2b (Windows and Linux) and gets 52.7 when
+  C:\Lume there is let go (`/tmp/e2/g3go527.sh 3a52ad18`); the two homes are at 2026.52.5 until the owner runs the homes command. HEAD of L:\lume-k is after the
+  delivery (the self-test of 1077 for Linux, this text).
+- C:\Lume IS INSTALLED BY A SWAP now (`mem/update_install_swap.ps1`, called by `/tmp/e2/chain527.sh`): the tree is made in `C:\Lume.incoming`, two renames, the old
+  tree is `C:\Lume\previous`. The folder gets exactly the files of the delivery: nine stale files of old deliveries went out, and `lume channel add` refused the
+  version until docs/what-may-break.md named their functions. After the swap: `lume self share --prefix C:/Lume` (without the prefix, under Git Bash, it fails).
+- IN 52.6 / 52.7 (LumeForge issues closed with the test of the developer run on Windows and Linux: 21, 23 to 28): `why` of a law not decided, `not_checked` of
+  certify, [T0604] for a text given to a parameter used in arithmetic, `[check] typed / braces` of lume.toml ([T0617]), [W0021], the policy `"https+public"` of
+  std/http, `write:` of std/confine on Windows, `httpd_openapi`, `--json` with one place (LumeSCADA 45-B), the line `calls` of the note of effects is `any` for bytes
+  in the code, `int`, `sysenter` (LumeOS 35, part).
+- A PRIVATE FILE IN A BOX (LumeForge 29, ledger 1077, 52.7): the Windows layer gives a file of mode 0600 a list with the user alone; a program in an application
+  container needs a row of its own, or it cannot open again what it made. `.Lws_pv_ac` (the container of the token) gets a row, and `fs_is_private` takes it.
+  scripts/confine_private_selftest.src. An output named `.exe` is a Windows program on every system: a self-test names it by `OS`.
+- OPEN, LumeForge: 17 (the two laws of std/deflate), 19 (a matcher without backtracking), 22 (one rule for braces), 2 (inference through several functions), 3 (one
+  code for check and build, ledger 1043). LumeOS: 39 (ledger 1072: `mem.give_back`, `crypto_*` over `kernel.buf_at`), 35 (3: calls with a name; the numbers of the
+  layers in the note of a program for Linux), 37, 36, 30. LumeSCADA: D2, 51, D1 to D5. LumeClaw: P2, P4.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go526.sh` (the log is the name given); here `/tmp/e2/chain527.sh HASH` (`chain527b.sh` when the delivery has `formal/` as
+  the folder of L:\lume has it), `/tmp/e2/g3go527.sh DELIVERY`. A change of the Windows layer makes the Mac build every tool again (14 minutes, not 4).
+
+## State on 2026-12-27, night (older)
+
+- INSTALLED: 2026.52.5 = ea7f1f6c in C:\Lume of this PC; the two homes and the Dell G3 (Windows) are at 2026.52.4 = 6a89dc4c until the owner runs the homes
+  command and the G3 lets C:\Lume go (`/tmp/e2/g3go525.sh ea7f1f6c` waits there). After ea7f1f6c, not installed: `LUME_W0006=error`, `app_share` with a path of MSYS.
+- IN 52.4 / 52.5 (LumeForge, issues in OmegaSoftDLL/LumeForge): the prover follows a `bool` name (15, 16), `--outside=required` (13), the compiler writes nothing in
+  an installation it may not write in (`LUME_CACHE_DIR`, `ld_wk_try`), `lume check` inside std/confine with the plain limits on Linux and Windows (1: std/appshare,
+  `lume self share`; an install by a script must run `lume self share --prefix C:/Lume`), std/mcp (18), std/failure (20), `re_check` and `re_*_max` (19), LumeOS 38 / 39.
+- A PLAIN FUNCTION OF THE LIBRARY MUST KEEP ITS EFFECTS: every `buf_*` builtin has the effect `alloc`. The first form of the limit of std/regex put a buffer in the
+  matcher and a program with `/ {}` over `re_match` was refused ([E0200]); the matcher with a limit is a twin (`rxl_*`). Check with a program that writes `/ {}`.
+- "DONE" FOR A REQUEST OF A DEVELOPER means its own test ran on the real installation, on the systems it names (owner, 2026-12-27). Half is said as half.
+- OPEN, LumeForge: 17 (the two laws of std/deflate), 19 (a matcher without backtracking), 21 (`why` of `runtime_checked`: the prover must say it, no guess), 22 (one
+  rule for braces), `write:` of std/confine on Windows. LumeOS: 37 (ledger 1035 says what `__lume_pack` needs in a kernel), 1032 b, the rest of 1034, 1037 to 1039.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go525.sh` (a copy of go524.sh); here `/tmp/e2/chain549k.sh HASH`, `/tmp/e2/g3go525.sh DELIVERY`. Do not copy C:\Lume (its
+  `build` and `versions` are gigabytes; disk C: has about 12 GB free).
+
+## State on 2026-12-27, evening (read this first; what is below is older)
+
+- INSTALLED: 2026.52 = 2187f5d9 in C:\Lume of this PC, in its two homes, and on the Dell G3 (Windows and WSL). The public version is still 1.3.0; the next package is 1.3.1 and needs the
+  owner's order. `L:\lume` is at the delivery; the tree of 1.3.0 is the branch `keep-1.3.0-f8b99e48`. Work is done in `L:\lume-k` (branch `cartridge-program`).
+- 2026.52.1 IS NEXT (being built): the cut of the library took `pmap_of` / `pset_of` (a program with `pmap{..}` got [R0200] in 2026.52) and `lume genesis` counted 7 of 8 targets.
+- THE CUT OF THE LIBRARY (lmod `lp_*`, ledger 982, 1025): a function of the library nothing names is left out of the bundle. A name the compiler writes by itself must be in `lp_forms` or
+  `lp_fronts`; `tests/harness/prune_names_ok.src` finds the ones written whole in the compiler, NOT the ones it makes by joining texts (`h.text + "_of"`). The check that finds those is the
+  sweep of every source with the cut on against `LUME_PRUNE=off` (`/root/acer52b.sh` on the Acer): run it before an install that touches the cut. A file under the root of Lume is read whole.
+- PULL REQUEST 1074 (`lume-2026.52` to `main`, squash, auto-merge on): the CI failed on lasm_gate (`.byte` is taken in code now), `lume genesis` and two lines of the README; fixed in a5d290fc.
+- OPEN BY THE OWNER'S ORDER, for the next delivery: 1027 (the state of a cell on more than one machine), 1029 (a plugin that does not start again at each message), 1031 (LumeOS 35: the
+  effects of a program inside its ELF, signed), the two laws of std/deflate (756 / 812). Every row of the ledger has an issue in OmegaSoftDLL/Lume (731 closed, 279 open).
+- A FOLDER IN USE ON THE G3: the swap waits for no process under C:\Lume; a test program left by a command that ended holds it for ever. Ending them needs the owner's yes.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go52.sh` (n52.fx5.sh, n52.seed3.sh, trees30.sh); here `/tmp/e2/chain549f.sh HASH` (it leaves the changes of `formal/` alone), `/tmp/e2/g3go52.sh DELIVERY`.
+
+## State on 2026-12-26, morning (older)
 
 - PUBLISHED on 2026-12-26 at 23:57: Lume 1.3.0 (tag v1.3.0, commit a274eb91 of main; the same tree as f8b99e48, the delivery). `main` takes squash merges only and the branch of a merged pull request
   is deleted by GitHub, so new work begins on a new branch made from origin/main. No new release without a new order.
@@ -701,8 +774,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   compare with `!= 0`, never `== 1`). docs/LUME_MANUAL_*.md ARE `lume manual [--pt] --export`: regenerate them
   after a change to the command table (the appendix lists every row).
 - MATURITY LABELS (request 81 / 82 item 5.1, the commands): lume_driver `ld_mt_of(row)` (lists `ld_mt_stable`,
-  `ld_mt_research`; handler `sentience` = research; the rest experimental), shown by `ld_tusage`, `ld_tjson_row`,
-  `ld_tab_reference`. 124 rows: 15 stable, 54 experimental, 55 research. RULE: a command moves to stable only with a
+  `ld_mt_research`; handler `sentience` = research; the rest tested), shown by `ld_tusage`, `ld_tjson_row`,
+  `ld_tab_reference`. 124 rows: 15 stable, 54 tested, 55 research. RULE: a command moves to stable only with a
   test that runs on the three systems. NOT labelled yet: the library modules and builtins (`lume manual ref` has a
   status per builtin and module already), the skill file. cli-parity was NOT run with the new `--help` line (Acer).
 - LOOP PARAMETERS IN REGISTERS (request 82 item 2.2, first step): 05_codegen `lrp_*`, called by `ifp_fn2`. A text

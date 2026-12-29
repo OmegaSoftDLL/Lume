@@ -10,6 +10,7 @@ is written for it (ledger 885 to 891), how the parts fit, and what each one does
 | Take its place: a function of another language is replaced by one in Lume while the system lives | `graft` of `std/membrane`; `lume morph` translates the function |
 | Many cells: parts that share no memory, take messages and may end without taking the others with them | `std/cells` |
 | A cell in another place: a process, a box the system enforces, another machine, a WebAssembly plugin | `std/cells`, `std/confine`, `std/cellnet`, `std/cellplug` |
+| A cell that goes on from its state when its machine is gone | `tablenet_cell` of `std/tablenet`: the state is in a table that another machine keeps |
 | A cell that changes while it lives | `cells_replace` |
 
 ## Understand: `lume adapt THING`
@@ -100,7 +101,16 @@ in Lume, inside a cell. The price is time: the start of a module for each messag
 seen and values near them: a version that asks for more or promises less is refused, and nothing changes. The new one goes on from the state of the old one (`moves` changes its form), and
 what waited goes to it. For the first messages the old version stays asleep: when the new one ends or breaks a contract, the old one comes back and does those messages again.
 
-The comparison is made with examples. It finds a contract that differs on one of them; it is no proof that two contracts are the same.
+The comparison `cells_replace` makes uses examples: it finds a contract that differs on one of them. For every value there is the prover:
+write the four contracts as functions and ask
+
+```
+lume prove --replace=old_takes,old_gives,new_takes,new_gives cells.src
+```
+
+It answers `proven, for every value` for each of the two questions (the new version takes every message the old one takes; it promises no less of its
+answers), or the value for which it is not so, and ends with status 0 only when both are proven. What the prover does not decide (contracts over texts,
+products of two variables) is said so, and the examples stay the check.
 
 ## How it is tested
 

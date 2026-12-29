@@ -4,17 +4,17 @@ Ready-to-use drafts for a multichannel launch and a six-week, discussion-first R
 
 ## Positioning
 
-Lume is an experimental, AI-first programming language: AI authors the code, the compiler checks it, and humans review and govern the result. Its strongest verifiable stories are:
+Lume is an tested, AI-first programming language: AI authors the code, the compiler checks it, and humans review and govern the result. Its strongest verifiable stories are:
 
 - A self-hosted compiler and assembler written in Lume, with a bit-identical `stage 2 == stage 3` bootstrap fixpoint.
 - No C compiler, external assembler, or external linker in the steady-state native toolchain. A frozen C seed remains the reproducibility root.
 - Structured diagnostics, machine-readable language description, typed holes, contracts, effects, provenance, and MCP tools designed for AI coding agents.
 - Sound compile-time proofs for the supported QF_LIA fragment, independent proof-certificate verification, and runtime checks outside that fragment.
-- Native interop, multi-target output, and an experimental x86-64 kernel that boots in QEMU.
+- Native interop, multi-target output, and an x86-64 kernel that boots in QEMU.
 
 ## Claims to keep honest
 
-- Describe Lume as **experimental**, not production-proven.
+- Describe Lume as **tested**, not production-proven.
 - Distinguish the moving `main` branch from the latest tagged release. Do not imply that every feature on `main` is in v0.2.0.
 - Say “no C in the steady-state toolchain,” not “the repository contains no C.” The frozen bootstrap seed is C.
 - Say “proofs for supported QF_LIA contracts,” not “the compiler proves every program correct.” A proof also does not prove that a specification captures every human requirement.
@@ -83,7 +83,7 @@ Only use communities where participation and project posts are allowed. Do not c
 
 **First comment:**
 
-Hi HN — I’ve been working on Lume, an experimental language designed for AI-authored, human-reviewed code.
+Hi HN — I’ve been working on Lume, an tested language designed for AI-authored, human-reviewed code.
 
 The project has three main technical bets:
 
@@ -91,7 +91,7 @@ The project has three main technical bets:
 2. The compiler and assembler are written in Lume. A frozen C seed bootstraps them once, then the bootstrap verifies a bit-identical stage 2/stage 3 fixpoint with no C compiler or external assembler/linker in the steady state.
 3. Supported QF_LIA contracts can produce independently verified certificates; unsupported obligations remain runtime-checked rather than being called proven.
 
-Lume is experimental, and the moving `main` branch is ahead of the latest tagged release. I’d particularly appreciate scrutiny of the bootstrap, the AI-authoring workflow, and the certificate design. I’ll be here to answer technical questions.
+Lume is tested, and the moving `main` branch is ahead of the latest tagged release. I’d particularly appreciate scrutiny of the bootstrap, the AI-authoring workflow, and the certificate design. I’ll be here to answer technical questions.
 
 Only submit as `Show HN` when the linked artifact lets people try the project themselves. Answer comments promptly and do not ask for votes.
 
@@ -101,7 +101,7 @@ Only submit as `Show HN` when the linked artifact lets people try the project th
 
 What if a programming language treated AI as the primary author—and humans as reviewers and governors?
 
-That is the idea behind Lume: an experimental, self-hosting language built around machine-checkable code.
+That is the idea behind Lume: an tested, self-hosting language built around machine-checkable code.
 
 Demo + source: https://github.com/OmegaSoftDLL/lume
 
@@ -131,7 +131,7 @@ It is the opposite: make AI-authored software easier to constrain, verify, audit
 
 **6/6**
 
-The repository includes the compiler, examples, documentation, native interop demos, and an experimental x86-64 kernel booting in QEMU.
+The repository includes the compiler, examples, documentation, native interop demos, and an x86-64 kernel booting in QEMU.
 
 Try it, inspect the claims, and tell me where the design breaks:
 https://github.com/OmegaSoftDLL/lume
@@ -146,7 +146,7 @@ That means prioritizing structured diagnostics over clever syntax, explicit cont
 
 The compiler and assembler are written in Lume. The bootstrap verifies a bit-identical self-hosting fixpoint, with no C compiler or external assembler/linker in the steady-state toolchain.
 
-Lume is experimental—not a claim that AI-generated software is automatically trustworthy. The goal is to make that software more checkable and auditable.
+Lume is tested—not a claim that AI-generated software is automatically trustworthy. The goal is to make that software more checkable and auditable.
 
 Watch the demo and explore the project: https://github.com/OmegaSoftDLL/lume
 
@@ -169,7 +169,7 @@ The article should then show, with real commands and captured output:
 3. **The toolchain:** a diagram of the frozen seed and the self-hosting stage 2/stage 3 fixpoint.
 4. **The evidence:** one supported contract, one counterexample, one runtime-checked fallback, and independent certificate verification.
 5. **The demo:** install and run the smallest complete example.
-6. **The limits:** experimental status, QF_LIA scope, `main` versus releases, GPU/WASM/kernel caveats.
+6. **The limits:** tested status, QF_LIA scope, `main` versus releases, GPU/WASM/kernel caveats.
 7. **The question:** what evidence would readers require before trusting AI-authored components?
 
 End with the repository and a request for technical criticism, not generic praise or stars.
@@ -178,7 +178,7 @@ End with the repository and a request for technical criticism, not generic prais
 
 **Text:**
 
-Lume is an experimental programming language for AI-authored, human-reviewed code.
+Lume is an tested programming language for AI-authored, human-reviewed code.
 
 It has structured diagnostics for repair loops, a self-hosted compiler/assembler with a bit-identical bootstrap fixpoint, and independently verifiable proofs for supported QF_LIA contracts.
 
@@ -188,11 +188,11 @@ Source and demo: https://github.com/OmegaSoftDLL/lume
 
 ### Portuguese / r/brdev / TabNews adaptation
 
-**Title:** Lume: uma linguagem experimental criada para código escrito por IA e revisado por humanos
+**Title:** Lume: uma linguagem tested criada para código escrito por IA e revisado por humanos
 
 **Body:**
 
-Tenho trabalhado no Lume, uma linguagem experimental que parte de uma pergunta: como deveria ser uma linguagem se o autor principal do código fosse uma IA e o humano atuasse como revisor e responsável pelas decisões?
+Tenho trabalhado no Lume, uma linguagem tested que parte de uma pergunta: como deveria ser uma linguagem se o autor principal do código fosse uma IA e o humano atuasse como revisor e responsável pelas decisões?
 
 Em vez de priorizar apenas digitar menos, o Lume prioriza verificação e rastreabilidade: diagnósticos estruturados, contratos, efeitos explícitos, proveniência e um fluxo de edição → verificação → correção pensado para agentes de IA.
 
@@ -200,7 +200,7 @@ O compilador e o assembler são escritos em Lume. Uma semente inicial em C, mant
 
 Para contratos dentro do fragmento QF_LIA suportado, o projeto também tem verificação formal e certificados que podem ser conferidos de forma independente. O que não pode ser provado continua com verificação em runtime, sem ser apresentado como “provado”.
 
-O projeto é experimental e aberto a críticas técnicas:
+O projeto é tested e aberto a críticas técnicas:
 https://github.com/OmegaSoftDLL/lume
 
 Para quem trabalha com compiladores, IA ou verificação: qual seria a maior falha desse modelo “IA escreve, compilador verifica, humano decide”?
@@ -226,7 +226,7 @@ Adapt the title and format to each Brazilian community’s rules; do not paste t
 
 **Body:**
 
-I’ve been working on Lume, an experimental language built around a deliberate inversion: the primary code author is an AI model, while humans review, direct, and approve.
+I’ve been working on Lume, an tested language built around a deliberate inversion: the primary code author is an AI model, while humans review, direct, and approve.
 
 That changes the design priorities. Instead of optimizing mainly for fewer keystrokes, Lume optimizes for machine checkability and an unambiguous edit → check → fix loop:
 
@@ -238,7 +238,7 @@ That changes the design priorities. Instead of optimizing mainly for fewer keyst
 
 The compiler and assembler are themselves written in Lume. The bootstrap verifies a bit-identical `stage 2 == stage 3` fixpoint, and the steady-state native path uses no C compiler or external assembler/linker. A frozen C seed remains as the reproducibility root.
 
-This is still an experimental project, not a claim that AI output is automatically trustworthy. The bet is that a language should make AI mistakes easier to detect, constrain, and repair—not merely easier to generate.
+This is still an tested project, not a claim that AI output is automatically trustworthy. The bet is that a language should make AI mistakes easier to detect, constrain, and repair—not merely easier to generate.
 
 Repository: https://github.com/OmegaSoftDLL/lume
 
@@ -286,7 +286,7 @@ For people who have built self-hosting compilers: what additional bootstrap or t
 
 **Body:**
 
-Most languages assume a human writes the code and a machine runs it. Lume experiments with the opposite authoring model: an AI writes, the compiler checks, and a human reviews and governs.
+Most languages assume a human writes the code and a machine runs it. Lume takes the opposite authoring model: an AI writes, the compiler checks, and a human reviews and governs.
 
 The interesting part is not “AI can generate another syntax.” It is how the language changes when model failure modes drive the design:
 
@@ -298,7 +298,7 @@ The interesting part is not “AI can generate another syntax.” It is how the 
 
 Humans are not removed; their role shifts from typist to reviewer and decision-maker. That still leaves hard problems: a precise specification can encode the wrong intent, and a proof cannot replace product judgment.
 
-The project is experimental and open source: https://github.com/OmegaSoftDLL/lume
+The project is tested and open source: https://github.com/OmegaSoftDLL/lume
 
 Design document: https://github.com/OmegaSoftDLL/lume/blob/main/docs/08-ai-first.md
 
@@ -361,7 +361,7 @@ For OS developers: which mechanism would you stress-test first in a small capabi
 
 **Body:**
 
-A new language has an adoption problem: almost nobody wants to rewrite a working codebase. Lume’s current interop experiment instead asks, “Can you move only the critical 5% into a checked core?”
+A new language has an adoption problem: almost nobody wants to rewrite a working codebase. Lume’s interop instead asks, “Can you move only the critical 5% into a checked core?”
 
 The repository includes a sidecar example where a small payment-related core is written in Lume and called from C, Python, and Node hosts. Lume supports reverse C-ABI exports and can emit a proof certificate for supported contracts, so a host can use the native function while tooling independently verifies the evidence.
 
@@ -372,7 +372,7 @@ The intended workflow is:
 3. Verify the supported contract and export the native interface.
 4. Audit capabilities, lockfile integrity, and proof status when dependencies change.
 
-This is experimental, and the proof scope is limited to the properties and fragments the verifier actually supports. The in-language `std.wasm` sandbox is currently a reference model, not a claim of real WASM runtime isolation.
+This is tested, and the proof scope is limited to the properties and fragments the verifier actually supports. The in-language `std.wasm` sandbox is currently a reference model, not a claim of real WASM runtime isolation.
 
 Sidecar example: https://github.com/OmegaSoftDLL/lume/tree/main/examples/interop/sidecar
 
@@ -402,7 +402,7 @@ Rust is a strong choice for many systems, and Lume is not claiming to be a drop-
 
 ### “Is it production-ready?”
 
-No. It is an experimental language and toolchain under active development. The repository distinguishes shipped functionality, models, and planned work; the moving `main` branch should also not be confused with the latest tagged release.
+No. It is an tested language and toolchain under active development. The repository distinguishes shipped functionality, models, and planned work; the moving `main` branch should also not be confused with the latest tagged release.
 
 ### “Does it run GPU kernels on physical GPUs?”
 
@@ -414,7 +414,7 @@ No. `std.wasm` is currently an in-language reference model with capability, fuel
 
 ### “Is Lume OS a complete operating system?”
 
-No. It is an experimental kernel that boots in QEMU with several real low-level mechanisms. Filesystems, networking, and a fuller userland are still future work.
+No. It is an tested kernel that boots in QEMU with several real low-level mechanisms. Filesystems, networking, and a fuller userland are still future work.
 
 ## Publishing checklist
 

@@ -16,6 +16,10 @@ lume channel check stable              every file of it against its SHA-256
 
 ## What does not change
 
+A project names the version that builds it with a file `.lume-version` in its folder (or in one above): one line, the name of a version or of a
+channel. Every command run there goes to that version, as `lume +NAME` does; `lume +NAME`, `LUME_CHANNEL` and `lume channel` come before the file.
+So the next delivery does not change what builds a project until the project says so.
+
 A version is a folder of its own, `versions/<version>` beside the tools (or under `LUME_VERSIONS`), copied once and never written to again by an
 update. `lume channel add` refuses a version that exists: a correction of `2026.51` is `2026.51.1`. A channel is a file of one line, replaced in one
 step. A command that is running when the channel moves ends with the tools it began with; the next one takes the new version. The version of
@@ -30,6 +34,8 @@ lume channel add 2026.51                                       copies this insta
 lume channel set daily 2026.51
 lume channel set stable 2026.51 --linux=l.txt --windows=w.txt
 ```
+
+`lume channel add 1.2.0 --from=FOLDER --no-notes` takes a package that was made before that text was asked for.
 
 `add` asks for a text under `## 2026.51` in [what-may-break.md](what-may-break.md); when nothing is known, that is what it says. It also compares
 the library with the version before: a builtin, or a function that the manual names, that is gone or takes another number of arguments has to be named in that text,

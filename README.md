@@ -41,12 +41,27 @@
 Unlike conventional toolchains that rely on external C/C++ compiler backends, third-party assemblers, or unverified runtime libraries, **Lume's entire production toolchain is written 100% in Lume itself**:
 
 1. **Auditable Seed & Diverse Double-Compilation (`bootstrap/lume0/`):** Bootstrap begins from a minimal, frozen ~4.8k-LoC C11 interpreter and ELF64 emitter locked by `bootstrap/lume0/SEED_FREEZE.sha256`. Using **David A. Wheeler's Diverse Double-Compilation (DDC)**, compiling the self-hosted compiler from independent C compilers (`cc` and `clang`) converges to the exact same SHA-256 native compiler binary (`0` byte difference).
-2. **Zero-C Self-Hosted Fixpoint (`lumec1 == lumec2 == lumec3`):** In steady state, Lume compiles, assembles, links, formats, tests, proves, and packages itself in **`~3.8 s`** with all external C compilers and system assemblers/linkers blocked (`lume zero-c`), verified across **`134` SHA-256-locked manifest files** (`MANIFEST.sha256`, `v1.1.0` Linux x86-64 snapshot) and **`132` table-driven CLI commands (`243` unique command & alias names, `0` parity drift)**.
+2. **Zero-C Self-Hosted Fixpoint (`lumec1 == lumec2 == lumec3`):** In steady state, Lume compiles, assembles, links, formats, tests, proves, and packages itself in **`~3.8 s`** with all external C compilers and system assemblers/linkers blocked (`lume zero-c`), verified across **`134` SHA-256-locked manifest files** (`MANIFEST.sha256`, `v1.1.0` Linux x86-64 snapshot) and **`133` table-driven CLI commands (`245` unique command & alias names, `0` parity drift)**.
 3. **Clean-Room Mutual Verification:** No single component is trusted in isolation. Compiler proofs (`lcaas.src`) are re-checked by a standalone zero-compiler-import proof kernel (`lcert.src`); emitted x86-64, AArch64, and RISC-V machine code is verified against AST semantics by symbolic translation validators (`ltv.src`, `ltv_multiarch.src`) and runtime-helper verifiers (`ltv_rt.src`); `.smt2` proof obligations are independently discharged by both a clean-room native solver (`lsmt.src`) and external `z3`; structural coverage is confirmed on native binaries by a Masking MC/DC engine (`lmcdc.src`, **`0/9,618` uncovered conditions**); and critical kernels execute in **`2oo2D` dual-channel lockstep** (`lsafety_envelope.src`) against a clean-room RV32IM compiler (`lrv32_lowered.src`) sharing **`0/3,169` functions** with `lumec`.
 
 > 🇧🇷 **Resumo em Português (`pt-BR`):** A **Lume (`v1.3.0`, Edição 2026)** é uma linguagem de programação estaticamente tipada e formalmente verificada para **sistemas críticos, inteligência artificial, controle ciberfísico e computação quântica**, 100% auto-hospedada em código nativo (**Zero-C**, ponto fixo bit a bit `stage2 == stage3` em `~3,8 s` e verificada por *Diverse Double-Compilation*). Reúne provador matemático embarcado **`OmniProof-v4`** (**`1.682` obrigações formais provadas em `16` baterias**, **`0` refutadas ou pendentes em runtime**, **`372` testes unitários**, **`122` domínios soberanos**), validação simbólica de código de máquina (`ltv` em **`694` funções** + `ltv_rt` nos **`18/18` helpers de runtime** + checador `.smt2` *clean-room* `lsmt` & `z3`), **`0/9.618` condições MC/DC descobertas**, **`118` kernels criptográficos *constant-time* `[C0011]`** (TLS 1.3, X.509v3 Ed25519 e entropia NIST SP 800-90B), envelope **`2oo2D` *clean-room* RV32IM**, compactador atômico de memória (**`31,8×` mais rápido** e **`2.733×` menos RAM**), interoperabilidade poliglota **Camaleão para 9 ecossistemas (`[I0003]`)**, dossiê de qualificação assinado (**`lume qualify` `PASS`: `106/106` sondas e `21/21` gates**) e compilação direta para **38 alvos** (`+ safetensors`; `9` marcados como `model` em `lume targets --json`).
 
 <br clear="right"/>
+
+### What `v1.3.0` Added
+
+| Area | What a program gets | Where |
+| :--- | :--- | :--- |
+| **A kernel written in Lume** | Threads, processors, programs of a user, `@exception`, the map of memory and the screen; the same source starts by BIOS and by UEFI; a disc with two slots that goes back by itself; `lume tv --image` judges the code inside the image | `std/kernel`, `lume package slots`, `docs/what-may-break.md` |
+| **Hardened executables** | No segment that can be written and run, addresses the system chooses (Linux x86-64 and AArch64 `ET_DYN`, Windows `.reloc` with `HIGH_ENTROPY_VA`), Control Flow Guard on Windows | `lasm.src`, the Windows layer |
+| **Post-quantum cryptography** | ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205), the hybrid key exchange `X25519MLKEM768` in TLS 1.3, revocation lists and OCSP, TLS 1.2 when asked for | `std/pq`, `std/tlskx`, `std/crl`, `std/ocsp` |
+| **Servers and protocols** | An HTTPS server with HTTP/2, HTTP/3 and WebSocket, gRPC, and clients for PostgreSQL, MySQL, Redis, NATS, AMQP and Kafka | `std/httpd`, `std/grpc`, `std/pgsql`, `std/mysql`, `std/redis`, `std/nats`, `std/amqp`, `std/kafka` |
+| **Login** | OIDC, SAML 2.0 with single logout, JWT, TOTP and QR codes | `std/oidc`, `std/saml`, `std/jwt`, `std/totp`, `std/qr` |
+| **Industry** | Serial ports, raw Ethernet frames, a WebAssembly machine inside a Lume program, Windows services with their own account | `std/serial`, `std/rawnet`, `std/wasmrun` |
+| **Desktop** | Windows, controls, drawing, a canvas, audio capture and OCR | `std/uikit`, `std/uidraw`, `std/uicanvas`, `std/winsys`, `std/audio`, `std/ocr` |
+| **Proof that travels with the binary** | `lume build --cert` writes the proofs beside the executable and `lume verify-binary` checks them against its exact bytes before it runs | `docs/46-proof-carrying-binaries.md` |
+| **Written for AI agents too** | `lume explain CODE` (the wrong and the right program of each diagnostic), `lume manual ai`, `lume adapt` for a library or a program of another language, cells | `std/discover`, `std/cells`, `skills/lume/SKILL.md` |
+| **Deliveries** | Every delivery is kept and `lume channel` chooses one or goes back; packages for Linux (x86-64, AArch64, RISC-V 64), macOS (Intel, Apple Silicon) and Windows | `docs/58-channels.md`, the release page |
 
 ### Architectural Pillars at a Glance
 
@@ -453,6 +468,45 @@ lume morph legacy_service.py                  # Transpile legacy C/Python/JS/Rus
 
 ---
 
+## Cells & Coupling — A Multicellular Language
+
+A Lume program can be made of **cells**: parts that share no memory, take messages under a written contract, and may end without taking the others
+with them. The same source runs as a process, in a box the system enforces, on another machine, or as a WebAssembly plugin; one field says where.
+The design and its limits are in [`docs/67-cells-and-coupling.md`](docs/67-cells-and-coupling.md).
+
+```lume
+use std/cells
+
+let count = {cells_kind("count", |z| 0, |n, m| cells_reply(n + m, n + m)) with takes: |m| m >= 0, gives: |m, a| a >= m}
+let body = cells_open(cells_options(), [count])
+let r = cells_ask(body, "count", 5, 1000)        # {ok: true, v: 5, err: ""}
+```
+
+| Capability | Module / command | What it does |
+|---|---|---|
+| **A cell** | `std/cells` | A memory of its own, a list of what it may touch, a contract for what goes in (`takes`) and what comes out (`gives`), a time limit per message. A cell that ends in the middle of a message is started again; who waited is told why. `lume check` knows the messages each cell takes (`cells_call`) |
+| **A cell in a box** | `{kind with box: confine_limits(ms)}` | Landlock + seccomp on Linux, `sandbox-exec` on macOS, an AppContainer on Windows: no network, no file but its own folder |
+| **A cell on another machine** | `std/cellnet` | The machines know each other by key (Noise IK, `std/noise`); who has no allowed key gets no answer. Values travel with the names of what they are made of (`std/lumewire`). When a machine is gone the cell begins again at the next place of the list |
+| **A cell as a plugin** | `std/cellplug`, `std/plug` | A WebAssembly module, written in Lume or in another language (WASI preview 1), run by `std/wasmrun` — an executor written in Lume. It sees its own state and nothing else |
+| **A cell replaced while it lives** | `cells_replace`, `cells_compare` | The contracts of the two versions are compared first: a version that asks for more or promises less is refused. The new one goes on from the state of the old one; if it breaks a contract in its first messages, the old one comes back and does them again |
+| **Coupling with any system** | `lume adapt`, `std/discover` | Pointed at a library of Linux, Windows or macOS, a `.jar` or `.class`, a .NET, Python or Node program, a WebAssembly module, a SQLite or PostgreSQL database, an HTTPS address (OpenAPI) or an open port, it finds out what the thing is and writes the Lume module for it |
+| **The membrane** | `std/membrane` | What comes back from another language is checked against a written contract at each call; a side that breaks its word too often is left alone for a while |
+| **A foreign function replaced by a Lume one** | `std/membrane` | Both run side by side on the live calls; the Lume one takes the place after the number of equal answers asked for |
+
+```bash
+lume adapt ./libz.so -o zlib.src          # a native library: what it exports, with the types of a header beside it
+lume adapt app.jar                        # a Java archive or class: the static methods, with their types
+lume adapt https://host                   # an address: OpenAPI is looked for where it usually is
+lume adapt shop.db                        # a database of SQLite: a module for each table
+lume adapt 10.0.0.7:5672                  # an open port: which protocol answers there, and the module that speaks it
+```
+
+Every test breaks something on purpose — a cell killed in the middle of an answer, a foreign function that lies, a new version that promises less, a machine
+that goes silent, a stranger that knocks, a plugin that never ends: `cells_ok`, `cellnet_ok`, `cellplug_ok`, `noise_ok`, `lumewire_ok`, `membrane_ok`,
+`discover_ok` in `compiler/stage1`, and `scripts/cells_selftest.src`, `scripts/cellplug_selftest.src`, `scripts/adapt_selftest.src`.
+
+---
+
 ## AI, Neural Execution, Cyber-Physical & Quantum Engines
 
 Lume includes self-hosted, mathematically verified domain engines across `compiler/stage1/` and `examples/apps/`:
@@ -470,7 +524,7 @@ Lume includes self-hosted, mathematically verified domain engines across `compil
 
 ## 38 Universal Targets & System Packagers
 
-Lume compiles `.src` programs directly across **38 target triples** (`ISA × Container × OS/ABI`, including `9` embedded/experimental triples marked `"status":"model"` in `lume targets --json`) plus `--target safetensors` neural weight cartridges (`39` total) and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
+Lume compiles `.src` programs directly across **38 target triples** (`ISA × Container × OS/ABI`, including `9` embedded triples marked `"status":"model"` in `lume targets --json`) plus `--target safetensors` neural weight cartridges (`39` total) and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
 
 ```sh
 lume targets                                              # List all supported target triples
@@ -605,7 +659,7 @@ Every compiler fixpoint check, formal proof battery, binary translation validato
 ./lume bootstrap                                          # Verify triple self-build fixpoint (lumec1 == lumec2 == lumec3, 0 diff)
 ./lume zero-c                                             # Verify full self-compilation with cc/clang/as/ld blocked
 ./lume self verify                                        # Verify SHA-256 integrity of all 134 installed manifest files
-./lume cli-parity                                         # Verify 0 drift across 132 CLI rows (243 names), --help, manuals, README & SKILL.md
+./lume cli-parity                                         # Verify 0 drift across 133 CLI rows (244 names), --help, manuals, README & SKILL.md
 
 # 2. Embedded OmniProof-v4, Cross-Module Synergy & Acceptance Gates
 ./lume self-prove                                         # 16 batteries: 1,682 formal proofs (0 runtime/refuted), 372 tests, 122 domains

@@ -12,10 +12,14 @@
 ##       memory_mb   0 = no limit of its own; else per process (Linux, Windows; macOS cannot enforce it: refused)
 ##       network     1 = may open network connections
 ##       env         names of the caller's variables it may see
-##       read/write  folders or files it may read, or read and write (Linux, macOS; on Windows: refused, see below)
+##       read/write  folders or files it may read, or read and write (Linux, macOS). Windows: `read` gives the folder to the
+##                   container of the box alone, `write` lets it write there too (the caller must own the folder). On every system what is
+##                   given is of that run: the next run of the same box has only what its own limits name
 ##       Linux: memory_mb counts the addresses a process reserves, which is gigabytes for node, java, go and .NET; before
 ##       Linux 6.12 a program started by the program cannot send signals, not even to itself
-##   confine_run(prog, args, stdin_text, limits) -> {ok, status, out, err, timed_out}     as chameleon_run
+##   confine_run(prog, args, stdin_text, limits) -> {ok, status, code, out, err, timed_out}     as chameleon_run
+##       code: the number the program ended with (0 to 255), -1 when it did not run, was ended by a signal or by the time limit
+##       status: code * 256, plus the signal that ended it, as wait() of Unix gives it, on every system; -1 when it did not run
 ##   confine_run_in(box, prog, args, stdin_text, limits)      the same in a folder prepared with confine_box()
 ##   confine_box() -> {ok, dir, io, root, err}    a private folder: dir is the only place the program may write (its
 ##                                                working folder, HOME and temporary folder)
@@ -34,45 +38,56 @@
 ## home of a runtime: JAVA_HOME, DOTNET_ROOT, OCTAVE_HOME, GOROOT) and of `env`; every open file of the caller is
 ## closed in it; the home folder, /tmp, the keychain and the other processes are out of its reach.
 ## Windows: a program outside Windows and Program Files can run only when its folder already lets application packages
-## read it (icacls FOLDER /grant *S-1-15-2-1:(OI)(CI)RX): this module does not change the permissions of your folders.
+## read it (icacls FOLDER /grant *S-1-15-2-1:(OI)(CI)RX): this module does not change the permissions of your folders. A folder of
+## `read` or `write` gets one row for the container of the box alone, taken away at the next run that does not name it, or when the box is closed; for a
+## box that was never closed, because its program ended before, by the next confine_box() of the same user. Windows writes such a row on every file under the
+## folder, and takes it away from each: name small folders (10 000 files take some seconds each time); an installation of Lume needs none, it is shared.
+## `app_share(folder)` of std/appshare writes that row; an installation of Lume has it (`lume self share` for one made before 2026.52.5), so
+## `confine_run_in(box, lume, ["check", file], "", confine_limits(ms))` works with the installation shared by every box and written by none:
+## the compiler puts its working files in the box when it may not write in its installation (LUME_CACHE_DIR names another place).
 use winsys
 use testing
 use fs_sha256_file
+use appshare
+## the shapes of what this module takes and answers
+@shape type ConfineLimits = {timeout_ms: int, memory_mb: any, network: any, env: [any], read: [str], write: [str]}
+@shape type ConfineBox = {ok: any, dir: str, io: str, root: str, give: str, fd: int, name: str, err: str}
 
-fn cf_win() = os_platform() == "windows"
-fn cf_sep() = if cf_win() then chr(92) else "/"
-fn confine_limits(timeout_ms) = {timeout_ms: timeout_ms, memory_mb: 0, network: 0, env: Nil, read: Nil, write: Nil}
-fn cf_fail(err) = {ok: 0, status: 0 - 1, out: "", err: err, timed_out: 0}
+fn cf_win() -> bool = os_platform() == "windows"
+fn cf_sep() -> str = if cf_win() then chr(92) else "/"
+fn confine_limits(timeout_ms: int) -> ConfineLimits = {timeout_ms: timeout_ms, memory_mb: 0, network: 0, env: Nil, read: Nil, write: Nil}
+fn cf_code(status: int) -> int = if status < 0 or status % 128 != 0 then 0 - 1 else (status / 256) % 256
+fn cf_fail(err) = {ok: 0, status: 0 - 1, code: 0 - 1, out: "", err: err, timed_out: 0}
 fn cf_app(xs, ys) = match xs
     Nil        => ys
     Cons(h, t) => Cons(h, cf_app(t, ys))
-fn cf_len(xs, n) = match xs
+fn cf_len(xs, n: int) -> int = match xs
     Nil        => n
     Cons(h, t) => cf_len(t, n + 1)
-fn cf_has(s, c, i) = if i >= count(s) then false else if ord_at(s, i) == c then true else cf_has(s, c, i + 1)
-fn cf_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
-fn cf_dir(p, i) =
+fn cf_has(s: str, c: int, i: int) = if i >= count(s) then false else if ord_at(s, i) == c then true else cf_has(s, c, i + 1)
+fn cf_starts(s: str, p: str) -> bool = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn cf_dir(p: str, i: int) -> str =
     if i < 0 then
         ""
     else if at(p, i) == "/" or at(p, i) == chr(92) then
         slice(p, 0, i)
     else
         cf_dir(p, i - 1)
-fn cf_parent(p) = cf_dir(p, count(p) - 1)
-fn cf_trim(p) =
+fn cf_parent(p: str) -> str = cf_dir(p, count(p) - 1)
+fn cf_trim(p: str) -> str =
     if count(p) > 1 and (at(p, count(p) - 1) == "/" or at(p, count(p) - 1) == chr(92)) then
         cf_trim(slice(p, 0, count(p) - 1))
     else
         p
-fn cf_lines(s, i, start) =
+fn cf_lines(s: str, i: int, start: int) =
     if i >= count(s) then
         (if i > start then Cons(slice(s, start, i), Nil) else Nil)
     else if ord_at(s, i) == 10 then
         (if i > start then Cons(slice(s, start, i), cf_lines(s, i + 1, i + 1)) else cf_lines(s, i + 1, i + 1))
     else
         cf_lines(s, i + 1, start)
-fn cf_u32(b, o) = bit_and(buf_get_u64le(b, o), 4294967295)
-fn cf_put32(b, o, v) = buf_set(buf_set(buf_set(buf_set(b, o, bit_and(v, 255)), o + 1, bit_and(bit_shr(v, 8), 255)), o + 2, bit_and(bit_shr(v, 16), 255)), o + 3, bit_and(bit_shr(v, 24), 255))
+fn cf_u32(b: buf, o: int) -> int = bit_and(buf_get_u64le(b, o), 4294967295)
+fn cf_put32(b: buf, o: int, v: int) = buf_set(buf_set(buf_set(buf_set(b, o, bit_and(v, 255)), o + 1, bit_and(bit_shr(v, 8), 255)), o + 2, bit_and(bit_shr(v, 16), 255)), o + 3, bit_and(bit_shr(v, 24), 255))
 
 ## --- the private folder -----------------------------------------------------------------------------------------------
 ## ROOT holds what the caller alone touches (in, out, err: the program gets them open, never their names' folder), and
@@ -95,20 +110,24 @@ fn cf_tmp() =
         let safe = (if t != "" and not cf_path_bad(t) then t else "/tmp") in
         cf_real(safe)
 ## the macOS sandbox compares real paths: /var, /tmp and /etc are links into /private
-fn cf_real_mac(p) =
+fn cf_real_mac(p: str) -> str =
     if cf_starts(p, "/var/") or p == "/tmp" or cf_starts(p, "/tmp/") or p == "/etc" or cf_starts(p, "/etc/") then
         "/private" + p
     else
         p
-fn cf_real(p) =
+fn cf_real(p: str) -> str =
     if os_platform() == "macos" then
         cf_real_mac(p)
     else
         p
 ## what a granted name really names, when it is a link (fcntl F_GETPATH = 50); Linux follows the link by itself. The
 ## answer goes through every check of cf_check again
+## Windows: a folder written `L:/work/out` is `L:\work\out` (the rows of who opens a folder are asked by that name)
+fn cf_winp(p: str, i: int, acc) = if i >= count(p) then acc else cf_winp(p, i + 1, acc + (if ord_at(p, i) == 47 then chr(92) else at(p, i)))
 fn cf_linked(p) =
-    if os_platform() != "macos" or cf_path_bad(p) then
+    if cf_win() and count(p) > 2 and at(p, 1) == ":" then
+        cf_winp(p, 0, "")
+    else if os_platform() != "macos" or cf_path_bad(p) then
         p
     else
         let fd = cf_open(p, 526336, 0) in
@@ -123,14 +142,48 @@ fn cf_linked(p) =
                 cf_real(p)
             else
                 buf_to_str(b, 0, n)
-fn cf_zero(b, i) = if i >= buf_len(b) or buf_get(b, i) == 0 then i else cf_zero(b, i + 1)
+fn cf_zero(b: buf, i: int) -> int = if i >= buf_len(b) or buf_get(b, i) == 0 then i else cf_zero(b, i + 1)
 fn cf_linked_all(ps) = match ps
     Nil        => Nil
     Cons(h, t) => Cons(cf_linked(h), cf_linked_all(t))
 fn cf_limits(l) = {l with read: cf_linked_all(l.read), write: cf_linked_all(l.write)}
-fn cf_box_fail(err) = {ok: 0, dir: "", io: "", root: "", give: "", fd: 0 - 1, name: "", err: err}
-fn confine_box() =
+fn cf_box_fail(err) -> ConfineBox = {ok: 0, dir: "", io: "", root: "", give: "", fd: 0 - 1, name: "", err: err}
+## A box whose program ended before it closed the box is closed by the next confine_box() of the same user: its private folder goes away, and on
+## Windows the rows that its container had in the lists of the folders it was given (LumeForge 50, ledger 1109). `owner` holds the process that made
+## the box, the time that process began (Windows: a number is given to another process later; Linux: the space of process numbers it lives in, because two
+## containers may share one /tmp and a process of the other one is not seen from here) and the name of the container
+fn cf_born() =
+    if cf_win() then app_born(os_getpid())
+    else if os_platform() != "linux" then ""
+    else
+        let p = ws_cz("/proc/self/ns/pid") in
+        let b = buf_new(128) in
+        let n = (unsafe sys_call(89, buf_addr(p), buf_addr(b), 120, 0, 0)) in
+        if n <= 0 or n > 120 or buf_len(p) == 0 then "?" else buf_to_str(b, 0, n)
+fn cf_owner(b) = fs_write_sync(b.io + "owner", str(os_getpid()) + "\n" + cf_born() + "\n" + b.name + "\n")
+fn cf_oline(s: str, k: int, i: int) -> str = let e = cf_line_end(s, i) in if k == 0 then slice(s, i, e) else cf_oline(s, k - 1, e + 1)
+fn cf_line_end(s: str, i: int) -> int = if i >= count(s) or ord_at(s, i) == 10 then i else cf_line_end(s, i + 1)
+fn cf_pid_of(s: str, i: int, n: int) -> int = if i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and n < 100000000 then cf_pid_of(s, i + 1, n * 10 + ord_at(s, i) - 48) else n
+## the folder is of this user and nobody else may write in it: a name under /tmp may be made by anyone
+fn cf_mine(p: str) =
+    if cf_win() then true
+    else
+        let b = buf_new(160) in
+        let c = ws_cz(p) in
+        let r = (unsafe sys_call(6, buf_addr(c), buf_addr(b), 0, 0, 0)) in
+        r == 0 and buf_len(c) > 0 and bit_and(cf_u32(b, 24), 61503) == 16384 and cf_u32(b, 28) == (unsafe sys_call(102, 0, 0, 0, 0, 0))
+fn cf_dead(pid: int, born) = if pid <= 0 then false else if cf_win() then app_gone(pid, born) else born == cf_born() and born != "?" and (unsafe sys_call(62, pid, 0, 0, 0, 0)) == 0 - 3
+fn cf_old(t, names) = match names
+    Nil        => 0
+    Cons(h, r) => if count(h) < 14 or slice(h, 0, 13) != "lume_confine_" then cf_old(t, r) else let z = cf_old1(t + cf_sep() + h, cf_pid_of(h, 13, 0)) in cf_old(t, r)
+fn cf_old1(root: str, pid: int) =
+    let o = root + cf_sep() + "owner" in
+    let s = (if fs_path_exists(o) == 1 then fs_read_file(o) else "") in
+    if (s == "" and not cf_win()) or not cf_dead(pid, cf_oline(s, 1, 0)) or not cf_mine(root) then 0
+    else confine_box_close({ok: 1, dir: root + cf_sep() + "box", io: root + cf_sep(), root: root, give: root + cf_sep() + "give", fd: 0 - 1, name: cf_oline(s, 2, 0), err: ""})
+fn confine_box() -> ConfineBox =
     let t = cf_tmp() in
+    let old = cf_old(t, cf_names(t)) in
     let r = t + cf_sep() + "lume_confine_" + str(os_getpid()) + "_" + str(os_monotonic_ns()) in
     if t == "" or fs_path_exists(r) == 1 or fs_mkdir_private(r) != 1 then
         cf_box_fail("cannot make a private folder in " + t)
@@ -138,15 +191,16 @@ fn confine_box() =
         let d = r + cf_sep() + "box" in
         let gv = r + cf_sep() + "give" in
         let b = {ok: 1, dir: d, io: r + cf_sep(), root: r, give: gv, fd: 0 - 1, name: if cf_win() then "lume.confine." + str(os_getpid()) + "." + str(os_monotonic_ns()) else "", err: ""} in
-        let e = if fs_mkdir_private(d) != 1 or fs_mkdir_private(gv) != 1 then "cannot make a private folder in " + r else if cf_win() then cf_win_box(b) else "" in
+        let zo = cf_owner(b) in
+        let e = if zo != 1 or fs_mkdir_private(d) != 1 or fs_mkdir_private(gv) != 1 then "cannot make a private folder in " + r else if cf_win() then cf_win_box(b) else "" in
         if e != "" then
             let z = confine_box_close(b) in
             cf_box_fail(e)
         else
             b
 ## the folder of a file is named by what it holds: the same file given twice keeps its path
-fn cf_base(p) = slice(p, count(cf_parent(p)) + (if cf_parent(p) == "" and cf_abs(p) == false then 0 else 1), count(p))
-fn confine_give(box, file) =
+fn cf_base(p: str) -> str = slice(p, count(cf_parent(p)) + (if cf_parent(p) == "" and cf_abs(p) == false then 0 else 1), count(p))
+fn confine_give(box: ConfineBox, file: str) -> str =
     if box.ok != 1 or cf_kind(file) == 0 then
         ""
     else
@@ -164,7 +218,7 @@ fn confine_give(box, file) =
             else
                 ""
 ## what a path is, links not followed: 2 a folder, 1 anything else, 0 nothing
-fn cf_kind(p) =
+fn cf_kind(p) -> int =
     if cf_win() then
         (let w = ws_wstr(p) in let a = (unsafe ws_call("kernel32.dll", "GetFileAttributesW", [buf_addr(w)])) in if buf_len(w) == 0 or a == 4294967295 then 0 else if bit_and(a, 1024) != 0 then 1 else if bit_and(a, 16) != 0 then 2 else 1)
     else
@@ -208,7 +262,7 @@ fn cf_dents(fd, acc) =
         acc
     else
         cf_dents(fd, cf_dents_in(b, 0, n, acc))
-fn cf_dents_in(b, o, n, acc) =
+fn cf_dents_in(b: buf, o: int, n: int, acc) =
     if o + 20 > n then
         acc
     else
@@ -217,7 +271,7 @@ fn cf_dents_in(b, o, n, acc) =
             acc
         else
             cf_dents_in(b, o + l, n, Cons(buf_to_str(b, o + 19, cf_nul(b, o + 19, n) - o - 19), acc))
-fn cf_nul(b, i, n) = if i >= n then n else if buf_get(b, i) == 0 then i else cf_nul(b, i + 1, n)
+fn cf_nul(b: buf, i: int, n: int) -> int = if i >= n then n else if buf_get(b, i) == 0 then i else cf_nul(b, i + 1, n)
 fn cf_remove(p) =
     let k = cf_kind(p) in
     if k == 0 then
@@ -228,10 +282,10 @@ fn cf_remove(p) =
         let w = cf_writable(p) in
         let z = cf_remove_all(p, cf_names(p)) in
         fs_rmdir(p)
-fn cf_remove_all(dir, names) = match names
+fn cf_remove_all(dir: str, names) = match names
     Nil        => 1
     Cons(h, t) => let z = if h == "." or h == ".." then 0 else cf_remove(dir + cf_sep() + h) in cf_remove_all(dir, t)
-fn confine_box_close(box) =
+fn confine_box_close(box: ConfineBox) =
     if box.ok != 1 then
         0
     else
@@ -244,7 +298,9 @@ fn cf_env_base() =
         ["PATH", "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "CommonProgramFiles", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "JAVA_HOME", "DOTNET_ROOT"]
     else
         ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "JAVA_HOME", "DOTNET_ROOT", "OCTAVE_HOME", "GOROOT"]
-fn cf_env_own(d) =
+## the home of a box is new, so .NET would greet and speak of its telemetry in the output of every program: neither, and nothing is sent
+fn cf_env_own(d: str) = cf_app(cf_env_home(d), ["DOTNET_NOLOGO=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"])
+fn cf_env_home(d: str) =
     if cf_win() then
         ["HOME=" + d, "USERPROFILE=" + d, "APPDATA=" + d, "LOCALAPPDATA=" + d, "TEMP=" + d, "TMP=" + d]
     else
@@ -253,7 +309,7 @@ fn cf_env_named(names) = match names
     Nil        => Nil
     Cons(h, t) => if os_env_has(h) == 1 then Cons(h + "=" + os_getenv(h), cf_env_named(t)) else cf_env_named(t)
 ## the caller's `env` comes last but the folders of the box win: a name given twice is taken from the first place
-fn cf_env(d, lim) = cf_app(cf_env_own(d), cf_app(cf_env_named(cf_env_base()), cf_env_named(cf_env_more(lim.env))))
+fn cf_env(d: str, lim) = cf_app(cf_env_own(d), cf_app(cf_env_named(cf_env_base()), cf_env_named(cf_env_more(lim.env))))
 fn cf_name_in(n, xs) = match xs
     Nil        => false
     Cons(h, t) => h == n or cf_name_in(n, t)
@@ -269,10 +325,10 @@ fn cf_env_more(names) = match names
 fn cf_cstrs(xs) = match xs
     Nil        => Nil
     Cons(h, t) => Cons(ws_cz(h), cf_cstrs(t))
-fn cf_table(cs, b, o) = match cs
+fn cf_table(cs, b: buf, o: int) -> buf = match cs
     Nil        => b
     Cons(h, t) => cf_table(t, buf_set_u64le(b, o, buf_addr(h)), o + 8)
-fn cf_exec(prog, args, env) =
+fn cf_exec(prog: str, args, env) =
     let p = ws_cz(prog) in
     let av = cf_cstrs(Cons(prog, args)) in
     let ev = cf_cstrs(env) in
@@ -281,16 +337,16 @@ fn cf_exec(prog, args, env) =
     let r = (unsafe sys_call(59, buf_addr(p), buf_addr(at1), buf_addr(et), 0, 0)) in
     r + 0 * (buf_len(p) + buf_len(at1) + buf_len(et) + cf_len(av, 0) + cf_len(ev, 0))
 ## the child's last word when a step fails: the step and the error number on descriptor 3 (closed by a good exec)
-fn cf_die(step, r) =
+fn cf_die(step: str, r) =
     let b = buf_from_str(step + " (error " + str(0 - r) + ")") in
     let w = (unsafe sys_call(1, 3, buf_addr(b), buf_len(b), 0, 0)) in
     os_exit(126 + 0 * (w + buf_len(b)))
-fn cf_must(step, r) = if r < 0 then cf_die(step, r) else r
-fn cf_open(path, flags, mode) =
+fn cf_must(step: str, r) = if r < 0 then cf_die(step, r) else r
+fn cf_open(path: str, flags, mode) =
     let c = ws_cz(path) in
     let r = (unsafe sys_call(2, buf_addr(c), flags, mode, 0, 0)) in
     r + 0 * buf_len(c)
-fn cf_rlimit(which, soft, hard) =
+fn cf_rlimit(which, soft: int, hard: int) =
     let b = buf_set_u64le(buf_set_u64le(buf_new(16), 0, soft), 8, hard) in
     let r = (unsafe sys_call(160, which, buf_addr(b), 0, 0, 0)) in
     r + 0 * buf_len(b)
@@ -311,19 +367,19 @@ fn cf_stdio(box) =
         cf_must("set the error output", (unsafe sys_call(33, box.fd, 2, 0, 0, 0)))
 ## the socket out of the way of descriptor 3, where the child reports
 fn cf_box_high(box) = if box.fd < 0 then box else {box with fd: (unsafe sys_call(72, box.fd, 0, 10, 0, 0))}
-fn cf_stdio_files(io, flags_w) =
+fn cf_stdio_files(io: str, flags_w) =
     let i = cf_must("open the input", cf_open(io + "in", 0, 0)) in
     let o = cf_must("open the output", cf_open(io + "out", flags_w, 384)) in
     let e = cf_must("open the error output", cf_open(io + "err", flags_w, 384)) in
     let a = cf_must("set the input", (unsafe sys_call(33, i, 0, 0, 0, 0))) in
     let b = cf_must("set the output", (unsafe sys_call(33, o, 1, 0, 0, 0))) in
     cf_must("set the error output", (unsafe sys_call(33, e, 2, 0, 0, 0)))
-fn cf_close_from(fd, n) = if fd >= n then 0 else let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in cf_close_from(fd + 1, n)
+fn cf_close_from(fd: int, n: int) = if fd >= n then 0 else let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in cf_close_from(fd + 1, n)
 
 ## Landlock: the rights of files (ABI 3 = Linux 6.2 has TRUNCATE; before it a file outside could still be emptied)
 fn cf_ll_abi() = (unsafe sys_call(444, 0, 0, 1, 0, 0))
 fn cf_ll_all(abi) = 32767 + (if abi >= 5 then 32768 else 0)
-fn cf_ll_rule(fd, path, rights, abi, need) =
+fn cf_ll_rule(fd, path: str, rights: int, abi, need) =
     let p = cf_open(path, 2621440, 0) in
     if p < 0 then
         (if need == 1 then cf_die("grant " + path, p) else 0)
@@ -336,12 +392,12 @@ fn cf_ll_rule(fd, path, rights, abi, need) =
         let k = cf_must("grant " + path, (unsafe sys_call(445, fd, 1, buf_addr(a), 0, 0))) in
         let z = (unsafe sys_call(3, p, 0, 0, 0, 0)) in
         k + s + z + 0 * (buf_len(a) + buf_len(st))
-fn cf_ll_rules(fd, paths, rights, abi, need) = match paths
+fn cf_ll_rules(fd, paths, rights: int, abi, need: int) = match paths
     Nil        => 0
     Cons(h, t) => let z = cf_ll_rule(fd, h, rights, abi, need) in cf_ll_rules(fd, t, rights, abi, need)
 ## /etc entry by entry: the ones every user may read, without the keys of the machine (a caller that is root could read them)
-fn cf_etc_ok(n) = not(n == "ssh" or n == "ssl" or n == "shadow" or n == "shadow-" or n == "gshadow" or n == "gshadow-" or n == "sudoers" or n == "sudoers.d" or n == "wireguard" or n == "krb5.keytab" or n == "NetworkManager" or n == "letsencrypt")
-fn cf_others_read(p) =
+fn cf_etc_ok(n: str) -> bool = not(n == "ssh" or n == "ssl" or n == "shadow" or n == "shadow-" or n == "gshadow" or n == "gshadow-" or n == "sudoers" or n == "sudoers.d" or n == "wireguard" or n == "krb5.keytab" or n == "NetworkManager" or n == "letsencrypt")
+fn cf_others_read(p: str) -> bool =
     let b = buf_new(160) in
     let c = ws_cz(p) in
     let r = (unsafe sys_call(4, buf_addr(c), buf_addr(b), 0, 0, 0)) in
@@ -351,7 +407,7 @@ fn cf_etc(names) = match names
     Cons(h, t) => if cf_etc_ok(h) and cf_others_read("/etc/" + h) then Cons("/etc/" + h, cf_etc(t)) else cf_etc(t)
 ## /proc: what it says of the machine and of the program itself; not the folders of the other processes (their command
 ## lines may hold a password)
-fn cf_digit1(s) = count(s) > 0 and ord_at(s, 0) >= 48 and ord_at(s, 0) <= 57
+fn cf_digit1(s: str) -> bool = count(s) > 0 and ord_at(s, 0) >= 48 and ord_at(s, 0) <= 57
 fn cf_proc(names) = match names
     Nil        => Nil
     Cons(h, t) => if cf_digit1(h) or not cf_others_read("/proc/" + h) then
@@ -375,11 +431,11 @@ fn cf_landlock(box, prog_dirs, lim) =
 
 ## seccomp: a filter over the number of the call. The instructions are {code u16, jt u8, jf u8, k u32}.
 fn cf_bpf(code, jt, jf, k) = {c: code, t: jt, f: jf, k: k}
-fn cf_errno(n) = 327680 + n
+fn cf_errno(n: int) -> int = 327680 + n
 ## the calls are written with their numbers of x86-64. A program for AArch64 asks its own layer (rt/rt_a64.src, call 1064) for the number of the
 ## machine, which the kernel compares; no kernel has a call 1064, so on x86-64 the answer is "no such call" and the number stays
 fn cf_nr(n) = let r = (unsafe sys_call(1064, n, 0, 0, 0, 0)) in if r < 0 then n else r
-fn cf_arch() = if cf_nr(0) == 0 then 3221225534 else 3221225655
+fn cf_arch() -> int = if cf_nr(0) == 0 then 3221225534 else 3221225655
 ## refused with EPERM whatever is granted: tracing and reading other processes, keys, mounts, kernel modules and
 ## programs, and io_uring (it opens sockets without the socket call)
 fn cf_denied() = [101, 310, 311, 248, 249, 250, 165, 166, 155, 161, 308, 272, 321, 298, 246, 320, 175, 313, 176, 323, 304, 425, 428, 429, 430, 431, 432, 433, 442, 438, 167, 168, 169, 170, 171, 227, 159, 305]
@@ -405,7 +461,7 @@ fn cf_bpf_sig(abi, pid, rest) =
 fn cf_bpf_ns(rest) = cf_app([cf_bpf(21, 0, 4, cf_nr(56)), cf_bpf(32, 0, 0, 16), cf_bpf(69, 0, 1, 2114060288), cf_bpf(6, 0, 0, cf_errno(1)), cf_bpf(6, 0, 0, 2147418112), cf_bpf(21, 0, 1, cf_nr(435)), cf_bpf(6, 0, 0, cf_errno(38))], rest)
 ## setsid (112) and setpgid (109) answer 0 and do nothing: every process stays in the group the time limit kills
 fn cf_bpf_prog(network, abi, pid) = Cons(cf_bpf(32, 0, 0, 4), Cons(cf_bpf(21, 1, 0, cf_arch()), Cons(cf_bpf(6, 0, 0, 2147483648), Cons(cf_bpf(32, 0, 0, 0), Cons(cf_bpf(53, 0, 1, 1073741824), Cons(cf_bpf(6, 0, 0, cf_errno(1)), Cons(cf_bpf(21, 1, 0, cf_nr(112)), Cons(cf_bpf(21, 0, 1, cf_nr(109)), Cons(cf_bpf(6, 0, 0, cf_errno(0)), cf_bpf_sig(abi, pid, cf_bpf_ns(cf_bpf_deny(cf_denied(), cf_bpf_net(network)))))))))))))
-fn cf_bpf_bytes(xs, b, o) = match xs
+fn cf_bpf_bytes(xs, b: buf, o: int) -> buf = match xs
     Nil        => b
     Cons(h, t) => cf_bpf_bytes(t, cf_put32(buf_set(buf_set(buf_set(b, o, h.c), o + 2, h.t), o + 3, h.f), o + 4, h.k), o + 8)
 fn cf_seccomp(network) =
@@ -416,7 +472,7 @@ fn cf_seccomp(network) =
     let r = cf_must("apply the call filter", (unsafe sys_call(157, 22, 2, buf_addr(p), 0, 0))) in
     r + 0 * (buf_len(p) + buf_len(b))
 
-fn cf_drop_caps(i) = if i > 63 then 0 else let z = (unsafe sys_call(157, 24, i, 0, 0, 0)) in cf_drop_caps(i + 1)
+fn cf_drop_caps(i: int) = if i > 63 then 0 else let z = (unsafe sys_call(157, 24, i, 0, 0, 0)) in cf_drop_caps(i + 1)
 ## processor time of one process: what every processor of the machine gives in the time limit
 fn cf_cpu_s(lim) = (lim.timeout_ms / 1000 + 1) * os_cpu_count()
 ## files the program writes: at most 1 GiB each; no core dump (it would hold the program's memory)
@@ -431,7 +487,7 @@ fn cf_nproc_limit() =
         let cap = (if soft < 0 or soft > 1024 then 1024 else soft) in
         let hcap = (if hard >= 0 and cap > hard then hard else cap) in
         cf_rlimit(6, hcap, hard)
-fn cf_child_linux(box0, prog, args, env, dirs, lim, wfd) =
+fn cf_child_linux(box0, prog: str, args, env, dirs, lim, wfd: int) =
     let box = cf_box_high(box0) in
     let g = (unsafe sys_call(109, 0, 0, 0, 0, 0)) in
     let d1 = cf_must("keep the report descriptor", if wfd == 3 then (unsafe sys_call(72, 3, 2, 1, 0, 0)) else (unsafe sys_call(292, wfd, 3, 524288, 0, 0))) in
@@ -459,26 +515,26 @@ fn cf_child_linux(box0, prog, args, env, dirs, lim, wfd) =
 ## The list has the folder / itself (dyld and every shell read it at their start: without it a program ends with signal 6 before its first
 ## line), the tools of Xcode that /usr/bin/python3, swift and git really are, with the file that says its licence was accepted, the settings
 ## of the machine that say the language, and the libraries of the system's Ruby, Perl and Python.
-fn cf_mac_safe(s, i, acc) =
+fn cf_mac_safe(s: str, i: int, acc) =
     if i >= count(s) then
         acc
     else
         let c = ord_at(s, i) in
         let ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45 or c == 95 in
         cf_mac_safe(s, i + 1, acc + (if ok then at(s, i) else "_"))
-fn cf_sb_esc(p) = if cf_has_ctrl(p, 0) or cf_has(p, 34, 0) or cf_has(p, 92, 0) then "" else p
-fn cf_sb(p) = let s = cf_sb_esc(p) in if s == "" then "" else "(subpath " + chr(34) + s + chr(34) + ")"
+fn cf_sb_esc(p: str) -> str = if cf_has_ctrl(p, 0) or cf_has(p, 34, 0) or cf_has(p, 92, 0) then "" else p
+fn cf_sb(p) -> str = let s = cf_sb_esc(p) in if s == "" then "" else "(subpath " + chr(34) + s + chr(34) + ")"
 fn cf_sb_all(ps) = match ps
     Nil        => ""
     Cons(h, t) => let x = cf_sb(cf_real(h)) in (if x == "" then "" else " " + x) + cf_sb_all(t)
 ## the Xcode in use may have another name or another folder: `xcode-select` keeps it in a link that only root writes. Without the link it is
 ## /Applications/Xcode.app, which may be a link too. What is granted is the folder of that application and nothing beside it.
-fn cf_xcode_app(p) =
+fn cf_xcode_app(p) -> str =
     let tail = ".app/Contents/Developer" in
     let n = count(p) - count(tail) in
     if n > 1 and slice(p, n, count(p)) == tail and at(p, n - 1) != "/" and at(p, 0) == "/" then slice(p, 0, n + 4) else ""
 fn cf_xcodes() = [cf_xcode_app(cf_linked("/private/var/db/xcode_select_link")), cf_linked("/Applications/Xcode.app")]
-fn cf_profile(box, dirs, lim) =
+fn cf_profile(box, dirs, lim) -> str =
     "(version 1)(allow default)(deny mach-lookup)(allow mach-lookup (global-name " + chr(34) + "com.apple.system.opendirectoryd.libinfo" + chr(34) + ") (global-name " + chr(34) + "com.apple.system.notification_center" + chr(34) + ") (global-name " + chr(34) + "com.apple.system.logger" + chr(34) + ") (global-name " + chr(34) + "com.apple.logd" + chr(34) + ") (global-name " + chr(34) + cf_mac_name(box) + chr(34) + ")" + (if lim.network == 1 then " (global-name " + chr(34) + "com.apple.trustd.agent" + chr(34) + ") (global-name " + chr(34) + "com.apple.trustd" + chr(34) + ") (global-name " + chr(34) + "com.apple.dnssd.service" + chr(34) + ")" else "") + ")" +
     "(deny ipc-posix-shm*)(deny ipc-sysv*)(deny system-fsctl)(deny system-kext*)" +
     "(deny process-info* (target others))(deny signal (target others))(allow signal (target same-sandbox))(allow process-info* (target same-sandbox))(deny appleevent-send)(deny job-creation)(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))" +
@@ -493,7 +549,7 @@ fn cf_nofile_max() =
     let r = (unsafe sys_call(97, 7, buf_addr(b), 0, 0, 0)) in
     let soft = if r == 0 then buf_get_u64le(b, 0) else 1024 in
     if soft < 1024 then 1024 else if soft > 65536 then 65536 else soft
-fn cf_child_mac(box0, prog, args, env, dirs, lim, wfd) =
+fn cf_child_mac(box0, prog, args, env, dirs, lim, wfd: int) =
     let box = cf_box_high(box0) in
     let g = (unsafe sys_call(109, 0, 0, 0, 0, 0)) in
     let d1 = if wfd == 3 then 3 else cf_must("keep the report descriptor", (unsafe sys_call(33, wfd, 3, 0, 0, 0))) in
@@ -509,8 +565,8 @@ fn cf_child_mac(box0, prog, args, env, dirs, lim, wfd) =
 
 ## macOS cannot refuse a process that is started in a session of its own (posix_spawn with SETSID), so the group is not
 ## enough there: whoever is still in the box is killed one by one. kinfo_proc is 648 bytes, the pid at 40.
-fn cf_mib(a, b, c) = cf_put32(cf_put32(cf_put32(cf_put32(buf_new(16), 0, 1), 4, a), 8, b), 12, c)
-fn cf_sysctl(mib, n, b) =
+fn cf_mib(a: int, b: int, c: int) = cf_put32(cf_put32(cf_put32(cf_put32(buf_new(16), 0, 1), 4, a), 8, b), 12, c)
+fn cf_sysctl(mib: buf, n, b: buf) =
     let lb = buf_set_u64le(buf_new(8), 0, buf_len(b)) in
     let r = (unsafe sys_call(33554634, buf_addr(mib), n, buf_addr(b), buf_addr(lb), 0)) in
     if r != 0 or buf_len(mib) != 16 then
@@ -518,14 +574,14 @@ fn cf_sysctl(mib, n, b) =
     else
         buf_get_u64le(lb, 0)
 fn cf_mac_procs() = let b = buf_new(6480000) in cf_mac_at(b, 0, cf_sysctl(cf_mib(14, 0, 0), 4, b), Nil)
-fn cf_mac_at(b, o, n, acc) = if o + 648 > n then acc else cf_mac_at(b, o + 648, n, Cons({pid: cf_u32(b, o + 40)}, acc))
+fn cf_mac_at(b: buf, o: int, n: int, acc) = if o + 648 > n then acc else cf_mac_at(b, o + 648, n, Cons({pid: cf_u32(b, o + 40)}, acc))
 fn cf_kill_all(xs) = match xs
     Nil        => 0
     Cons(h, t) => let z = if h > 1 and h != os_getpid() then (unsafe sys_call(62, h, 9, 0, 0, 0)) else 0 in cf_kill_all(t)
 ## Who is in the box: its rules let it look one name up that no other rules allow (the name of the box), and not a name
 ## nobody has. The question is the one of the system library (sandbox_check: policy "Sandbox", call 2): the answer is
 ## 0 = allowed; the arguments are {answer, pid, operation, kind 6 = the name of a service, name, flags}.
-fn cf_sb_ask(pid, name) =
+fn cf_sb_ask(pid: int, name: str) =
     let pol = ws_cz("Sandbox") in
     let op = ws_cz("mach-lookup") in
     let nm = ws_cz(name) in
@@ -537,14 +593,14 @@ fn cf_sb_ask(pid, name) =
         0 - 1
     else
         buf_get_u64le(res, 0)
-fn cf_mac_name(box) = "lume.confine." + cf_mac_safe(slice(box.root, count(cf_parent(box.root)) + 1, count(box.root)), 0, "")
-fn cf_mac_marked(ps, name) = match ps
+fn cf_mac_name(box) -> str = "lume.confine." + cf_mac_safe(slice(box.root, count(cf_parent(box.root)) + 1, count(box.root)), 0, "")
+fn cf_mac_marked(ps, name: str) = match ps
     Nil        => Nil
     Cons(h, t) => if h.pid > 1 and h.pid != os_getpid() and cf_sb_ask(h.pid, name) == 0 and cf_sb_ask(h.pid, "lume.confine.nobody") > 0 then
             Cons(h.pid, cf_mac_marked(t, name))
         else
             cf_mac_marked(t, name)
-fn cf_mac_sweep(name, rounds) =
+fn cf_mac_sweep(name: str, rounds: int) =
     let xs = cf_mac_marked(cf_mac_procs(), name) in
     if rounds <= 0 or cf_len(xs, 0) == 0 then
         0
@@ -554,7 +610,7 @@ fn cf_mac_sweep(name, rounds) =
 
 ## --- Linux and macOS: the caller ----------------------------------------------------------------------------------------
 ## waits for the child until the deadline: {done, status}
-fn cf_wait(pid, st, deadline, ms) =
+fn cf_wait(pid, st: buf, deadline, ms: int) =
     let r = (unsafe sys_call(61, pid, buf_addr(st), 1, 0, 0)) in
     if r == pid then
         {done: 1, status: cf_u32(st, 0)}
@@ -574,8 +630,8 @@ fn cf_read_all(fd, acc) =
         cf_read_all(fd, acc + buf_to_str(b, 0, n))
 ## the folders a program needs of its own: the tree it was installed in (the parent of its bin folder), never a whole
 ## home or the root; and the homes of the runtimes named by the environment
-fn cf_home(d) = d == "" or d == "/" or d == "/tmp" or d == "/var/tmp" or d == "/private/tmp" or d == "/root" or d == "/home" or d == "/Users" or d == cf_tmp() or d == cf_trim(os_getenv("HOME")) or cf_parent(d) == "/home" or cf_parent(d) == "/Users"
-fn cf_prog_dir(prog) =
+fn cf_home(d) -> bool = d == "" or d == "/" or d == "/tmp" or d == "/var/tmp" or d == "/private/tmp" or d == "/root" or d == "/home" or d == "/Users" or d == cf_tmp() or d == cf_trim(os_getenv("HOME")) or cf_parent(d) == "/home" or cf_parent(d) == "/Users"
+fn cf_prog_dir(prog: str) -> str =
     let d = cf_parent(prog) in
     let b = cf_parent(d) in
     if slice(d, count(b) + 1, count(d)) == "bin" and not cf_home(b) then
@@ -591,13 +647,13 @@ fn cf_dirs(names) = match names
             Cons(v, cf_dirs(t))
         else
             cf_dirs(t)
-fn cf_prog_dirs(box, prog) =
+fn cf_prog_dirs(box, prog: str) =
     if cf_starts(prog, box.dir + "/") then
         Nil
     else
         Cons(cf_prog_dir(prog), cf_dirs(["JAVA_HOME", "DOTNET_ROOT", "OCTAVE_HOME", "GOROOT"]))
 ## starts the child and waits until it is confined and running: {ok, pid, err}
-fn cf_spawn_unix(box, prog, args, lim) =
+fn cf_spawn_unix(box, prog: str, args, lim) =
     let pf = buf_new(8) in
     let pr = (unsafe sys_call(22, buf_addr(pf), 0, 0, 0, 0)) in
     let rfd = cf_u32(pf, 0) in
@@ -623,7 +679,7 @@ fn cf_spawn_unix(box, prog, args, lim) =
                 {ok: 0, pid: 0, err: "not confined, not run: " + said}
             else
                 {ok: 1, pid: pid, err: ""}
-fn cf_wait_noreap(pid, deadline, ms) =
+fn cf_wait_noreap(pid, deadline, ms: int) =
     let si = buf_new(128) in
     let r = (if os_platform() == "macos" then (unsafe sys_call(33554605, 1, pid, buf_addr(si), 37, 0)) else (unsafe sys_call(247, 1, pid, buf_addr(si), 16777221, 0))) in
     if r != 0 and r != 0 - 4 then
@@ -658,10 +714,10 @@ fn cf_start_unix(box, prog, args, lim) =
         let p = cf_spawn_unix({box with fd: fd1}, prog, args, lim) in
         let c = (unsafe sys_call(3, fd1, 0, 0, 0, 0)) in
         if p.ok != 1 then (let z = (unsafe sys_call(3, fd0, 0, 0, 0, 0)) in cf_start_fail(p.err)) else {ok: 1, err: "", pid: p.pid, hproc: 0, job: 0, win: fd0, rout: fd0}
-fn cf_answer(box, status, timed, lim) = {ok: if status == 0 and timed == 0 then 1 else 0, status: status, out: fs_read_file(box.io + "out"), err: if timed == 1 then "timed out after " + str(lim.timeout_ms) + " ms" else fs_read_file(box.io + "err"), timed_out: timed}
+fn cf_answer(box, status: int, timed, lim) = {ok: if status == 0 and timed == 0 then 1 else 0, status: status, code: if timed == 1 then 0 - 1 else cf_code(status), out: fs_read_file(box.io + "out"), err: if timed == 1 then "timed out after " + str(lim.timeout_ms) + " ms" else fs_read_file(box.io + "err"), timed_out: timed}
 
 ## --- the common door ------------------------------------------------------------------------------------------------------
-fn confine_supported() =
+fn confine_supported() -> str =
     let p = os_platform() in
     if p == "linux" then
         let a = cf_ll_abi() in
@@ -675,10 +731,10 @@ fn confine_supported() =
         (if ws_fn("userenv.dll", "CreateAppContainerProfile") > 0 then "" else "this Windows has no application containers")
     else
         "no confinement on " + p
-fn cf_has_ctrl(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c < 32 or c == 127 then true else cf_has_ctrl(s, i + 1)
-fn cf_abs(p) = if cf_win() then count(p) > 3 and slice(p, 1, 3) == ":" + chr(92) else count(p) > 1 and at(p, 0) == "/"
-fn cf_path_bad(p) = not cf_abs(p) or cf_has(p, 34, 0) or cf_has_ctrl(p, 0) or (not cf_win() and cf_has(p, 92, 0)) or cf_dotdot(p, 0)
-fn cf_dotdot(p, i) =
+fn cf_has_ctrl(s: str, i: int) = if i >= count(s) then false else let c = ord_at(s, i) in if c < 32 or c == 127 then true else cf_has_ctrl(s, i + 1)
+fn cf_abs(p: str) -> bool = if cf_win() then count(p) > 3 and slice(p, 1, 3) == ":" + chr(92) else count(p) > 1 and at(p, 0) == "/"
+fn cf_path_bad(p) -> bool = not cf_abs(p) or cf_has(p, 34, 0) or cf_has_ctrl(p, 0) or (not cf_win() and cf_has(p, 92, 0)) or cf_dotdot(p, 0)
+fn cf_dotdot(p: str, i: int) =
     if i + 2 > count(p) then
         false
     else if slice(p, i, i + 2) == ".." then
@@ -694,7 +750,7 @@ fn cf_names_bad(ns) = match ns
 fn cf_args_bad(xs) = match xs
     Nil        => false
     Cons(h, t) => cf_has(h, 0, 0) or cf_args_bad(t)
-fn cf_check(prog, args, lim) =
+fn cf_check(prog, args, lim) -> str =
     let s = confine_supported() in
     let bad = cf_paths_bad(cf_app(lim.read, lim.write)) in
     if s != "" then
@@ -707,8 +763,6 @@ fn cf_check(prog, args, lim) =
         "macOS does not enforce a memory limit for a process: memory_mb must be 0 there"
     else if lim.network != 0 and lim.network != 1 then
         "network is 0 or 1"
-    else if cf_win() and (cf_len(lim.read, 0) > 0 or cf_len(lim.write, 0) > 0) then
-        "read and write folders are not granted on Windows (the permissions of your folders would have to change): copy what the program needs into the box"
     else if bad != "" then
         "not an absolute path that exists: " + bad
     else if cf_names_bad(lim.env) then
@@ -719,10 +773,12 @@ fn cf_check(prog, args, lim) =
         "not an absolute path of a program: " + prog
     else
         ""
-fn confine_run_in(box, prog0, args, stdin_text, granted) =
+## the limits are looked at, and on Windows the folders of `read` are given to the container of the box
+fn cf_checked(box, prog, args, lim) = if box.ok != 1 then box.err else let e = cf_check(prog, args, lim) in if e != "" or cf_win() == false then e else cf_win_grant(box, lim)
+fn confine_run_in(box: ConfineBox, prog0: str, args: [str], stdin_text: str, granted: ConfineLimits) =
     let prog = fs_native_path(prog0) in
     let limits = cf_limits(granted) in
-    let e = if box.ok != 1 then box.err else cf_check(prog, args, limits) in
+    let e = cf_checked(box, prog, args, limits) in
     if e != "" then
         cf_fail(e)
     else if fs_write_sync(box.io + "in", stdin_text) != 1 then
@@ -733,14 +789,14 @@ fn confine_run_in(box, prog0, args, stdin_text, granted) =
             cf_run_win(box, prog, args, limits)
         else
             cf_run_unix(box, prog, args, limits)
-fn confine_start(box, prog0, args, granted) =
+fn confine_start(box: ConfineBox, prog0: str, args: [str], granted: ConfineLimits) =
     let prog = fs_native_path(prog0) in
     let limits = cf_limits(granted) in
-    let e = if box.ok != 1 then box.err else cf_check(prog, args, limits) in
+    let e = cf_checked(box, prog, args, limits) in
     if e != "" then
         cf_start_fail(e)
     else if cf_win() then
-        cf_start_win(box, prog, args, limits)
+        cf_win_begun(box, cf_start_win(box, prog, args, limits))
     else
         cf_start_unix(box, prog, args, limits)
 ## kills it and leaves the ends open: what it had said can still be read, and confine_stop is still due
@@ -756,10 +812,10 @@ fn confine_stop(box, p) =
     if p.ok != 1 then
         0
     else if cf_win() then
-        (let t = cf_k32("TerminateJobObject", [p.job, 9]) in let w = cf_k32("WaitForSingleObject", [p.hproc, 5000]) in let z = cf_close(p.win) + cf_close(p.rout) + cf_close(p.hproc) + cf_close(p.job) in 1)
+        (let t = cf_k32("TerminateJobObject", [p.job, 9]) in let w = cf_k32("WaitForSingleObject", [p.hproc, 5000]) in let z = cf_close(p.win) + cf_close(p.rout) + cf_close(p.hproc) + cf_close(p.job) in let l = cf_win_ended(box, p) in 1)
     else
         (let k = cf_kill_unix(box, p.pid) in let w = cf_wait(p.pid, buf_new(8), os_monotonic_ns() + 5000000000, 0) in let z = (unsafe sys_call(3, p.win, 0, 0, 0, 0)) in 1)
-fn confine_run(prog, args, stdin_text, limits) =
+fn confine_run(prog: str, args: [str], stdin_text: str, limits: ConfineLimits) =
     let b = confine_box() in
     let r = confine_run_in(b, prog, args, stdin_text, limits) in
     let z = confine_box_close(b) in
@@ -769,16 +825,16 @@ fn confine_run(prog, args, stdin_text, limits) =
 ## An application container is an identity of its own: it reads what every program of the system may read (Windows,
 ## Program Files) and nothing of the user's, has no network without the capability, and sees no other process. The job
 ## holds every process it starts (they cannot leave it), limits the memory and dies with its handle.
-fn cf_k32(name, xs) = (unsafe ws_call("kernel32.dll", name, xs))
-fn cf_close(h) = if h == 0 or h == 0 - 1 then 0 else cf_k32("CloseHandle", [h])
+fn cf_k32(name: str, xs) -> int = (unsafe ws_call("kernel32.dll", name, xs))
+fn cf_close(h: int) = if h == 0 or h == 0 - 1 then 0 else cf_k32("CloseHandle", [h])
 ## one argument of the command line, quoted by the rules the C runtimes read: backslashes before a quote are doubled
-fn cf_quote(s) =
+fn cf_quote(s: str) -> str =
     if s != "" and not cf_has(s, 32, 0) and not cf_has(s, 9, 0) and not cf_has(s, 34, 0) then
         s
     else
         chr(34) + cf_quote_in(s, 0, 0) + chr(34)
-fn cf_slashes(n) = if n <= 0 then "" else chr(92) + cf_slashes(n - 1)
-fn cf_quote_in(s, i, n) =
+fn cf_slashes(n) -> str = if n <= 0 then "" else chr(92) + cf_slashes(n - 1)
+fn cf_quote_in(s: str, i: int, n: int) -> str =
     if i >= count(s) then
         cf_slashes(2 * n)
     else
@@ -789,14 +845,14 @@ fn cf_quote_in(s, i, n) =
             cf_slashes(2 * n + 1) + chr(34) + cf_quote_in(s, i + 1, 0)
         else
             cf_slashes(n) + at(s, i) + cf_quote_in(s, i + 1, 0)
-fn cf_cmdline(xs) = match xs
+fn cf_cmdline(xs) -> str = match xs
     Nil        => ""
     Cons(h, t) => " " + cf_quote(h) + cf_cmdline(t)
 ## the environment block: NAME=value, a zero after each (the texts are UTF-16), one more zero at the end
-fn cf_wblock(xs, b, o) = match xs
+fn cf_wblock(xs, b: buf, o: int) -> buf = match xs
     Nil        => b
     Cons(h, t) => let w = ws_wstr(h) in let n = buf_len(w) in cf_wblock(t, buf_copy(b, o, w, 0, n), o + n)
-fn cf_wsize(xs, n) = match xs
+fn cf_wsize(xs, n: int) -> int = match xs
     Nil        => n
     Cons(h, t) => cf_wsize(t, n + buf_len(ws_wstr(h)))
 ## a SID from its text; the address belongs to Windows (LocalFree)
@@ -855,7 +911,7 @@ fn cf_job(lim) =
         if a != 0 and c != 0 and buf_len(b) + buf_len(u) == 152 then j else let z = cf_close(j) in 0
 ## the attributes of the new process: its container and capabilities (0x20009), and the three handles it inherits
 ## (0x20002) -- no other handle of the caller reaches it
-fn cf_start(prog, args, env, dir, sid, caps, ncaps, hs) =
+fn cf_start(prog, args, env, dir, sid: int, caps: buf, ncaps: int, hs: buf) =
     let sc = cf_put32(buf_set_u64le(buf_set_u64le(buf_new(24), 0, sid), 8, (if ncaps > 0 then buf_addr(caps) else 0)), 16, ncaps) in
     let sz = buf_new(8) in
     let i0 = cf_k32("InitializeProcThreadAttributeList", [0, 2, 0, buf_addr(sz)]) in
@@ -880,7 +936,7 @@ fn cf_start(prog, args, env, dir, sid, caps, ncaps, hs) =
 ## The folder above the box may be listed (a runtime resolves its own path); the temporary folder is the one Windows
 ## names for a container, under its LOCALAPPDATA.
 ## the container of a box is made with it, so that every file put in the box is the container's to read
-fn cf_win_box(box) =
+fn cf_win_box(box) -> str =
     let wn = ws_wstr(box.name) in
     let ps = buf_new(8) in
     let hr = (unsafe ws_call("userenv.dll", "CreateAppContainerProfile", [buf_addr(wn), buf_addr(wn), buf_addr(wn), 0, 0, buf_addr(ps)])) in
@@ -896,9 +952,100 @@ fn cf_win_box(box) =
         let t = fs_mkdir(box.dir + "\\Packages") + fs_mkdir(box.dir + "\\Packages\\" + box.name) + fs_mkdir(box.dir + "\\Packages\\" + box.name + "\\AC") + fs_mkdir(box.dir + "\\Packages\\" + box.name + "\\AC\\Temp") in
         let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
         if a == 1 and a2 == 1 and t == 4 then "" else "cannot give the folder to the application container"
-fn cf_win_unbox(box) =
+## Windows: a folder of `read` is given to the container of this box alone, by one more row in the list of who may open the folder (the
+## rows that are there stay), and the row is taken away when the box closes. The caller must be allowed to change that list (it is, for its own
+## folders). What was given is written in ROOT, so a box that runs many programs with the same limits gives a folder once.
+##   mode 1 gives `mask` (0x1200a9: read and run), mode 4 takes every row of the container away
+fn cf_win_ace(path, sid: int, mask: int, mode: int) =
+    let w = ws_wstr(path) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    if g != 0 or buf_len(w) == 0 then
+        0
+    else
+        let ea = buf_set_u64le(cf_put32(cf_put32(cf_put32(buf_new(48), 0, mask), 4, mode), 8, 3), 40, sid) in
+        let pn = buf_new(8) in
+        let s = (unsafe ws_call("advapi32.dll", "SetEntriesInAclW", [1, buf_addr(ea), buf_get_u64le(pd, 0), buf_addr(pn)])) in
+        let r = (if s != 0 then 1 else (unsafe ws_call("advapi32.dll", "SetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_get_u64le(pn, 0), 0]))) in
+        let z = cf_k32("LocalFree", [buf_get_u64le(psd, 0)]) + (if s == 0 then cf_k32("LocalFree", [buf_get_u64le(pn, 0)]) else 0) in
+        if buf_len(ea) == 48 and s == 0 and r == 0 then 1 else 0
+fn cf_win_given(box) -> str = if fs_path_exists(box.io + "given") == 1 then fs_read_file(box.io + "given") else ""
+fn cf_win_line(s: str, i: int) -> int = if i >= count(s) or ord_at(s, i) == 10 then i else cf_win_line(s, i + 1)
+fn cf_win_was(s: str, p: str, i: int) = if i >= count(s) then false else let e = cf_win_line(s, i) in if slice(s, i, e) == p then true else cf_win_was(s, p, e + 1)
+fn cf_win_reads(box, sid: int, xs) -> str = match xs
+    Nil        => ""
+    Cons(p, t) =>
+        if cf_win_was(cf_win_given(box), p, 0) then cf_win_reads(box, sid, t)
+        else if fs_append_sync(box.io + "given", p + "\n") != 1 then "cannot write in " + box.root
+        else if cf_win_ace(p, sid, 1179817, 1) != 1 then "cannot let the container of the box read " + p + " (this user may not change who opens it); the other way: icacls " + chr(34) + p + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX, once, by its owner"
+        else cf_win_reads(box, sid, t)
+## a folder of `write`: the container of this box, and no other, may read, write and delete there (0x1301bf); the row is taken away when the
+## box closes, as the one of `read` is (LumeForge 27). `givenw` keeps what was given to write, so a folder given to read before gets the rest.
+fn cf_win_givenw(box) -> str = if fs_path_exists(box.io + "givenw") == 1 then fs_read_file(box.io + "givenw") else ""
+fn cf_win_writes(box, sid: int, xs) -> str = match xs
+    Nil        => ""
+    Cons(p, t) =>
+        if cf_win_was(cf_win_givenw(box), p, 0) then cf_win_writes(box, sid, t)
+        else if fs_append_sync(box.io + "givenw", p + "\n") != 1 or (cf_win_was(cf_win_given(box), p, 0) == false and fs_append_sync(box.io + "given", p + "\n") != 1) then "cannot write in " + box.root
+        else if cf_win_ace(p, sid, 1245631, 1) != 1 then "cannot let the container of the box write in " + p + " (this user may not change who opens it)"
+        else cf_win_writes(box, sid, t)
+## The limits are of one run, as on Linux (LumeForge 31, ledger 1089): what an earlier run of this box was given and this one is not is taken back before
+## the program starts, and a folder given to write before and only to read now loses the rest. A row belongs to the container, which is of the box: while a
+## program begun with confine_start still runs nothing is taken from it, so another run of the same box at that moment reaches those folders too
+fn cf_win_live(box) -> str = if fs_path_exists(box.io + "live") == 1 then fs_read_file(box.io + "live") else ""
+fn cf_win_begun(box, r) = if r.ok != 1 then r else let z = fs_append_sync(box.io + "live", str(r.pid) + "\n") in r
+fn cf_win_ended(box, p) = fs_write_sync(box.io + "live", cf_win_without(cf_win_live(box), str(p.pid), 0))
+fn cf_win_without(s: str, w: str, i: int) = if i >= count(s) then "" else let e = cf_win_line(s, i) in (if slice(s, i, e) == w then "" else slice(s, i, e) + "\n") + cf_win_without(s, w, e + 1)
+fn cf_win_in(p, xs) = match xs
+    Nil        => false
+    Cons(h, t) => if h == p then true else cf_win_in(p, t)
+## -> "" or the first folder whose rows could not be taken away
+fn cf_win_back(box, sid: int, lim, s: str, i: int) -> str =
+    if i >= count(s) then
+        ""
+    else
+        let e = cf_win_line(s, i) in
+        let p = slice(s, i, e) in
+        let w = cf_win_was(cf_win_givenw(box), p, 0) in
+        if cf_win_in(p, lim.write) or (cf_win_in(p, lim.read) and w == false) then
+            cf_win_back(box, sid, lim, s, e + 1)
+        else if fs_path_exists(p) == 1 and cf_win_ace(p, sid, 0, 4) != 1 then
+            p
+        else
+            let z = (if w then cf_win_own_rows(p, sid, cf_names(p)) else 1) in
+            let a = fs_write_sync(box.io + "given", cf_win_without(cf_win_given(box), p, 0)) in
+            let b = (if w then fs_write_sync(box.io + "givenw", cf_win_without(cf_win_givenw(box), p, 0)) else 1) in
+            if z != 1 or a != 1 or b != 1 then p else cf_win_back(box, sid, lim, s, e + 1)
+## what a program of the box made private in a folder it could write has a row of its own (ledger 1077), which does not come from the folder
+fn cf_win_own_rows(dir: str, sid: int, names) = match names
+    Nil        => 1
+    Cons(h, t) =>
+        if h == "." or h == ".." or h == "" then cf_win_own_rows(dir, sid, t)
+        else
+            let p = dir + cf_sep() + h in
+            let k = cf_kind(p) in
+            let a = (if k == 0 then 1 else cf_win_ace(p, sid, 0, 4)) in
+            let b = (if k > 1 then cf_win_own_rows(p, sid, cf_names(p)) else 1) in
+            if a != 1 or b != 1 then 0 else cf_win_own_rows(dir, sid, t)
+fn cf_win_settle(box, sid: int, lim) -> str = if cf_win_live(box) != "" then "" else let p = cf_win_back(box, sid, lim, cf_win_given(box), 0) in if p == "" then "" else "cannot take back what an earlier run of the box was given: " + p
+fn cf_win_grant(box, lim) =
+    if cf_len(lim.read, 0) == 0 and cf_len(lim.write, 0) == 0 and cf_win_given(box) == "" then ""
+    else
+        let sid = cf_win_sid(box) in
+        if sid == 0 then "the container of the box is not there"
+        else
+            let s0 = cf_win_settle(box, sid, lim) in
+            let e0 = (if s0 != "" then s0 else cf_win_writes(box, sid, lim.write)) in
+            let e = (if e0 != "" then e0 else cf_win_reads(box, sid, lim.read)) in
+            let f = (unsafe ws_call("advapi32.dll", "FreeSid", [sid])) in
+            e
+fn cf_win_ungive(s: str, sid: int, i: int, n) = if i >= count(s) then n else let e = cf_win_line(s, i) in cf_win_ungive(s, sid, e + 1, n + (if e > i then cf_win_ace(slice(s, i, e), sid, 0, 4) else 0))
+fn cf_win_unbox(box) = if box.name == "" then 0 else cf_win_unbox1(box)
+fn cf_win_unbox1(box) =
     let sid = cf_win_sid(box) in
     let st = (if sid == 0 then "" else cf_sid_text(sid)) in
+    let ug = (if sid == 0 then 0 else cf_win_ungive(cf_win_given(box), sid, 0, 0)) in
     let r = (if st == "" then 0 else cf_wsta_unfor(st, box.io)) in
     let f = (if sid == 0 then 0 else (unsafe ws_call("advapi32.dll", "FreeSid", [sid]))) in
     let wn = ws_wstr(box.name) in
@@ -916,7 +1063,7 @@ fn cf_win_sid(box) =
 ## and the desktop it starts in. The desktop of who sits at the machine is open to every container; those of a service, a scheduled
 ## task and a remote shell are not: grant access ONLY to this box's AppContainer SID (never wildcard AC), save any prior integrity
 ## label before lowering it, and remove both when the box closes. Fail closed if opening the window station or desktop fails.
-fn cf_wsta_read_sddl(h, what) =
+fn cf_wsta_read_sddl(h, what: int) =
     let n = buf_new(8) in
     let i = cf_put32(buf_new(8), 0, what) in
     let r0 = (unsafe ws_call("user32.dll", "GetUserObjectSecurity", [h, buf_addr(i), 0, 0, buf_addr(n)])) in
@@ -934,15 +1081,15 @@ fn cf_wsta_read_sddl(h, what) =
             let t = (unsafe ws_wtext_at(buf_get_u64le(p, 0))) in
             let z = cf_k32("LocalFree", [buf_get_u64le(p, 0)]) in
             t
-fn cf_wsta_dacl_for(t, mask, sid_txt) =
+fn cf_wsta_dacl_for(t: str, mask: str, sid_txt: str) -> str =
     if t == "" or sid_txt == "" or sid_txt == "AC" then
         ""
     else if cf_has_text(t, ";;;AC)", 0) or cf_has_text(t, ";;;" + sid_txt + ")", 0) then
         t
     else
         t + "(A;;" + mask + ";;;" + sid_txt + ")"
-fn cf_find_char(s, ch, i) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == ch then i else cf_find_char(s, ch, i + 1)
-fn cf_sddl_drop_sid(s, sid_txt, i) =
+fn cf_find_char(s: str, ch: int, i: int) -> int = if i >= count(s) then 0 - 1 else if ord_at(s, i) == ch then i else cf_find_char(s, ch, i + 1)
+fn cf_sddl_drop_sid(s, sid_txt: str, i: int) -> str =
     if i >= count(s) then
         ""
     else if ord_at(s, i) == 40 then
@@ -956,7 +1103,7 @@ fn cf_sddl_drop_sid(s, sid_txt, i) =
     else
         let next = cf_find_char(s, 40, i) in
         if next < 0 then slice(s, i, count(s)) else slice(s, i, next) + cf_sddl_drop_sid(s, sid_txt, next)
-fn cf_wsta_open_sid(h, mask, sid_txt, ml_bak) =
+fn cf_wsta_open_sid(h: int, mask: str, sid_txt: str, ml_bak: str) =
     if h == 0 or sid_txt == "" or sid_txt == "AC" then
         0
     else
@@ -978,7 +1125,7 @@ fn cf_wsta_open_sid(h, mask, sid_txt, ml_bak) =
                     let saved = (if ml_bak != "" then fs_write_sync(ml_bak, if ml == "" then "__NONE__" else ml) else 0) in
                     let ok_m = cf_wsta_set(h, 16, "S:(ML;;NW;;;LW)") in
                     if ok_m == 1 then 1 else (let undo = cf_wsta_set(h, 4, cf_sddl_drop_sid(cf_wsta_read_sddl(h, 4), sid_txt, 0)) in 0)
-fn cf_wsta_close_sid(h, sid_txt, ml_bak) =
+fn cf_wsta_close_sid(h, sid_txt: str, ml_bak: str) =
     if h == 0 or sid_txt == "" then
         0
     else
@@ -987,8 +1134,8 @@ fn cf_wsta_close_sid(h, sid_txt, ml_bak) =
         let ok_d = (if nt == "" or nt == t then 1 else cf_wsta_set(h, 4, nt)) in
         let ok_m = (if ml_bak != "" and fs_path_exists(ml_bak) == 1 then (let prev = fs_read_file(ml_bak) in let rm = fs_remove(ml_bak) in cf_wsta_set(h, 16, if prev == "__NONE__" or prev == "" then "S:" else prev)) else 1) in
         ok_d * ok_m
-fn cf_has_text(s, w, i) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else cf_has_text(s, w, i + 1)
-fn cf_wsta_set(h, what, sddl) =
+fn cf_has_text(s: str, w: str, i: int) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else cf_has_text(s, w, i + 1)
+fn cf_wsta_set(h, what: int, sddl) =
     let p = buf_new(8) in
     let t = ws_wstr(sddl) in
     let i = cf_put32(buf_new(8), 0, what) in
@@ -999,7 +1146,7 @@ fn cf_wsta_set(h, what, sddl) =
         let s = (unsafe ws_call("user32.dll", "SetUserObjectSecurity", [h, buf_addr(i), buf_get_u64le(p, 0)])) in
         let z = cf_k32("LocalFree", [buf_get_u64le(p, 0)]) in
         if s != 0 and buf_len(i) == 8 then 1 else 0
-fn cf_wsta_for(sid_txt, io_dir) =
+fn cf_wsta_for(sid_txt: str, io_dir: str) =
     let ws = (unsafe ws_callq("user32.dll", "GetProcessWindowStation", Nil)) in
     let dk = (unsafe ws_callq("user32.dll", "GetThreadDesktop", [cf_k32("GetCurrentThreadId", Nil)])) in
     let w = cf_wsta_open_sid(ws, "0x20127", sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in
@@ -1008,14 +1155,14 @@ fn cf_wsta_for(sid_txt, io_dir) =
     else
         let d = cf_wsta_open_sid(dk, "0x200c7", sid_txt, if io_dir == "" then "" else io_dir + "desk_ml.bak") in
         if d == 1 then 1 else (let z = cf_wsta_close_sid(ws, sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in 0)
-fn cf_wsta_unfor(sid_txt, io_dir) =
+fn cf_wsta_unfor(sid_txt: str, io_dir: str) =
     let ws = (unsafe ws_callq("user32.dll", "GetProcessWindowStation", Nil)) in
     let dk = (unsafe ws_callq("user32.dll", "GetThreadDesktop", [cf_k32("GetCurrentThreadId", Nil)])) in
     let d = cf_wsta_close_sid(dk, sid_txt, if io_dir == "" then "" else io_dir + "desk_ml.bak") in
     let w = cf_wsta_close_sid(ws, sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in
     d * w
 ## the program in its container and its job, running, with the three handles of hs: {ok, err, proc, job}
-fn cf_spawn_win(box, prog, args, lim, hs) =
+fn cf_spawn_win(box, prog, args, lim, hs: buf) =
     let sid = cf_win_sid(box) in
     let sid_txt = (if sid == 0 then "" else cf_sid_text(sid)) in
     let c1 = cf_sid("S-1-15-3-1") in
@@ -1059,12 +1206,12 @@ fn cf_start_win(box, prog, args, lim) =
     if p.ok != 1 then (let z2 = cf_close(i.w) + cf_close(o.r) in cf_start_fail(p.err)) else {ok: 1, err: "", pid: cf_k32("GetProcessId", [p.proc]), hproc: p.proc, job: p.job, win: i.w, rout: o.r}
 ## a program of a folder only its user may read: Windows refuses to start it (5), or starts it and cannot give it its
 ## libraries (the status is the low byte of 0xC0000135 or 0xC0000022 and the mark 11) without a word
-fn cf_win_hint(prog) = "the container may not read " + cf_parent(prog) + "; to let every application container read it: icacls " + chr(34) + cf_parent(prog) + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX"
-fn cf_win_said(prog, r) =
+fn cf_win_hint(prog: str) -> str = "the container may not read " + cf_parent(prog) + "; to let every application container read it: icacls " + chr(34) + cf_parent(prog) + chr(34) + " /grant *S-1-15-2-1:(OI)(CI)RX" + " (an installation of Lume: lume self share)"
+fn cf_win_said(prog: str, r) =
     if r.err == "" and r.out == "" and (r.status == 13579 or r.status == 8715) then
-        {ok: 0, status: r.status, out: "", err: cf_win_hint(prog), timed_out: 0}
+        {ok: 0, status: r.status, code: r.code, out: "", err: cf_win_hint(prog), timed_out: 0}
     else if r.err == "" and r.out == "" and r.status == 16907 then
-        {ok: 0, status: r.status, out: "", err: "a library of " + prog + " could not start in the container (0xC0000142): the window station of this session is closed to it", timed_out: 0}
+        {ok: 0, status: r.status, code: r.code, out: "", err: "a library of " + prog + " could not start in the container (0xC0000142): the window station of this session is closed to it", timed_out: 0}
     else
         r
 fn cf_win_wait(box, lim, p) =
@@ -1078,25 +1225,25 @@ fn cf_win_wait(box, lim, p) =
         cf_answer(box, (if timed == 1 then 9 else bit_and(code, 255) * 256 + (if code > 255 then 11 else 0)), timed, lim)
 
 ## --- tests: programs that try to get out ------------------------------------------------------------------------------------
-fn cf_t_on() = confine_supported() == ""
+fn cf_t_on() -> bool = confine_supported() == ""
 ## a test that needs the box, on a machine that has none: a skip that says why, counted apart from those that passed
 fn cf_t_skip() = skip_test("no confined box on this machine: " + confine_supported())
-fn cf_t_text(s, w) = cf_t_at(s, w, 0)
-fn cf_t_at(s, w, i) =
+fn cf_t_text(s: str, w: str) = cf_t_at(s, w, 0)
+fn cf_t_at(s: str, w: str, i: int) =
     if i + count(w) > count(s) then
         false
     else if slice(s, i, i + count(w)) == w then
         true
     else
         cf_t_at(s, w, i + 1)
-fn cf_t_said(name, r, ok) =
+fn cf_t_said(name: str, r, ok: bool) =
     if ok then
         true
     else
         let z = os_fd_write(2, name + ": ok " + str(r.ok) + " status " + str(r.status) + " out [" + r.out + "] err [" + r.err + "]" + chr(10)) in
         false
 ## a shell script in the box: sh on Linux and macOS, cmd on Windows
-fn cf_t_sh(unix, win, stdin_text, lim) =
+fn cf_t_sh(unix, win: str, stdin_text, lim) =
     let b = confine_box() in
     let w = (if b.ok != 1 then 0 else if cf_win() then fs_write_sync(b.dir + cf_sep() + "t.cmd", "@echo off\r\n" + win + "\r\n") else 1) in
     let r = (if cf_win() then confine_run_in(b, os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/d", "/c", "t.cmd"], stdin_text, lim) else confine_run_in(b, "/bin/sh", ["-c", unix], stdin_text, lim)) in
@@ -1104,7 +1251,7 @@ fn cf_t_sh(unix, win, stdin_text, lim) =
     if w == 1 then r else cf_fail("cannot write the script")
 ## the time a program of these tests may take: a container starts in 14 s and cmd.exe in 28 s on a Windows where Defender for
 ## Endpoint looks at every start (measured 2026-12-20); the limit is no part of what they check
-fn cf_t_lim() = confine_limits(90000)
+fn cf_t_lim() -> ConfineLimits = confine_limits(90000)
 fn test_confine_runs_and_answers() =
     let r = cf_t_sh("read x; echo got $x; echo bad >&2; exit 5", "set /p x=\r\necho got %x%\r\necho bad 1>&2\r\nexit 5", "lume\r\n", cf_t_lim()) in
     if not cf_t_on() then r.ok == 0 and r.err != "" else cf_t_said("answers", r, r.ok == 0 and r.status == 1280 and cf_t_text(r.out, "got lume") and cf_t_text(r.err, "bad"))
@@ -1133,13 +1280,63 @@ fn test_confine_grants_by_name() =
     let m = fs_mkdir_private(d) + fs_mkdir_private(d + cf_sep() + "w") in
     let w = fs_write_sync(d + cf_sep() + "in", "granted") in
     let l = confine_limits(20000) in
-    let r = cf_t_sh("cat " + d + "/in; echo x > " + d + "/no; echo kept > " + d + "/w/out", "echo", "", {l with read: [d], write: [d + cf_sep() + "w"]}) in
+    let r = cf_t_sh("cat " + d + "/in; echo x > " + d + "/no; echo kept > " + d + "/w/out", "type " + d + "\\in\r\necho x> " + d + "\\no\r\necho kept> " + d + "\\w\\out", "", {l with read: [d], write: [d + cf_sep() + "w"]}) in
     let kept = fs_read_file(d + cf_sep() + "w" + cf_sep() + "out") in
     let no = fs_path_exists(d + cf_sep() + "no") in
     let z = cf_remove(d) in
-    if cf_win() then r.ok == 0 and cf_t_text(r.err, "not granted on Windows") else cf_t_said("grants", r, m == 2 and w == 1 and cf_t_text(r.out, "granted") and kept == "kept\n" and no != 1)
+    cf_t_said("grants", r, m == 2 and w == 1 and cf_t_text(r.out, "granted") and (kept == "kept\n" or cf_win() and cf_t_text(kept, "kept")) and no != 1)
+## Windows: a folder of `read` is the container's to read while its box is there, never to write in, and no longer after the box is closed
+fn cf_t_type(b, f: str, lim) = confine_run_in(b, os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/d", "/c", "type " + f + " & echo x > " + f + ".no"], "", lim)
+## a folder its owner gave to every container (std/appshare, what an installation of Lume has): the plain limits read it, and write nothing in it
+fn test_confine_windows_reads_a_shared_folder_with_the_plain_limits() =
+    if not cf_win() then skip_test("Linux and macOS give a program the tree it was installed in: nothing to share")
+    else if not cf_t_on() then cf_t_skip() else
+    let d = cf_tmp() + cf_sep() + "lume_cf_shared_" + str(os_getpid()) in
+    let f = d + cf_sep() + "in" in
+    let m = fs_mkdir_private(d) + fs_write_sync(f, "shared") in
+    let b = confine_box() in
+    let r0 = cf_t_type(b, f, cf_t_lim()) in
+    let e = app_share(d) in
+    let r1 = cf_t_type(b, f, cf_t_lim()) in
+    let z = confine_box_close(b) in
+    let wrote = fs_path_exists(f + ".no") in
+    let c = cf_remove(d) in
+    cf_t_said("windows shared", r1, e == "" and cf_t_text(r0.out, "shared") == false and cf_t_text(r1.out, "shared") and wrote != 1)
+fn test_confine_windows_gives_a_folder_to_read() =
+    if not cf_win() then skip_test("read and write are granted by Landlock and the sandbox on Linux and macOS: test_confine_grants_by_name")
+    else if not cf_t_on() then cf_t_skip() else
+    let d = cf_tmp() + cf_sep() + "lume_cf_read_" + str(os_getpid()) in
+    let f = d + cf_sep() + "in" in
+    let m = fs_mkdir_private(d) + fs_write_sync(f, "granted") in
+    let b = confine_box() in
+    let r0 = cf_t_type(b, f, cf_t_lim()) in
+    let r1 = cf_t_type(b, f, {cf_t_lim() with read: [d]}) in
+    let z = confine_box_close(b) in
+    let b2 = confine_box() in
+    let r2 = cf_t_type(b2, f, cf_t_lim()) in
+    let z2 = confine_box_close(b2) in
+    let no = fs_path_exists(f + ".no") in
+    let z3 = cf_remove(d) in
+    cf_t_said("windows read", r1, m == 2 and cf_t_text(r0.out, "granted") == false and cf_t_text(r1.out, "granted") and cf_t_text(r2.out, "granted") == false and no != 1)
+## what one run is given is not of the next run of the same box, on every system (ledger 1089)
+fn cf_t_wr(b, p: str, l) = if cf_win() then confine_run_in(b, os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/d", "/c", "echo x> " + p], "", l) else confine_run_in(b, "/bin/sh", ["-c", "echo x > " + p], "", l)
+fn test_confine_limits_are_of_one_run() =
+    if not cf_t_on() then cf_t_skip() else
+    let d = cf_tmp() + cf_sep() + "lume_cf_once_" + str(os_getpid()) in
+    let m = fs_mkdir_private(d) + fs_write_sync(d + cf_sep() + "in", "granted") in
+    let b = confine_box() in
+    let r1 = cf_t_wr(b, d + cf_sep() + "a", {cf_t_lim() with write: [d]}) in
+    let r2 = cf_t_wr(b, d + cf_sep() + "b", cf_t_lim()) in
+    let r3 = cf_t_wr(b, d + cf_sep() + "c", {cf_t_lim() with read: [d]}) in
+    let r4 = cf_t_wr(b, d + cf_sep() + "d", {cf_t_lim() with write: [d]}) in
+    let r5 = (if cf_win() then cf_t_type(b, d + "\\in", cf_t_lim()) else confine_run_in(b, "/bin/cat", [d + "/in"], "", cf_t_lim())) in
+    let have = fn(x) => fs_path_exists(d + cf_sep() + x) == 1 in
+    let yn = fn(x) => if have(x) then "y" else "n" in
+    let said = yn("a") + yn("b") + yn("c") + yn("d") in
+    let z = confine_box_close(b) + cf_remove(d) in
+    cf_t_said("one run (" + said + ")", r5, m == 2 and said == "ynny" and cf_t_text(r5.out, "granted") == false)
 ## the time limit ends the program and what it left behind, also what went into a session of its own
-fn cf_t_left(mark) =
+fn cf_t_left(mark: str) =
     if cf_win() then
         false
     else
@@ -1235,7 +1432,7 @@ fn test_confine_wsta_scopes_to_box_sid() =
             let c = (unsafe ws_call("user32.dll", "CloseDesktop", [h])) in
             ok_pure and s0 == 1 and r_bad and r_open == 1 and cf_has_text(after, ";;;" + sid + ")", 0) and not cf_has_text(after, ";;;AC)", 0) and r_close == 1 and not cf_has_text(restored, ";;;" + sid + ")", 0)
 ## the network: refused, and open when it is granted (a listener of this machine is enough to tell them apart on Linux and macOS)
-fn cf_t_py() = if fs_path_exists("/usr/bin/python3") == 1 then "/usr/bin/python3" else ""
+fn cf_t_py() -> str = if fs_path_exists("/usr/bin/python3") == 1 then "/usr/bin/python3" else ""
 fn cf_t_net(lim) = confine_run(cf_t_py(), ["-c", "import socket\nfor f in (socket.AF_INET, socket.AF_UNIX):\n  try:\n    s = socket.socket(f, socket.SOCK_STREAM)\n    s.bind(('127.0.0.1', 0) if f == socket.AF_INET else './s')\n    print('OPEN', int(f == socket.AF_INET))\n  except OSError as e: print('REFUSED', int(f == socket.AF_INET), e.errno)"], "", lim)
 fn test_confine_closes_the_network() =
     if cf_win() then skip_test("on Windows the closed network of a box was measured by hand: a container never reaches the loopback this test listens on") else if not cf_t_on() then cf_t_skip() else if cf_t_py() == "" then skip_test("no python3 on this machine to open the sockets") else
@@ -1244,7 +1441,7 @@ fn test_confine_closes_the_network() =
     let b = cf_t_net({l with network: 1}) in
     cf_t_said("network closed", a, cf_t_text(a.out, "REFUSED 1") and not cf_t_text(a.out, "OPEN")) and cf_t_said("network granted", b, cf_t_text(b.out, "OPEN 1") and cf_t_text(b.out, "REFUSED 0"))
 ## a program that stays: what it is told and what it answers, a file given to it while it runs, and its end
-fn cf_t_talk(p, text, tries) =
+fn cf_t_talk(p, text: str, tries) =
     let b = buf_from_str(text) in
     let wr = buf_new(8) in
     let w = (if cf_win() then cf_k32("WriteFile", [p.win, buf_addr(b), buf_len(b), buf_addr(wr), 0]) else (unsafe sys_call(1, p.win, buf_addr(b), buf_len(b), 0, 0))) in
@@ -1266,3 +1463,33 @@ fn test_confine_start_give_and_stop() =
     let s = confine_stop(b, p) in
     let z = fs_remove(f) + confine_box_close(b) in
     cf_t_said("stays [" + p.err + a + "]", r, w == 1 and p.ok == 1 and (cf_win() or a == "1:lume\n") and g != "" and g == same and cf_t_text(r.out, "given") and kept == "given" and s == 1 and fs_path_exists(b.root) != 1)
+## a box left by a process that is gone: the next box takes it away, and on Windows the row it had in a folder of the user; a box in use stays
+fn test_confine_a_box_nobody_closed_goes_with_the_next() =
+    if not cf_t_on() then cf_t_skip()
+    else
+        let a = confine_box() in
+        let d = a.root + "_given" in
+        let m = fs_mkdir(d) in
+        let l = confine_limits(20000) in
+        let r = cf_t_wr(a, d + cf_sep() + "x.txt", {l with write: [d]}) in
+        let keep = confine_box() in
+        let live = fs_path_exists(a.dir) == 1 in
+        let gone = cf_t_dead_name(a.root) in
+        let o = fs_write_sync(a.io + "owner", "999999999\n" + (if cf_win() then "1" else cf_born()) + "\n" + a.name + "\n") in
+        let mv = fs_rename(a.root, gone) in
+        let next = confine_box() in
+        let left = fs_path_exists(gone) in
+        let row = (if cf_win() then cf_t_row(d, a.name) else false) in
+        let z = confine_box_close(next) + confine_box_close(keep) + cf_remove(d) in
+        cf_t_said("a box nobody closed: live " + str(live) + " moved " + str(mv) + " left " + str(left) + " row " + str(row), r, m == 1 and r.ok == 1 and r.code == 0 and live and o == 1 and left == 0 and row == false)
+fn cf_t_dead_name(root: str) -> str = cf_parent(root) + cf_sep() + "lume_confine_999999999_" + str(os_monotonic_ns())
+## does the list of the folder still name the container
+fn cf_t_row(d, name) -> bool =
+    let sid = cf_win_sid({name: name}) in
+    let w = ws_wstr(d) in
+    let pd = buf_new(8) in
+    let psd = buf_new(8) in
+    let g = (unsafe ws_call("advapi32.dll", "GetNamedSecurityInfoW", [buf_addr(w), 1, 4, 0, 0, buf_addr(pd), 0, buf_addr(psd)])) in
+    let acl = buf_get_u64le(pd, 0) in
+    g != 0 or buf_len(w) == 0 or sid == 0 or (let h = aps_at(acl, 8) in aps_any(acl, sid, 0, buf_get(h, 4) + buf_get(h, 5) * 256))
+fn test_confine_code_of_a_status() = cf_code(0) == 0 and cf_code(768) == 3 and cf_code(9) == 0 - 1 and cf_code(139) == 0 - 1 and cf_code(0 - 1) == 0 - 1 and cf_code(65280) == 255

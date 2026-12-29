@@ -8,7 +8,7 @@ the message and from nothing else, so it is the same in every program and in eve
   (`lume symbolize app.lsym E#..`).
 - What stands in the place of `%s` or after a colon is put there when the program runs, and is not a part of the number.
 
-239 messages of the runtime and of the library:
+240 messages of the runtime and of the library:
 
 | Number | Message |
 |---|---|
@@ -225,6 +225,7 @@ the message and from nothing else, so it is the same in every program and in eve
 | `E#890337` | `lume: region error [O0021]: function '` |
 | `E#892209` | `lume: effect error [E0200]: the function given to parameter '` |
 | `E#902589` | `lume: codegen error [C0001]: a cleanup without its work` |
+| `E#902935` | `lume: a call of std/kernel runs in a kernel only (a program of @target(freestanding)); this program is of a system` |
 | `E#905512` | `lume: heap cap exceeded (LUME_HEAP_CAP=` |
 | `E#912779` | `lume: these bytes are not a value that another process of this program sent` |
 | `E#923417` | `lume: ownership error [O0002]: cannot move '` |

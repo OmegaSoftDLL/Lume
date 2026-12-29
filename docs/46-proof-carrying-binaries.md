@@ -75,14 +75,18 @@ property of a shipped crypto binary.
 
 A program that `lume build` accepts always gets its certificate. An obligation the prover left open is in it as `runtime_checked` (the program checks it when it
 runs) and in `assumed.not_proven`; the certificate says `"ok":false` and `verify-binary`, `run-verified` and `verify-tree` refuse it. `lume build --cert` ends
-with 0 when every open obligation is of a module of the library of Lume, and names them; with 3 when one is of the program (the file or a module of its own),
-has a counterexample, or `--tv` refused the translation.
+with 3 then, and with 0 when all is proven.
+
+A law marked `@tested(test_name)` is the exception, and it is said: the law is stated, the test runs it, nobody proved it. Its row has the status `tested`. The kernel
+does not check a proof of it and does not count it in `proven_count`; it checks that the source has the mark, the law and the test ([K0029]). The certificate stands,
+the badge says how many such laws there are, and `lume certify` and `verify-binary` name them in `tested_laws`. A law the prover refutes is refused with the mark
+too. std/deflate has two: `inflate_gives_the_bytes_of_the_stream` and `deflate_stands_for_its_input` are about whole streams, which the prover does not follow; their
+tests run them on 560 streams, and tests/runtime/deflate_model_ok.src on thousands.
 
 Who checks can accept obligations by name: `lume verify-binary --except=NAME,NAME BIN` and `lume run-verified --except=NAME,NAME BIN [args]`. The
 rest is checked as always, and the program still checks the accepted ones when it runs. The answer does not call the binary verified: `"badge":"verified-except"`,
 `"excepted":[..]`, `"kernel_verified":false`. An obligation that is not named and not proven, or one that has a counterexample, is refused. `verify-tree` has no
-such option. A program that uses std/http, and so std/deflate, has two obligations of this kind, which say that `inflate` gives back all the bytes
-`deflate` took: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`.
+such option.
 
 ## The four phases (all implemented)
 

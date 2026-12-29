@@ -2,7 +2,155 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
-How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
+How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
+
+## 2026.52.9
+
+- `[W0006]` has a second form, a warning in this version and a refusal from the next one on: a text where one `{` is open and `}}` comes, as in `"{ }}"`. It writes two braces, and the same `}}` in a text with no `{` writes one. Write `}` for one brace and `\}\}` for two (LumeForge 22).
+- `lume build --target lumb` writes version 2 of the container (the fifth byte is 2): the whole language, not only integer functions. `lume run` of this version runs the files of version 1 too; a `lume` older than 2026.52.9 does not run the new ones.
+- `-o X.wat` writes every function of the file that fits (over whole numbers), with the functions they call and the stops of a native program; it held the first one alone. With no function that fits it is refused.
+- A decimal and an integer of the same value are equal now: `5.00 == 5` is true, and so are `[1.50] == [1.5]` and a record that holds them. A program with an `impl Ord` in it answered false to `5.00 <= 5` and `5.00 >= 5`; it answers true. Look at a filter or a `delete` that compares a decimal with an integer: it takes the rows it left out before.
+- `lume tv`: the field `finding` of the report comes after `reason`.
+- A function of the library that answers an amount has its type written (`str_find`, `strb_len`, `cron_next`, `kv_count`, `dt_offset`, `fs_mtime_ns` and others): in a function with every type written, `if str_find(t, w, 0) then` is refused ([T0601]). It took -1, "not found", for true: write `>= 0`. The functions that answer yes or no go on as they were, in both forms.
+- Windows: `os_kill` of a child that called `os_exec` ends the program that took its place. It went on before.
+- std/httpd, std/session and std/persist: what a program gives them is checked by type. A list of functions where a list of routes goes, a function where the list of `httpd_app` goes, a number as a cell of `persist_set` are refused by `lume check` (they stopped at run time, or served nothing). A handler is `fn(HttpdRequest) -> HttpdAnswer`.
+- `lume check --json` has the warnings in `diagnostics`, with `severity` "warning" and `ok` true: a script that takes every entry for an error must look at `severity` or at `ok`. It answers `"ok":false` where `lume check` ends with an error for [W0006] or for the `[check]` of lume.toml; it said `true`.
+- `lume test` refuses what `[check]` of the lume.toml of the project refuses (types, braces, delivery), as check and build do. `lume prove` refuses them too, with status 3.
+- A process made by `loop_aside` of std/evloop has the variable LUME_SUPERVISOR and sees when the program that made it ended: `httpd_run` and `jobs_run` in it end then. They went on alone on Windows and macOS. On Linux it gets SIGTERM in the place of SIGKILL.
+- A contract or a law over a text, a record, a list or a variant that a value of the code breaks is refused by `lume check` and `lume prove` ([V0001], with the value). It was let through and stopped the program when the value came.
+- A comparison of decimals with zero was wrong in a program that uses std/decimal, std/table, std/persist or std/query: `0.00 < 0.05` was false there. It is right now; a filter, `money_cmp` and an order of rows that had a zero in them can answer otherwise than before.
+- A `cell[T]`, a signal, a promise or a weak is no longer taken where `T` is asked, nor `T` where one of them is (`[T0001]`, `[T2001]`, `[T2002]`): write `c.get()`, or `.await`. A name that holds a list is refused where a number or a text is asked. What an `async fn` gives is a `promise[T]`. Each of these stopped the program when it ran.
+- [W0023] is new: a decimal written with 16 digits or more in a product (`x * 0.7071067811865476`). A warning: past 18 digits such a product stops the program, as before.
+- `lume check` tells errors of names and of types in one answer. It told the ones of names first, and the ones of types when those were gone.
+- A function of the program or of the library with no result type written, whose body always gives a text or always gives a number, has that type for who calls it: `half(str_trim(s))` with `half(n: int)` is refused with `[T2001]`. It compiled, and stopped at run time. A function that gives 0 or 1 as an answer yes / no keeps both uses.
+- `ui_use_theme(0)` gave the theme of the system without being written anywhere; it is refused (`[T0616]`), and `ui_follow_system()` is the name for it.
+- What a builtin asks of its arguments is known to `lume check`: `buf_get("a", 0)`, `chr("a")`, `fs_read_file(5)` and about 80 more are refused with `[T0604]`. Each of them stopped the program when it ran. The same is asked of the parameter of a function with no types written that always hands it on, through any number of functions: `fn a(x) = slice(x, 0, 2)`, `fn b(y) = a(y)`, `b(5)`. A function that looks at what it was given first (`if`, `match`) is left alone; `fn f(x: any)` is the way to say that anything may come.
+- `ecdsa_verify` of std/tlspki, and so the check of certificates, refuses a signature that is not strict DER (a zero too many in front, a long length, bytes after the end). `lcs_p256_verify` always did.
+- An installation signed by a key (`lume package user --sign`) takes no unsigned package: `lume self update --unsigned` does.
+- `count`, `slice`, `ord_at` and the other builtins that read a text or a list refuse a parameter written `int` or `bool` with `[T0604]`. It compiled, and stopped at run time.
+- std/text, std/csv, std/hash and std/json declare the types of what their functions take and give: `StrBuilder`, `CsvRead`, `JsonRead`. A program with a type of one of these names keeps its own.
+- A condition that is wrong in several functions is told for each of them (up to eight), not only for the first. A script that expects one error a run must read them all.
+- `lume build` of an example inside the installation leaves out what it does not reach, as anywhere else: the program made is smaller.
+
+- `lume build --cert` of a program with std/deflate or std/http ends with status 0 when the rest is proven, and `lume verify-binary` answers `verified` without `--except`: the two laws of std/deflate that are not proven are marked `@tested(test_name)` and have the status `tested` in the certificate, a new word there. `tested_laws` in the answers names them. A reader of certificates that knows only the old words must learn it, and one that wants proofs only must refuse a certificate with `tested_laws`. A command with `--except=` and their names still works, and answers `verified`.
+- `@tested` is a new attribute, above a `law` ([V0025], [K0029]).
+- std/web, std/html and std/pgsql declare types: names begun with `Js`, `Web`, `Html` and `Pg`. The node, the attribute and the command of a page carry the type of the program's messages (`WebNode[M]`, `WebAttr[M]`, `WebCmd[M]`), so `h_on("click", 3)` beside `h_on("click", Add)` in one view is refused; the header of a request is `{key, val}`; a value for `$1` of a statement stays free (`[any]`), the text of the statement does not. A program that declares a type of one of these names keeps its own.
+- `let a: any = if .. then 5 else "five"` and a function with `-> any` may give two types in two branches. They were refused with [T0001] or [T0606].
+- A program built for macOS is position independent (`MH_PIE`): the system places it at another address each time, and its constants cannot be written. A debugger script with a fixed address of the program needs the place of this run.
+- Building for Linux or macOS on Windows a program that names a library (`## @link`, std/cabi) works: it stopped with "the assembly has no Windows library list".
+- Which function `x.f(a)` and `f(x, a)` call when a name has more than one meaning is written now (manual, "How a name is found"), and three cases change: (1) a function of the program with the name of an operation of the library (`fn get(s: Shelf, k: str)`) serves the type its first parameter declares, and a map, a list or a text keeps the operation of the library (it lost it, in the whole program); (2) after a point the name is never a local variable (`let area = 2` and then `p.area()` stopped with "no field '__fn_id'"); (3) a field that holds a function is called before a function of the same name, whatever number of values that one takes.
+- std/uikit, uidraw, uiparts and the other modules of screens declare types: `UiThing`, `UiEvent`, `UiMsg`, `UiWindow` and the other names begun with `Ui`. A program that has a type of one of these names keeps its own; one that gives a screen function something else than it takes is refused with [T0616] where it stopped at run time.
+- [T0616] looks inside a list written in place, inside what a `match` or an `if` answers, and at the types with parameters (`Option[int]` given where `Option[str]` is wanted; `lume build` says [T0001]). It compiled, and stopped or answered wrong at run time.
+- The message of a type error names the function it is in (`in 'total': ..`), and the one of a `match` with no arm for a value names the constructor, the function and the line of the program. A script that compares the whole text must be changed.
+- [W0022] is new and only told by `lume check --no-any`. std/noany is a new module.
+- `lume new client`: a function whose body is a form takes a record of the client (`payload: ShopLoginForm`), and no list of `{k, v}`; the client and the bodies have types (`c: ApiClient`), so the client passes `[check] typed = "public"`. A client written before goes on as it is; written again, its calls with a form change.
+- [T0616] a list or a record written in place (`f([{a: 1}])`, `f({a: 1})`) is refused where a record, a list or a plain value is wanted and the two can never meet. It compiled, and stopped at run time.
+- std/json, std/persist, std/httpd, std/session and std/apiclient declare types: `JsonValue`, `JsonField`, `PersistTable`, `PersistColumn`, `HttpdRequest`, `HttpdAnswer`, `HttpdFile`, `HttpdPart`, `HttpdSpan`, `HttpdSession`, `HttpdSessionStore`, `ApiClient`, `ApiPair`, `ApiPart`. A program with a type of one of these names qualifies it.
+- `fs_mode` on Windows answers 384 (448 for a folder) for a path that only its owner, SYSTEM and Administrators reach also when that comes from the folder it is in, as in the folder of a user; it answered 420 (493). `fs_is_private` is as it was: it asks for permissions the path does not take from a folder.
+- std/winsys has new names: `ws_readers`, `ws_writers`, `ws_only`.
+- std/confine on Windows: what `read:` and `write:` give is of one run, as on Linux. A box that wrote in a folder in one run and does not name it in the next one is refused there now: name the folder in the limits of each run that needs it.
+- A type name nobody declared, in the parameters or the result of a function or (begun with a capital letter) in a case of an `enum`, is refused with `[T0619]` and the nearest name. It was taken in silence, and the calls of that function were not checked. A file that names a type of a module it does not import adds the `use`; `list`, `map`, `string` and the like are no types here (`[int]`, `{str: int}`, `str`). A generic kind in small letters that does not exist (`lst[int]`) is still taken.
+- A `var` changed only inside an arm of a `match` or a branch of an `if` whose value goes to a name is accepted ([R0209] before). A loop that puts new buffers in the elements of a list (`xs[i].b = buf_new(9)`) is accepted ([O0011] before).
+- A field written twice in a record type is told at its own file and line, with the name of the type ([D0002]).
+- `asm`: an operand with no register of its own (`a = x`, written `{a}` in the text) is given a register that the text of the `asm` does not name. Before, it could be given `rsi` while the text wrote `mov rsi, ..`, and the value was lost; a program that counted on the register such an operand got (it was never said which) gets another one.
+- The note of effects of a program with `@syscall_of` has a seventh line, `names os:N:name ..`; a program without it has the six lines.
+- A text or a list given to a parameter whose type is written is refused by that type again: `fn half(x: int) -> int = x / 2` called with `"ten"` answers `T2001` in `lume check` (`T0001` in `lume build` and `lume run`), as every delivery up to 2026.52.5 did. In 2026.52.6 to 2026.52.8 it answered `[T0604]`, the refusal made for a parameter with no type, and its fix-it asked for a type that was written. `[T0604]` stays for a parameter with no type written (`fn half(x) = x / 2`). A script that looked for `T0604` in the typed case looks for `T2001` again.
+- `[W0003]` names only the modules the file of the use sees: a module with the same name that the file does not import is no longer in the first line, in `defined at` nor in `sees`. What is refused and what is taken does not change.
+- `[W0006]` is refused now: a text of the program with `}}` and no open `{` before it stops `lume check`, `build`, `run` and `test` with status 3 and `lume: error [W0006]` (it was a warning, and the program ran). What those two characters write depends on the rest of the text, so the same text cut at another `+` printed another thing. Write `}` for one brace, `}}}}` for two. To keep a program as it was while it is corrected: `LUME_W0006=warn` in the environment, or `braces = "warn"` under `[check]` of lume.toml (`"off"` says nothing). A file of a package under `lume_modules/` is only told. What a text writes did not change.
+- std/regex remembers the places where a search failed. The answers are the same (compared with 2026.52.8 on 6800 patterns made at random, 13 texts each: search, groups, find all, replace, split); a search that took seconds or minutes ends in milliseconds. A program that counted on a search being slow, or that used `re_search_max` to be told `limit` on such a pattern, gets the answer instead.
+- The note of `lume build --effects` has six lines of text, it had five: `jumps yes|no` comes after `calls`. `checked` has a third word, `calls` (every `unsafe` of the program is an `asm` of a call of the system). A kernel that reads the note by the number of its lines, or that takes any word but `yes` as `no`, goes on right; one that compares the whole text of the note with a kept one sees a change.
+- `at` after the type of a field, inside `@region(n) type T = record { .. }`, is the place of the field. Nothing else reads `at` this way; `@region` was no attribute before.
+- A program that calls `lume_build()` and defines no function of that name gets the one the driver writes. A program with its own `lume_build` keeps it.
+- A task (`let h = s.spawn f()`) has a type of its own, `task[T]`: `h + 1`, `"n " + h`, `h == 4` and `need(h)`, with `need` written over `int`, are refused at the check ([T0604], [T0616]); they passed and stopped, or answered wrong, when they ran. Write `h.await` (ledger 1115).
+- The functions of the library have written types where they had none. A call that gives one of them a value it could not use is refused by `lume check` ([T0604], [T0616], [T2001]); it stopped when it ran (LumeForge 37, ledger 1018, 1044, 1096). A program that ran is not refused by this.
+- A function of the program called `cell`, `signal`, `promise`, `rc`, `arc`, `weak`, `panic`, `assert`, `todo`, `sleep`, `len`, `sum`, `range` or `sorted` is that function in the modules that see it. The library, and the other modules, keep the meaning of the language: std/http called the `cell` of the program.
+- `"{5..}"` in a text is the range with no end again (2026.52.6 to 2026.52.8 refused it with [P0002]).
+- The place of an array `[T; n]` of a layout (`@repr(c)`, `@packed`, `@region`) reached through a pointer is tested when it is no number written in the program: a place below 0 or from `n` on stops with `[T0608]` (it read or wrote the memory after the array). An array of one place or none is left as it was.
+
+## 2026.52.8
+
+- A kernel with threads: `mem.heap_size()` answers the size of the heap (it answered the end of the free stretch in use, a smaller number), and `mem.heap_used()` counts also the values held in place above the point where new ones are made. A kernel that compared the two to know how much is free sees more free memory than before, and the right amount.
+- A kernel whose first thread is born inside a `mem.turns` or a `mem.within`: what was made since the outermost of them began is given back afterwards (it stayed for ever). Nothing to change; `mem.heap_used()` goes lower.
+- `mem.give_back` is a new name of std/mem. A program with a function `give_back` of its own and `use std.mem` names it `mem.give_back` or its own module, as with any name in two modules.
+- `crypto_chacha20_xor`, `crypto_poly1305` and `crypto_sha256_blocks` take a byte buffer as their data. A program that gave a buffer there stopped with "not a str"; it runs now.
+
+## 2026.52.7
+
+- Windows: a private file or folder (made with mode 0600 or 0700: `fs_write_private`, `fs_mkdir_private`, the tables of std/persist) that a program inside a box of std/confine makes has one more row in its list, the application container of that box, so that the program can open again what it made; `fs_is_private` answers 1 for it inside the box. Outside a box nothing changes: the list has the user alone.
+
+## 2026.52.6
+
+- `lume certify` checks the term of a law over a truth value: a file that was `unverified` only for such a law is verified. Nothing that was verified changes.
+- The answer of `lume prove --json` may have `"why"` in a law that is `runtime_checked`, and the one of `lume certify` `"not_checked"` and `"reason"`. A reader that refuses a field it does not know must learn them.
+- A hole of a text that ends too early (`{n + }`) is told as a hole, at the line of the text. It was a parse error before too, told at the end of the program.
+- `LUME_W0006=error` makes the warning of `}}` an error. Without it nothing changes.
+- A call that gives a text or a list to a parameter the function always uses in arithmetic (`fn half(x) = x / 2`, `half("ten")`) is refused with [T0604]. The program stopped at that call before. A test that makes such a call on purpose, to see the program stop, gives the value through a parameter written `any`.
+- `lume.toml` may have `[check]` with `typed = "public"` or `"all"` ([T0617]) and `braces = "error"`. Without the section nothing changes.
+- [W0021] is a new warning: a module found in the folder above the one that has `lume.toml`. The module is used as before.
+- std/confine on Windows takes `write: [folder]` (it refused it): the folder gets one row for the container of the box, taken away when the box closes.
+- `re_check("a{2,1}")` answers a message (it answered ""), and a pattern with a least above its most is refused where it was taken as one that never matches.
+- std/http: a URL with an IPv6 address between brackets is read; the policy `"https+public"` is new.
+- The line `calls` of the note of `lume build --effects` has `any` where it had a number, or nothing, for a program whose `asm` writes bytes among its instructions (`.byte 0x0f, 0x05`), uses `int` or `sysenter`, or changes `%rax` between the number and the `syscall` by an instruction that is not a plain one (`xchg`, `mul`, a part of the register). The note of a program without such an `asm` is the same.
+- An installation on Windows is made whole beside the one in use and the two folders change places; the folder gets exactly the files of the delivery. Nine files that older deliveries had left in `compiler/stage1` of an installation, and that are not of Lume, are no longer there: `block_native_smoke.src`, `calc_native.src` (its functions `scan`, `expr`, `prog`), `decimal_lumec.src`, `decimal_native.src`, `e1_bad.src`, `query_test.src`, `table_generic_bad.src`, `table_test.src`, `toplevel_let.src` (its functions `shadow`, `inner`, `after`). No module of the library and no command used them.
+
+## 2026.52.5
+
+- Windows: an install adds one row to the list of who may open `bin`, `build/bin`, `compiler` and `stdlib` of the installation: the application containers may read and run what is there (never write). It is what lets a program run by `std/confine` be `lume` itself. To take it away: `icacls FOLDER /remove *S-1-15-2-1`.
+- `std/regex`: nothing changes for a program that does not ask for a limit; `re_check`, `re_search_max` and its sisters are new names of the module.
+- New modules of the library: `failure`, `mcp`, `appshare`. A program with a module of its own of one of these names keeps its own (a file beside the program comes first).
+
+## 2026.52.4
+
+- A law about a function that branches on a truth value may be `proven` where it was `runtime_checked`; a false one gets its counterexample or stays `runtime_checked`. Nothing that passed fails.
+- The note of `lume build --effects` has five lines (the new one, `calls ..`, is the last): a reader that asks for exactly four must take the fifth.
+- `std/confine` on Windows: `read: [..]` was refused and is granted now; `write: [..]` is still refused there, with another message.
+- A command run from an installation its user cannot write in no longer fails: its work files go to `lume-cache` in the temporary folder of the user.
+- The cache of the commands is kept under 2 GiB (`LUME_CACHE_MAX`): an old entry that goes is made again when asked for, so a build that was kept may run again once.
+- `--outside=required` is new. Without the word the exit status is as before.
+- With `LUME_CACHE_DIR` set, the work files of a command are written under that folder and no longer under `/tmp`.
+
+Since 2026.52.3. Nothing known breaks.
+
+## 2026.52.3
+
+- A function marked secret (a name `secret_*`, `ct_*`, `@secret`) no longer wipes a value that it got from a function which also gave it away under another name (to a cell, a record): the value stays as it is. A program that read zeros there by mistake reads the value now.
+- The message of `lume fmt --check` and of `lume verify` for a file that is not in the canonical form is longer: it names the command that writes it. A script that compares the whole line has to change.
+- `lume certify --outside` writes one line on the standard error when the judges of `formal/lean` did not run. The exit status is the same.
+- `fn f(x) = print x` on one line is refused as before ([P0003]); the message says now that `print` is a statement and what to write.
+
+Since 2026.52.2. Nothing else known breaks.
+
+## 2026.52.2
+
+- A file with `use ../protect/update` that writes `update.Hands(..)` is no longer refused with [W0003] when two other modules define a function `update`: the word names the module there. Nothing that compiled changes.
+
+Since 2026.52.1. Nothing known breaks.
+
+- `lume build --effects` and `lume effects` are new. A program built without the option is the same bytes as before.
+
+## 2026.52.1
+
+Since 2026.52. Nothing known breaks: two things that 2026.52 broke work again.
+
+- A program with `pmap{..}` or `pset{..}` (std/persistent) compiles again: 2026.52 answered [R0200] "call to undefined function 'pmap_of'" (the cut of the library took the function the compiler calls for that form).
+- `lume genesis` answers 8 of 8 targets again (`x86_64-windows-pe` was counted as refused in 2026.52).
+
+## 2026.52
+
+Since 2026.51.35. The first delivery of the week.
+
+- A file named `.lume-version` in the folder of a command, or in a folder above it, now chooses the version of Lume that runs the command. A project that had a file of that name for another use has to rename it.
+- The message of a product of two decimals that does not fit is "lume: decimal error: the product of two decimals does not fit .." (it was "lume: integer overflow"). The status is 3 as before.
+- A kernel without threads: `mem.turns` gives back what the turns made when half of what was free is taken, and now also when what is left is less than twice the largest turn so far. The bytes of a text or of a buffer made before the loop no longer keep a turn from being given back (they did when they looked like an address of the turn, and the heap filled). A kernel whose loop passed only because nothing was given back, and that reads a value of a turn through an address it kept as a number, reads memory that was given back.
+- `toint` of a value written as `int` or `f64` gets the warning [W0018] (`toint` reads a text; of a number it stopped at run time with "integer overflow"). The build goes on.
+- A program of a system that calls a function of std/kernel, or the kernel side of std/mem, stops there with "a call of std/kernel runs in a kernel only" (it did not link: [L0001] undefined symbol `__lume_kcpu`).
+- `lume build --cert` ends with status 3 when a contract or a law is not proven, also when all that is not proven is of the library of Lume (it ended with 0 there since 2026.51.29). The program and `<out>.lcert` are written as before. A 0 was read as "proven" by scripts and by AI agents that did not ask `lume verify-binary`. To take the unproven ones of the library by name: `lume build --cert --except=NAME,NAME`, which ends with 0 and whose certificate `lume verify-binary --except=NAME,NAME` answers `verified-except`. A program that imports std/http, std/httpd or std/uikit has two today, of std/deflate: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`. `lume cert-attach` answers `"ok":false` in the same case.
+- `lume build --profile release` and `--profile ship` refuse a program that uses a module of research (`ai_runtime`, `capsule`, `lconcurrency`, the `lume_*` engines) with [E0221]. Any other build says [W0017] once and goes on; `LUME_W0017=off` silences it.
+- The middle word of how far a thing can be trusted is `tested` (it works and has a test or a gate of its own). A script that read the old word in `lume --help --json`, in `lume <command> --help` or in the status cell of the reference reads `tested`.
+- Inside a text, `{a, b}` with a comma outside parentheses and brackets is plain text; it was [P0002]. `{f(a, b)}` and `{xs[i, j]}` are values as before. A text that relied on the error has none.
+- A function or a law of the library that nothing in the program names is left out of the bundle every tool reads (`lume check`, `build`, `test`, `prove`, `certify`): its lines are empty there, the line numbers are the same. A certificate lists the obligations of what the program reaches, no longer those of every function of every imported module: a script that counted the obligations of a certificate counts fewer. `LUME_PRUNE=off` gives the old bundle. A file of the tree of Lume itself (the installed tree or a clone) is read whole as before, since `lume test` of one runs the tests of the modules it imports; `LUME_PRUNE=on` cuts there too.
+- The rows of `lume manual ai for <word>` have one more cell, how far each module can be trusted.
+- `skills/lume/SKILL.md` is a short text that sends the reader to the installed `lume`; the long one is gone. `skills/lume/references` stays.
 
 ## 2026.51.35
 

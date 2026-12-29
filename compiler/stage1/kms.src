@@ -24,11 +24,18 @@ use s3
 use datetime
 use lcrypto_tls
 use config
+## the shapes of what this module takes and answers
+@shape type KmsAbout = {k: str, v: str}
+@shape type KmsDataKey = {ok: bool, plain: any, sealed: any, code: any, err: any}
+@shape type AwsSecret = {ok: any, text: any, code: any, err: any}
+@shape type KmsData = {ok: any, data: any, code: any, err: any}
+@shape type AwsCredentials = {ok: any, id: str, pass: str, token: str, until: int, err: str}
+@shape type Kms = {base: any, region: str, id: any, pass: any, token: any}
 
 ## --- calls: the JSON protocol 1.1 -----------------------------------------------------------------------------------------------------
-fn km_tail(s, i) = let e = str_find(s, "#", i) in if e < 0 then slice(s, i, count(s)) else km_tail(s, e + 1)
+fn km_tail(s: str, i: int) -> str = let e = str_find(s, "#", i) in if e < 0 then slice(s, i, count(s)) else km_tail(s, e + 1)
 fn km_bad(code, err) = {ok: false, j: jv_null(), code: code, err: err}
-fn km_call(c, service, target, fs) =
+fn km_call(c, service: str, target, fs) =
     let base = (if c.base != "" then c.base else "https://" + service + "." + c.region + ".amazonaws.com" + (if slice(c.region, 0, 3) == "cn-" then ".cn" else "")) in
     let u = http_parse_url(base + "/") in
     if u.ok != 1 then
@@ -50,18 +57,18 @@ fn km_call(c, service, target, fs) =
                 let code = km_tail(json_str(json_get(p.value, "__type")), 0) in
                 let said = json_str(json_get(p.value, "message")) + json_str(json_get(p.value, "Message")) in
                 km_bad(code, "status " + str(r.status) + (if code == "" then "" else " " + code) + (if said == "" then "" else ": " + said))
-fn kms_open(region, who, address) = {base: s3_bare(address), region: region, id: who.id, pass: who.pass, token: who.token}
+fn kms_open(region: str, who, address: str) -> Kms = {base: s3_bare(address), region: region, id: who.id, pass: who.pass, token: who.token}
 
 fn km_pairs(about) = match about
     Nil        => Nil
     Cons(h, t) => Cons(jv_field(h.k, jv_str(h.v)), km_pairs(t))
 fn km_with(fs, about) = if about == Nil then fs else Cons(jv_field("EncryptionContext", jv_obj(km_pairs(about))), fs)
-fn km_bytes(r, name) =
+fn km_bytes(r, name: str) -> KmsData =
     let d = base64_decode(json_str(json_get(r.j, name))) in
     if not r.ok then {ok: false, data: "", code: r.code, err: r.err} else if not d.ok then {ok: false, data: "", code: "", err: "the answer has no " + name} else {ok: true, data: d.bytes, code: "", err: ""}
-fn kms_encrypt(c, key, text, about) = km_bytes(km_call(c, "kms", "TrentService.Encrypt", km_with([jv_field("KeyId", jv_str(key)), jv_field("Plaintext", jv_str(base64_encode(text)))], about)), "CiphertextBlob")
-fn kms_decrypt(c, key, data, about) = km_bytes(km_call(c, "kms", "TrentService.Decrypt", km_with([jv_field("KeyId", jv_str(key)), jv_field("CiphertextBlob", jv_str(base64_encode(data)))], about)), "Plaintext")
-fn kms_data_key(c, key, about) =
+fn kms_encrypt(c: Kms, key: str, text: str, about: [KmsAbout]) -> KmsData = km_bytes(km_call(c, "kms", "TrentService.Encrypt", km_with([jv_field("KeyId", jv_str(key)), jv_field("Plaintext", jv_str(base64_encode(text)))], about)), "CiphertextBlob")
+fn kms_decrypt(c: Kms, key: str, data: str, about: [KmsAbout]) -> KmsData = km_bytes(km_call(c, "kms", "TrentService.Decrypt", km_with([jv_field("KeyId", jv_str(key)), jv_field("CiphertextBlob", jv_str(base64_encode(data)))], about)), "Plaintext")
+fn kms_data_key(c: Kms, key: str, about: [KmsAbout]) -> KmsDataKey =
     let r = km_call(c, "kms", "TrentService.GenerateDataKey", km_with([jv_field("KeyId", jv_str(key)), jv_field("KeySpec", jv_str("AES_256"))], about)) in
     let p = km_bytes(r, "Plaintext") in
     let s = km_bytes(r, "CiphertextBlob") in
@@ -70,7 +77,7 @@ fn kms_data_key(c, key, about) =
 
 ## "LKS1", the length of the sealed key (2 bytes), the sealed key, the text. A data key seals one text, so its nonce is zero; what is in
 ## front is authenticated with it
-fn kms_seal(c, key, text, about) =
+fn kms_seal(c: Kms, key: str, text: str, about: [KmsAbout]) -> KmsData =
     let k = kms_data_key(c, key, about) in
     if not k.ok then
         {ok: false, data: "", code: k.code, err: k.err}
@@ -80,7 +87,7 @@ fn kms_seal(c, key, text, about) =
         let sealed = lcs_aes256_gcm_seal(k.plain, lcs_zeros(12), head, text) in
         let z = lcs_wipe(k.plain) in
         {ok: true, data: head + sealed, code: "", err: ""}
-fn kms_unseal(c, key, data, about) =
+fn kms_unseal(c: Kms, key: str, data: str, about: [KmsAbout]) =
     let bad = fn(e) => {ok: false, data: "", code: "", err: e} in
     let n = (if count(data) > 6 and slice(data, 0, 4) == "LKS1" then ord_at(data, 4) * 256 + ord_at(data, 5) else 0) in
     if n == 0 or count(data) < 6 + n + 16 then
@@ -96,7 +103,7 @@ fn kms_unseal(c, key, data, about) =
             let z = lcs_wipe(k.data) in
             if r.ok == 1 then {ok: true, data: r.plain, code: "", err: ""} else bad("the text was changed")
 
-fn aws_secret(c, name) =
+fn aws_secret(c: Kms, name: str) -> AwsSecret =
     let r = km_call(c, "secretsmanager", "secretsmanager.GetSecretValue", [jv_field("SecretId", jv_str(name))]) in
     if not r.ok then
         {ok: false, text: "", code: r.code, err: r.err}
@@ -104,16 +111,16 @@ fn aws_secret(c, name) =
         {ok: true, text: json_str(json_get(r.j, "SecretString")), code: "", err: ""}
     else
         let b = km_bytes(r, "SecretBinary") in {ok: b.ok, text: b.data, code: "", err: b.err}
-fn kms_config(c, name) =
+fn kms_config(c: Kms, name: str) =
     let r = aws_secret(c, name) in
     let p = json_parse(r.text) in
     let n = "secret " + name in
     if not r.ok then cf_none(n, n + ": " + r.err) else if not p.ok or p.value.k != "obj" then cf_none(n, n + ": not a JSON object") else cf_of_json(n, p.value)
 
 ## --- the credentials of this program ----------------------------------------------------------------------------------------------------
-fn km_who(id, pass, token, until) = {ok: true, id: id, pass: pass, token: token, until: until, err: ""}
-fn km_nobody(err) = {ok: false, id: "", pass: "", token: "", until: 0, err: err}
-fn aws_credentials(region) =
+fn km_who(id, pass, token, until) -> AwsCredentials = {ok: true, id: id, pass: pass, token: token, until: until, err: ""}
+fn km_nobody(err) -> AwsCredentials = {ok: false, id: "", pass: "", token: "", until: 0, err: err}
+fn aws_credentials(region: str) -> AwsCredentials =
     let id = os_getenv("AWS_ACCESS_KEY_ID") in
     let pass = os_getenv("AWS_SECRET_ACCESS_KEY") in
     let part = os_getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") in
@@ -130,8 +137,8 @@ fn aws_credentials(region) =
         km_nobody("there are no credentials in the environment")
     else
         km_machine()
-fn km_get(method, url, hs) = ht_go(method, url, hs, "", http_policy(2000, 1048576, "any"), 5)
-fn km_json(r, what) =
+fn km_get(method: str, url: str, hs) = ht_go(method, url, hs, "", http_policy(2000, 1048576, "any"), 5)
+fn km_json(r, what: str) -> AwsCredentials =
     let p = json_parse(r.body) in
     let f = fn(k) => json_str(json_get(p.value, k)) in
     if r.ok != 1 then
@@ -141,12 +148,12 @@ fn km_json(r, what) =
     else
         km_who(f("AccessKeyId"), f("SecretAccessKey"), f("Token"), dt_parse_iso(f("Expiration")))
 ## plain http only to the addresses that Amazon gives the containers, which never leave the machine
-fn km_container(url) =
+fn km_container(url: str) -> AwsCredentials =
     let u = http_parse_url(url) in
     let file = os_getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") in
     let t = (if file != "" and fs_path_exists(file) == 1 then str_trim(fs_read_file(file)) else os_getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN")) in
     if u.ok != 1 or u.scheme != "https" and not ht_loopback(u.host) and u.host != "169.254.170.2" and u.host != "169.254.170.23" then km_nobody("the address of the container's credentials is not one that Amazon uses: " + u.host) else km_json(km_get("GET", url, if t == "" then Nil else [{k: "Authorization", v: t}]), "the credentials of the container")
-fn km_machine() =
+fn km_machine() -> AwsCredentials =
     let e = os_getenv("AWS_EC2_METADATA_SERVICE_ENDPOINT") in
     let base = (if e == "" then "http://169.254.169.254" else s3_bare(e)) in
     let t = km_get("PUT", base + "/latest/api/token", [{k: "X-aws-ec2-metadata-token-ttl-seconds", v: "300"}]) in
@@ -158,7 +165,7 @@ fn km_machine() =
         let role = km_get("GET", at, hs) in
         if role.ok != 1 or role.status != 200 or str_trim(role.body) == "" then km_nobody("this machine has no role") else km_json(km_get("GET", at + str_trim((str_split(role.body, "\n"))[0]), hs), "the role of the machine")
 ## the token that Kubernetes gives the program, changed for credentials by the security token service
-fn km_web(region, file, role) =
+fn km_web(region: str, file: str, role: str) -> AwsCredentials =
     let e = os_getenv("AWS_ENDPOINT_URL_STS") in
     let base = (if e == "" then "https://sts." + region + ".amazonaws.com" + (if slice(region, 0, 3) == "cn-" then ".cn" else "") else s3_bare(e)) in
     let name = os_getenv("AWS_ROLE_SESSION_NAME") in
@@ -179,7 +186,7 @@ fn km_web(region, file, role) =
 ## --- tests -------------------------------------------------------------------------------------------------------------------------------
 ## the signatures of the examples Amazon publishes for services that are not S3 (the signature version 4 test suite, and the request to IAM
 ## of the manual); the credentials are its own public example
-fn km_t(service, method, url, hs, body) =
+fn km_t(service, method: str, url: str, hs, body) -> str =
     let s = {id: "AKIDEXAMPLE", pass: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", token: "", region: "us-east-1", service: service} in
     let a = (sigv4_headers(s, method, url, hs, body, 1440938160))[0] in
     slice(a.v, count(a.v) - 64, count(a.v))

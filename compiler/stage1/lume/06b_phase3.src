@@ -1091,6 +1091,57 @@ fn kmemls(ns, seen) = match ns
     Nil        => seen
     Cons(h, t) => kmemls(t, if ostarts(h, "__lambda_") == 1 or ostarts(h, "__fnval_") == 1 or ostarts(h, "__fn_") == 1 then sm_put(seen, "~m " + h, 1) else seen)
 fn kinfer_deep(inf, body, ot) = if omem("?deep", inf) == 0 then inf else keff_union(orem("?deep", inf), kreach(kc_e(body, Nil), Nil, ot, Nil))
+## --- the effects of a whole program (LumeOS 35, ledger 1031): what its top level reaches, and what it gives to C. The row of one piece is the one the
+## check of `@capability` works with (kchk_fn_effs for `<main>`), with what the piece reaches always looked at. `lumec --effects` prints it, and
+## `lume build --effects` writes it in a note of the ELF, where the kernel that loads the program reads it. ---
+fn efn_row(nm, v, ot) = let ksg = kshadow_f(nm, kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs) in let ied = kmem(nm, ot.edecls) in let inf00 = keff_union(keff_union(if kmemd(ied) then Nil else ge_row("~c" + nm, ot.ksigs), kinfer_effs_e(v, ksg, ied, ot.fm, kdepth())), kinfer_contract_effs(vsiglookup(nm, ot.vsigs), ksg, ot.edecls, ot.fm)) in let infd = keff_union(orem("?deep", inf00), kreach(kc_e(v, Nil), Nil, ot, Nil)) in if kuses_ffi_e(v, ot.osigs) == 1 then keff_add("ffi", infd) else infd
+fn efn_fn(nm, mf, ot, acc) = match mf
+    Nil        => acc
+    Cons(f, r) => keff_union(efn_row(nm, f.body, ot), acc)
+fn efn_stmt(st, ot, acc) = match st
+    Print(v)                              => keff_union(efn_row("<main>", v, ot), keff_add("io", acc))
+    ExprS(v)                              => keff_union(efn_row("<main>", v, ot), acc)
+    OSig(nm, pubf, freef, pl, rty, fromp) => if ois_ffi(freef) == 1 and pubf == 0 then keff_add("ffi", acc) else if freef > 0 then efn_fn(nm, vfnlookup(nm, ot.fm), ot, acc) else acc
+    _                                     => acc
+fn efn_stmts(prog, ot, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => efn_stmts(t, ot, efn_stmt(h, ot, acc))
+## always in this order, so that the same program gives the same bytes
+fn efn_names() = Cons("env", Cons("panic", Cons("sys", Cons("io", Cons("fs", Cons("net", Cons("alloc", Cons("rand", Cons("prob", Cons("llm", Cons("wasm", Cons("ffi", Cons("time", Cons("async", Cons("gpu", Cons("simd", Cons("global", Nil)))))))))))))))))
+fn efn_canon(ns, effs) = match ns
+    Nil        => ""
+    Cons(h, t) => (if omem(h, effs) == 1 then " " + h else "") + efn_canon(t, effs)
+fn efn_prog(prog) = let z = bo_all(prog) in let p = (if z.n > 0 then z.prog else bo_prog(prog)) in let tb = ock_tables(ock_traits(p)) in efn_canon(efn_names(), efn_stmts(tb.prog, tb.ot, Nil))
+## the places of the text where the checker is told to look away: the word `unsafe` and a block of `asm`
+fn efn_away(ts, n) = match ts
+    Nil        => n
+    Cons(h, t) => efn_away(t, if h.kind == "id" and (h.text == "unsafe" or h.text == "asm") then n + 1 else n)
+## what the note of effects says of the `asm` of a program (LumeOS 44, ledger 1083). An `asm` of a call: its text has only moves between the
+## registers a call may change (no stack register, no memory operand, no jump, no bytes) and `syscall`. efn_asm_n counts the `asm` of the text,
+## efn_asm_bad the ones that are not of that kind, efn_raw the other ways of looking away (pointers, volatile reads, `extern`, `import c`).
+fn efn_cw_at(set, w, i) = if i + count(w) > count(set) then 0 else if slice(set, i, i + count(w)) == w then 1 else efn_cw_at(set, w, i + 1)
+fn efn_cw_idc(c) = (c >= 48 and c <= 57) or (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+fn efn_cw_end(s, i, n) = if i < n and efn_cw_idc(ord_at(s, i)) then efn_cw_end(s, i + 1, n) else i
+fn efn_cw_ok(w) = (ord_at(w, 0) >= 48 and ord_at(w, 0) <= 57) or efn_cw_at(" mov movq movl xor xorq xorl syscall nop rax rcx rdx rsi rdi r8 r9 r10 r11 eax ecx edx esi edi r8d r9d r10d r11d ", " " + w + " ", 0) == 1
+fn efn_cw(s, i, n, br) =
+    if i >= n then 1
+    else let c = ord_at(s, i) in
+    if c == 123 then efn_cw(s, i + 1, n, 1)
+    else if c == 125 then efn_cw(s, i + 1, n, 0)
+    else if c == 92 then efn_cw(s, i + 2, n, br)
+    else if efn_cw_idc(c) then (let e = efn_cw_end(s, i, n) in if br == 1 or efn_cw_ok(slice(s, i, e)) then efn_cw(s, e, n, br) else 0)
+    else if c == 32 or c == 44 or c == 37 or c == 36 or c == 34 or c == 9 or c == 10 then efn_cw(s, i + 1, n, br)
+    else 0
+fn efn_asm_n(ts, n) = match ts
+    Nil        => n
+    Cons(h, t) => efn_asm_n(t, if h.kind == "id" and h.text == "asm" and headkind(t) == "str" then n + 1 else n)
+fn efn_asm_bad(ts, n) = match ts
+    Nil        => n
+    Cons(h, t) => efn_asm_bad(t, if h.kind == "id" and h.text == "asm" and headkind(t) == "str" and efn_cw(headtext(t), 0, count(headtext(t)), 0) == 0 then n + 1 else n)
+fn efn_raw1(h, t) = h.kind == "id" and (h.text == "ptr" or h.text == "rawptr" or h.text == "cstr" or h.text == "as_ptr" or h.text == "read_volatile" or h.text == "write_volatile" or h.text == "size_of" or h.text == "extern" and headkind(t) == "str" or h.text == "import" and headtext(t) == "c" or h.text == "sys_call")
+fn efn_raw(ts, n) = match ts
+    Nil        => n
+    Cons(h, t) => efn_raw(t, if efn_raw1(h, t) then n + 1 else n)
 fn kfn_ps(mf) = match mf
     Nil        => Nil
     Cons(f, r) => f.ps
@@ -3870,8 +3921,9 @@ fn vev_new_l(es, hyps, lenv, fns, d) = match es
     Nil        => Nil
     Cons(h, t) => let m = vev_new(h, 2, hyps, lenv, fns, d) in app(vev_new_l(t, app(m, hyps), lenv, fns, d), m)
 
+## `true` and `false` are 1 and 0, as the program has them: `f(x) == false` is `not f(x)` (LumeForge 2, ledger 1050)
 fn vlin_lookup(nm, lenv) = match lenv
-    Nil        => vlin_err()
+    Nil        => if nm == "false" then vlin_const(0) else if nm == "true" then vlin_const(1) else vlin_err()
     Cons(h, t) => if h.k == nm then h.v else vlin_lookup(nm, t)
 
 fn vlin_bind_ps(ps, vs) = match ps
@@ -4019,11 +4071,14 @@ fn vcond_neg(e, hyps, lenv, fns, d) = let m = vev_new(e, 0, hyps, lenv, fns, d) 
 fn vcond_pos1(e, hyps, lenv, fns, d) = match e
     Bin(op, a, b)   => if op == "and" then let r1 = vcond_pos(a, hyps, lenv, fns, d) in let r2 = vcond_pos(b, hyps, lenv, fns, d) in if r1.ok == 1 and r2.ok == 1 then {ok: 1, hyps: app(r1.hyps, r2.hyps)} else {ok: 0, hyps: Nil} else vcond_rpos(fns, op, vlin_expr(a, hyps, lenv, fns, d), vlin_expr(b, hyps, lenv, fns, d))
     Call(cnm, args) => if vlin_bound(cnm, lenv) == 1 then {ok: 0, hyps: Nil} else if vuser_shadows(cnm, fns) == 1 then vcond_rpos(fns, "!=", vlin_expr(e, hyps, lenv, fns, d), vlin_const(0)) else if cnm == "dec_eq" and len(args) == 2 then vcond_rpos(fns, "==", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_ge" and len(args) == 2 then vcond_rpos(fns, ">=", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_gt" and len(args) == 2 then vcond_rpos(fns, ">", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_le" and len(args) == 2 then vcond_rpos(fns, "<=", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_lt" and len(args) == 2 then vcond_rpos(fns, "<", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "sep_disjoint" and len(args) == 2 then vcond_rneg(fns, "==", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else {ok: 0, hyps: Nil}
+    ## a truth value by its name (a parameter `was: bool`, `true`, `false`) is 1 or 0: LumeForge 16, ledger 1054
+    Var(bn)         => vcond_rpos(fns, ">=", vlin_expr(e, hyps, lenv, fns, d), vlin_const(1))
     _               => {ok: 0, hyps: Nil}
 
 fn vcond_neg1(e, hyps, lenv, fns, d) = match e
     Bin(op, a, b)   => if op == "or" then let r1 = vcond_neg(a, hyps, lenv, fns, d) in let r2 = vcond_neg(b, hyps, lenv, fns, d) in if r1.ok == 1 and r2.ok == 1 then {ok: 1, hyps: app(r1.hyps, r2.hyps)} else {ok: 0, hyps: Nil} else vcond_rneg(fns, op, vlin_expr(a, hyps, lenv, fns, d), vlin_expr(b, hyps, lenv, fns, d))
     Call(cnm, args) => if vlin_bound(cnm, lenv) == 1 then {ok: 0, hyps: Nil} else if vuser_shadows(cnm, fns) == 1 then vcond_rpos(fns, "==", vlin_expr(e, hyps, lenv, fns, d), vlin_const(0)) else if cnm == "dec_ge" and len(args) == 2 then vcond_rneg(fns, ">=", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_gt" and len(args) == 2 then vcond_rneg(fns, ">", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_le" and len(args) == 2 then vcond_rneg(fns, "<=", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "dec_lt" and len(args) == 2 then vcond_rneg(fns, "<", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else if cnm == "sep_disjoint" and len(args) == 2 then vcond_rpos(fns, "==", vlin_expr(ohd_e(args), hyps, lenv, fns, d), vlin_expr(ohd_e(ptl(args)), hyps, lenv, fns, d)) else {ok: 0, hyps: Nil}
+    Var(bn)         => vcond_rpos(fns, "<=", vlin_expr(e, hyps, lenv, fns, d), vlin_const(0))
     _               => {ok: 0, hyps: Nil}
 
 ## Every `requires` clause was evaluated to true, in order, before the body: the clauses share their integer evidence
@@ -4269,7 +4324,9 @@ fn vprove_goal_cl(c2, t, e2, cx) = match c2
     _            => if vprove_goal(t, cx.hyps, cx.lenv, cx.fns, cx.d) == 1 then vprove_goal(e2, cx.hyps, cx.lenv, cx.fns, cx.d) else 0
 fn vprove_body_cl(c2, t, e2, cx) = match c2
     If(c1, a, b) => vprove_body(If(c2, t, e2), cx.hyps, cx.lenv, cx.enss, cx.fns, cx.d)
-    _            => if vprove_body(t, cx.hyps, cx.lenv, cx.enss, cx.fns, cx.d) == 1 then vprove_body(e2, cx.hyps, cx.lenv, cx.enss, cx.fns, cx.d) else 0
+## nothing was unfolded: the condition says nothing the prover keeps (a text compared, in a program with decimals), and each side is proved without it. The
+## mark of the round is taken off again, or a chain of four such conditions was given up at the fourth (LumeForge 1, ledger 1033)
+    _            => if vprove_body(t, ptl(cx.hyps), cx.lenv, cx.enss, cx.fns, cx.d) == 1 then vprove_body(e2, ptl(cx.hyps), cx.lenv, cx.enss, cx.fns, cx.d) else 0
 
 ## Unfolding is fuelled: every lifting round leaves one marker row (a true constant inequality) in the hypotheses of the
 ## branch it opens, and a branch that already carries three markers is not unfolded again (three: a chain of three calls
@@ -6485,7 +6542,14 @@ fn olowerprog(prog, ufns, osigs, vctx) = match prog
     Nil        => Nil
     Cons(h, t) => olowerstmt(h, olowerprog(t, ufns, osigs, vctx), ufns, osigs, vctx)
 
+## an `async fn` that answers int gives a promise[int] to who calls it: with the type of the promise in its signature, `f(3) + 1` without `.await`
+## is refused; it passed `lume check` and stopped the program (LumeForge 56, ledger 1123)
+fn oasync_rt(rt) = if isany(rt) == 1 then rt else match rt
+    TyApply(n, e) => if n == "promise" then rt else TyApply("promise", rt)
+    TyName(n)     => if n == "any" then rt else TyApply("promise", rt)
+    _             => TyApply("promise", rt)
 fn olowerstmt(st, rest, ufns, osigs, vctx) = match st
+    Sig(nm, ps, tys, rt)                  => Cons(if ois_async_fn(nm, osigs) == 1 then Sig(nm, ps, tys, oasync_rt(rt)) else st, rest)
     OSig(nm, pubf, freef, pl, rty, fromp) => if ois_ffi(freef) == 1 or ois_free(freef) == 1 or ois_interrupt(freef) == 1 or oct_flags(freef) == 1 or freef / 128 % 2 == 1 or freef / 2048 > 0 then Cons(st, rest) else rest
     OType(nm, k)                          => rest
     KEffSig(nm, effs)                     => rest
@@ -6742,7 +6806,7 @@ fn gn_seen(bs, g) = match bs
 fn gn_put(cnm, b, bs, x) = if b.ty == "" or b.ty == "any" then bs else let o = gn_seen(bs, b.g) in if o == "" then (let z = gn_meets(cnm, b, b.bd, x) in Cons({g: b.g, ty: b.ty}, bs)) else if o != b.ty then ctfail("lume: type error [T0001]: in a call of '" + cnm + "' the type parameter " + b.g + " is " + o + " in one argument and " + b.ty + " in another (fix-it: give values of one type, or give the function two type parameters)\n") else bs
 fn gn_meets(cnm, b, bd, x) = match bd
     Nil        => 0
-    Cons(h, t) => (if gn_has(h, b.ty, x.c) then 0 else ctfail("lume: trait error [T0401]: '" + cnm + "' wants a type that has " + h + ", and " + b.ty + " does not have it (fix-it: " + (if gn_std(h) then "give a number" else "write 'impl " + h + " for " + b.ty + "'") + ")\n")) + gn_meets(cnm, b, t, x)
+    Cons(h, t) => (if at(h, 0) == "!" then (if h == "!" + b.ty then ctfail("lume: type error [T0616]: a call of '" + cnm + "' gives it a value of type " + b.ty + ", and it takes every type but that one (fix-it: give the value itself: '" + cnm + "' makes the " + b.ty + ")\n") else 0) else if gn_has(h, b.ty, x.c) then 0 else ctfail("lume: trait error [T0401]: '" + cnm + "' wants a type that has " + h + ", and " + b.ty + " does not have it (fix-it: " + (if gn_std(h) then "give a number" else "write 'impl " + h + " for " + b.ty + "'") + ")\n")) + gn_meets(cnm, b, t, x)
 fn opx_dists2(fns, ty) = if sm_has(fns, "__mk_" + ty) == 1 then s_one(ty) else Nil
 fn gn_std(h) = h == "unit" or h == "Ord" or h == "Eq" or h == "Show" or h == "Display" or h == "Debug" or h == "Hash" or h == "Clone" or h == "Copy" or h == "Default" or h == "Num" or h == "Send" or h == "Sync"
 fn gn_has(h, ty, c) = if (h == "Ord" or h == "Default") and isctor(ty) == 1 and isnil(t4_trait_lookup(h, c.traits)) == 1 then omem(ty, opx_dists2(c.fns, ty)) == 1 and h == "Ord" else if gn_std(h) and h != "Num" and (ps_known_builtin_ty(ty) == 1 or h == "Eq" or h == "Show" or h == "Clone") then true else if isnil(t4_trait_lookup(h, c.traits)) == 0 then t4_has_impl(h, ty, c.impls) == 1 else h != "Num" or ty == "int" or ty == "f64" or ty == "f32" or ty == "decimal" or ty == "u64" or ty == "i64" or ty == "bigint"
@@ -6760,7 +6824,7 @@ fn gn_decl1(nm, ty, traits) = match ty
     _            => 0
 fn gn_declb(nm, g, bd, traits) = match bd
     Nil        => 0
-    Cons(h, t) => if gn_std(h) == false and isnil(t4_trait_lookup(h, traits)) == 1 then ctfail("lume: trait error [T0401]: '" + nm + "' wants " + g + " to have the trait '" + h + "', which is not defined (fix-it: define 'trait " + h + "')\n") else gn_declb(nm, g, t, traits)
+    Cons(h, t) => if at(h, 0) != "!" and gn_std(h) == false and isnil(t4_trait_lookup(h, traits)) == 1 then ctfail("lume: trait error [T0401]: '" + nm + "' wants " + g + " to have the trait '" + h + "', which is not defined (fix-it: define 'trait " + h + "')\n") else gn_declb(nm, g, t, traits)
 fn gn_any(sigs) = match sigs
     Nil         => false
     Cons(sg, r) => gn_anyt(sg.pt) or gn_any(r)

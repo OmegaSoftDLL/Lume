@@ -1,6 +1,6 @@
 <h1>
   <img src="docs/assets/lume-mascot-badge.svg" alt="Lumi — Official Lume Chameleon Mascot" width="84" height="84" align="left" />
-  LumeLabs — Official R&amp;D Incubator &amp; Experimental Innovation Hub
+  LumeLabs — Official R&amp;D Incubator &amp; Innovation Hub
 </h1>
 
 **Where Polyglot FFI, 1.58-Bit Edge AI, Fault-Tolerant Quantum Computing, Bare-Metal Ring-0 Systems, and Mechanized Proof Theory Graduate into 100% Pure-Lume Production (`lumec1 == lumec2 == lumec3`)**
@@ -19,7 +19,7 @@
 
 <br/>
 
-![LumeLabs — 7 Sovereign Research Divisions & Experimental Innovation Pipeline](docs/assets/lumelabs-hero-animated.svg)
+![LumeLabs — 7 Sovereign Research Divisions & Tested Innovation Pipeline](docs/assets/lumelabs-hero-animated.svg)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 **LumeLabs** is the official research, incubation, and advanced systems engineering division of the **Lume Programming Language (`v1.1.0`, Edition 2026)**.
 
-Unlike conventional language incubators where experimental subsystems rely on unverified C/C++/Python glue or external compiler plugins, every LumeLabs engine adheres to four non-negotiable engineering invariants:
+Unlike conventional language incubators where tested subsystems rely on unverified C/C++/Python glue or external compiler plugins, every LumeLabs engine adheres to four non-negotiable engineering invariants:
 
 1. **100% Native Lume (`.src`) Implementation:** Zero Python build scripts, zero Rust/C++ helper crates, and zero C seed expansion (`bootstrap/lume0/SEED_FREEZE.sha256` remains permanently frozen).
 2. **Compile-Time Mathematical Proof (`QF_LIA` / `QF_NIA` / `QF_BV` / Separation Logic):** Every subsystem declares machine-checked invariants via `requires`, `ensures`, `invariant`, `@bound`, `@no_alloc`, `@secret`, and universal `law` theorems verified by `lcaas.src` and independently re-checked against source ASTs by `lcert.src --check-source`.

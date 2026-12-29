@@ -48,7 +48,8 @@ ends within a minute; `oauth_forget` takes it back at the service and erases it.
 
 `lume new client api.yaml client.src` reads OpenAPI 3 or Swagger 2, in JSON or YAML, and writes records and functions that answer `T ! ApiError`, over
 std/apiclient. What a type of Lume cannot say (`oneOf`, `anyOf`, an object without properties) is `ApiJson`. A file that the command did not write is not
-replaced.
+replaced. With `--target web` the client is for a page of std/web, over std/webclient: each function takes `fn(T ! ApiError) => message` and gives a
+command for `web_do`.
 
 ## The text of a picture: `use std/ocr`
 
@@ -64,5 +65,6 @@ Node that check the signature, the login and the order of the commands by themse
 mail read by the mail library of Python. Linux and Windows. Not tested with the account of a real provider.
 
 - std/oauth: `oauth_ok.src`, against a service in Node that checks PKCE, the address to go back to, the device code, and that a refresh token is used once.
-- `lume new client`: `scripts/client_selftest.src`, a client written from a description talks with a service in Node that looks at each request.
+- `lume new client`: `scripts/client_selftest.src`, a client written from a description talks with a service in Node that looks at each request, and a page with the client of `--target web`
+  makes the same calls from a browser (Chrome on Windows).
 - std/ocr: `ocr_ok.src` draws a text with Windows and reads it back, straight and turned. No real provider was asked.

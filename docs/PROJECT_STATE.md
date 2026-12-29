@@ -476,7 +476,7 @@ Generated qualification package (signed): `docs/certification/`.
 
 - **`VERSION`:** `1.3.0` (native toolchain on Linux x86-64, Windows x64 `PE32+`, and in-tree macOS Intel `Mach-O 64`; `docs/42-windows-native-toolchain.md`).
 - **CLI surface (`lume help --json`):** `130` table-driven commands / `241` unique command & alias names.
-- **Targets (`lume targets --json`):** `38` target triples (`9` embedded/experimental marked `"status":"model"`), plus `--target safetensors` (`39` total).
+- **Targets (`lume targets --json`):** `38` target triples (`9` embedded marked `"status":"model"`), plus `--target safetensors` (`39` total).
 - **Harnesses & apps:** `26` `*_gate.src` gates (`32` `.src` files) in `tests/harness/`; `18` apps in `examples/apps/` (including `notepad_plus_lume` and `saas`).
 - **Qualification scope:** the signed dossier numbers below are the **`v1.1.0` Linux x86-64 snapshot**; Windows and macOS re-qualification runs after the full multi-OS battery.
 

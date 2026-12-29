@@ -1,0 +1,189 @@
+## A kernel that runs a guest (LumeOS 36, ledger 1074): kernel.svm_run on a processor with AMD-V, kernel.vmx_run on one with VT-x. The guest is
+## in long mode with page tables of its own, adds two registers the kernel gave it and asks for the kernel (`vmmcall` / `vmcall`); the kernel
+## reads the registers the guest left, moves the guest past the instruction, changes a register and goes back to it, and the guest stops (`hlt`).
+## Also here: the floating-point state kept and given back (kernel.fpu_save, kernel.fpu_load) and the word of a processor (kernel.cpu_data).
+##   qemu-system-x86_64 -cpu qemu64,+svm -drive format=raw,file=os_guest.kernel -serial stdio          (AMD-V, emulated)
+##   qemu-system-x86_64 -enable-kvm -cpu host -drive format=raw,file=os_guest.kernel -serial stdio      (VT-x of the machine, nested)
+## run: -cpu qemu64,+svm
+## expects: fpu kept 1
+## expects: cpu word 4242
+## expects: guest asked: rax 42 r15 4660
+## expects: guest stopped: rdi 99
+## expects: kernel goes on 6
+## refuses: WRONG
+@target(freestanding, heap: 8388608, stack: 262144)
+@no_std
+use std.kernel
+
+const TOP: int = 67108864
+const DIRS: int = 67112960
+const PAGES: int = 67117056
+const BLOCK: int = 67121152
+const SIDE: int = 67125248
+const HOST: int = 67129344
+const REGS: int = 67133440
+const CODE: int = 67137536
+const STACK: int = 67145728
+const FPU: int = 67149824
+const WORD: int = 67153920
+
+fn put(a: int, v: int) -> int = (unsafe mmio_volatile_write64(a, v))
+fn put32(a: int, v: int) -> int = (unsafe mmio_volatile_write32(a, v))
+fn put16(a: int, v: int) -> int = (unsafe mmio_volatile_write16(a, v))
+fn get(a: int) -> int = (unsafe mmio_volatile_read64(a))
+fn get32(a: int) -> int = (unsafe mmio_volatile_read32(a))
+fn zero(a: int, n: int) -> int = if n <= 0 then 0 else (let z = put(a, 0) in zero(a + 8, n - 8))
+fn place(bs, a: int) -> int = match bs
+    Nil        => 0
+    Cons(h, t) => (let z = (unsafe mmio_volatile_write8(a, h)) in place(t, a + 1))
+## the first GiB as it is, in pieces of 2 MiB, with the right to write and to run
+fn pieces(i: int) -> int = if i >= 512 then 0 else (let z = put(PAGES + i * 8, i * 2097152 + 131) in pieces(i + 1))
+fn guest_tables() -> int
+    let a = zero(TOP, 12288)
+    let b = put(TOP, DIRS + 3)
+    let c = put(DIRS, PAGES + 3)
+    pieces(0)
+## mov rax, rbx; add rax, rcx; mov r15, 0x1234; vmmcall (217) or vmcall (193); hlt
+fn guest_code(ask: int) -> int = place([72, 137, 216, 72, 1, 200, 73, 199, 199, 52, 18, 0, 0, 15, 1, ask, 244], CODE)
+
+fn cpuid_c(leaf: int) -> int / {sys, io, ffi, unsafe} =
+    asm "cpuid" rax = leaf, rcx = own c: u64, clobber rbx, rdx
+    c as int
+fn cr0() -> int / {sys, io, ffi, unsafe} =
+    asm "mov {out}, cr0" out = own r: u64
+    r as int
+fn cr4() -> int / {sys, io, ffi, unsafe} =
+    asm "mov {out}, cr4" out = own r: u64
+    r as int
+fn cr0_set(v: int) -> int / {sys, io, ffi, unsafe} =
+    asm "mov cr0, {a}" a = v
+    0
+fn cr4_set(v: int) -> int / {sys, io, ffi, unsafe} =
+    asm "mov cr4, {a}" a = v
+    0
+fn xmm_set(v: int) -> int / {sys, io, ffi, unsafe} =
+    asm "movq %rax, %xmm0" rax = v
+    0
+fn xmm() -> int / {sys, io, ffi, unsafe} =
+    asm "movq %xmm0, %rax" rax = own r: u64
+    r as int
+
+fn regs_begin() -> int
+    let a = zero(REGS, 120)
+    let b = put(REGS + 8, 40)
+    put(REGS + 16, 2)
+
+## --- AMD-V -------------------------------------------------------------------------------------------------------------------------------------
+## a segment of the control block: selector, attributes, limit, base
+fn seg(at: int, sel: int, attr: int) -> int
+    let a = put16(at, sel)
+    let b = put16(at + 2, attr)
+    put32(at + 4, 4294967295)
+fn svm() -> int / {sys, io, ffi, unsafe} =
+    let efer = bit_or(cpu_rdmsr(3221225600), 4096)
+    let a = cpu_wrmsr(3221225600, efer)
+    let b = zero(BLOCK, 12288)
+    let c = cpu_wrmsr(3221291287, SIDE)
+    let d = guest_code(217)
+    ## what stops the guest: hlt; vmrun and vmmcall. The guest is number 1
+    let e = put32(BLOCK + 12, 16777216)
+    let f = put32(BLOCK + 16, 3)
+    let g = put32(BLOCK + 88, 1)
+    let h = seg(BLOCK + 1024, 16, 147) + seg(BLOCK + 1040, 8, 667) + seg(BLOCK + 1056, 16, 147) + seg(BLOCK + 1072, 16, 147)
+    let i = put(BLOCK + 1232, efer)
+    let j = put(BLOCK + 1352, cr4())
+    let k = put(BLOCK + 1360, TOP)
+    let l = put(BLOCK + 1368, cr0())
+    let m = put(BLOCK + 1376, 1024)
+    let n = put(BLOCK + 1384, 4294905840)
+    let o = put(BLOCK + 1392, 2)
+    let p = put(BLOCK + 1400, CODE)
+    let q = put(BLOCK + 1496, STACK)
+    let code = kernel.svm_run(BLOCK, REGS, HOST)
+    print "guest asked: rax " + str(get(REGS)) + " r15 " + str(get(REGS + 112)) + (if code == 129 then "" else " WRONG exit " + str(code))
+    ## past the three bytes of vmmcall, with another value in rdi
+    let r = put(BLOCK + 1400, get(BLOCK + 1400) + 3)
+    let s = put(REGS + 40, 99)
+    let code2 = kernel.svm_run(BLOCK, REGS, HOST)
+    print "guest stopped: rdi " + str(get(REGS + 40)) + (if code2 == 120 and get(REGS) == 42 then "" else " WRONG exit " + str(code2))
+    0
+
+## --- VT-x --------------------------------------------------------------------------------------------------------------------------------------
+fn sel(byte: int) -> int / {sys, io, ffi, unsafe} =
+    if byte == 200 then (asm "xorq %rax, %rax\n.byte 0x8c, 0xc8" rax = own _: u64) as int
+    else if byte == 208 then (asm "xorq %rax, %rax\n.byte 0x8c, 0xd0" rax = own _: u64) as int
+    else (asm "xorq %rax, %rax\n.byte 0x0f, 0x00, 0xc8" rax = own _: u64) as int
+fn tables_at(at: int) -> int / {sys, io, ffi, unsafe} =
+    asm ".byte 0x0f, 0x01, 0x07\n.byte 0x0f, 0x01, 0x4f, 0x10" rdi = at
+    0
+fn vmx_on(at: int) -> int / {sys, io, ffi, unsafe} =
+    asm ".byte 0xf3, 0x0f, 0xc7, 0x37\npushfq\npopq %rax" rdi = at, rax = own f: u64
+    bit_and(f as int, 65)
+fn vmx_use(at: int) -> int / {sys, io, ffi, unsafe} =
+    asm ".byte 0x66, 0x0f, 0xc7, 0x37\n.byte 0x0f, 0xc7, 0x37\npushfq\npopq %rax" rdi = at, rax = own f: u64
+    bit_and(f as int, 65)
+## what the processor lets a group of controls be: the bits that must be 1, and of the ones asked for those that may be 1
+fn allowed(msr: int, want: int) -> int / {sys, io, ffi, unsafe} =
+    let m = cpu_rdmsr(msr)
+    bit_and(bit_or(want, bit_and(m, 4294967295)), bit_shr(m, 32))
+fn w(field: int, v: int) -> int / {sys, io, ffi, unsafe} = kernel.vmx_write(field, v)
+fn guest_seg(k: int, s: int, ar: int) -> int / {sys, io, ffi, unsafe} = w(2048 + k * 2, s) + w(18432 + k * 2, 4294967295) + w(18452 + k * 2, ar) + w(26630 + k * 2, 0)
+fn vmx() -> int / {sys, io, ffi, unsafe} =
+    let basic = cpu_rdmsr(1152)
+    let tr = (if bit_and(bit_shr(basic, 55), 1) == 1 then 12 else 0)
+    let fc = cpu_rdmsr(58)
+    let a = (if bit_and(fc, 1) == 0 then cpu_wrmsr(58, bit_or(fc, 5)) else 0)
+    let b = cr0_set(bit_or(cr0(), 32))
+    let c = cr4_set(bit_or(cr4(), 8192))
+    let d = zero(BLOCK, 12288) + zero(WORD, 64)
+    let e = put32(SIDE, bit_and(basic, 2147483647)) + put32(BLOCK, bit_and(basic, 2147483647))
+    let f = put(WORD, SIDE) + put(WORD + 8, BLOCK)
+    let on = vmx_on(WORD) + vmx_use(WORD + 8)
+    let g = guest_code(193)
+    ## the controls: hlt stops the guest, every exception does; the kernel is in 64 bits when the guest stops, the guest is in 64 bits
+    let h = w(16384, allowed(1153 + tr, 0)) + w(16386, allowed(1154 + tr, 128)) + w(16396, allowed(1155 + tr, 512)) + w(16402, allowed(1156 + tr, 512)) + w(16388, 4294967295)
+    let i = w(10240, 0 - 1)
+    ## the kernel, as it is now, for when the guest stops
+    let t = tables_at(WORD + 16)
+    let gdt = get(WORD + 18)
+    let trs = sel(0)
+    let trb = bit_or(bit_or(bit_and(bit_shr(get(gdt + trs), 16), 16777215), bit_shl(bit_and(bit_shr(get(gdt + trs), 56), 255), 24)), bit_shl(get32(gdt + trs + 8), 32))
+    let j = w(27648, cr0()) + w(27650, cpu_read_cr3()) + w(27652, cr4()) + w(3074, sel(200)) + w(3076, sel(208)) + w(3072, sel(208)) + w(3078, sel(208)) + w(3084, trs)
+    let k = w(27654, cpu_rdmsr(3221225728)) + w(27656, cpu_rdmsr(3221225729)) + w(27658, trb) + w(27660, gdt) + w(27662, get(WORD + 34))
+    ## the guest
+    let l = w(26624, cr0()) + w(26626, TOP) + w(26628, cr4()) + w(26650, 1024) + w(26652, STACK) + w(26654, CODE) + w(26656, 2)
+    let m = guest_seg(0, 16, 49299) + guest_seg(1, 8, 41115) + guest_seg(2, 16, 49299) + guest_seg(3, 16, 49299) + guest_seg(4, 0, 49299) + guest_seg(5, 0, 49299)
+    let n = w(2060, 0) + w(18444, 0) + w(18464, 65536) + w(2062, 0) + w(18446, 103) + w(18466, 139) + w(18448, 0) + w(18450, 0)
+    let r1 = kernel.vmx_run(REGS, 0)
+    let why = bit_and(kernel.vmx_read(17410), 65535)
+    print "guest asked: rax " + str(get(REGS)) + " r15 " + str(get(REGS + 112)) + (if on == 0 and r1 == 0 and why == 18 then "" else " WRONG on " + str(on) + " run " + str(r1) + " exit " + str(why) + " error " + str(kernel.vmx_read(17408)))
+    ## past the instruction (its length is a field), with another value in rdi
+    let o = w(26654, kernel.vmx_read(26654) + kernel.vmx_read(17420))
+    let p = put(REGS + 40, 99)
+    let r2 = kernel.vmx_run(REGS, 1)
+    let why2 = bit_and(kernel.vmx_read(17410), 65535)
+    print "guest stopped: rdi " + str(get(REGS + 40)) + (if r2 == 0 and why2 == 12 and get(REGS) == 42 then "" else " WRONG run " + str(r2) + " exit " + str(why2))
+    0
+
+fn neither() -> int
+    print "WRONG: this processor has neither AMD-V nor VT-x"
+    0
+fn go() -> int / {sys, io, ffi, unsafe} =
+    ## the floating-point state: kept, changed, given back
+    let a = xmm_set(123456789)
+    let b = kernel.fpu_save(FPU)
+    let c = xmm_set(5)
+    let d = kernel.fpu_load(FPU)
+    print "fpu kept " + str(if xmm() == 123456789 then 1 else 0)
+    let e = kernel.cpu_data_set(4242)
+    print "cpu word " + str(kernel.cpu_data())
+    let t = guest_tables() + regs_begin()
+    let amd = bit_and(bit_shr(cpuid_c(2147483649), 2), 1)
+    let intel = bit_and(bit_shr(cpuid_c(1), 5), 1)
+    let z = cpu_cli()
+    if amd == 1 then svm() else if intel == 1 then vmx() else neither()
+pub fn _start() -> never
+    let z = (unsafe go())
+    print "kernel goes on " + str(count([1, 2, 3]) * 2)
+    loop
+        halt()

@@ -2,13 +2,15 @@
 
 ## Supported versions
 
-Security updates are applied to the current `1.0.x` release series and the `main` branch. Before reporting an issue, please verify that it reproduces against `v1.0.0` or current `main`.
+The newest public version `1.x` gets every correction. The one before it gets the corrections of security for 90 days after the newest went out. How long a
+version is kept is written in [docs/70-compatibility-and-support.md](docs/70-compatibility-and-support.md).
 
 | Version | Status |
 | --- | --- |
-| `1.0.x` (latest release) | Supported |
+| `1.3.x` | Supported |
 | `main` | Supported |
-| `< 1.0.0` | Unsupported |
+| `1.2.0` | Security only, until 2027-03-26 |
+| `< 1.2.0` | Not supported: move to `1.3.x` |
 
 ## Reporting a vulnerability
 
@@ -24,8 +26,20 @@ Include:
 - relevant diagnostics or logs, with credentials and personal data removed; and
 - a suggested mitigation, if available.
 
-Maintainers will review the report, assess its scope and severity, and coordinate a fix and
-disclosure with the reporter. Do not disclose the issue publicly before a coordinated resolution.
+What happens then:
+
+| Step | At most |
+| --- | --- |
+| An answer that says we have the report | 3 days |
+| Whether it is a fault, how bad, and which versions have it | 10 days |
+| The correction of a fault that reaches a program from outside | 30 days |
+| The correction of any other fault | 90 days |
+| The notice, with the versions that have it and the one that corrects it | the day of the correction |
+
+The notices are in [docs/security-notices.md](docs/security-notices.md) and as an advisory on GitHub. When a time cannot be kept, the reporter is told why and gets a new date. Please do
+not make the fault public before the notice. The reporter is named in it when they want to be.
+
+A fault someone already uses against others is told at once, with what to do until the correction is there.
 
 ## Scope notes
 

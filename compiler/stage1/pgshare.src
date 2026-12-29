@@ -25,48 +25,54 @@
 ## What has ended is taken away by the writes that come after.
 use pgsql
 
-fn pgshare_sql() =
+@shape type ShareLock = {ok: int, got: int, token: int, err: str}
+@shape type ShareGot = {ok: int, got: int, err: str}
+@shape type ShareHit = {ok: int, hit: int, value: str, err: str}
+@shape type ShareDone = {ok: int, err: str}
+@shape type ShareCount = {ok: int, n: int, err: str}
+@shape type ShareValue = {ok: int, value: str, err: str}
+fn pgshare_sql() -> str =
     "create table lume_lease (name text primary key, token bigint not null, until timestamptz not null);\n" +
     "create unlogged table lume_cache (key text primary key, value text not null, until timestamptz not null);\n" +
     "create index lume_cache_until on lume_cache (until);\n" +
     "create table lume_session (key text primary key, value text not null, until timestamptz not null);\n" +
     "create index lume_session_until on lume_session (until);\n"
 fn ps_got(q) = {ok: q.ok, got: if q.ok == 1 and q.rows != Nil then 1 else 0, err: q.err}
-fn pgshare_lock(db, name, seconds) =
+fn pgshare_lock(db: PgDb, name: str, seconds: int) -> ShareLock =
     let q = pgsql_query(db, "insert into lume_lease as l (name, token, until) values ($1, 1, clock_timestamp() + make_interval(secs => $2::int)) on conflict (name) do update set token = l.token + 1, until = clock_timestamp() + make_interval(secs => $2::int) where l.until < clock_timestamp() returning token", [name, str(seconds)]) in
     {ok: q.ok, got: if q.ok == 1 and q.rows != Nil then 1 else 0, token: if q.ok == 1 and q.rows != Nil then toint(q.rows[0][0]) else 0, err: q.err}
-fn pgshare_extend(db, name, token, seconds) = ps_got(pgsql_query(db, "update lume_lease set until = clock_timestamp() + make_interval(secs => $3::int) where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token), str(seconds)]))
+fn pgshare_extend(db: PgDb, name: str, token: int, seconds: int) -> ShareGot = ps_got(pgsql_query(db, "update lume_lease set until = clock_timestamp() + make_interval(secs => $3::int) where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token), str(seconds)]))
 ## the row stays, so that the next token is greater
-fn pgshare_unlock(db, name, token) = ps_got(pgsql_query(db, "update lume_lease set until = '-infinity' where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token)]))
-fn pgshare_alone(db, name, body) =
+fn pgshare_unlock(db: PgDb, name: str, token: int) -> ShareGot = ps_got(pgsql_query(db, "update lume_lease set until = '-infinity' where name = $1 and token = $2::bigint and until >= clock_timestamp() returning 1", [name, str(token)]))
+fn pgshare_alone(db: PgDb, name: str, body) =
     let seen = buf_new(8) in
     let t = pgsql_tx(db, fn(d) => let q = pgsql_query(d, "select pg_try_advisory_xact_lock(hashtextextended($1, 7021))", [name]) in if q.ok != 1 then {ok: 0, out: Nil, err: q.err} else if q.rows[0][0] != "t" then let s = buf_set(seen, 0, 1) in {ok: 0, out: Nil, err: ""} else let r = body(d) in {ok: r.ok, out: [r], err: ""}) in
     if buf_get(seen, 0) == 1 then {ok: 1, out: Nil, got: 0, err: ""} else {ok: t.ok, out: if t.ok == 1 then t.out.out else Nil, got: 1, err: t.err}
 
-fn ps_get(db, table, key) =
+fn ps_get(db: PgDb, table: str, key) =
     let q = pgsql_query(db, "select value from " + table + " where key = $1 and until > clock_timestamp()", [key]) in
     {ok: q.ok, hit: if q.ok == 1 and q.rows != Nil then 1 else 0, value: if q.ok == 1 and q.rows != Nil then q.rows[0][0] else "", err: q.err}
-fn ps_put(db, table, key, value, seconds) =
+fn ps_put(db: PgDb, table: str, key, value, seconds) =
     let q = pgsql_query(db, "insert into " + table + " (key, value, until) values ($1, $2, clock_timestamp() + make_interval(secs => $3::int)) on conflict (key) do update set value = excluded.value, until = excluded.until", [key, value, str(seconds)]) in
     let c = (if q.ok == 1 and os_monotonic_ns() / 1000 % 8 == 0 then (ps_clean(db, table)).ok else 1) in
     {ok: q.ok, err: q.err}
 ## after the write and apart from it, and it never waits for a row: two programs that write what the other takes away do not block each other
-fn ps_clean(db, table) = pgsql_query(db, "delete from " + table + " where key in (select key from " + table + " where until < now() order by until limit 50 for update skip locked)", Nil)
-fn ps_del(db, table, key) = let q = pgsql_query(db, "delete from " + table + " where key = $1", [key]) in {ok: q.ok, err: q.err}
-fn pgshare_get(db, key) = ps_get(db, "lume_cache", key)
-fn pgshare_put(db, key, value, seconds) = ps_put(db, "lume_cache", key, value, seconds)
-fn pgshare_del(db, key) = ps_del(db, "lume_cache", key)
-fn pgshare_count(db, key, by, seconds) =
+fn ps_clean(db: PgDb, table: str) = pgsql_query(db, "delete from " + table + " where key in (select key from " + table + " where until < now() order by until limit 50 for update skip locked)", Nil)
+fn ps_del(db: PgDb, table: str, key) = let q = pgsql_query(db, "delete from " + table + " where key = $1", [key]) in {ok: q.ok, err: q.err}
+fn pgshare_get(db: PgDb, key: str) -> ShareHit = ps_get(db, "lume_cache", key)
+fn pgshare_put(db: PgDb, key: str, value: str, seconds: int) -> ShareDone = ps_put(db, "lume_cache", key, value, seconds)
+fn pgshare_del(db: PgDb, key: str) -> ShareDone = ps_del(db, "lume_cache", key)
+fn pgshare_count(db: PgDb, key: str, by: int, seconds: int) -> ShareCount =
     let q = pgsql_query(db, "insert into lume_cache as c (key, value, until) values ($1, $2, clock_timestamp() + make_interval(secs => $3::int)) on conflict (key) do update set value = case when c.until > clock_timestamp() then (c.value::bigint + $2::bigint)::text else $2 end, until = case when c.until > clock_timestamp() then c.until else excluded.until end returning value", [key, str(by), str(seconds)]) in
     {ok: q.ok, n: if q.ok == 1 then toint(q.rows[0][0]) else 0, err: q.err}
-fn pgshare_fetch(db, key, seconds, f) =
+fn pgshare_fetch(db: PgDb, key: str, seconds: int, f) -> ShareValue =
     let g = pgshare_get(db, key) in
     if g.ok != 1 or g.hit == 1 then
         {ok: g.ok, value: g.value, err: g.err}
     else
         let t = pgsql_tx(db, fn(d) => ps_make(d, key, seconds, f)) in
         if t.ok == 1 then {ok: 1, value: t.out.out, err: ""} else {ok: 0, value: "", err: if t.out.err == "" then t.err else t.out.err}
-fn ps_make(d, key, seconds, f) =
+fn ps_make(d: PgDb, key, seconds, f) =
     let l = pgsql_query(d, "select pg_advisory_xact_lock(hashtextextended($1, 7022))", [key]) in
     let g = pgshare_get(d, key) in
     if l.ok != 1 or g.ok != 1 then
@@ -81,7 +87,7 @@ fn ps_make(d, key, seconds, f) =
             let p = pgshare_put(d, key, r.value, seconds) in
             {ok: p.ok, out: r.value, err: p.err}
 ## a pool: the processes of a server each have their own connections (a connection does not pass through os_fork)
-fn pgshare_sessions(pool) = {
+fn pgshare_sessions(pool: PgPool) = {
     get: fn(i) => (pgsql_with(pool, fn(d) => ps_get(d, "lume_session", i))).value,
     put: fn(i, t, n) => let r = pgsql_with(pool, fn(d) => ps_put(d, "lume_session", i, t, n)) in ps_tell(r),
     del: fn(i) => let r = pgsql_with(pool, fn(d) => ps_del(d, "lume_session", i)) in ps_tell(r)}

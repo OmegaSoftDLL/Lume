@@ -21,7 +21,9 @@
 ##   loop_fd(l, fd, events, f)                       "ready" (code: the bits of epoll) as long as it is; the descriptor stays the program's
 ##   loop_door(l, f) -> {id, at}                     "ask" (data): other processes of the program call loop_ask(at, text, ms) -> {ok, text}, for instance the
 ##                                                   workers of std/httpd; loop_answer(l, ev, text) answers, now or later
-##   loop_aside(l, work, f)                          a process of its own for what blocks (httpd_run ..): work(0) runs there; "exit" when it ended
+##   loop_aside(l, work, f)                          a process of its own for what blocks (httpd_run ..): work(0) runs there; "exit" when it ended. It is ended by
+##                                                   loop_close; when this program ends without it, supervise_alone() is true
+##                                                   there and httpd_run, which looks, ends; on Linux the process is asked to stop too (SIGTERM)
 ##   loop_lane(l, lane, f)                           "ready": lane_next(lane, 0) has something. Work of the processor goes to std/lane, never in f
 ##   loop_window(l, events, handles, f)              events(0) -> list, called when there may be some; f(st, e) gets each, as it is. handles: what the system
 ##                                                   signals for a new picture, or Nil
@@ -50,27 +52,32 @@ use text
 use utf8
 use lane
 use sysinfo
+## the shapes of what this module takes and answers
+@shape type LoopDoor = {id: any, at: str}
+@shape type Loop = {ep: any, w: [any], enet: any, epipe: any, tm: any, all: any, from: any, ids: any, chan: any, run: any, inbox: any, errs: any, stop: any, more: any, budget: any}
+@shape type LoopAnswer = {ok: any, text: any}
+@shape type ChildOptions = {cwd: str, env: [any]}
 
-fn lp_win() = os_platform() == "windows"
+fn lp_win() -> bool = os_platform() == "windows"
 fn lp_ms() = os_monotonic_ns() / 1000000
 fn lp_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => lp_rev(t, Cons(h, acc))
 fn lp_app(xs, ys) = if ys == Nil then xs else lp_rev(lp_rev(xs, Nil), ys)
-fn lp_len(xs, n) = match xs
+fn lp_len(xs, n: int) -> int = match xs
     Nil        => n
     Cons(h, t) => lp_len(t, n + 1)
-fn lp_max() = 16384
-fn lp_low(n) = bit_and(n, 4294967295)
+fn lp_max() -> int = 16384
+fn lp_low(n: int) -> int = bit_and(n, 4294967295)
 
 ## --- texts in a frame: the length in 4 bytes, then the bytes; a frame is such a text made of texts --------------------------------------
-fn lp_n4(n) = chr(n % 256) + chr(n / 256 % 256) + chr(n / 65536 % 256) + chr(n / 16777216 % 256)
-fn lp_g4(s, i) = ord_at(s, i) + 256 * ord_at(s, i + 1) + 65536 * ord_at(s, i + 2) + 16777216 * ord_at(s, i + 3)
+fn lp_n4(n: int) -> str = chr(n % 256) + chr(n / 256 % 256) + chr(n / 65536 % 256) + chr(n / 16777216 % 256)
+fn lp_g4(s: str, i: int) -> int = ord_at(s, i) + 256 * ord_at(s, i + 1) + 65536 * ord_at(s, i + 2) + 16777216 * ord_at(s, i + 3)
 fn lp_each(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => lp_each(t, Cons(h, Cons(lp_n4(count(h)), acc)))
-fn lp_pack(xs) = let s = ht_join(lp_each(xs, Nil)) in lp_n4(count(s)) + s
-fn lp_unpack(s, i, acc) =
+fn lp_pack(xs) -> str = let s = ht_join(lp_each(xs, Nil)) in lp_n4(count(s)) + s
+fn lp_unpack(s: str, i: int, acc) =
     if i + 4 > count(s) then
         lp_rev(acc, Nil)
     else
@@ -78,7 +85,7 @@ fn lp_unpack(s, i, acc) =
         if i + 4 + n > count(s) then lp_rev(acc, Nil) else lp_unpack(s, i + 4 + n, Cons(slice(s, i + 4, i + 4 + n), acc))
 ## q = {held (pieces, the newest first), n, bad}; {q, fs}: the frames that are whole, as lists of texts, the oldest first. A frame over max breaks it: bad
 fn lp_fq() = {held: Nil, n: 0, bad: false}
-fn lp_fin(q, s, max) =
+fn lp_fin(q, s, max: int) =
     let p = {q with held: Cons(s, q.held), n: q.n + count(s)} in
     if q.bad or p.n < 4 then {q: p, fs: Nil} else lp_fcut(lp_fhead(p), max)
 fn lp_fhead(p) = if count(lp_flast(p.held)) >= 4 then p else {p with held: [ht_join(p.held)]}
@@ -86,10 +93,10 @@ fn lp_fhead(p) = if count(lp_flast(p.held)) >= 4 then p else {p with held: [ht_j
 fn lp_flast(xs) = match xs
     Nil        => ""
     Cons(h, t) => if t == Nil then h else lp_flast(t)
-fn lp_fcut(p, max) =
+fn lp_fcut(p, max: int) =
     let need = lp_g4(lp_flast(p.held), 0) in
     if need > max then {q: {p with bad: true, held: Nil, n: 0}, fs: Nil} else if p.n < need + 4 then {q: p, fs: Nil} else lp_fgo(ht_join(p.held), 0, max, Nil)
-fn lp_fgo(s, i, max, acc) =
+fn lp_fgo(s: str, i: int, max, acc) =
     let left = count(s) - i in
     let need = (if left < 4 then 0 else lp_g4(s, i)) in
     if need > max then
@@ -98,7 +105,7 @@ fn lp_fgo(s, i, max, acc) =
         {q: {held: (if left == 0 then Nil else [slice(s, i, count(s))]), n: left, bad: false}, fs: lp_rev(acc, Nil)}
     else
         lp_fgo(s, i + 4 + need, max, Cons(lp_unpack(slice(s, i + 4, i + 4 + need), 0, Nil), acc))
-fn lp_at(xs, i) = match xs
+fn lp_at(xs, i: int) = match xs
     Nil        => ""
     Cons(h, t) => if i == 0 then h else lp_at(t, i - 1)
 fn lp_pairs(hs) = match hs
@@ -109,12 +116,12 @@ fn lp_heads(xs) = match xs
     Cons(k, t) => match t
         Nil        => Nil
         Cons(v, u) => Cons({k: k, v: v}, lp_heads(u))
-fn lp_drop(xs, n) = if n == 0 then xs else match xs
+fn lp_drop(xs, n: int) = if n == 0 then xs else match xs
     Nil        => Nil
     Cons(h, t) => lp_drop(t, n - 1)
 
 ## --- the calls of Windows this module makes, looked up once -----------------------------------------------------------------------------
-fn lp_fp(dll, name) = let d = pty_cz(dll) in let n = pty_cz(name) in (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0))
+fn lp_fp(dll: str, name: str) = let d = pty_cz(dll) in let n = pty_cz(name) in (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0))
 fn lp_fps() =
     if not lp_win() then
         Nil
@@ -123,9 +130,9 @@ fn lp_fps() =
         [{rd: lp_fp("ntdll.dll", "NtReadFile"), wr: lp_fp("ntdll.dll", "NtWriteFile"), mv: lp_fp(k, "RtlMoveMemory"), wait: lp_fp(k, "WaitForMultipleObjects"), msg: lp_fp("user32.dll", "MsgWaitForMultipleObjectsEx"), tm: lp_fp(k, "SetWaitableTimer"), one: lp_fp(k, "WaitForSingleObject"), sel: lp_fp("ws2_32.dll", "WSAEventSelect"), va: lp_fp(k, "VirtualAlloc"), vf: lp_fp(k, "VirtualFree"), cl: lp_fp(k, "CloseHandle"), cx: lp_fp(k, "CancelIoEx")}]
 ## unsafe: the arguments are numbers, handles and the addresses of buffers that live through the call, as each caller binds them
 fn lp_w(fp, xs) = if fp <= 0 then 0 - 1 else let n = lp_len(xs, 0) in let a = pty_args(buf_new(8 * n + 8), xs, 0) in (unsafe sys_call(1011, fp, buf_addr(a), n, 0, 0))
-fn lp_w32(fp, xs) = lp_low(lp_w(fp, xs))
-fn lp_k32(name, xs) = lp_w(lp_fp("kernel32.dll", name), xs)
-fn lp_zero(n) = nc_un_zero(buf_new(n), 0, n)
+fn lp_w32(fp, xs) -> int = lp_low(lp_w(fp, xs))
+fn lp_k32(name: str, xs) = lp_w(lp_fp("kernel32.dll", name), xs)
+fn lp_zero(n: int) -> buf = nc_un_zero(buf_new(n), 0, n)
 fn lp_closes(hs) = match hs
     Nil        => 0
     Cons(h, t) => let z = (if h > 0 then pty_closeh(h) else 0) in lp_closes(t)
@@ -133,13 +140,13 @@ fn lp_closes(hs) = match hs
 ## --- one end of a pipe of Windows, read or written without waiting ----------------------------------------------------------------------
 ## The memory of a request that goes on belongs to the system until it ends, so it is not of the collector: VirtualAlloc, 16 bytes for the answer
 ## (state, bytes), then the data from 64 on. st: 0 nothing asked, 1 asked, 2 over, 3 given back
-fn lp_msize() = 65536
+fn lp_msize() -> int = 65536
 fn lp_ov(l, h) = let m = lp_w(l.w[0].va, [0, lp_msize(), 12288, 4]) in {h: h, m: m, st: cell(if m <= 0 then 2 else 0)}
 ## unsafe: p.m is the memory lp_ov took, and lp_ov_end gives it back only after the state 3 is there
 fn lp_state(p) = (unsafe mmio_volatile_read32(p.m))
 fn lp_bytes(p) = (unsafe mmio_volatile_read32(p.m + 8))
 fn lp_asked(p) = (unsafe mmio_volatile_write32(p.m, 259))
-fn lp_going(p) = p.st.get() == 1 and lp_state(p) == 259
+fn lp_going(p) -> bool = p.st.get() == 1 and lp_state(p) == 259
 fn lp_ov_end(l, p) =
     if p.st.get() == 3 then
         0
@@ -149,7 +156,7 @@ fn lp_ov_end(l, p) =
         let z = p.st.set(3) in
         ## a request the system did not give back keeps its 64 KB: memory that is written later must not be of somebody else
         if gone and p.m > 0 then lp_w(l.w[0].vf, [p.m, 0, 32768]) else 0
-fn lp_ov_gone(p, n) = if lp_state(p) != 259 then true else if n > 1000 then false else let z = (if n > 20 then os_sleep_ms(1) else 0) in lp_ov_gone(p, n + 1)
+fn lp_ov_gone(p, n: int) = if lp_state(p) != 259 then true else if n > 1000 then false else let z = (if n > 20 then os_sleep_ms(1) else 0) in lp_ov_gone(p, n + 1)
 fn lp_rd_ask(l, p) =
     if p.st.get() != 0 then
         0
@@ -159,7 +166,7 @@ fn lp_rd_ask(l, p) =
         let z = p.st.set(if r == 0 or r == 259 then 1 else 2) in
         1
 ## something to take: bytes, or the end
-fn lp_rd_done(p) = p.st.get() == 2 or p.st.get() == 1 and lp_state(p) != 259
+fn lp_rd_done(p) -> bool = p.st.get() == 2 or p.st.get() == 1 and lp_state(p) != 259
 fn lp_rd_take(l, p) =
     if p.st.get() >= 2 then
         {n: 0, data: ""}
@@ -244,9 +251,9 @@ fn lp_o_fd(l, s, o) =
             let a = o.cur.set(slice(t, r, count(t))) in
             let b = o.n.set(o.n.get() - r) in
             lp_o_fd(l, s, o)
-fn lp_fd_write(fd, t) = let b = buf_from_str(t) in let r = (unsafe sys_call(1, fd, buf_addr(b), count(t), 0, 0)) in if r >= 0 then r else if r == 0 - 11 or r == 0 - 4 then 0 else 0 - 1
+fn lp_fd_write(fd, t: str) = let b = buf_from_str(t) in let r = (unsafe sys_call(1, fd, buf_addr(b), count(t), 0, 0)) in if r >= 0 then r else if r == 0 - 11 or r == 0 - 4 then 0 else 0 - 1
 ## the input of a child has a descriptor of its own; in the others the interest of the one for both ways changes
-fn lp_out_watch(l, s, o, on) =
+fn lp_out_watch(l, s, o, on: bool) -> int =
     let z = o.armed.set(on) in
     if s.k == "child" then (if on then epoll_add(l.ep, o.fd, s.id, 4) else epoll_del(l.ep, o.fd)) else epoll_mod(l.ep, o.fd, s.id, if on then 5 else 1)
 
@@ -254,10 +261,10 @@ fn lp_out_watch(l, s, o, on) =
 ## net, run: 0 when the program opens no address, or starts no programs (then loop_new makes one process less). run is of Windows; without it a program
 ## is started by this process, which stands still meanwhile
 fn loop_options() = {net: 1, run: 1, budget: 4}
-fn loop_new() = loop_new_with(loop_options())
+fn loop_new() -> Loop = loop_new_with(loop_options())
 ## ep: the epoll; enet, epipe, tm: the events of Windows for sockets and for pipes, and its timer; all: the sources, the newest first; from: who comes first in
 ## the next turn (0: the first of all); chan, run: Nil or [the process for the network, the one that starts others: {fd, pid, o, q}]; inbox: what it said and was not told yet, the oldest first
-fn loop_new_with(o) =
+fn loop_new_with(o) -> Loop =
     let sg = (if lp_win() then 0 else lp_nopipe()) in
     let l = {ep: epoll_create_fd(), w: lp_fps(), enet: lp_event(), epipe: lp_event(), tm: lp_timer(), all: cell(Nil), from: cell(0), ids: cell(1), chan: cell(Nil), run: cell(Nil), inbox: cell(Nil), errs: cell(Nil), stop: cell(false), more: cell(false), budget: o.budget} in
     let z = (if o.net == 1 or o.run == 1 then lp_up(l, o.net == 1, o.run == 1) else 0) in
@@ -279,16 +286,16 @@ fn lp_less(xs, id, acc) = match xs
     Cons(h, t) => lp_less(t, id, if h.id == id then acc else Cons(h, acc))
 fn lp_ev(id, k) = {id: id, k: k, data: "", code: 0, event: "", last: "", why: "", err: "", headers: Nil}
 fn lp_try(f) = if (unsafe __lume_try_begin()) == 0 then (let v = f(0) in let z = __lume_try_end() in {v: [v], err: ""}) else {v: Nil, err: __lume_try_msg()}
-fn lp_told(l, t) = let z = l.errs.set(Cons(t, l.errs.get())) in os_fd_write(2, "lume: evloop: " + t + "\n")
-fn lp_failed(l, s, err) = let a = lp_told(l, s.k + " " + str(s.id) + " failed and was cancelled: " + err) in loop_cancel(l, s.id)
-fn loop_errors(l) = lp_rev(l.errs.get(), Nil)
-fn loop_stop(l) = let z = l.stop.set(true) in 1
+fn lp_told(l, t: str) = let z = l.errs.set(Cons(t, l.errs.get())) in os_fd_write(2, "lume: evloop: " + t + "\n")
+fn lp_failed(l, s, err: str) = let a = lp_told(l, s.k + " " + str(s.id) + " failed and was cancelled: " + err) in loop_cancel(l, s.id)
+fn loop_errors(l: Loop) -> [any] = lp_rev(l.errs.get(), Nil)
+fn loop_stop(l: Loop) = let z = l.stop.set(true) in 1
 ## the number the system gives the program that was started; 0 when it does not run yet (Windows)
-fn loop_pid(l, id) = match lp_get(l, id)
+fn loop_pid(l: Loop, id: int) -> int = match lp_get(l, id)
     Nil        => 0
     Cons(s, t) => s.pid.get()
-fn loop_live(l, id) = lp_get(l, id) != Nil
-fn loop_count(l) = lp_len(l.all.get(), 0)
+fn loop_live(l: Loop, id: int) -> bool = lp_get(l, id) != Nil
+fn loop_count(l: Loop) -> int = lp_len(l.all.get(), 0)
 fn lp_tell(l, s, st, ev) =
     if not s.up.get() then
         st
@@ -312,9 +319,9 @@ fn lp_last(l, s, st, ev) =
 
 ## --- timers -----------------------------------------------------------------------------------------------------------------------------
 fn lp_at_ns(l, s, ns) = let z = s.due.set(ns) in lp_add(l, s)
-fn loop_every(l, ms, f) = let n = (if ms < 1 then 1 else ms) in lp_at_ns(l, {lp_src(l, "timer", f) with every: n}, os_monotonic_ns() + n * 1000000)
-fn loop_after(l, ms, f) = lp_at_ns(l, lp_src(l, "timer", f), os_monotonic_ns() + (if ms < 0 then 0 else ms) * 1000000)
-fn loop_post(l, f) = lp_at_ns(l, lp_src(l, "post", f), 1)
+fn loop_every(l: Loop, ms: int, f) -> int = let n = (if ms < 1 then 1 else ms) in lp_at_ns(l, {lp_src(l, "timer", f) with every: n}, os_monotonic_ns() + n * 1000000)
+fn loop_after(l: Loop, ms: int, f) -> int = lp_at_ns(l, lp_src(l, "timer", f), os_monotonic_ns() + (if ms < 0 then 0 else ms) * 1000000)
+fn loop_post(l: Loop, f) -> int = lp_at_ns(l, lp_src(l, "post", f), 1)
 fn lp_timers(l, st, xs) = match xs
     Nil        => st
     Cons(s, t) =>
@@ -328,12 +335,12 @@ fn lp_timers(l, st, xs) = match xs
             let p = s.every * 1000000 in
             let z = s.due.set(due + ((now - due) / p + 1) * p) in
             lp_timers(l, lp_tell(l, s, st, {lp_ev(s.id, "timer") with code: (now - due) / 1000000}), t)
-fn lp_first(xs, best) = match xs
+fn lp_first(xs, best: int) -> int = match xs
     Nil        => best
     Cons(s, t) => let d = s.due.get() in lp_first(t, if d > 0 and (best == 0 or d < best) then d else best)
-fn lp_has_due(l) = let d = lp_first(l.all.get(), 0) in d > 0 and d <= os_monotonic_ns()
+fn lp_has_due(l) -> bool = let d = lp_first(l.all.get(), 0) in d > 0 and d <= os_monotonic_ns()
 ## ms until the loop has something to do by itself, rounded up; -1: only when something comes
-fn loop_due(l) =
+fn loop_due(l: Loop) -> int =
     if l.more.get() or l.inbox.get() != Nil or l.stop.get() then
         0
     else
@@ -344,7 +351,7 @@ fn loop_due(l) =
         if cap >= 0 and (ms < 0 or ms > cap) then cap else ms
 ## what gives no sign of its own is looked at: a lane that has work and a descriptor of Windows that is no socket every 2 ms, a window where the system
 ## has no queue to wait for every 8, a process every 50 (20 once it ended and its output did not)
-fn lp_look(s) =
+fn lp_look(s) -> int =
     if s.k == "lane" then
         (if (s.get[0].busy)(0) > 0 then 2 else 0 - 1)
     else if s.k == "poll" then
@@ -357,26 +364,26 @@ fn lp_look(s) =
         (if s.over.get() > 0 then 20 else if lp_win() or s.fd >= 0 then 0 - 1 else 50)
     else
         0 - 1
-fn lp_cap(xs, c) = match xs
+fn lp_cap(xs, c: int) -> int = match xs
     Nil        => c
     Cons(s, t) => let k = lp_look(s) in lp_cap(t, if k >= 0 and (c < 0 or k < c) then k else c)
 
 ## --- descriptors ------------------------------------------------------------------------------------------------------------------------
 ## Windows: the socket tells its event when something changes (FD_READ, WRITE, ACCEPT, CONNECT, CLOSE), and the epoll says who is ready. 0: not a socket
 fn lp_handle(fd) = (unsafe sys_call(1013, fd, 0, 0, 0, 0))
-fn lp_watch(l, fd, id, events) =
+fn lp_watch(l, fd, id: int, events: int) =
     let a = epoll_add(l.ep, fd, id, events) in
     if lp_win() then (let h = lp_handle(fd) in if h > 0 and lp_w32(l.w[0].sel, [h, l.enet, 59]) == 0 then 1 else 0) else a
-fn lp_unwatch(l, fd) =
+fn lp_unwatch(l, fd: int) -> int =
     let a = epoll_del(l.ep, fd) in
     if lp_win() then (let h = lp_handle(fd) in if h > 0 then lp_w32(l.w[0].sel, [h, 0, 0]) else 0) else a
-fn loop_fd(l, fd, events, f) =
+fn loop_fd(l: Loop, fd: int, events: int, f) -> int =
     if fd < 0 then
         0 - 1
     else
         let s = {lp_src(l, "fd", f) with fd: fd} in
         if lp_watch(l, fd, s.id, events) == 1 then lp_add(l, s) else let z = epoll_del(l.ep, fd) in lp_add(l, {s with k: "poll"})
-fn loop_conn(l, fd, f) =
+fn loop_conn(l: Loop, fd: int, f) -> int =
     if fd < 0 then
         0 - 1
     else
@@ -384,25 +391,25 @@ fn loop_conn(l, fd, f) =
         let s = {lp_src(l, "conn", f) with fd: fd, o: [lp_o(Nil, fd, true)]} in
         let w = lp_watch(l, fd, s.id, 1) in
         lp_add(l, s)
-fn loop_listen(l, address, port, f) =
+fn loop_listen(l: Loop, address: str, port: int, f) -> int =
     let fd = net_tcp_listen_addr(address, port) in
     if fd < 0 then 0 - 1 else let s = {lp_src(l, "listen", f) with fd: fd} in let w = lp_watch(l, fd, s.id, 1) in lp_add(l, s)
-fn loop_port(l, id) = match lp_get(l, id)
+fn loop_port(l: Loop, id: int) -> int = match lp_get(l, id)
     Nil        => 0
     Cons(s, t) => if s.fd < 0 then 0 else net_local_port(s.fd)
 ## on Windows what was accepted tells the event of who listens, and does not wait when it is read: both are taken away
-fn lp_accept(l, fd) =
+fn lp_accept(l, fd: int) =
     let c = net_tcp_accept_now(fd) in
     let z = (if c >= 0 and lp_win() then lp_w32(l.w[0].sel, [lp_handle(c), 0, 0]) + net_set_nonblocking(c, 0) else 0) in
     c
 
 ## --- writing ----------------------------------------------------------------------------------------------------------------------------
-fn loop_write(l, id, text) = match lp_get(l, id)
+fn loop_write(l: Loop, id: int, text: str) -> int = match lp_get(l, id)
     Nil        => 0 - 1
     Cons(s, t) => match s.o
         Nil        => 0 - 1
         Cons(o, u) => lp_write(l, s, o, text)
-fn lp_write(l, s, o, text) =
+fn lp_write(l, s, o, text: str) =
     if not o.up.get() or o.shut.get() then
         0 - 1
     else if text == "" then
@@ -412,7 +419,7 @@ fn lp_write(l, s, o, text) =
         let b = o.n.set(o.n.get() + count(text)) in
         let c = lp_o_go(l, s, o) in
         if o.up.get() then o.n.get() else 0 - 1
-fn loop_shut(l, id) = match lp_get(l, id)
+fn loop_shut(l: Loop, id: int) = match lp_get(l, id)
     Nil        => 0
     Cons(s, t) => match s.o
         Nil        => 0
@@ -430,8 +437,8 @@ fn lp_pair() =
     else
         let b = buf_new(8) in
         if (unsafe sys_call(53, 1, 1, 0, buf_addr(b), 0)) != 0 then {a: 0 - 1, b: 0 - 1} else {a: prc_u32(b, 0), b: prc_u32(b, 4)}
-fn lp_shut_fd(fd) = if fd < 0 then 0 else net_close(fd)
-fn lp_pair_win(n) =
+fn lp_shut_fd(fd: int) = if fd < 0 then 0 else net_close(fd)
+fn lp_pair_win(n: int) =
     let ls = net_tcp_listen_addr("127.0.0.1", 0) in
     let a = (if ls < 0 then 0 - 1 else net_tcp_connect_addr_timeout("127.0.0.1", net_local_port(ls), 2000)) in
     let b = (if a < 0 then 0 - 1 else net_tcp_accept(ls)) in
@@ -444,9 +451,9 @@ fn lp_pair_win(n) =
         if n > 0 then lp_pair_win(n - 1) else {a: 0 - 1, b: 0 - 1}
 ## a process of this program ends with it (Linux: the kernel sees to it; the others see that the channel ended)
 fn lp_with_me() = if os_platform() == "linux" then (unsafe sys_call(157, 1, 9, 0, 0, 0)) else 0
-fn lp_chan(l, tag, fd, pid) = let z = net_set_nonblocking(fd, 1) + lp_watch(l, fd, tag, 1) in [{fd: fd, pid: pid, o: lp_o(Nil, fd, true), q: cell(lp_fq())}]
+fn lp_chan(l, tag: int, fd, pid) = let z = net_set_nonblocking(fd, 1) + lp_watch(l, fd, tag, 1) in [{fd: fd, pid: pid, o: lp_o(Nil, fd, true), q: cell(lp_fq())}]
 ## one fork for the program, also when both are asked for: the process of the network makes the one that starts the others
-fn lp_up(l, net, run) =
+fn lp_up(l, net: bool, run: bool) =
     let p = (if net then lp_pair() else {a: 0 - 1, b: 0 - 1}) in
     let r = (if run and lp_win() then lp_pair() else {a: 0 - 1, b: 0 - 1}) in
     let boss = os_getpid() in
@@ -472,8 +479,8 @@ fn lp_up(l, net, run) =
         let b = (if r.a < 0 then 0 else let y = l.run.set(lp_chan(l, 1, r.a, if p.a < 0 then pid else 0)) in 1) in
         a
 fn lp_net_up(l) = if l.chan.get() != Nil then 1 else lp_up(l, true, false)
-fn lp_net_frame(id, e) = lp_pack(Cons(str(id), Cons(e.k, Cons(e.data, Cons(str(e.code), Cons(e.event, Cons(e.last, Cons(e.why, Cons(e.err, lp_pairs(e.headers))))))))))
-fn lp_net_main(fd) =
+fn lp_net_frame(id, e) -> str = lp_pack(Cons(str(id), Cons(e.k, Cons(e.data, Cons(str(e.code), Cons(e.event, Cons(e.last, Cons(e.why, Cons(e.err, lp_pairs(e.headers))))))))))
+fn lp_net_main(fd: int) =
     let (tx, rx) = chan[str](capacity: 64)
     let roots = {sys: cell(Nil), pem: cell(""), certs: cell(Nil)}
     let live = cell(Nil)
@@ -499,12 +506,12 @@ fn lp_net_main(fd) =
 fn lp_net_word(xs, m) = match xs
     Nil        => 0
     Cons(a, t) => if lp_at(m, 0) == "ack" then a.had.set(a.had.get() + toint(lp_at(m, 2))) else a.dead.set(true)
-fn lp_net_write(fd, rx) =
+fn lp_net_write(fd: int, rx) =
     for t in rx
         if ht_sendall(fd, t, 0 - 1, 0) != 1
             os_exit(0)
 ## a PEM text is read once as long as the same is asked for; the roots of the system once
-fn lp_net_certs(roots, pem) =
+fn lp_net_certs(roots, pem: str) =
     if pem == "" then
         let z = (if roots.sys.get() != Nil then 0 else let y = roots.sys.set(tls_system_certs()) in 0) in
         roots.sys.get()
@@ -514,7 +521,7 @@ fn lp_net_certs(roots, pem) =
         let a = roots.pem.set(pem) in
         let b = roots.certs.set(tls_certs(pem)) in
         roots.certs.get()
-fn lp_secure(url) = ht_lower(slice(url + "        ", 0, 6)) == "https:"
+fn lp_secure(url: str) -> bool = ht_lower(slice(url + "        ", 0, 6)) == "https:"
 fn lp_net_one(tx, a, m, roots, live) =
     let certs = if lp_secure(lp_at(m, 4)) then lp_net_certs(roots, lp_at(m, 7)) else Nil
     if lp_at(m, 2) == "sse"
@@ -529,7 +536,7 @@ fn lp_net_out(tx, a, e) =
     a.sent.set(a.sent.get() + count(e.data))
     if not a.dead.get()
         tx.send(lp_net_frame(a.id, e))
-fn lp_net_cut(tx, a, data) =
+fn lp_net_cut(tx, a, data: str) =
     var i = 0
     while i < count(data)
         let e = if i + lp_max() < count(data) then i + lp_max() else count(data)
@@ -582,9 +589,9 @@ fn lp_open(l, form, method, url, headers, body, o, f) =
     let r = (if up == 1 then lp_net_send(l, m) else 0 - 1) in
     let z = (if r < 0 then lp_say(l, id, {lp_ev(id, "error") with why: "connect", err: "the process for the network could not be started"}) else 0) in
     id
-fn loop_http(l, method, url, headers, body, o, f) = lp_open(l, "http", method, url, headers, body, {ms: o.ms, roots: o.roots, transport: o.transport, max: 0, again: 0, wait: 0, max_wait: 0, protocols: o.protocols, encoding: o.encoding, redirects: o.redirects, tls12: o.tls12}, f)
-fn loop_sse(l, method, url, headers, body, o, f) = lp_open(l, "sse", method, url, headers, body, {ms: o.ms, roots: o.roots, transport: o.transport, max: o.max, again: o.again, wait: o.wait, max_wait: o.max_wait, protocols: o.protocols, encoding: o.encoding, redirects: o.redirects, tls12: o.tls12}, f)
-fn lp_chan_go(l, bits) = match l.chan.get()
+fn loop_http(l: Loop, method: str, url: str, headers: [HttpHeader], body: str, o: HttpOptions, f) -> int = lp_open(l, "http", method, url, headers, body, {ms: o.ms, roots: o.roots, transport: o.transport, max: 0, again: 0, wait: 0, max_wait: 0, protocols: o.protocols, encoding: o.encoding, redirects: o.redirects, tls12: o.tls12}, f)
+fn loop_sse(l: Loop, method: str, url: str, headers: [HttpHeader], body: str, o: SseOptions, f) -> int = lp_open(l, "sse", method, url, headers, body, {ms: o.ms, roots: o.roots, transport: o.transport, max: o.max, again: o.again, wait: o.wait, max_wait: o.max_wait, protocols: o.protocols, encoding: o.encoding, redirects: o.redirects, tls12: o.tls12}, f)
+fn lp_chan_go(l, bits: int) = match l.chan.get()
     Nil        => 0
     Cons(c, t) =>
         let g = (if bits == 0 then 0 else lp_o_go(l, lp_chan_src(c, 0), c.o)) in
@@ -631,25 +638,25 @@ fn lp_ack(l, s, n) =
     if k < 32768 then 0 else lp_net_send(l, ["ack", str(s.id), str(k)])
 
 ## --- child programs ---------------------------------------------------------------------------------------------------------------------
-fn child_options() = {cwd: "", env: Nil}
-fn lp_slash(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in c == 47 or c == 92 and lp_win() or lp_slash(s, i + 1)
+fn child_options() -> ChildOptions = {cwd: "", env: Nil}
+fn lp_slash(s: str, i: int) = if i >= count(s) then false else let c = ord_at(s, i) in c == 47 or c == 92 and lp_win() or lp_slash(s, i + 1)
 fn lp_dirs() = let p = os_getenv("PATH") in str_split(if p == "" then os_getenv("Path") else p, if lp_win() then ";" else ":")
 ## where a program is, "" when it is not there. A name with a slash is itself, another is looked for in PATH, and never in the folder of this program (Windows would).
 ## Windows: a program is a .exe, a .cmd or a .bat (npx is one)
-fn loop_which(prog) = if prog == "" then "" else if lp_slash(prog, 0) then lp_exts(prog) else lp_in_dirs(lp_dirs(), prog)
+fn loop_which(prog: str) = if prog == "" then "" else if lp_slash(prog, 0) then lp_exts(prog) else lp_in_dirs(lp_dirs(), prog)
 fn lp_in_dirs(ds, prog) = match ds
     Nil        => ""
     Cons(d, t) => let p = (if d == "" or d == "." then "" else lp_exts(d + (if lp_win() then "\\" else "/") + prog)) in if p == "" then lp_in_dirs(t, prog) else p
-fn lp_file(p) = fs_path_exists(p) == 1 and fs_is_dir(p) == 0
-fn lp_end4(p) = if count(p) > 4 then ht_lower(slice(p, count(p) - 4, count(p))) else ""
-fn lp_exts(p) =
+fn lp_file(p: str) -> bool = fs_path_exists(p) == 1 and fs_is_dir(p) == 0
+fn lp_end4(p: str) -> str = if count(p) > 4 then ht_lower(slice(p, count(p) - 4, count(p))) else ""
+fn lp_exts(p: str) -> str =
     let e = lp_end4(p) in
     if not lp_win() or e == ".exe" or e == ".cmd" or e == ".bat" or e == ".com" then
         (if lp_file(p) then p else "")
     else
         if lp_file(p + ".exe") then p + ".exe" else if lp_file(p + ".cmd") then p + ".cmd" else if lp_file(p + ".bat") then p + ".bat" else ""
-fn loop_child(l, prog, args, f) = loop_child_with(l, child_options(), prog, args, f)
-fn loop_child_with(l, o, prog, args, f) =
+fn loop_child(l: Loop, prog: str, args: [str], f) -> int = loop_child_with(l, child_options(), prog, args, f)
+fn loop_child_with(l: Loop, o: ChildOptions, prog: str, args: [str], f) -> int =
     let p = loop_which(prog) in
     if p == "" then
         lp_child_no(l, f, "there is no program " + prog)
@@ -708,13 +715,13 @@ fn lp_setenvs(xs) = match xs
 ## Windows. A pipe with a name, so that this side need not wait (the ones without a name cannot): one instance, refused when the name is there already. The other
 ## end is opened once, by who starts the child; if somebody else was faster the child is not started, and nothing was written or read before that.
 ## way: "in" the parent reads, "out" it writes
-fn lp_pserver(way) =
+fn lp_pserver(way: str) =
     let r = lct_os_random(8) in
     let name = "\\\\.\\pipe\\lume-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) + "-" + ht_join(lp_hex(r.bytes, Nil)) in
     let w = pty_wstr(name) in
     let h = lp_k32("CreateNamedPipeW", [buf_addr(w), (if way == "in" then 1 else 2) + 1073741824 + 524288, 8, 1, 65536, 65536, 0, 0]) in
     if h <= 0 or h == 4294967295 then {h: 0, name: ""} else {h: h, name: name}
-fn lp_pclient(name, way, inh) =
+fn lp_pclient(name, way: str, inh: int) =
     let w = pty_wstr(name) in
     let sa = buf_set(buf_set(lp_zero(24), 0, 24), 16, inh) in
     let c = lp_k32("CreateFileW", [buf_addr(w), (if way == "in" then 1073741824 else 2147483648), 0, buf_addr(sa), 3, 128, 0]) in
@@ -723,29 +730,29 @@ fn lp_hex(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => lp_hex(t, Cons(at("0123456789abcdef", h / 16) + at("0123456789abcdef", h % 16), acc))
 ## an argument as the C runtime of Windows reads it: backslashes count only before a quote
-fn lp_quote(s) = if s != "" and not lp_odd(s, 0) then s else "\"" + ht_join(lp_q(s, 0, 0, Nil)) + "\""
-fn lp_odd(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in c <= 32 or c == 34 or lp_odd(s, i + 1)
-fn lp_bs(n) = if n == 0 then "" else "\\" + lp_bs(n - 1)
-fn lp_q(s, i, n, acc) =
+fn lp_quote(s: str) -> str = if s != "" and not lp_odd(s, 0) then s else "\"" + ht_join(lp_q(s, 0, 0, Nil)) + "\""
+fn lp_odd(s: str, i: int) = if i >= count(s) then false else let c = ord_at(s, i) in c <= 32 or c == 34 or lp_odd(s, i + 1)
+fn lp_bs(n) -> str = if n == 0 then "" else "\\" + lp_bs(n - 1)
+fn lp_q(s: str, i: int, n: int, acc) =
     if i >= count(s) then
         Cons(lp_bs(n), acc)
     else
         let c = at(s, i) in
         if c == "\\" then lp_q(s, i + 1, n + 1, Cons(c, acc)) else if c == "\"" then lp_q(s, i + 1, 0, Cons("\\\"", Cons(lp_bs(n), acc))) else lp_q(s, i + 1, 0, Cons(c, acc))
-fn lp_line(xs, acc) = match xs
+fn lp_line(xs, acc: str) -> str = match xs
     Nil        => acc
     Cons(h, t) => lp_line(t, acc + " " + lp_quote(h))
-fn lp_back(s) = hio_native(s)
+fn lp_back(s: str) -> str = hio_native(s)
 ## a .cmd or .bat is read by cmd.exe, which has other rules than the C runtime: an argument with a sign it would take for its own is refused
-fn lp_cmdbad(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in c == 34 or c == 37 or c == 33 or c == 94 or c == 38 or c == 124 or c == 60 or c == 62 or c == 10 or c == 13 or lp_cmdbad(s, i + 1)
+fn lp_cmdbad(s: str, i: int) = if i >= count(s) then false else let c = ord_at(s, i) in c == 34 or c == 37 or c == 33 or c == 94 or c == 38 or c == 124 or c == 60 or c == 62 or c == 10 or c == 13 or lp_cmdbad(s, i + 1)
 fn lp_cmdbads(xs) = match xs
     Nil        => false
     Cons(h, t) => lp_cmdbad(h, 0) or lp_cmdbads(t)
-fn lp_cmdargs(xs, acc) = match xs
+fn lp_cmdargs(xs, acc: str) -> str = match xs
     Nil        => acc
     Cons(h, t) => lp_cmdargs(t, acc + " \"" + h + "\"")
-fn lp_script(p) = let e = lp_end4(p) in e == ".cmd" or e == ".bat"
-fn lp_cmdline(p, args) =
+fn lp_script(p: str) -> bool = let e = lp_end4(p) in e == ".cmd" or e == ".bat"
+fn lp_cmdline(p: str, args) -> str =
     if lp_script(p) then
         lp_quote(os_getenv("SystemRoot") + "\\System32\\cmd.exe") + " /d /s /c \"\"" + lp_back(p) + "\"" + lp_cmdargs(args, "") + "\""
     else
@@ -760,17 +767,17 @@ fn lp_block(env) =
     let us = lp_vars(b, 0, n, env, Nil) in
     let k = 2 * lp_len(us, 0) in
     buf_to_str(pty_wput(buf_new(k + 4), us, 0), 0, k)
-fn lp_u16(b, i) = buf_get(b, 2 * i) + 256 * buf_get(b, 2 * i + 1)
+fn lp_u16(b: buf, i) -> int = buf_get(b, 2 * i) + 256 * buf_get(b, 2 * i + 1)
 ## unsafe: the block of the system ends at an empty text, two units of 16 bits that are zero, and this stops there
-fn lp_blen(p, i) = if lp_low((unsafe mmio_volatile_read32(p + 2 * i))) == 0 then i + 1 else lp_blen(p, i + 1)
-fn lp_wtext(b, i, e, acc) = if i >= e then lp_rev(acc, Nil) else lp_wtext(b, i + 1, e, Cons(lp_u16(b, i), acc))
-fn lp_zend(b, i, n) = if i >= n or lp_u16(b, i) == 0 then i else lp_zend(b, i + 1, n)
-fn lp_eq(s, i) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == 61 and i > 0 then i else lp_eq(s, i + 1)
-fn lp_named(env, k) = match env
+fn lp_blen(p: int, i: int) -> int = if lp_low((unsafe mmio_volatile_read32(p + 2 * i))) == 0 then i + 1 else lp_blen(p, i + 1)
+fn lp_wtext(b: buf, i: int, e: int, acc) = if i >= e then lp_rev(acc, Nil) else lp_wtext(b, i + 1, e, Cons(lp_u16(b, i), acc))
+fn lp_zend(b: buf, i, n) = if i >= n or lp_u16(b, i) == 0 then i else lp_zend(b, i + 1, n)
+fn lp_eq(s: str, i: int) -> int = if i >= count(s) then 0 - 1 else if ord_at(s, i) == 61 and i > 0 then i else lp_eq(s, i + 1)
+fn lp_named(env, k: str) = match env
     Nil        => false
     Cons(h, t) => ht_lower(h.k) == ht_lower(k) or lp_named(t, k)
 ## acc: the units of 16 bits, the newest first. A name that begins with "=" is of Windows (the folder of each drive) and goes as it is
-fn lp_vars(b, i, n, env, acc) =
+fn lp_vars(b: buf, i: int, n: int, env, acc) =
     let e = lp_zend(b, i, n) in
     if i >= n or e == i then
         lp_rev(Cons(0, lp_envs(env, acc)), Nil)
@@ -780,13 +787,13 @@ fn lp_vars(b, i, n, env, acc) =
         let k = (if q < 0 then s else slice(s, 0, q)) in
         let sys = ord_at(s, 0) == 61 in
         if q < 0 or not sys and (lp_named(env, k) or os_env_has(k) == 0) then lp_vars(b, e + 1, n, env, acc) else lp_vars(b, e + 1, n, env, lp_var(if sys then s else k + "=" + os_getenv(k), acc))
-fn lp_var(s, acc) = Cons(0, lp_rev(pty_units(s, 0, Nil), acc))
+fn lp_var(s: str, acc) = Cons(0, lp_rev(pty_units(s, 0, Nil), acc))
 fn lp_envs(env, acc) = match env
     Nil        => acc
     Cons(h, t) => lp_envs(t, lp_var(h.k + "=" + h.v, acc))
-fn lp_hs(xs) = pty_args(buf_new(8 * lp_len(xs, 0) + 8), xs, 0)
+fn lp_hs(xs) -> buf = pty_args(buf_new(8 * lp_len(xs, 0) + 8), xs, 0)
 ## the whole path, by the folder this process is in now: who starts the child may be in another
-fn lp_abs(p) =
+fn lp_abs(p: str) =
     let w = pty_wstr(lp_back(if p == "" then "." else p)) in
     let b = buf_new(65536) in
     let n = lp_low(lp_k32("GetFullPathNameW", [buf_addr(w), 32768, buf_addr(b), 0])) in
@@ -839,10 +846,10 @@ fn lp_reg(l, h) = let b = lp_zero(8) in let r = lp_k32("RegisterWaitForSingleObj
 ## twenty frames. So one more process of this program does it. It gets [id, "child", command line, folder, environment, three names of pipes], [id, "pty",
 ## command, folder, environment, two names, columns, rows], [id, "size", columns, rows], [id, "shut"]; it says [id, "yes", process, job, number] with the
 ## handles made for the program, or [id, "no"]. The terminal itself (HPCON) stays there, for it is no handle.
-fn lp_run_main(fd, boss) =
+fn lp_run_main(fd: int, boss) =
     let me = lp_k32("OpenProcess", [64, 0, boss]) in
     lp_run_go(fd, me, lp_fq(), Nil)
-fn lp_run_go(fd, me, q, ts) =
+fn lp_run_go(fd: int, me, q, ts) =
     let w = net_wait(fd, 1, 0 - 1) in
     let r = net_recv_some(fd, 65536) in
     if r.n == 0 or r.n == 0 - 1 then
@@ -855,7 +862,7 @@ fn lp_run_go(fd, me, q, ts) =
 fn lp_run_end(ts) = match ts
     Nil        => 0
     Cons(h, t) => let z = lp_k32("ClosePseudoConsole", [h.hpc]) in lp_run_end(t)
-fn lp_run_all(fd, me, fs, ts) = match fs
+fn lp_run_all(fd: int, me, fs, ts) = match fs
     Nil        => ts
     Cons(m, t) =>
         let id = toint(lp_at(m, 0)) in
@@ -886,7 +893,7 @@ fn lp_give(to, h) = let b = lp_zero(8) in let r = lp_low(lp_k32("DuplicateHandle
 fn lp_run_send(l, m) = match l.run.get()
     Nil        => 0 - 1
     Cons(c, t) => lp_write(l, lp_chan_src(c, 1), c.o, lp_pack(m))
-fn lp_run_chan(l, bits) = match l.run.get()
+fn lp_run_chan(l, bits: int) = match l.run.get()
     Nil        => 0
     Cons(c, t) =>
         let g = (if bits == 0 then 0 else lp_o_go(l, lp_chan_src(c, 1), c.o)) in
@@ -941,7 +948,7 @@ fn lp_do_pty(m) =
     let r = (if hr != 0 then lp_nodo() else lp_create(m, lp_zero(112), 131094, hpc, 8, 0)) in
     if hr == 0 and r.ok == 0 then (let y = lp_k32("ClosePseudoConsole", [hpc]) in r) else {r with hpc: (if hr == 0 then hpc else 0)}
 ## the process is in a job before its first instruction: with the job ends all it started. val: the address or the handle the attribute wants
-fn lp_create(m, start, attr, val, size, inh) =
+fn lp_create(m, start: buf, attr, val, size, inh: int) =
     let job = lp_k32("CreateJobObjectW", [0, 0]) in
     let lim = buf_set(lp_zero(144), 17, 32) in
     let j9 = lp_low(lp_k32("SetInformationJobObject", [job, 9, buf_addr(lim), 144])) in
@@ -970,7 +977,7 @@ fn lp_create(m, start, attr, val, size, inh) =
     if put == 0 then (let y = lp_closes([h, job]) in lp_nodo()) else {ok: 1, h: h, job: job, pid: pty_u32(pr, 16), hpc: 0}
 
 ## --- terminals --------------------------------------------------------------------------------------------------------------------------
-fn loop_pty(l, command, cols, rows, f) =
+fn loop_pty(l: Loop, command: str, cols: int, rows: int, f) -> int =
     if lp_win() then
         lp_pty_win(l, command, cols, rows, f)
     else
@@ -983,14 +990,14 @@ fn loop_pty(l, command, cols, rows, f) =
             let s = {lp_src(l, "pty", f) with pid: cell(p.pid), fd: pf, fds: [lp_in(p.win, "out")], o: [lp_o(Nil, p.win, false)], pty: [p]} in
             let w = epoll_add(l.ep, p.win, s.id, 1) + (if pf >= 0 then epoll_add(l.ep, pf, s.id, 1) else 0) in
             lp_add(l, s)
-fn lp_pty_win(l, command, cols, rows, f) =
+fn lp_pty_win(l, command: str, cols, rows, f) =
     if cols < 1 or rows < 1 or cols > 32767 or rows > 32767 or str_find(command, chr(0), 0) >= 0 then
         lp_child_no(l, f, "a terminal without columns or rows, or a command with a NUL byte")
     else
         let pi = lp_pserver("out") in
         let po = lp_pserver("in") in
         lp_begin(l, "pty", f, pi, po, Nil, ["pty", hio_cmdline(command), lp_abs(""), lp_block(Nil), pi.name, po.name, str(cols), str(rows)], command)
-fn loop_resize(l, id, cols, rows) = match lp_get(l, id)
+fn loop_resize(l: Loop, id: int, cols: int, rows: int) = match lp_get(l, id)
     Nil        => 0
     Cons(s, t) =>
         if s.k != "pty" or cols < 1 or rows < 1 then
@@ -1000,7 +1007,7 @@ fn loop_resize(l, id, cols, rows) = match lp_get(l, id)
             Nil        => if s.hpc.get() > 0 then lp_k32("ResizePseudoConsole", [s.hpc.get(), pty_coord(cols, rows)]) + 1 else if lp_run_send(l, [str(id), "size", str(cols), str(rows)]) < 0 then 0 else 1
 
 ## --- what a child or a terminal has now -------------------------------------------------------------------------------------------------
-fn lp_proc_over(l, s) = if lp_win() then s.hp.get() > 0 and lp_w32(l.w[0].one, [s.hp.get(), 0]) == 0 else os_child_exited(s.pid.get()) != 0
+fn lp_proc_over(l, s) -> bool = if lp_win() then s.hp.get() > 0 and lp_w32(l.w[0].one, [s.hp.get(), 0]) == 0 else os_child_exited(s.pid.get()) != 0
 fn lp_ups(xs) = match xs
     Nil        => false
     Cons(h, t) => h.up.get() or lp_ups(t)
@@ -1046,18 +1053,18 @@ fn lp_pump_child(l, s, st) =
         let open = lp_ups(s.pipes) or lp_ups(s.fds) in
         ## a program it left behind may hold the output (and the terminal of Windows holds it always): 100 ms of silence after the end are the end
         if open and os_monotonic_ns() - s.over.get() < 100000000 then a else lp_last(l, s, a, {lp_ev(s.id, "exit") with code: lp_code(s)})
-fn lp_code(s) =
+fn lp_code(s) -> int =
     if lp_win() then
         let b = lp_zero(8) in
         let r = lp_k32("GetExitCodeProcess", [s.hp.get(), buf_addr(b)]) in
         pty_u32(b, 0)
     else
         lp_reap(s)
-fn lp_reap(s) = let k = os_kill_tree(s.pid.get()) in let w = prc_exit_code(os_wait_child(s.pid.get())) in let z = s.over.set(0 - 1) in w
+fn lp_reap(s) -> int = let k = os_kill_tree(s.pid.get()) in let w = prc_exit_code(os_wait_child(s.pid.get())) in let z = s.over.set(0 - 1) in w
 
 ## --- lanes, windows, processes, doors ---------------------------------------------------------------------------------------------------
-fn loop_lane(l, lane, f) = lp_add(l, {lp_src(l, "lane", f) with get: [{busy: |u| lane_busy(lane), has: |u| (epoll_wait_ev(lane.ep, 0)).tag >= 0, evs: |st| [st]}]})
-fn loop_window(l, events, handles, f) = lp_add(l, {lp_src(l, "window", |st, ev| st) with get: [{busy: |u| 0, has: |u| false, evs: |st| lp_wfold(events(0), st, f)}], hs: handles})
+fn loop_lane(l: Loop, lane: Lane, f) -> int = lp_add(l, {lp_src(l, "lane", f) with get: [{busy: |u| lane_busy(lane), has: |u| (epoll_wait_ev(lane.ep, 0)).tag >= 0, evs: |st| [st]}]})
+fn loop_window(l: Loop, events, handles: [int], f) -> int = lp_add(l, {lp_src(l, "window", |st, ev| st) with get: [{busy: |u| 0, has: |u| false, evs: |st| lp_wfold(events(0), st, f)}], hs: handles})
 fn lp_wfold(es, st, f) = match es
     Nil        => [st]
     Cons(e, t) => lp_wfold(t, f(st, e), f)
@@ -1072,17 +1079,24 @@ fn lp_windows(l, st, xs) = match xs
             match r.v
                 Cons(v, u) => lp_windows(l, v[0], t)
                 Nil        => let z = lp_failed(l, s, r.err) in lp_windows(l, st, t)
-fn loop_aside(l, work, f) =
+## the pipe: this program holds its writing end, and the process sees the end of it when this program is no more (supervise_alone)
+fn loop_aside(l: Loop, work, f) -> int =
+    let p = os_pipe_new() in
     let pid = (unsafe os_fork()) in
     if pid == 0 then
-        let g = lp_with_me() in
+        let g = (if os_platform() == "linux" then (unsafe sys_call(157, 1, 15, 0, 0, 0)) else 0) in
+        let y = net_close(p % 10000) in
+        let x = os_setenv("LUME_SUPERVISOR", str(p / 10000) + ":" + str(os_getpid())) in
         let z = lp_let_go(l) in
         let r = work(0) in
         os_exit(0)
-    else if pid < 0 then
-        lp_child_no(l, f, "no more processes")
     else
-        lp_add(l, {lp_src(l, "aside", f) with pid: cell(pid)})
+        let z = net_close(p / 10000) in
+        if pid < 0 then
+            let y = net_close(p % 10000) in
+            lp_child_no(l, f, "no more processes")
+        else
+            lp_add(l, {lp_src(l, "aside", f) with pid: cell(pid), fd: p % 10000})
 ## in a new process of this program: what is of the loop is not its own, and would keep connections and the input of children open
 fn lp_let_go(l) =
     let a = (match l.chan.get()
@@ -1104,7 +1118,7 @@ fn lp_let_fds(xs) = match xs
     Nil        => 0
     Cons(h, t) => let z = net_close(h.fd) in lp_let_fds(t)
 ## at: a port of this computer and a key of 16 random bytes, without which nobody is heard
-fn loop_door(l, f) =
+fn loop_door(l: Loop, f) -> LoopDoor =
     let r = lct_os_random(16) in
     let key = ht_join(lp_hex(r.bytes, Nil)) in
     let fd = (if count(key) != 32 then 0 - 1 else net_tcp_listen_addr("127.0.0.1", 0)) in
@@ -1114,7 +1128,7 @@ fn loop_door(l, f) =
         let s = {lp_src(l, "door", f) with fd: fd, key: key} in
         let w = lp_watch(l, fd, s.id, 1) in
         {id: lp_add(l, s), at: str(net_local_port(fd)) + ":" + key}
-fn loop_ask(at, text, ms) =
+fn loop_ask(at: str, text: str, ms: int) -> LoopAnswer =
     let k = str_find(at, ":", 0) in
     let fd = (if k < 1 then 0 - 1 else net_tcp_connect_addr_timeout("127.0.0.1", toint(slice(at, 0, k)), ms)) in
     if fd < 0 then
@@ -1125,7 +1139,7 @@ fn loop_ask(at, text, ms) =
         let r = (if w == 1 then lp_ask_get(fd, lp_fq(), ms, lp_ms()) else {ok: 0, text: "the connection broke"}) in
         let z = net_close(fd) in
         r
-fn lp_ask_get(fd, q, ms, t0) =
+fn lp_ask_get(fd: int, q, ms, t0) -> LoopAnswer =
     let r = net_recv_some(fd, 65536) in
     if r.n > 0 then
         let g = lp_fin(q, r.data, 1073741824) in
@@ -1138,8 +1152,8 @@ fn lp_ask_get(fd, q, ms, t0) =
         let left = ht_left(ms, t0) in
         if left == 0 then {ok: 0, text: "no answer in time"} else let w = net_wait(fd, 1, left) in lp_ask_get(fd, q, ms, t0)
 ## the code of the event "ask" is the connection of who asked
-fn loop_answer(l, ev, text) = let w = loop_write(l, ev.code, lp_pack([text])) in let z = loop_shut(l, ev.code) in if w < 0 then 0 else 1
-fn lp_same(a, b, i, d) = if count(a) != count(b) then false else if i >= count(a) then d == 0 else lp_same(a, b, i + 1, d + (if ord_at(a, i) == ord_at(b, i) then 0 else 1))
+fn loop_answer(l: Loop, ev, text: str) = let w = loop_write(l, ev.code, lp_pack([text])) in let z = loop_shut(l, ev.code) in if w < 0 then 0 else 1
+fn lp_same(a: str, b: str, i: int, d: int) = if count(a) != count(b) then false else if i >= count(a) then d == 0 else lp_same(a, b, i + 1, d + (if ord_at(a, i) == ord_at(b, i) then 0 else 1))
 fn lp_door_in(l, door, fd) =
     let s = {lp_src(l, "asker", door.f) with fd: fd, o: [lp_o(Nil, fd, true)], key: door.key, every: door.id} in
     let n = net_set_nonblocking(fd, 1) + lp_watch(l, fd, s.id, 1) in
@@ -1164,7 +1178,7 @@ fn lp_pump_asker(l, s, st) =
                     let z = loop_cancel(l, s.id) in st
 
 ## --- one source, one piece --------------------------------------------------------------------------------------------------------------
-fn lp_pump(l, s, st, bits) =
+fn lp_pump(l, s, st, bits: int) =
     if s.k == "child" or s.k == "pty" then
         lp_pump_child(l, s, st)
     else if s.k == "poll" then
@@ -1243,13 +1257,13 @@ fn loop_turn(l, st, ms) =
 fn loop_run(l, st) = if l.stop.get() or l.all.get() == Nil then let z = l.stop.set(false) in st else loop_run(l, loop_turn(l, st, 0 - 1))
 
 ## --- the one wait -----------------------------------------------------------------------------------------------------------------------
-fn lp_epoll(l, ms) =
+fn lp_epoll(l, ms: int) =
     let b = buf_new(12 * 64) in
     let r = (unsafe sys_call(232, l.ep, buf_addr(b), 64, ms, 0)) in
     if r <= 0 then Nil else lp_evs(b, r - 1, Nil)
-fn lp_evs(b, i, acc) = if i < 0 then acc else lp_evs(b, i - 1, Cons({tag: prc_u32(b, 12 * i + 4), events: prc_u32(b, 12 * i)}, acc))
+fn lp_evs(b: buf, i, acc) = if i < 0 then acc else lp_evs(b, i - 1, Cons({tag: prc_u32(b, 12 * i + 4), events: prc_u32(b, 12 * i)}, acc))
 ## Windows: first what is asked for is asked for, then who is ready is looked at, and only then it waits: what comes in between sets an event
-fn lp_sleep(l, ms) =
+fn lp_sleep(l, ms: int) =
     if not lp_win() then
         lp_epoll(l, ms)
     else
@@ -1284,21 +1298,21 @@ fn lp_hands(xs, acc) = match xs
 fn lp_haswin(xs) = match xs
     Nil        => false
     Cons(s, t) => s.k == "window" or lp_haswin(t)
-fn lp_take(xs, n) = if n == 0 then Nil else match xs
+fn lp_take(xs, n: int) = if n == 0 then Nil else match xs
     Nil        => Nil
     Cons(h, t) => Cons(h, lp_take(t, n - 1))
 ## the timer of high resolution: the ms of a wait are counted by Windows in ticks of 15.6
-fn lp_wait_win(l, ms) =
+fn lp_wait_win(l, ms) -> int =
     let d = pty_put64(lp_zero(8), 0, 0 - ms * 10000, 0) in
     let t = (if ms > 0 and l.tm > 0 then lp_w32(l.w[0].tm, [l.tm, buf_addr(d), 0, 0, 0, 0]) else 0) in
     let hs = lp_take(lp_app((if t != 0 then [l.enet, l.epipe, l.tm] else [l.enet, l.epipe]), lp_hands(l.all.get(), Nil)), 62) in
     let b = lp_hs(hs) in
     let to = (if ms < 0 then 4294967295 else if t != 0 then ms + 16 else ms) in
     if lp_haswin(l.all.get()) then lp_w32(l.w[0].msg, [lp_len(hs, 0), buf_addr(b), to, 1279, 4]) else lp_w32(l.w[0].wait, [lp_len(hs, 0), buf_addr(b), 0, to])
-fn loop_handles(l) = if lp_win() then let z = lp_arm(l, l.all.get()) in [l.enet, l.epipe] else [l.ep]
+fn loop_handles(l: Loop) -> [int] = if lp_win() then let z = lp_arm(l, l.all.get()) in [l.enet, l.epipe] else [l.ep]
 
 ## --- the end of a source ----------------------------------------------------------------------------------------------------------------
-fn loop_cancel(l, id) = match lp_get(l, id)
+fn loop_cancel(l: Loop, id: int) = match lp_get(l, id)
     Nil        => 0
     Cons(s, t) =>
         let m = (if s.k == "http" or s.k == "sse" then lp_net_send(l, ["stop", str(id)]) else 0) in
@@ -1316,8 +1330,8 @@ fn lp_free(l, s) =
             lp_unwatch(l, s.fd)
         else if s.k == "child" or s.k == "pty" then
             (if lp_win() then lp_free_win(l, s) else lp_free_unix(l, s))
-        else if s.k == "aside" and s.over.get() == 0 then
-            os_kill(s.pid.get(), 9) + os_waitpid(s.pid.get())
+        else if s.k == "aside" then
+            net_close(s.fd) + (if s.over.get() == 0 then os_kill(s.pid.get(), 9) + os_waitpid(s.pid.get()) else 0)
         else
             0
 fn lp_o_free(l, s) = match s.o
@@ -1339,7 +1353,7 @@ fn lp_free_win(l, s) =
     let b = lp_o_free(l, s) + lp_free_ovs(l, s.pipes) in
     let d = (if s.k != "pty" then 0 else if s.hpc.get() > 0 then lp_k32("ClosePseudoConsole", [s.hpc.get()]) else lp_run_send(l, [str(s.id), "shut"])) in
     lp_closes([s.job.get(), s.hp.get()])
-fn loop_close(l) =
+fn loop_close(l: Loop) =
     let a = lp_close_all(l, l.all.get()) in
     let b = (match l.chan.get()
         Nil        => 0
@@ -1357,11 +1371,11 @@ fn lp_close_all(l, xs) = match xs
     Cons(s, t) => let z = loop_cancel(l, s.id) in lp_close_all(l, t)
 
 ## --- tests of what needs no system (what runs is in evloop_ok.src) ----------------------------------------------------------------------
-fn lp_t_all(q, s, cut, i, acc) = if i >= count(s) then acc else let e = (if i + cut > count(s) then count(s) else i + cut) in let g = lp_fin(q, slice(s, i, e), 1000) in lp_t_all(g.q, s, cut, e, acc + lp_t_show(g.fs))
-fn lp_t_show(fs) = match fs
+fn lp_t_all(q, s: str, cut: int, i: int, acc: str) -> str = if i >= count(s) then acc else let e = (if i + cut > count(s) then count(s) else i + cut) in let g = lp_fin(q, slice(s, i, e), 1000) in lp_t_all(g.q, s, cut, e, acc + lp_t_show(g.fs))
+fn lp_t_show(fs) -> str = match fs
     Nil        => ""
     Cons(h, t) => "[" + str_join(h, ",") + "]" + lp_t_show(t)
-fn lp_t_cuts(s, n) = n == 0 or lp_t_all(lp_fq(), s, n, 0, "") == "[a,,bcd][][x]" and lp_t_cuts(s, n - 1)
+fn lp_t_cuts(s: str, n: int) -> bool = n == 0 or lp_t_all(lp_fq(), s, n, 0, "") == "[a,,bcd][][x]" and lp_t_cuts(s, n - 1)
 fn test_frames_cut_everywhere() = let s = lp_pack(["a", "", "bcd"]) + lp_pack(Nil) + lp_pack(["x"]) in lp_t_cuts(s, count(s))
 fn test_a_frame_that_is_too_long() = let g = lp_fin(lp_fq(), lp_n4(5000) + "abc", 1000) in g.q.bad and g.fs == Nil and (lp_fin(g.q, lp_pack(["x"]), 1000)).fs == Nil
 fn test_arguments_of_windows() = lp_quote("ab") == "ab" and lp_quote("") == "\"\"" and lp_quote("a b") == "\"a b\"" and lp_quote("a\"b") == "\"a\\\"b\"" and lp_quote("c:\\x y\\") == "\"c:\\x y\\\\\"" and lp_quote("a\\\"") == "\"a\\\\\\\"\"" and lp_quote("a\\b") == "a\\b"
