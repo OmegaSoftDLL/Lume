@@ -33,6 +33,11 @@ use encoding
 use s3
 use config
 
+@shape type VaultLogin = {ok: bool, v: Vault, seconds: int, renewable: bool, err: str}
+@shape type VaultLease = {ok: bool, seconds: int, err: str}
+@shape type VaultGot = {ok: bool, data: JsonValue, version: int, status: int, err: str}
+@shape type VaultRead = {ok: bool, data: JsonValue, lease: str, seconds: int, err: str}
+@shape type VaultText = {ok: bool, text: str, err: str}
 type Vault = {base: str, token: secret[str], ns: str}
 
 fn vu_err(j: JsonValue, i: int, n: int, acc: str) -> str = if i >= n then acc else vu_err(j, i + 1, n, acc + (if acc == "" then "" else "; ") + str_trim(json_str(json_at(j, i))))
@@ -59,11 +64,11 @@ fn vu_call(v: Vault, method: str, path: str, body: str) =
                 {ok: false, status: r.status, j: p.value, err: "status " + str(r.status) + (if said != "" then ": " + said else if r.status == 503 then ": it is sealed, or it is being maintained" else if r.status == 404 then ": there is nothing there" else "")}
 
 fn vu_bare(a: str) -> str = if count(a) > 0 and at(a, count(a) - 1) == "/" then vu_bare(slice(a, 0, count(a) - 1)) else a
-fn vault_open(address: str, token) -> Vault = Vault{base: vu_bare(address), token: secret_seal(token), ns: ""}
+fn vault_open(address: str, token: str) -> Vault = Vault{base: vu_bare(address), token: secret_seal(token), ns: ""}
 ## the client is done: its token is zeroed (the text that was given to vault_open is the caller's: text_wipe, inside `unsafe`, zeroes that one)
 fn vault_forget(v: Vault) = let z = secret_wipe(v.token) in 1
 fn vu_with(v: Vault, t: str) -> Vault = Vault{base: v.base, token: secret_seal(t), ns: v.ns}
-fn vault_login(address: str, path: str, body: JsonValue) =
+fn vault_login(address: str, path: str, body: JsonValue) -> VaultLogin =
     let v = vault_open(address, "") in
     let r = vu_call(v, "POST", path, json_write(body)) in
     let a = json_get(r.j, "auth") in
@@ -74,17 +79,17 @@ fn vault_login(address: str, path: str, body: JsonValue) =
         {ok: false, v: v, seconds: 0, renewable: false, err: "the answer has no token: a second step is asked for"}
     else
         {ok: true, v: vu_with(v, t), seconds: json_int(json_get(a, "lease_duration")), renewable: json_bool(json_get(a, "renewable")), err: ""}
-fn vault_approle(address: str, id: str, pass: str) = vault_login(address, "auth/approle/login", jv_obj([jv_field("role_id", jv_str(id)), jv_field("secret_id", jv_str(pass))]))
+fn vault_approle(address: str, id: str, pass: str) -> VaultLogin = vault_login(address, "auth/approle/login", jv_obj([jv_field("role_id", jv_str(id)), jv_field("secret_id", jv_str(pass))]))
 fn vu_kubefile() -> str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-fn vault_kubernetes(address: str, role: str) = vu_kube(address, role, vu_kubefile())
+fn vault_kubernetes(address: str, role: str) -> VaultLogin = vu_kube(address, role, vu_kubefile())
 fn vu_kube(address: str, role: str, path: str) =
     if fs_path_exists(path) != 1 then
         {ok: false, v: vault_open(address, ""), seconds: 0, renewable: false, err: "this program does not run in Kubernetes: there is no " + path}
     else
         vault_login(address, "auth/kubernetes/login", jv_obj([jv_field("role", jv_str(role)), jv_field("jwt", jv_str(str_trim(fs_read_file(path))))]))
-fn vault_token_renew(v: Vault) = let r = vu_call(v, "POST", "auth/token/renew-self", "\{}") in {ok: r.ok, seconds: json_int(json_get(json_get(r.j, "auth"), "lease_duration")), err: r.err}
+fn vault_token_renew(v: Vault) -> VaultLease = let r = vu_call(v, "POST", "auth/token/renew-self", "\{}") in {ok: r.ok, seconds: json_int(json_get(json_get(r.j, "auth"), "lease_duration")), err: r.err}
 
-fn vault_get(v: Vault, mount: str, path: str) =
+fn vault_get(v: Vault, mount: str, path: str) -> VaultGot =
     let r = vu_call(v, "GET", mount + "/data/" + path, "") in
     let d = json_get(r.j, "data") in
     let data = json_get(d, "data") in
@@ -93,7 +98,7 @@ fn vault_get(v: Vault, mount: str, path: str) =
         {ok: false, data: jv_null(), version: 0, status: r.status, err: "no secret in the answer: is " + mount + " a kv engine of version 2?"}
     else
         {ok: r.ok, data: data, version: n, status: r.status, err: r.err}
-fn vault_put(v: Vault, mount: str, path: str, data: JsonValue, after: int) =
+fn vault_put(v: Vault, mount: str, path: str, data: JsonValue, after: int) -> VaultGot =
     let o = (if after < 0 then Nil else [jv_field("options", jv_obj([jv_field("cas", jv_int(after))]))]) in
     let r = vu_call(v, "POST", mount + "/data/" + path, json_write(jv_obj(Cons(jv_field("data", data), o)))) in
     {ok: r.ok, data: data, version: json_int(json_get(json_get(r.j, "data"), "version")), status: r.status, err: r.err}
@@ -102,17 +107,17 @@ fn vault_config(v: Vault, mount: str, path: str) =
     let r = vault_get(v, mount, path) in
     if r.ok then cf_of_json(name, r.data) else cf_none(name, name + ": " + r.err)
 
-fn vault_read(v: Vault, path: str) =
+fn vault_read(v: Vault, path: str) -> VaultRead =
     let r = vu_call(v, "GET", path, "") in
     {ok: r.ok, data: json_get(r.j, "data"), lease: json_str(json_get(r.j, "lease_id")), seconds: json_int(json_get(r.j, "lease_duration")), err: r.err}
 fn vu_lease(v: Vault, path: str, fs) = let r = vu_call(v, "POST", path, json_write(jv_obj(fs))) in {ok: r.ok, seconds: json_int(json_get(r.j, "lease_duration")), err: r.err}
-fn vault_renew(v: Vault, lease: str, seconds: int) = vu_lease(v, "sys/leases/renew", [jv_field("lease_id", jv_str(lease)), jv_field("increment", jv_int(seconds))])
-fn vault_revoke(v: Vault, lease: str) = vu_lease(v, "sys/leases/revoke", [jv_field("lease_id", jv_str(lease))])
+fn vault_renew(v: Vault, lease: str, seconds: int) -> VaultLease = vu_lease(v, "sys/leases/renew", [jv_field("lease_id", jv_str(lease)), jv_field("increment", jv_int(seconds))])
+fn vault_revoke(v: Vault, lease: str) -> VaultLease = vu_lease(v, "sys/leases/revoke", [jv_field("lease_id", jv_str(lease))])
 
-fn vault_encrypt(v: Vault, key: str, text: str) =
+fn vault_encrypt(v: Vault, key: str, text: str) -> VaultText =
     let r = vu_call(v, "POST", "transit/encrypt/" + key, json_write(jv_obj([jv_field("plaintext", jv_str(base64_encode(text)))]))) in
     {ok: r.ok, text: json_str(json_get(json_get(r.j, "data"), "ciphertext")), err: r.err}
-fn vault_decrypt(v: Vault, key: str, text: str) =
+fn vault_decrypt(v: Vault, key: str, text: str) -> VaultText =
     let r = vu_call(v, "POST", "transit/decrypt/" + key, json_write(jv_obj([jv_field("ciphertext", jv_str(text))]))) in
     let d = base64_decode(json_str(json_get(json_get(r.j, "data"), "plaintext"))) in
     {ok: r.ok and d.ok, text: if r.ok and d.ok then d.bytes else "", err: if r.ok and not d.ok then "the answer is not base64" else r.err}
