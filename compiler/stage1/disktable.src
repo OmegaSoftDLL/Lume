@@ -1,0 +1,618 @@
+## disktable.src -- a table on the disk with an index (`use std/disktable`): millions of rows, opened at once, one key read without loading the rest.
+## The file is the one of std/persist, so a table made there opens here and the other way round; PATH.idx beside it is the index. No server, nothing
+## to install; the same files on Linux, Windows and macOS.
+##
+##   disktable_open(path, schema, keys) -> t      opens the file, or makes it: schema and keys as in persist_table. t.ok 0 and t.err when it cannot be
+##   disktable_get(t, key) -> {ok, row, err}      one row by its key; ok 0 with err "" when there is none
+##   disktable_next(t, key, n) -> {ok, rows, err} up to n rows, in the order of the keys, after `key`; [] for the key: from the first row
+##   disktable_from(t, key, n) -> {ok, rows, err} the same, from `key` on, itself included; the key may be its first columns only
+##   disktable_each(t, st, f) -> {ok, st, err}    st = f(st, row) for every row, in the order of the keys, with few of them in memory
+##   disktable_count(t) -> int                    how many rows
+##   disktable_set(t, row) -> t                   one row; a row with the same key gives place to it
+##   disktable_remove(t, key) -> t                the row of the key goes away
+##   disktable_change(t, body) -> t               several changes as one: body(d) -> d, with no other program writing until it ends.
+##                                                disktable_put(d, row), disktable_del(d, key), disktable_get, disktable_next and disktable_from work on
+##                                                d; disktable_refuse(d, why) gives the change up
+##   disktable_refresh(t) -> t                    with what other programs wrote since
+##   disktable_hold(t) -> t                       the two files stay open until disktable_release(t): for who reads many keys (to open a file takes
+##                                                longer than to read a row, most of all on Windows). A change and a refresh of t keep them open; another
+##                                                program may write the files again meanwhile
+##   disktable_compact(t) -> t                    writes both files again with the rows there are; it also happens by itself, inside a change, when most of
+##                                                the file is rows that were replaced or removed
+##
+## What std/persist says of a change is true here: it is whole or not at all, on the disk before the function answers, and kept when the program or the
+## machine stops. A program that reads takes no lock. Its t is the table as it was when t was made; after another program wrote the files again
+## (disktable_compact) the old rows are gone, and t answers with the rows of now.
+##
+## The index holds nothing that is not in the table: when it is missing, damaged or of another file it is made again, and nothing is lost. It is a few
+## sorted runs of (key, place of the row): what changed last is in memory (`tail`), some thousands of keys at the most; then runs that are merged as
+## they grow, each eight times the one before. A run is a tree of blocks that are never changed once written, and each place holds the hash of what it
+## points to. The two heads at the start of the file are written in turns, so one of them is always whole.
+use persist
+
+type DiskTable = {ok: int, err: str, p: PersistTable, ix: DiskIndex, tail: map[str, str], chg: map[str, str], new: [str], held: int, bfd: int, hl: int, hi: int, keep: int}
+type DiskIndex = {fid: str, gen: str, seq: int, cov: int, at: int, last: str, n: int, ops: int, end: int, runs: [DiskRun]}
+type DiskRun = {root: str, n: int, size: int, lv: int}
+type DiskPair = {k: str, p: str}
+type DiskFrame = {b: str, i: int}
+type DiskIter = {fd: int, fr: [DiskFrame], xs: [DiskPair], k: str, p: str, on: int, bad: int}
+type DiskLevel = {xs: [str], n: int, sz: int, first: str}
+type DiskWriter = {fd: int, at: int, from: int, out: [str], outn: int, outk: int, lv: [DiskLevel], cnt: int, ok: int}
+
+## --- numbers, places, keys -----------------------------------------------------------------------------------------------------
+fn dk_n(v: int, n: int) -> str = if n == 0 then "" else dk_n(v / 256, n - 1) + chr(v % 256)
+fn dk_u(s: str, i: int, n: int, acc: int) -> int = if n == 0 then acc else dk_u(s, i + 1, n - 1, acc * 256 + ord_at(s, i))
+## a place: 6 bytes of offset, 4 of length, 16 of hash; dk_gone stands where a row was removed
+fn dk_place(off: int, s: str) -> str = dk_n(off, 6) + dk_n(count(s), 4) + pf_hash(s)
+fn dk_gone() -> str = "--------------------------"
+fn dk_at(fd: int, p: str) -> str = let s = pf_read(fd, dk_u(p, 0, 6, 0), dk_u(p, 6, 4, 0)) in if pf_hash(s) == slice(p, 10, 26) then s else ""
+## the key as a text whose bytes stand in the order of the rows: a text ends in 0 1 and a 0 in it is 0 255; a number has one way to be written
+fn dk_ktext(s: str) -> str = dk_ktextgo(s, 0, 0, "") + chr(0) + chr(1)
+fn dk_ktextgo(s: str, from: int, i: int, acc: str) -> str = if i >= count(s) then acc + slice(s, from, i) else if ord_at(s, i) == 0 then dk_ktextgo(s, i + 1, i + 1, acc + slice(s, from, i) + chr(0) + chr(255)) else dk_ktextgo(s, from, i + 1, acc)
+fn dk_kint(v: int) -> str = if v >= 0 then "1" + pf_hex(v, 16) else "0" + pf_hex(v + 9223372036854775807 + 1, 16)
+## a decimal: its sign, how many digits stand before the point, the digits; for a negative one each digit is turned round
+fn dk_kdec(s: str) -> str =
+    let neg = at(s, 0) == "-"
+    let a = if neg then slice(s, 1, count(s)) else s
+    let b = if pf_point(a, 0) then a else a + "."
+    let pt = dk_find1(b, ".", 0)
+    let ds = slice(b, 0, pt) + slice(b, pt + 1, count(b))
+    let z = dk_zeros(ds, 0)
+    let d = dk_bare(slice(ds, z, count(ds)))
+    let e = pf_dec3(pt - z + 500)
+    if d == "" then "1" else if neg then "0" + dk_turn(e + d, 0) + "~" else "2" + e + d + " "
+fn pf_dec3(v: int) -> str = str(v / 100) + str(v / 10 % 10) + str(v % 10)
+fn dk_find1(s: str, c: str, i: int) -> int = if i >= count(s) or at(s, i) == c then i else dk_find1(s, c, i + 1)
+fn dk_zeros(s: str, i: int) -> int = if i < count(s) and at(s, i) == "0" then dk_zeros(s, i + 1) else i
+fn dk_bare(s: str) -> str = let n = count(s) in if n > 0 and at(s, n - 1) == "0" then dk_bare(slice(s, 0, n - 1)) else s
+fn dk_turn(s: str, i: int) -> str = if i >= count(s) then "" else chr(105 - ord_at(s, i)) + dk_turn(s, i + 1)
+## the first n cells of a row, or as many as there are
+fn dk_key(xs, cols, n: int) -> str = match xs
+    Nil        => ""
+    Cons(h, t) => if n <= 0 then "" else let c = list_head(cols) in (if c.type == "int" then dk_kint(toint(h)) else if c.type == "decimal" then dk_kdec(h) else dk_ktext(h)) + dk_key(t, list_tail(cols), n - 1)
+
+## --- sorted pairs ----------------------------------------------------------------------------------------------------------------
+fn dk_pairs(m) = dk_sort(map_fold(m, Nil, fn(acc, k, v) => Cons({k: k, p: v}, acc)), map_size(m))
+fn dk_sort(xs, n: int) = if n <= 1 then xs else let s = pf_split(xs, n / 2, Nil) in dk_zip(dk_sort(s.a, n / 2), dk_sort(s.b, n - n / 2), Nil)
+fn dk_zip(a, b, acc) = match a
+    Nil        => dk_back(acc, b)
+    Cons(x, s) => (match b
+        Nil        => dk_back(acc, a)
+        Cons(y, t) => if x.k < y.k then dk_zip(s, b, Cons(x, acc)) else dk_zip(a, t, Cons(y, acc)))
+fn dk_back(acc, xs) = match acc
+    Nil        => xs
+    Cons(h, t) => dk_back(t, Cons(h, xs))
+
+## --- a run is written -----------------------------------------------------------------------------------------------------------
+fn dk_level() -> DiskLevel = {xs: Nil, n: 0, sz: 0, first: ""}
+fn dk_writer(fd: int, end: int) -> DiskWriter = {fd: fd, at: end, from: end, out: Nil, outn: 0, outk: 0, lv: [dk_level()], cnt: 0, ok: 1}
+fn dk_out(w: DiskWriter) -> DiskWriter = if w.outk == 0 then w else let r = pf_writeonly(w.fd, w.at - w.outn, pf_joined(pf_rev(w.out, Nil), w.outk)) in {w with out: Nil, outn: 0, outk: 0, ok: (if r == 1 then w.ok else 0)}
+fn dk_setlv(xs, i: int, g: DiskLevel) = match xs
+    Nil        => [g]
+    Cons(h, t) => if i == 0 then Cons(g, t) else Cons(h, dk_setlv(t, i - 1, g))
+fn dk_lvat(xs, i: int) -> DiskLevel = match xs
+    Nil        => dk_level()
+    Cons(h, t) => if i == 0 then h else dk_lvat(t, i - 1)
+fn dk_emit(w: DiskWriter, i: int, g: DiskLevel) =
+    let b = (if i == 0 then "L" else "N") + pf_joined(pf_rev(g.xs, Nil), g.n)
+    let p = dk_place(w.at, b)
+    let v = {w with at: w.at + count(b), out: Cons(b, w.out), outn: w.outn + count(b), outk: w.outk + 1, lv: dk_setlv(w.lv, i, dk_level())}
+    {w: (if v.outn >= 1048576 then dk_out(v) else v), p: p}
+fn dk_add(w: DiskWriter, i: int, k: str, p: str) -> DiskWriter =
+    let g = dk_lvat(w.lv, i)
+    if g.sz >= 4096 and g.n >= 2 then
+        let e = dk_emit(w, i, g)
+        dk_add(dk_add(e.w, i + 1, g.first, e.p), i, k, p)
+    else
+        let e = dk_n(count(k), 3) + k + p
+        let h = {xs: Cons(e, g.xs), n: g.n + 1, sz: g.sz + count(e), first: (if g.n == 0 then k else g.first)}
+        {w with lv: dk_setlv(w.lv, i, h), cnt: (if i == 0 then w.cnt + 1 else w.cnt)}
+## the levels that are left, from the leaves up: {w, run}
+fn dk_finish(w: DiskWriter, lv: int) = if w.cnt == 0 then {w: w, run: {root: "", n: 0, size: 0, lv: lv}} else dk_finish1(w, 0, lv)
+fn dk_finish1(w: DiskWriter, i: int, lv: int) =
+    let e = dk_emit(w, i, dk_lvat(w.lv, i))
+    if pf_len(e.w.lv, 0) > i + 1 then
+        dk_finish1(dk_add(e.w, i + 1, (dk_lvat(w.lv, i)).first, e.p), i + 1, lv)
+    else
+        let v = dk_out(e.w)
+        {w: v, run: {root: e.p, n: v.cnt, size: v.at - v.from, lv: lv}}
+
+## --- a run is read ---------------------------------------------------------------------------------------------------------------
+fn dk_iter(fd: int, root: str) -> DiskIter = let b = dk_at(fd, root) in {fd: fd, fr: [{b: b, i: 1}], xs: Nil, k: "", p: "", on: 0, bad: (if b == "" then 1 else 0)}
+fn dk_iterlist(xs) -> DiskIter = {fd: 0 - 1, fr: Nil, xs: xs, k: "", p: "", on: 0, bad: 0}
+fn dk_klen(b: str, i: int) -> int = dk_u(b, i, 3, 0)
+fn dk_kat(b: str, i: int) -> str = slice(b, i + 3, i + 3 + dk_klen(b, i))
+fn dk_pat(b: str, i: int) -> str = let j = i + 3 + dk_klen(b, i) in slice(b, j, j + 26)
+fn dk_after(b: str, i: int) -> int = i + 29 + dk_klen(b, i)
+fn dk_off(it: DiskIter) -> DiskIter = {it with fr: Nil, xs: Nil, on: 0}
+## the next pair
+fn dk_step(it: DiskIter) -> DiskIter = match it.fr
+    Nil           => (match it.xs
+        Nil        => {it with on: 0}
+        Cons(h, t) => {it with xs: t, k: h.k, p: h.p, on: 1})
+    Cons(f, rest) =>
+        if f.i >= count(f.b) then
+            dk_step({it with fr: rest})
+        else
+            let fr = Cons({b: f.b, i: dk_after(f.b, f.i)}, rest) in
+            if at(f.b, 0) == "L" then {it with fr: fr, k: dk_kat(f.b, f.i), p: dk_pat(f.b, f.i), on: 1} else dk_down(it, fr, dk_pat(f.b, f.i), "")
+## into the block of a place, to its first pair, or to the first one not before k
+fn dk_down(it: DiskIter, fr, p: str, k: str) -> DiskIter = let b = dk_at(it.fd, p) in if b == "" then {dk_off(it) with bad: 1} else let v = {it with fr: Cons({b: b, i: 1}, fr)} in if k == "" then dk_step(v) else dk_seek(v, k)
+## the first pair whose key is not before k; a walk only goes forward
+fn dk_fwd(it: DiskIter, k: str) -> DiskIter = if it.bad == 1 or it.on == 1 and not (it.k < k) then it else dk_seek(it, k)
+fn dk_seek(it: DiskIter, k: str) -> DiskIter = match it.fr
+    Nil           => (match it.xs
+        Nil        => {it with on: 0}
+        Cons(h, t) => if h.k < k then dk_seek({it with xs: t}, k) else dk_step(it))
+    Cons(f, rest) =>
+        if f.i >= count(f.b) then
+            dk_seek({it with fr: rest}, k)
+        else if at(f.b, 0) == "L" then
+            (let i = dk_leaf(f.b, f.i, k) in let v = {it with fr: Cons({b: f.b, i: i}, rest)} in if i >= count(f.b) then dk_seek(v, k) else dk_step(v))
+        else
+            let i = dk_child(f.b, f.i, k) in dk_down(it, Cons({b: f.b, i: dk_after(f.b, i)}, rest), dk_pat(f.b, i), k)
+fn dk_leaf(b: str, i: int, k: str) -> int = if i >= count(b) or not (dk_kat(b, i) < k) then i else dk_leaf(b, dk_after(b, i), k)
+fn dk_child(b: str, i: int, k: str) -> int = let j = dk_after(b, i) in if j >= count(b) or k < dk_kat(b, j) then i else dk_child(b, j, k)
+fn dk_iters(fd: int, runs) = match runs
+    Nil        => Nil
+    Cons(h, t) => Cons(dk_iter(fd, h.root), dk_iters(fd, t))
+fn dk_anybad(its) -> bool = match its
+    Nil        => false
+    Cons(h, t) => h.bad == 1 or dk_anybad(t)
+fn dk_steps(its) = match its
+    Nil        => Nil
+    Cons(h, t) => Cons(if h.bad == 1 then h else dk_step(h), dk_steps(t))
+fn dk_fwds(its, k: str) = match its
+    Nil        => Nil
+    Cons(h, t) => Cons(dk_fwd(h, k), dk_fwds(t, k))
+## the least key of the walks, the newest first: {on, k, p}
+fn dk_least(its, on: int, k: str, p: str) = match its
+    Nil        => {on: on, k: k, p: p}
+    Cons(h, t) => if h.on == 1 and (on == 0 or h.k < k) then dk_least(t, 1, h.k, h.p) else dk_least(t, on, k, p)
+fn dk_pass(its, k: str) = match its
+    Nil        => Nil
+    Cons(h, t) => Cons(if h.on == 1 and h.k == k then dk_step(h) else h, dk_pass(t, k))
+## what the runs say of k, the newest first: a place, dk_gone, or "" when none has it
+fn dk_say(its, k: str) -> str = match its
+    Nil        => ""
+    Cons(h, t) => if h.on == 1 and h.k == k then h.p else dk_say(t, k)
+
+## --- several runs become one -----------------------------------------------------------------------------------------------------
+## its: the newest first, each on its first pair. last: nothing older is left, so a removed row needs no mark
+fn dk_merge(w: DiskWriter, its, last: bool) =
+    let m = dk_least(its, 0, "", "") in
+    if m.on == 0 then {w: w, bad: dk_anybad(its)} else dk_merge((if last and m.p == dk_gone() then w else dk_add(w, 0, m.k, m.p)), dk_pass(its, m.k), last)
+## how many rows more the pairs make over the runs: a put of a key they do not have is one, a removal of one they have is one less
+fn dk_more(xs, its, n: int) = match xs
+    Nil        => {n: n, bad: dk_anybad(its)}
+    Cons(h, t) =>
+        let v = dk_fwds(its, h.k) in
+        let s = dk_say(v, h.k) in
+        let had = s != "" and s != dk_gone() in
+        dk_more(t, v, if h.p == dk_gone() then (if had then n - 1 else n) else if had then n else n + 1)
+
+## --- the head of the index ---------------------------------------------------------------------------------------------------------
+fn dk_noindex(gen: str) -> DiskIndex = {fid: "", gen: gen, seq: 0, cov: 0, at: 0, last: "", n: 0, ops: 0, end: 12288, runs: Nil}
+fn dk_runcells(runs) = match runs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.root, Cons(str(h.n), Cons(str(h.size), Cons(str(h.lv), dk_runcells(t)))))
+fn dk_cellruns(xs) = match xs
+    Cons(a, Cons(b, Cons(c, Cons(d, t)))) => Cons({root: a, n: toint(b), size: toint(c), lv: toint(d)}, dk_cellruns(t))
+    _                                     => Nil
+fn dk_head(ix: DiskIndex) -> str =
+    let xs = Cons("LDX1", Cons(ix.gen, Cons(str(ix.seq), Cons(str(ix.cov), Cons(str(ix.at), Cons(ix.last, Cons(str(ix.n), Cons(str(ix.ops), Cons(str(ix.end), dk_runcells(ix.runs)))))))))) in
+    let c = pf_cells(xs) in
+    pf_hash(ix.fid + c) + pf_hex(pf_len(xs, 0), 8) + pf_hex(count(c), 8) + c
+fn dk_headat(fid: str, s: str) -> DiskIndex =
+    let k = pf_unhex(s, 16, 8, 0) in
+    let n = pf_unhex(s, 24, 8, 0) in
+    let c = (if k < 9 or n < 0 or 32 + n > count(s) then "" else slice(s, 32, 32 + n)) in
+    if c == "" or pf_hash(fid + c) != slice(s, 0, 16) then dk_noindex("") else dk_headof(fid, (pf_cellsat(c, 0, k, Nil)).xs)
+fn dk_headof(fid: str, xs) -> DiskIndex = match xs
+    Cons(v, Cons(gen, Cons(seq, Cons(cov, Cons(where, Cons(last, Cons(n, Cons(ops, Cons(end, t))))))))) => if v != "LDX1" then dk_noindex("") else {fid: fid, gen: gen, seq: toint(seq), cov: toint(cov), at: toint(where), last: last, n: toint(n), ops: toint(ops), end: toint(end), runs: dk_cellruns(t)}
+    _ => dk_noindex("")
+fn dk_ipath(p) -> str = p.path + ".idx"
+## the head of the index of this writing of the table; gen "" when there is none that serves
+fn dk_readhead(p, gen: str, fd: int, size: int) -> {h: DiskIndex, i: int} =
+    let i = (if fs_path_exists(dk_ipath(p)) == 1 then pf_open(dk_ipath(p), 0) else 0 - 1) in
+    if i < 0 then
+        {h: dk_noindex(""), i: i}
+    else
+        let fid = pf_read(i, 0, 16) in
+        let a = dk_headat(fid, pf_read(i, 4096, 4096)) in
+        let b = dk_headat(fid, pf_read(i, 8192, 4096)) in
+        let h = (if a.gen == "" or b.gen != "" and b.seq > a.seq then b else a) in
+        if h.gen != gen or gen == "" or h.cov > size or pf_read(fd, h.at, pf_headlen()) != h.last then {h: dk_noindex(""), i: i} else {h: h, i: i}
+## the blocks are on the disk before the head that names them is written
+fn dk_savehead(i: int, ix: DiskIndex) = let s = dk_head(ix) in if count(s) > 4096 or pf_flush(i) != 1 then 0 else pf_writeonly(i, 4096 + 4096 * (ix.seq % 2), s)
+
+## --- the table is read into the tail -------------------------------------------------------------------------------------------------
+fn dk_spill() -> int = 8192
+fn dk_buildrun() -> int = 200000
+fn dk_bad(t: DiskTable, err: str) -> DiskTable = {t with ok: 0, err: err, new: Nil}
+## the operations of a record: c its content, base the place of the content in the file
+fn dk_ops(t: DiskTable, c: str, i: int, base: int) -> DiskTable =
+    if i >= count(c) or t.ok != 1 then
+        t
+    else
+        let put = at(c, i) == "P" in
+        let r = pf_cellsat(c, i + 1, (if put then pf_len(t.p.cols, 0) else t.p.keys), Nil) in
+        if r.i < 0 or not put and at(c, i) != "D" then
+            dk_bad(t, t.p.path + ": a record of another version of Lume")
+        else
+            let k = dk_key(r.xs, t.p.cols, t.p.keys) in
+            let v = {t with p: {t.p with ops: t.p.ops + 1}, tail: map_put(t.tail, k, if put then dk_place(base + i + 1, slice(c, i + 1, r.i)) else dk_gone())} in
+            dk_ops((if v.bfd >= 0 and map_size(v.tail) >= dk_buildrun() then dk_buildflush(v) else v), c, r.i, base)
+## the whole records of s from i on; s starts at base of the file
+fn dk_recs(t: DiskTable, s: str, i: int, base: int) =
+    if t.ok != 1 or i >= count(s) then
+        {t: t, st: 1, i: i}
+    else
+        let r = pf_rec(s, i, base) in
+        if r.st != 1 then
+            {t: t, st: r.st, i: i}
+        else
+            let c = slice(s, r.from, r.to) in
+            let v = (if base + i == 0 then (let q = pf_schemaof(t.p, c) in if q.ok == 1 then {t with p: q} else dk_bad(t, t.p.path + ": " + q.err)) else dk_ops(t, c, 0, base + r.from)) in
+            dk_recs({v with p: {v.p with off: base + r.to}, ix: {v.ix with at: base + i, last: slice(s, i, r.from)}}, s, r.to, base)
+## from t.p.off to size, in pieces: {t, st}; a record that does not fit in a piece is read again in a larger one
+fn dk_load(t: DiskTable, fd: int, size: int, piece: int) =
+    let from = t.p.off in
+    if t.ok != 1 or from >= size then
+        {t: t, st: 1}
+    else
+        let n = (if size - from < piece then size - from else piece) in
+        let s = pf_read(fd, from, n) in
+        let r = dk_recs(t, s, 0, from) in
+        if count(s) != n then {t: dk_bad(t, "cannot read " + t.p.path), st: 1} else if r.st == 1 or r.i > 0 then dk_load(r.t, fd, size, piece) else if n < size - from then dk_load(r.t, fd, size, piece * 2) else {t: r.t, st: r.st}
+fn dk_empty(t: DiskTable, gen: str) -> DiskTable = {t with ok: 1, err: "", p: {pf_fresh(t.p) with ok: 1, err: "", gen: gen}, ix: dk_noindex(gen), tail: map_new(), chg: map_new(), new: Nil}
+## the table as the head of the index has it, with nothing in the tail yet
+fn dk_from(t: DiskTable, h: DiskIndex) -> DiskTable = let v = dk_empty(t, h.gen) in {v with p: {v.p with off: h.cov, ops: h.ops}, ix: h}
+## t brought to what the file has now, with no lock: a record that is being written is not there yet
+fn dk_view(t: DiskTable, fd: int) =
+    let size = pf_size(fd) in
+    let gen = pf_genof(pf_read(fd, 0, 61)) in
+    let r = dk_readhead(t.p, gen, fd, size) in
+    let h = r.h in
+    let same = gen != "" and gen == t.p.gen and size >= t.p.off and (h.gen == "" or h.fid == t.ix.fid and h.seq == t.ix.seq) in
+    let v = (if same then {t with ok: 1, err: "", chg: map_new(), new: Nil} else if h.gen != "" then dk_from(t, h) else dk_empty(t, "")) in
+    {t: v, size: size, idx: r.i, large: size - v.p.off > 33554432 and size - v.p.off > v.p.off}
+
+## --- the index grows (with the lock) ---------------------------------------------------------------------------------------------------
+fn dk_live(runs, n: int) -> int = match runs
+    Nil        => n
+    Cons(h, t) => dk_live(t, n + h.size)
+fn dk_cap(lv: int) -> int = if lv <= 0 then 32768 else 8 * dk_cap(lv - 1)
+## the newest runs that go into the next one: {into, rest, lv}. Three runs of the first level wait; the fourth takes them all, and each level that
+## gets too large with it
+fn dk_pick(runs, all: bool, fresh: int) =
+    let z = dk_zeroruns(runs) in
+    if not all and z < 3 then {into: Nil, rest: runs, lv: 0} else let s = pf_split(runs, z, Nil) in dk_pickgo(s.a, s.b, 1, all, fresh + dk_rows(s.a, 0))
+fn dk_zeroruns(runs) -> int = match runs
+    Nil        => 0
+    Cons(h, t) => if h.lv == 0 then 1 + dk_zeroruns(t) else 0
+fn dk_rows(runs, n: int) -> int = match runs
+    Nil        => n
+    Cons(h, t) => dk_rows(t, n + h.n)
+fn dk_pickgo(xs, rest, lv: int, all: bool, n: int) = match rest
+    Nil        => {into: pf_rev(xs, Nil), rest: Nil, lv: dk_fit(lv, n)}
+    Cons(h, t) => if all or h.lv <= lv or n > dk_cap(lv) then dk_pickgo(Cons(h, xs), t, (if h.lv > lv then h.lv else lv), all, n + h.n) else {into: pf_rev(xs, Nil), rest: rest, lv: lv}
+fn dk_fit(lv: int, n: int) -> int = if n <= dk_cap(lv) then lv else dk_fit(lv + 1, n)
+fn dk_newfile(path: str) =
+    let i = pf_open(path, 578) in
+    let fid = pf_gen(0, "") in
+    {fd: i, fid: fid, ok: (if i < 0 then 0 else pf_writeonly(i, 0, fid))}
+## a file takes the name of another; a program that reads may hold it open for a moment (Windows)
+fn dk_putname(a: str, b: str, k: int) -> int = if pf_rename(a, b) >= 0 then 1 else if k == 0 then (let z = fs_remove(a) in 0) else let z = os_sleep_ms(5) in dk_putname(a, b, k - 1)
+## what is in the tail goes to the index. When that cannot be, the table is whole all the same: the tail stays in memory
+fn dk_spillnow(t: DiskTable) -> DiskTable =
+    let ix = t.ix in
+    let whole = ix.fid == "" or ix.end > 3 * dk_live(ix.runs, 0) + 16777216 in
+    let i = (if ix.fid == "" then 0 - 1 else pf_open(dk_ipath(t.p), 66)) in
+    let xs = dk_pairs(t.tail) in
+    let m = dk_more(xs, dk_iters(i, ix.runs), 0) in
+    let k = dk_pick(ix.runs, whole, map_size(t.tail)) in
+    let f = (if whole then dk_newfile(dk_ipath(t.p) + ".new") else {fd: i, fid: ix.fid, ok: 1}) in
+    let g = (if m.bad or f.ok != 1 then {w: dk_writer(f.fd, 0), bad: true} else dk_merge(dk_writer(f.fd, if whole then 12288 else ix.end), Cons(dk_step(dk_iterlist(xs)), dk_steps(dk_iters(i, k.into))), dk_none(k.rest))) in
+    let e = (if g.bad then {w: g.w, run: {root: "", n: 0, size: 0, lv: 0}} else dk_finish(g.w, k.lv)) in
+    let nx = {ix with fid: f.fid, gen: t.p.gen, seq: ix.seq + 1, cov: t.p.off, n: ix.n + m.n, ops: t.p.ops, end: e.w.at, runs: (if e.run.n == 0 then k.rest else Cons(e.run, k.rest))} in
+    let s = (if g.bad or e.w.ok != 1 then 0 else dk_savehead(f.fd, nx)) in
+    let z = pf_close(i) + (if whole then (let y = (if s == 1 then pf_flush(f.fd) else 0) in pf_close(f.fd)) else 0) in
+    let r = (if s != 1 then 0 else if whole then dk_putname(dk_ipath(t.p) + ".new", dk_ipath(t.p), 40) else 1) in
+    if r == 1 then {t with ix: nx, tail: map_new()} else if m.bad or g.bad then {t with ix: {ix with gen: ""}} else t
+fn dk_none(xs) -> bool = match xs
+    Nil => true
+    _   => false
+
+## --- the index is made from the table ------------------------------------------------------------------------------------------------------
+fn dk_buildflush(t: DiskTable) -> DiskTable =
+    let first = dk_none(t.ix.runs) in
+    let g = dk_merge(dk_writer(t.bfd, t.ix.end), [dk_step(dk_iterlist(dk_pairs(t.tail)))], first) in
+    let e = dk_finish(g.w, 0) in
+    if e.w.ok != 1 then dk_bad(t, "cannot write " + dk_ipath(t.p)) else {t with tail: map_new(), ix: {t.ix with end: e.w.at, runs: (if e.run.n == 0 then t.ix.runs else Cons(e.run, t.ix.runs))}}
+## the runs, the newest first, sixteen at a time into one, until there is one
+fn dk_buildmerge(t: DiskTable, runs, done, again: bool) =
+    let s = pf_split(runs, 16, Nil) in
+    if dk_none(runs) then
+        (let r = pf_rev(done, Nil) in if again then dk_buildmerge(t, r, Nil, false) else {t: t, runs: r, bad: false})
+    else if dk_none(list_tail(runs)) then
+        dk_buildmerge(t, Nil, Cons(list_head(runs), done), again)
+    else
+        let g = dk_merge(dk_writer(t.bfd, t.ix.end), dk_steps(dk_iters(t.bfd, pf_rev(s.a, Nil))), dk_none(s.b)) in
+        let e = dk_finish(g.w, 0) in
+        if g.bad or e.w.ok != 1 then {t: t, runs: runs, bad: true} else dk_buildmerge({t with ix: {t.ix with end: e.w.at}}, s.b, (if e.run.n == 0 then done else Cons(e.run, done)), true)
+## all: every byte of the table has to be read; without it a last record that was not finished is left out
+fn dk_build(t0: DiskTable, fd: int, size: int, all: bool) =
+    let f = dk_newfile(dk_ipath(t0.p) + ".new") in
+    let l0 = dk_load({dk_empty(t0, "") with bfd: f.fd}, fd, size, 4194304) in
+    let l = (if all and l0.t.ok == 1 and l0.st != 1 then {l0 with t: dk_bad(l0.t, t0.p.path + " is damaged at byte " + str(l0.t.p.off) + " (persist_repair cuts it there)")} else l0) in
+    let u = (if l.t.ok == 1 and map_size(l.t.tail) > 0 then dk_buildflush(l.t) else l.t) in
+    let m = dk_buildmerge(u, u.ix.runs, Nil, false) in
+    let n = dk_rows(m.runs, 0) in
+    let ix = {m.t.ix with fid: f.fid, gen: u.p.gen, seq: 1, cov: u.p.off, n: n, ops: u.p.ops, runs: dk_relevel(m.runs)} in
+    let s = (if f.ok != 1 or u.ok != 1 or m.bad then 0 else dk_savehead(f.fd, ix)) in
+    let y = (if s == 1 then pf_flush(f.fd) else 0) in
+    let z = (if f.fd < 0 then 0 else pf_close(f.fd)) in
+    let r = (if y == 1 then dk_putname(dk_ipath(t0.p) + ".new", dk_ipath(t0.p), 40) else 0) in
+    if u.ok != 1 then {t: {u with bfd: 0 - 1}, st: 1} else if r != 1 then {t: {dk_bad(t0, "cannot write " + dk_ipath(t0.p)) with bfd: 0 - 1}, st: 1} else {t: {u with bfd: 0 - 1, ix: ix, tail: map_new()}, st: l.st}
+fn dk_relevel(runs) = match runs
+    Nil        => Nil
+    Cons(h, t) => Cons({h with lv: dk_fit(1, h.n)}, dk_relevel(t))
+
+## --- the lock, and what is done under it ------------------------------------------------------------------------------------------------------
+fn dk_catch(t0: DiskTable, fd: int) -> DiskTable =
+    let w = dk_view(t0, fd) in
+    let l = (if w.large then dk_build(t0, fd, w.size, false) else dk_load(w.t, fd, w.size, 1048576)) in
+    let v = {l.t with hl: fd, hi: w.idx} in
+    let o = {t0 with hi: w.idx} in
+    if w.size < 0 then
+        dk_bad(o, "cannot read " + t0.p.path)
+    else if v.ok != 1 then
+        dk_bad(o, v.err)
+    else if l.st == 2 then
+        dk_bad(o, t0.p.path + " is damaged at byte " + str(v.p.off) + " (persist_repair cuts it there)")
+    else if v.p.off < w.size and (pf_unsure(t0.p.path) < 0 or pf_cut(fd, v.p.off) != 1) then
+        dk_bad(o, "cannot write " + t0.p.path)
+    else if v.p.off == 0 then
+        (let q = pf_start(v.p, fd) in let y = pf_close(w.idx) in if q.ok != 1 then dk_bad(t0, q.err) else dk_catch(t0, fd))
+    else
+        dk_grow(v, fd)
+## a full tail goes to the index, after what it was read from is on the disk
+fn dk_grow(t: DiskTable, fd: int) -> DiskTable = if map_size(t.tail) < dk_spill() or pf_flush(fd) != 1 then t else dk_spillnow({t with p: {t.p with owed: (if t.p.owed > 0 then 0 else t.p.owed)}})
+fn dk_locked(t: DiskTable, f, after) =
+    let k = pf_lockw(t.p.path) in
+    if k.fd < 0 then
+        dk_bad(t, "cannot write " + t.p.path + ".lock")
+    else
+        let fd = pf_open(t.p.path, 66) in
+        let u = (if fd < 0 then dk_bad(t, "cannot open " + t.p.path) else dk_catch({t with hl: 0 - 1, hi: 0 - 1}, fd)) in
+        let r = (if u.ok != 1 then u else f({u with held: 1, p: {u.p with owed: 0 - k.waited}}, fd)) in
+        let a = pf_close(fd) + pf_close(u.hi) in
+        let s = (if r.ok == 1 then after({r with hl: 0 - 1, hi: 0 - 1}) else r) in
+        let m = (if s.p.owed > 0 then pf_mark(k.fd, s.p.gen, s.p.owed) else 0) in
+        let b = pf_close(k.fd) in
+        let q = (if s.p.owed > 0 then pf_settle({s.p with ok: 1, err: ""}) else {s.p with owed: 0, ok: s.ok, err: s.err}) in
+        dk_rehold({s with hl: t.hl, hi: t.hi, held: 0, chg: map_new(), new: Nil, p: {q with ok: 1, err: ""}, ok: (if s.ok == 1 then q.ok else 0), err: (if s.ok == 1 then q.err else s.err)})
+## a table that is held keeps its files open, or opens the ones that took their place
+fn dk_rehold(t: DiskTable) -> DiskTable =
+    if t.keep == 0 then
+        t
+    else if dk_ours(t, t.hl, t.hi) then
+        t
+    else
+        let z = pf_close(t.hl) + pf_close(t.hi) in
+        {t with hl: pf_open(t.p.path, 0), hi: (if t.ix.fid == "" then 0 - 1 else pf_open(dk_ipath(t.p), 0))}
+fn dk_ours(t: DiskTable, a: int, b: int) -> bool = a >= 0 and pf_genof(pf_read(a, 0, 61)) == t.p.gen and (t.ix.fid == "" or b >= 0 and pf_read(b, 0, 16) == t.ix.fid)
+fn disktable_hold(t: DiskTable) -> DiskTable = if dk_opened(t) then dk_rehold({t with keep: 1}) else t
+fn disktable_release(t: DiskTable) -> DiskTable = let z = (if t.keep == 1 then pf_close(t.hl) + pf_close(t.hi) else 0) in {t with keep: 0, hl: 0 - 1, hi: 0 - 1}
+fn dk_tidy(t: DiskTable) -> DiskTable = if t.p.ops > 1000 + 4 * t.ix.n + 4 * map_size(t.tail) then (let c = dk_rewrite(t) in if c.ok == 1 then c else t) else t
+
+fn disktable_open(path: str, schema: [PersistColumn], keys: int) -> DiskTable =
+    let e = pf_badcols(schema, map_new())
+    let p = pf_none(path, schema, keys, "")
+    let t = {ok: 0, err: "", p: p, ix: dk_noindex(""), tail: map_new(), chg: map_new(), new: Nil, held: 0, bfd: 0 - 1, hl: 0 - 1, hi: 0 - 1, keep: 0}
+    if e != "" then
+        dk_bad(t, e)
+    else if keys < 1 or keys > pf_len(schema, 0) then
+        dk_bad(t, "the key is at least one column, and columns of the table")
+    else
+        dk_locked(t, fn(u, fd) => u, fn(u) => u)
+fn dk_opened(t: DiskTable) -> bool = t.p.gen != ""
+fn dk_notopen(t: DiskTable) -> DiskTable = dk_bad(t, if t.err == "" then "the table is not open" else t.err)
+## what is new, read without a lock; with the lock when there is an index to make
+fn disktable_refresh(t: DiskTable) -> DiskTable =
+    if not dk_opened(t) or t.held == 1 then
+        t
+    else
+        let fd = pf_open(t.p.path, 0) in
+        let v = (if fd < 0 then dk_bad(t, "cannot open " + t.p.path) else dk_look(t, fd)) in
+        let z = pf_close(fd) in
+        if v.ok == 1 and v.p.gen != "" and map_size(v.tail) < 2 * dk_spill() then dk_rehold(v) else dk_locked(t, fn(u, f) => u, fn(u) => u)
+fn dk_look(t: DiskTable, fd: int) -> DiskTable = let w = dk_view(t, fd) in let z = pf_close(w.idx) in if w.large or w.size < 0 then dk_bad(t, "") else let l = dk_load(w.t, fd, w.size, 1048576) in if l.st == 2 then dk_bad(t, "") else l.t
+
+## --- a row by its key --------------------------------------------------------------------------------------------------------------------------
+## the files as t knows them: {log, idx, ok}; ok 0 when they were written again since
+fn dk_files(t: DiskTable) =
+    if t.hl >= 0 and dk_ours(t, t.hl, t.hi) then
+        {log: t.hl, idx: t.hi, ok: true, mine: 0}
+    else
+        let a = pf_open(t.p.path, 0) in
+        let b = (if t.ix.fid == "" then 0 - 1 else pf_open(dk_ipath(t.p), 0)) in
+        {log: a, idx: b, ok: dk_ours(t, a, b), mine: 1}
+fn dk_close(f) = if f.mine == 1 then pf_close(f.log) + pf_close(f.idx) else 0
+fn dk_rowof(t: DiskTable, s: str) = (pf_cellsat(s, 0, pf_len(t.p.cols, 0), Nil)).xs
+## where k is: a place, dk_gone or "" when it is not there; "!" when the index cannot be read
+fn dk_where(runs, fd: int, k: str) -> str = match runs
+    Nil        => ""
+    Cons(h, t) => let it = dk_fwd(dk_iter(fd, h.root), k) in if it.bad == 1 then "!" else if it.on == 1 and it.k == k then it.p else dk_where(t, fd, k)
+## {st, row}: st 1 there, 0 not, 2 the files are not the ones of t
+fn dk_look1(t: DiskTable, k: str) =
+    let f = dk_files(t) in
+    let p = (if not f.ok then "!" else if map_has(t.tail, k) == 1 then map_get(t.tail, k) else dk_where(t.ix.runs, f.idx, k)) in
+    let s = (if p == "!" or p == "" or p == dk_gone() then "" else dk_at(f.log, p)) in
+    let z = dk_close(f) in
+    if p == "" or p == dk_gone() then {st: 0, row: Nil} else if s == "" then {st: 2, row: Nil} else {st: 1, row: dk_rowof(t, s)}
+## the table again, for a t whose files are gone: as it is now; or its index made again when that does not do
+fn dk_again(t: DiskTable, build: bool) -> DiskTable =
+    if not build and t.held == 0 then
+        disktable_refresh(t)
+    else if t.held == 1 then
+        dk_heldagain(t, build)
+    else
+        dk_locked(t, fn(u, fd) => (dk_build(u, fd, pf_size(fd), true)).t, fn(u) => u)
+fn dk_heldagain(t: DiskTable, build: bool) -> DiskTable =
+    let fd = pf_open(t.p.path, 66) in
+    let v = (if fd < 0 then t else if build then (dk_build(t, fd, pf_size(fd), true)).t else dk_look(t, fd)) in
+    let z = pf_close(fd) in
+    v
+fn dk_try(t: DiskTable, k: str, left: int) = let r = dk_look1(t, k) in if r.st != 2 then {ok: r.st, row: r.row, err: ""} else if left == 0 then {ok: 0, row: Nil, err: t.p.path + " cannot be read, or the row of this key is damaged in it"} else let v = dk_again(t, left == 1) in if v.ok != 1 then {ok: 0, row: Nil, err: v.err} else dk_try(v, k, left - 1)
+fn disktable_get(t: DiskTable, key: [str]) =
+    let k = pf_key(t.p, key)
+    let c = dk_key(k.xs, t.p.cols, t.p.keys)
+    if not dk_opened(t) then
+        {ok: 0, row: Nil, err: (dk_notopen(t)).err}
+    else if k.ok != 1 then
+        {ok: 0, row: Nil, err: k.err}
+    else if map_has(t.chg, c) == 1 then
+        let s = map_get(t.chg, c)
+        if s == "" then {ok: 0, row: Nil, err: ""} else {ok: 1, row: dk_rowof(t, s), err: ""}
+    else
+        dk_try(t, c, 2)
+
+## --- rows in order ----------------------------------------------------------------------------------------------------------------------------------
+## the rows changed in this change stand in the walk with their text and not a place: "=" and the cells
+fn dk_chgpairs(t: DiskTable) = dk_pairs(map_fold(t.chg, map_new(), fn(m, k, v) => map_put(m, k, if v == "" then dk_gone() else "=" + v)))
+fn dk_gather(its, n: int, acc) = let m = dk_least(its, 0, "", "") in if m.on == 0 or n == 0 then {xs: pf_rev(acc, Nil), bad: dk_anybad(its)} else if m.p == dk_gone() then dk_gather(dk_pass(its, m.k), n, acc) else dk_gather(dk_pass(its, m.k), n - 1, Cons({k: m.k, p: m.p}, acc))
+fn dk_fetch(t: DiskTable, fd: int, xs, acc) = match xs
+    Nil        => {st: 1, rows: pf_rev(acc, Nil)}
+    Cons(h, r) => let s = (if at(h.p, 0) == "=" and count(h.p) != 26 then slice(h.p, 1, count(h.p)) else dk_at(fd, h.p)) in if s == "" then {st: 2, rows: Nil} else dk_fetch(t, fd, r, Cons(dk_rowof(t, s), acc))
+fn dk_page1(t: DiskTable, k: str, n: int) =
+    let f = dk_files(t) in
+    let its = (if f.ok then Cons(dk_iterlist(dk_chgpairs(t)), Cons(dk_iterlist(dk_pairs(t.tail)), dk_iters(f.idx, t.ix.runs))) else Nil) in
+    let g = dk_gather(dk_fwds(its, k), n, Nil) in
+    let r = (if not f.ok or g.bad then {st: 2, rows: Nil} else dk_fetch(t, f.log, g.xs, Nil)) in
+    let z = dk_close(f) in
+    r
+fn dk_page(t: DiskTable, k: str, n: int, left: int) = let r = dk_page1(t, k, n) in if r.st == 1 then {ok: 1, rows: r.rows, err: ""} else if left == 0 then {ok: 0, rows: Nil, err: t.p.path + " cannot be read, or a row in it is damaged"} else let v = dk_again(t, left == 1) in if v.ok != 1 then {ok: 0, rows: Nil, err: v.err} else dk_page({v with chg: t.chg}, k, n, left - 1)
+fn disktable_from(t: DiskTable, key: [str], n: int) =
+    let m = pf_len(key, 0)
+    let k = pf_row(key, pf_take(t.p.cols, if m < t.p.keys then m else t.p.keys), Nil)
+    if not dk_opened(t) then
+        {ok: 0, rows: Nil, err: (dk_notopen(t)).err}
+    else if k.ok != 1 then
+        {ok: 0, rows: Nil, err: "the key: " + k.err}
+    else
+        dk_page(t, dk_key(k.xs, t.p.cols, t.p.keys), n, 2)
+fn disktable_next(t: DiskTable, key: [str], n: int) =
+    let k = pf_key(t.p, key)
+    if dk_none(key) then
+        disktable_from(t, key, n)
+    else if not dk_opened(t) then
+        {ok: 0, rows: Nil, err: (dk_notopen(t)).err}
+    else if k.ok != 1 then
+        {ok: 0, rows: Nil, err: k.err}
+    else
+        dk_page(t, dk_key(k.xs, t.p.cols, t.p.keys) + chr(0), n, 2)
+fn dk_fold(rows, st, f, last) = match rows
+    Nil        => {st: st, last: last}
+    Cons(h, t) => dk_fold(t, f(st, h), f, h)
+fn dk_eachgo(t: DiskTable, key, st, f) = let r = disktable_next(t, key, 2000) in if r.ok != 1 or dk_none(r.rows) then {ok: r.ok, st: st, err: r.err} else let g = dk_fold(r.rows, st, f, Nil) in dk_eachgo(t, pf_take(g.last, t.p.keys), g.st, f)
+fn disktable_each(t: DiskTable, st, f) = dk_eachgo(t, Nil, st, f)
+fn disktable_count(t: DiskTable) -> int = dk_count(t, 2)
+fn dk_count(t: DiskTable, left: int) -> int =
+    if map_size(t.tail) == 0 and map_size(t.chg) == 0 then
+        t.ix.n
+    else
+        let f = dk_files(t)
+        let over = map_fold(t.chg, t.tail, fn(m, k, v) => map_put(m, k, if v == "" then dk_gone() else "="))
+        let m = if f.ok then dk_more(dk_pairs(over), dk_iters(f.idx, t.ix.runs), t.ix.n) else {n: 0, bad: true}
+        let z = dk_close(f)
+        if not m.bad or left == 0 then m.n else dk_count({dk_again(t, left == 1) with chg: t.chg}, left - 1)
+
+## --- changes ------------------------------------------------------------------------------------------------------------------------------------------
+fn disktable_refuse(d: DiskTable, why: str) -> DiskTable = if d.ok != 1 then d else dk_bad(d, why)
+fn disktable_put(d: DiskTable, row: [str]) -> DiskTable =
+    let r = pf_row(row, d.p.cols, Nil)
+    if d.ok != 1 then
+        d
+    else if r.ok != 1 then
+        dk_bad(d, r.err)
+    else
+        let c = pf_cells(r.xs)
+        {d with new: Cons("P" + c, d.new), chg: map_put(d.chg, dk_key(r.xs, d.p.cols, d.p.keys), c)}
+fn disktable_del(d: DiskTable, key: [str]) -> DiskTable =
+    let k = pf_key(d.p, key)
+    if d.ok != 1 then
+        d
+    else if k.ok != 1 then
+        dk_bad(d, k.err)
+    else
+        let g = disktable_get(d, key)
+        if g.err != "" then dk_bad(d, g.err) else if g.ok == 0 then d else {d with new: Cons("D" + pf_cells(k.xs), d.new), chg: map_put(d.chg, dk_key(k.xs, d.p.cols, d.p.keys), "")}
+fn dk_commit(t: DiskTable, d: DiskTable, fd: int) -> DiskTable =
+    let c = pf_joined(pf_rev(d.new, Nil), pf_len(d.new, 0)) in
+    if d.ok != 1 then
+        {t with ok: 0, err: d.err}
+    else if c == "" then
+        t
+    else if count(c) > pf_maxlen() then
+        {t with ok: 0, err: "a change of more than 1 GiB"}
+    else
+        let off = t.p.off in
+        let r = pf_record(off, c) in
+        if (if t.p.owed < 0 then pf_writeonly(fd, off, r) else pf_write(fd, off, r)) != 1 then
+            (let z = pf_cut(fd, off) in {t with ok: 0, err: "cannot write " + t.p.path})
+        else
+            let v = dk_ops(t, c, 0, off + pf_headlen()) in
+            dk_grow({v with p: {v.p with off: off + count(r), owed: (if t.p.owed < 0 then off + count(r) else 0)}, ix: {v.ix with at: off, last: slice(r, 0, pf_headlen())}}, fd)
+fn disktable_change(t: DiskTable, body) -> DiskTable = if not dk_opened(t) then dk_notopen(t) else dk_locked(t, fn(u, fd) => dk_commit(u, body(u), fd), fn(u) => dk_tidy(u))
+fn disktable_set(t: DiskTable, row: [str]) -> DiskTable = disktable_change(t, fn(d) => disktable_put(d, row))
+fn disktable_remove(t: DiskTable, key: [str]) -> DiskTable = disktable_change(t, fn(d) => disktable_del(d, key))
+
+## --- the files written again ------------------------------------------------------------------------------------------------------------------------------
+type DiskCopy = {t: DiskTable, fd: int, off: int, xs: [str], n: int, sz: int, ks: [DiskPair], w: DiskWriter, at: int, last: str, ok: int}
+## one record of the new file, and the pairs of its rows
+fn dk_copyout(c: DiskCopy) -> DiskCopy =
+    if c.n == 0 then
+        c
+    else
+        let r = pf_record(c.off, pf_joined(pf_rev(c.xs, Nil), c.n)) in
+        let ok = pf_writeonly(c.fd, c.off, r) in
+        {c with off: c.off + count(r), xs: Nil, n: 0, sz: 0, ks: Nil, w: dk_addall(c.w, pf_rev(c.ks, Nil)), at: c.off, last: slice(r, 0, pf_headlen()), ok: (if ok == 1 then c.ok else 0)}
+fn dk_addall(w: DiskWriter, ks) -> DiskWriter = match ks
+    Nil        => w
+    Cons(h, t) => dk_addall(dk_add(w, 0, h.k, h.p), t)
+fn dk_copy(c: DiskCopy, log: int, its) =
+    let m = dk_least(its, 0, "", "") in
+    if c.ok != 1 or m.on == 0 then
+        (let d = dk_copyout(c) in {d with ok: (if dk_anybad(its) then 0 else d.ok)})
+    else if m.p == dk_gone() then
+        dk_copy(c, log, dk_pass(its, m.k))
+    else
+        let s = dk_at(log, m.p) in
+        let e = {c with xs: Cons("P" + s, c.xs), n: c.n + 1, sz: c.sz + count(s) + 1, ks: Cons({k: m.k, p: dk_place(c.off + pf_headlen() + c.sz + 1, s)}, c.ks), ok: (if s == "" then 0 else c.ok)} in
+        dk_copy((if e.sz >= 4194304 then dk_copyout(e) else e), log, dk_pass(its, m.k))
+fn dk_rewrite(t: DiskTable) -> DiskTable =
+    let f = dk_files(t) in
+    let tmp = t.p.path + ".new" in
+    let itmp = dk_ipath(t.p) + ".new" in
+    let g = pf_gen(0, "") in
+    let a = pf_record(0, pf_first(t.p, g)) in
+    let fd = pf_open(tmp, 578) in
+    let i = dk_newfile(itmp) in
+    let ok = (if f.ok and fd >= 0 and i.ok == 1 then pf_writeonly(fd, 0, a) else 0) in
+    let its = (if f.ok then Cons(dk_step(dk_iterlist(dk_pairs(t.tail))), dk_steps(dk_iters(f.idx, t.ix.runs))) else Nil) in
+    let c = dk_copy({t: t, fd: fd, off: count(a), xs: Nil, n: 0, sz: 0, ks: Nil, w: dk_writer(i.fd, 12288), at: 0, last: slice(a, 0, pf_headlen()), ok: ok}, f.log, its) in
+    let e = dk_finish(c.w, 1) in
+    let n = e.run.n in
+    let ix = {fid: i.fid, gen: g, seq: 1, cov: c.off, at: c.at, last: c.last, n: n, ops: n, end: e.w.at, runs: (if n == 0 then Nil else [{e.run with lv: dk_fit(1, n)}])} in
+    let s = (if c.ok != 1 or e.w.ok != 1 then 0 else if pf_flush(fd) != 1 then 0 else if dk_savehead(i.fd, ix) != 1 then 0 else pf_flush(i.fd)) in
+    let z = (if fd < 0 then 0 else pf_close(fd)) + (if i.fd < 0 then 0 else pf_close(i.fd)) + dk_close(f) in
+    let r = (if s != 1 then 0 else dk_putname(tmp, t.p.path, 40)) in
+    if r != 1 then
+        (let x = fs_remove(tmp) + fs_remove(itmp) in {t with ok: 0, err: "cannot write " + t.p.path + " again"})
+    else
+        let x = dk_putname(itmp, dk_ipath(t.p), 40) + pf_flushdir(t.p.path) in
+        let v = dk_from(t, ix) in
+        {v with held: t.held}
+fn disktable_compact(t: DiskTable) -> DiskTable = if not dk_opened(t) then dk_notopen(t) else dk_locked(t, fn(u, fd) => u, fn(u) => dk_rewrite(u))

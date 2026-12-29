@@ -6,6 +6,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## 2026.52.9
 
+- A comparison of decimals with zero was wrong in a program that uses std/decimal, std/table, std/persist or std/query: `0.00 < 0.05` was false there. It is right now; a filter, `money_cmp` and an order of rows that had a zero in them can answer otherwise than before.
 - [W0023] is new: a decimal written with 16 digits or more in a product (`x * 0.7071067811865476`). A warning: past 18 digits such a product stops the program, as before.
 - `lume check` tells errors of names and of types in one answer. It told the ones of names first, and the ones of types when those were gone.
 - A function of the program or of the library with no result type written, whose body always gives a text or always gives a number, has that type for who calls it: `half(str_trim(s))` with `half(n: int)` is refused with `[T2001]`. It compiled, and stopped at run time. A function that gives 0 or 1 as an answer yes / no keeps both uses.

@@ -26,7 +26,8 @@
 ## The file is a list of records, one for each change: the length, a hash of the header, a hash of the content and the
 ## content, flushed to the disk before the function returns. A record the machine did not finish writing (power, kill) is
 ## the last one, and is cut when the file is opened. A bad record with others after it is damage of the disk or of another
-## program: the file is then refused, with the place, until persist_repair. PATH.lock is what programs wait on; the files
+## program: the file is then refused, with the place, until persist_repair. PATH.lock is what programs wait on, and PATH.sync
+## what those that write at the same time share the confirmation of the disk with; the files
 ## are readable by their owner only.
 ##
 ## The rows are in memory: a table is as large as memory allows, and opening it reads the whole file.
@@ -34,7 +35,7 @@ use table
 use decimal
 use map
 ## the table persist_table opens and every change answers, and a row of it: the texts of its columns, in their order
-type PersistTable = {ok: int, err: str, path: str, cols: [PersistColumn], keys: int, rows: map[str, [str]], off: int, gen: str, ops: int, new: [str]}
+type PersistTable = {ok: int, err: str, path: str, cols: [PersistColumn], keys: int, rows: map[str, [str]], off: int, gen: str, ops: int, new: [str], owed: int}
 type PersistColumn = {name: str, type: str}
 use fs_sha256_file
 
@@ -45,6 +46,11 @@ fn pf_close(fd) = if fd < 0 then 0 else (unsafe sys_call(3, fd, 0, 0, 0, 0))
 ## waits until no other program holds the lock of this table; -1 when its file cannot be made
 fn pf_lock(path) = let fd = pf_open(path + ".lock", 66) in if fd < 0 then fd else pf_lockgo(fd)
 fn pf_lockgo(fd) = let r = (unsafe sys_call(73, fd, 2, 0, 0, 0)) in if r == 0 - 4 then pf_lockgo(fd) else if r < 0 then (let z = pf_close(fd) in r) else fd
+## the lock, and whether another program had it: who waited shares the flush with the others who wait (pf_settle)
+fn pf_lockw(path) =
+    let fd = pf_open(path + ".lock", 66)
+    let r = if fd < 0 then fd else (unsafe sys_call(73, fd, 6, 0, 0, 0))
+    if fd < 0 or r >= 0 then {fd: fd, waited: 0} else {fd: pf_lockgo(fd), waited: 1}
 fn pf_size(fd) = (unsafe sys_call(8, fd, 0, 2, 0, 0))
 ## a range that is not in the buffer is not read into or written from
 fn pf_readgo(fd, b, at0, n) = if at0 >= n or at0 < 0 or n > buf_len(b) then at0 else let r = (unsafe sys_call(0, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_readgo(fd, b, at0, n) else if r <= 0 then at0 else pf_readgo(fd, b, at0 + r, n)
@@ -53,18 +59,46 @@ fn pf_read(fd, from, n) = if n <= 0 then "" else let s = (unsafe sys_call(8, fd,
 fn pf_writego(fd, b, at0, n) = if at0 >= n then 1 else if at0 < 0 or n > buf_len(b) then 0 else let r = (unsafe sys_call(1, fd, buf_addr(b) + at0, n - at0, 0, 0)) in if r == 0 - 4 then pf_writego(fd, b, at0, n) else if r <= 0 then 0 else pf_writego(fd, b, at0 + r, n)
 ## on macOS fsync leaves the data in the cache of the disk; fcntl F_FULLFSYNC asks the disk to write it
 fn pf_flush(fd) = if os_platform() == "macos" and (unsafe sys_call(33554524, fd, 51, 0, 0, 0)) >= 0 then 1 else if (unsafe sys_call(74, fd, 0, 0, 0, 0)) >= 0 then 1 else 0
-fn pf_write(fd, from, data) = let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then 0 else let b = buf_from_str(data) in if pf_writego(fd, b, 0, count(data)) != 1 then 0 else pf_flush(fd)
+fn pf_write(fd, from, data) = if pf_writeonly(fd, from, data) != 1 then 0 else pf_flush(fd)
+fn pf_writeonly(fd, from, data) = let s = (unsafe sys_call(8, fd, from, 0, 0, 0)) in if s != from then 0 else let b = buf_from_str(data) in pf_writego(fd, b, 0, count(data))
 fn pf_cut(fd, size) = let r = (unsafe sys_call(77, fd, size, 0, 0, 0)) in let f = pf_flush(fd) in if r >= 0 then 1 else 0
 fn pf_dir(p, i) = if i < 0 then "." else if at(p, i) == "/" or at(p, i) == "\\" then (if i == 0 then "/" else slice(p, 0, i)) else pf_dir(p, i - 1)
 ## the name of a new file is in its folder only after the folder is flushed (Windows does that with the file)
 fn pf_flushdir(path) = if os_platform() == "windows" then 1 else let fd = pf_open(pf_dir(path, count(path) - 1), 0) in if fd < 0 then 0 else let r = pf_flush(fd) in let z = pf_close(fd) in r
-fn pf_rename(a, b) = let x = pf_cz(a) in let y = pf_cz(b) in (unsafe sys_call(82, buf_addr(x), buf_addr(y), 0, 0, 0))
+## A file takes the name of another. On Windows MoveFileEx refuses while a program has the other one open, even to read; the second way, the rename of
+## POSIX (Windows 10 1607 and later, NTFS and ReFS), leaves the old file to who has it open, as on Linux and macOS.
+fn pf_rename(a, b) = let x = pf_cz(a) in let y = pf_cz(b) in let r = (unsafe sys_call(82, buf_addr(x), buf_addr(y), 0, 0, 0)) in if r >= 0 or os_platform() != "windows" then r else pf_renamew(a, b)
+fn pf_winfn(name) = let d = pf_cz("kernel32.dll") in let n = pf_cz(name) in (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0))
+fn pf_put64(b, o, v, i) = if i >= 8 then b else pf_put64(buf_set(b, o + i, bit_and(bit_shr(v, 8 * i), 255)), o, v, i + 1)
+fn pf_words(b, xs, o) = match xs
+    Nil        => b
+    Cons(h, t) => pf_words(pf_put64(b, o, h, 0), t, o + 8)
+fn pf_wincall(name, xs) = let f = pf_winfn(name) in if f <= 0 then 0 else let n = pf_len(xs, 0) in let a = pf_words(buf_new(8 * n + 8), xs, 0) in (unsafe sys_call(1011, f, buf_addr(a), n, 0, 0))
+## the text as UTF-16: {b, n}, n units and a 0 after them
+fn pf_wide(s) =
+    let c = pf_cz(s)
+    let b = buf_new(2 * count(s) + 8)
+    let n = bit_and(pf_wincall("MultiByteToWideChar", [65001, 0, (unsafe buf_addr(c)), 0 - 1, (unsafe buf_addr(b)), count(s) + 2]), 4294967295)
+    {b: b, n: (if n > 0 then n - 1 else 0), src: c}
+fn pf_renamew(a, b) =
+    let x = pf_wide(a)
+    let y = pf_wide(b)
+    let h = pf_wincall("CreateFileW", [(unsafe buf_addr(x.b)), 65536, 7, 0, 3, 128, 0])
+    # FILE_RENAME_INFO: flags (replace, POSIX), no folder, the length in bytes, the name
+    let i = pf_put64(pf_put64(pf_put64(buf_new(24 + 2 * y.n + 2), 0, 3, 0), 8, 0, 0), 16, 2 * y.n, 0)
+    let j = buf_copy(i, 20, y.b, 0, 2 * y.n)
+    if x.n == 0 or y.n == 0 or h == 0 - 1 or h == 0 then
+        0 - 1
+    else
+        let r = bit_and(pf_wincall("SetFileInformationByHandle", [h, 22, (unsafe buf_addr(i)), buf_len(i)]), 4294967295)
+        let z = pf_wincall("CloseHandle", [h])
+        if r != 0 then 0 else 0 - 1
 
 ## --- records ------------------------------------------------------------------------------------------------------------
 fn pf_hexd(v) = at("0123456789abcdef", v)
 fn pf_hex(v, n) = if n == 0 then "" else pf_hex(v / 16, n - 1) + pf_hexd(v % 16)
 fn pf_unhex(s, i, n, acc) = if n == 0 then acc else let c = ord_at(s, i) in let v = (if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else 0 - 1) in if v < 0 then 0 - 1 else pf_unhex(s, i + 1, n - 1, acc * 16 + v)
-fn pf_hash(s) = slice(lc_sha256(s), 0, 16)
+fn pf_hash(s) = lc_sha256_16(s)
 ## LPT1, 8 digits of length, 16 of the hash of the header with its place, 16 of the hash of the content with its place
 fn pf_headlen() = 44
 fn pf_maxlen() = 1073741824
@@ -129,8 +163,9 @@ fn pf_key(t, cells) = let r = pf_row(cells, pf_take(t.cols, t.keys), Nil) in {r 
 
 ## --- the table ---------------------------------------------------------------------------------------------------------------
 ## off: how much of the file is in `rows`; gen: the name this writing of the file has (another one after persist_compact);
-## ops: the rows written and removed in the file; new: the content of the change being made
-fn pf_none(path, cols, keys, err) = {ok: 0, err: err, path: path, cols: cols, keys: keys, rows: map_new(), off: 0, gen: "", ops: 0, new: Nil}
+## ops: the rows written and removed in the file; new: the content of the change being made; owed: the end of a record that is in the file and
+## that the disk has not confirmed yet (pf_settle), 0 for none; while the lock is held, -1 says that this program had to wait for it
+fn pf_none(path, cols, keys, err) = {ok: 0, err: err, path: path, cols: cols, keys: keys, rows: map_new(), off: 0, gen: "", ops: 0, new: Nil, owed: 0}
 fn pf_bad(t, err) = {t with ok: 0, err: err, new: Nil}
 fn pf_fresh(t) = {t with rows: map_new(), off: 0, gen: "", ops: 0}
 fn pf_apply(t, s, i) =
@@ -170,7 +205,7 @@ fn pf_catch(t0, fd) =
         pf_bad(t0, t0.path + ": " + l.t.err)
     else if l.st == 2 then
         pf_bad(t0, t0.path + " is damaged at byte " + str(l.t.off) + " (persist_repair cuts it there)")
-    else if l.t.off < size and pf_cut(fd, l.t.off) != 1 then
+    else if l.t.off < size and (pf_unsure(t0.path) < 0 or pf_cut(fd, l.t.off) != 1) then
         pf_bad(t0, "cannot write " + t0.path)
     else if l.t.off == 0 then
         pf_start(l.t, fd)
@@ -181,16 +216,46 @@ fn pf_start(t, fd) = let g = pf_gen(0, "") in let r = pf_record(0, pf_first(t, g
 ## file to another one
 fn pf_locked(t, f) = pf_lockedas(t, f, fn(u) => pf_tidy(u))
 fn pf_lockedas(t, f, after) =
-    let l = pf_lock(t.path) in
+    let k = pf_lockw(t.path) in
+    let l = k.fd in
     if l < 0 then
         pf_bad(t, "cannot write " + t.path + ".lock")
     else
         let fd = pf_open(t.path, 66) in
-        let r = (if fd < 0 then pf_bad(t, "cannot open " + t.path) else let u = pf_catch(t, fd) in if u.ok != 1 then u else f(u, fd)) in
+        let r = (if fd < 0 then pf_bad(t, "cannot open " + t.path) else let u = pf_catch(t, fd) in if u.ok != 1 then u else f({u with owed: 0 - k.waited}, fd)) in
         let a = pf_close(fd) in
         let s = (if r.ok == 1 then after(r) else r) in
+        let m = (if s.owed > 0 then pf_mark(l, s.gen, s.owed) else 0) in
         let b = pf_close(l) in
-        s
+        if s.owed > 0 then pf_settle(s) else {s with owed: 0}
+## Programs that write at the same time share a flush. Each one writes its record with the lock held and leaves in PATH.lock how far the whole records go;
+## it lets the lock go, and waits its turn on PATH.sync, which says how far the disk has confirmed. Who finds its own record already there is done:
+## another program confirmed it together with its own. Nobody answers before its record is on the disk. The two marks are a hint with a hash: after a
+## file was cut they are made blank (pf_unsure), and one that cannot be read counts as nothing.
+fn pf_mark(fd, gen, off) = let c = gen + pf_hex(off, 15) in pf_writeonly(fd, 0, c + pf_hash(c))
+fn pf_marked(fd, gen) = let s = pf_read(fd, 0, 47) in if count(s) != 47 or slice(s, 0, 16) != gen or pf_hash(slice(s, 0, 31)) != slice(s, 31, 47) then 0 else pf_unhex(s, 16, 15, 0)
+fn pf_unsure(path) = let fd = (if fs_path_exists(path + ".sync") == 1 then pf_open(path + ".sync", 66) else 0 - 1) in if fd < 0 then 0 else let w = pf_writeonly(fd, 0, chr(48)) in let z = pf_close(fd) in w - 1
+fn pf_settle(t) =
+    let q = pf_open(t.path + ".sync", 66)
+    let y = if q < 0 then q else pf_lockgo(q)
+    let had = if y < 0 then 0 else pf_marked(y, t.gen)
+    let ok = if had >= t.owed then 1 else pf_settle1(t, y)
+    let z = if y < 0 then 0 else pf_close(y)
+    if ok == 1 then {t with owed: 0} else {t with owed: 0, ok: 0, err: "the disk did not confirm the change in " + t.path + ": it is in the file, and may be lost if the machine stops now"}
+fn pf_settle1(t, y) =
+    let l = pf_open(t.path + ".lock", 66)
+    let m = if l < 0 then 0 else pf_marked(l, t.gen)
+    let z = pf_close(l)
+    let fd = pf_open(t.path, 66)
+    # another name in the file: it was written again since, whole and confirmed, with this change in it
+    let same = fd >= 0 and pf_genof(pf_read(fd, 0, 61)) == t.gen
+    let r = if fd < 0 then 0 else if same then pf_flush(fd) else 1
+    let c = pf_close(fd)
+    if r == 1 and same and y >= 0 then
+        let w = pf_mark(y, t.gen, if m > t.owed then m else t.owed)
+        r
+    else
+        r
 fn pf_badcols(cols, seen) = match cols
     Nil        => ""
     Cons(h, t) => if h.name == "" or map_has(seen, h.name) == 1 then "two columns '" + h.name + "', or one without a name" else if h.type != "str" and h.type != "int" and h.type != "decimal" then "the column " + h.name + " has the type " + h.type + " (there are str, int and decimal)" else pf_badcols(t, map_put(seen, h.name, 1))
@@ -243,10 +308,10 @@ fn pf_commit(t, d, fd) =
         {t with ok: 0, err: "a change of more than 1 GiB"}
     else
         let r = pf_record(t.off, c) in
-        if pf_write(fd, t.off, r) != 1 then
+        if (if t.owed < 0 then pf_writeonly(fd, t.off, r) else pf_write(fd, t.off, r)) != 1 then
             (let z = pf_cut(fd, t.off) in {t with ok: 0, err: "cannot write " + t.path})
         else
-            {d with new: Nil, off: t.off + count(r)}
+            {d with new: Nil, off: t.off + count(r), owed: (if t.owed < 0 then t.off + count(r) else 0)}
 fn persist_change(t, body) = if not pf_opened(t) then pf_bad(t, if t.err == "" then "the table is not open" else t.err) else pf_locked(t, fn(u, fd) => pf_commit(u, body(u), fd))
 fn persist_set(t, row) = persist_change(t, fn(d) => persist_put(d, row))
 fn persist_remove(t, key) = persist_change(t, fn(d) => persist_del(d, key))
@@ -268,7 +333,7 @@ fn pf_before(a, b, cols, n) = match cols
         else if c.type == "int" then
             (if toint(x) < toint(y) then 1 else 0)
         else if c.type == "decimal" then
-            (if decimal_compare(decimal_parse(x), decimal_parse(y)) <= 0 then 1 else 0)
+            (let o = decimal_compare(decimal_parse(x), decimal_parse(y)) in if o == 0 then pf_before(list_tail(a), list_tail(b), t, n - 1) else if o < 0 then 1 else 0)
         else
             pf_textless(x, y, 0)
 fn pf_merge(a, b, t, acc) = match a
@@ -307,7 +372,7 @@ fn pf_rewrite(t) =
     else if pf_rename(tmp, t.path) < 0 then
         (let x = fs_remove(tmp) in {t with ok: 0, err: "cannot put " + tmp + " in the place of " + t.path})
     else
-        let x = pf_flushdir(t.path) in {t with gen: g, off: count(r), ops: n}
+        let x = pf_flushdir(t.path) in {t with gen: g, off: count(r), ops: n, owed: 0}
 fn persist_compact(t) = if pf_opened(t) then pf_lockedas(t, fn(u, fd) => u, fn(u) => pf_rewrite(u)) else pf_bad(t, if t.err == "" then "the table is not open" else t.err)
 fn pf_good(s, i) = if i >= count(s) then i else let r = pf_rec(s, i, 0) in if r.st != 1 then i else pf_good(s, r.to)
 fn persist_repair(path) =
@@ -319,6 +384,6 @@ fn persist_repair(path) =
         let k = pf_good(s, 0) in
         let w = (if k == count(s) then 1 else fs_write_private(path + ".damaged", s)) in
         let fd = (if w < 0 or k == count(s) then 0 - 1 else pf_open(path, 66)) in
-        let c = (if k == count(s) then 1 else if fd < 0 then 0 else pf_cut(fd, k)) in
+        let c = (if k == count(s) then 1 else if fd < 0 or pf_unsure(path) < 0 then 0 else pf_cut(fd, k)) in
         let z = pf_close(fd) + pf_close(l) in
         {ok: c, kept: k, lost: count(s) - k, err: (if c == 1 then "" else "cannot write " + path)}
