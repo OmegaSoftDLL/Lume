@@ -10,6 +10,7 @@ is written for it (ledger 885 to 891), how the parts fit, and what each one does
 | Take its place: a function of another language is replaced by one in Lume while the system lives | `graft` of `std/membrane`; `lume morph` translates the function |
 | Many cells: parts that share no memory, take messages and may end without taking the others with them | `std/cells` |
 | A cell in another place: a process, a box the system enforces, another machine, a WebAssembly plugin | `std/cells`, `std/confine`, `std/cellnet`, `std/cellplug` |
+| A cell that goes on from its state when its machine is gone | `tablenet_cell` of `std/tablenet`: the state is in a table that another machine keeps |
 | A cell that changes while it lives | `cells_replace` |
 
 ## Understand: `lume adapt THING`
