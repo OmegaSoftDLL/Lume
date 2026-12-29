@@ -30,6 +30,15 @@
 use pgsql
 use sysinfo
 
+@shape type MigrationText = {name: str, text: str}
+@shape type Migration = {n: int, name: str, file: str, up: str, down: str, upat: int, downat: int, has: int, notx: int, sha: str}
+@shape type Migrations = {ok: int, items: [Migration], err: str}
+@shape type MigrationState = {n: int, name: str, state: str}
+@shape type MigrationStates = {ok: int, rows: [MigrationState], err: str}
+@shape type MigrationsDone = {ok: int, done: [str], err: str}
+@shape type MigrationsChecked = {ok: int, done: [str], skipped: [str], err: str}
+@shape type QueriesChecked = {ok: int, checked: int, unchecked: [any], problems: [any], err: str}
+@shape type QuerySource = {path: str, text: str}
 fn pm_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => pm_rev(t, Cons(h, acc))
@@ -147,7 +156,7 @@ fn pm_named(name: str, take) =
     else
         pm_text(name, toint(slice(name, 0, k)), pm_nocr(take(0)))
 ## the migrations held by the program itself, [{name: "001_person.sql", text: ..}]: the same rules as files of a folder
-fn pgschema_from(files) = pm_fromgo(files, {ok: 1, items: Nil, err: ""})
+fn pgschema_from(files: [MigrationText]) -> Migrations = pm_fromgo(files, {ok: 1, items: Nil, err: ""})
 fn pm_fromgo(fs, st) = match fs
     Nil        => st
     Cons(h, t) => if st.ok != 1 then st else pm_fromgo(t, pm_fromone(h, st.items))
@@ -186,7 +195,7 @@ fn pm_add1(one, acc) = match one
 fn pm_loadgo(dir: str, names, st) = match names
     Nil        => st
     Cons(h, t) => if st.ok != 1 then st else if count(h) < 5 or slice(h, count(h) - 4, count(h)) != ".sql" or at(h, 0) == "." then pm_loadgo(dir, t, st) else pm_loadgo(dir, t, pm_add(dir, h, st.items))
-fn pgschema_load(dir: str) = if fs_is_dir(dir) != 1 then pm_bad("there is no folder " + dir) else pm_loadgo(dir, pm_lines(fs_read_dir(dir), 0, 0, Nil), {ok: 1, items: Nil, err: ""})
+fn pgschema_load(dir: str) -> Migrations = if fs_is_dir(dir) != 1 then pm_bad("there is no folder " + dir) else pm_loadgo(dir, pm_lines(fs_read_dir(dir), 0, 0, Nil), {ok: 1, items: Nil, err: ""})
 
 ## --- the record in the database -------------------------------------------------------------------------------------------
 fn pm_table() -> str = "create table if not exists lume_migrations (n bigint primary key, name text not null, sha256 text not null, down text, notx boolean not null, applied_at timestamptz not null default now())"
@@ -222,7 +231,7 @@ fn pm_gone(rows, items, acc) = match rows
     Nil        => acc
     Cons(h, t) => pm_gone(t, items, if pm_isnil(pm_has(h.n, items)) then pm_put({n: h.n, name: h.name, state: "missing"}, acc) else acc)
 fn pm_states(items, rows) = pm_gone(rows, items, pm_list(items, rows))
-fn pgschema_status(db: PgDb, dir: str) =
+fn pgschema_status(db: PgDb, dir: str) -> MigrationStates =
     let f = pgschema_load(dir) in
     let r = pm_records(db) in
     if f.ok != 1 then
@@ -305,9 +314,9 @@ fn pm_upin_of(db: PgDb, dir: str, f, limit) =
         pm_notdone(todo.err)
     else
         pm_upgo(db, dir, (if limit > 0 then pm_take(todo.items, limit) else todo.items), Nil)
-fn pgschema_up(db: PgDb, dir: str, limit) = pm_locked(db, fn(d) => pm_upin(d, dir, limit))
+fn pgschema_up(db: PgDb, dir: str, limit: int) -> MigrationsDone = pm_locked(db, fn(d) => pm_upin(d, dir, limit))
 ## the same with the migrations of pgschema_from (in the messages they are "the program/NAME")
-fn pgschema_up_from(db: PgDb, files, limit) = pm_locked(db, fn(d) => pm_upin_of(d, "the program", pgschema_from(files), limit))
+fn pgschema_up_from(db: PgDb, files: [MigrationText], limit: int) -> MigrationsDone = pm_locked(db, fn(d) => pm_upin_of(d, "the program", pgschema_from(files), limit))
 
 fn pm_forget(d: PgDb, n) = let q = pgsql_query(d, "delete from lume_migrations where n = $1", [str(n)]) in {ok: q.ok, err: q.err}
 fn pm_noway(xs) -> str = match xs
@@ -321,7 +330,7 @@ fn pm_downin(db: PgDb, n) =
     let last = pm_take(pm_rev(r.rows, Nil), n) in
     let w = pm_noway(last) in
     if r.ok != 1 then pm_notdone(r.err) else if w != "" then pm_notdone(w) else pm_downgo(db, last, Nil)
-fn pgschema_down(db: PgDb, dir, n) = pm_locked(db, fn(d) => pm_downin(d, n))
+fn pgschema_down(db: PgDb, dir: str, n: int) -> MigrationsDone = pm_locked(db, fn(d) => pm_downin(d, n))
 
 ## --- the way back, tried ----------------------------------------------------------------------------------------------------
 ## the schema as lines, each thing by its name: what `down` must bring back. The order of the columns does not count
@@ -403,8 +412,8 @@ fn pm_within_of(db: PgDb, todo, bad, f) =
         let b = pgsql_exec(db, "begin") in
         if b.ok != 1 then bad(b.err) else let r = f(db, todo.items) in let z = pgsql_exec(db, "rollback") in r
 fn pm_checkin(db: PgDb, dir: str, items) = let r = pm_tryall(db, dir, items, Nil) in {ok: (if r.err == "" then 1 else 0), done: r.done, skipped: pm_names(r.left), err: r.err}
-fn pgschema_check(db: PgDb, dir: str) = pm_within(db, dir, fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, dir, items))
-fn pgschema_check_from(db: PgDb, files) = pm_within_of(db, pm_todo_of(db, pgschema_from(files)), fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, "the program", items))
+fn pgschema_check(db: PgDb, dir: str) -> MigrationsChecked = pm_within(db, dir, fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, dir, items))
+fn pgschema_check_from(db: PgDb, files: [MigrationText]) -> MigrationsChecked = pm_within_of(db, pm_todo_of(db, pgschema_from(files)), fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, "the program", items))
 
 ## --- the statements of a program ------------------------------------------------------------------------------------------------
 ## a text of Lume from after its first quote: {ok, text, i, k}. ok 0: it has a hole, so its words are known only while the program
@@ -550,7 +559,7 @@ fn pm_applyall(db: PgDb, dir: str, items) -> str = match items
     Cons(h, t) => if h.notx == 1 then pm_where(dir, h) + " must run outside a transaction: apply it before the queries are checked" else let u = pgsql_exec(db, h.up) in if u.ok != 1 then pm_place(pm_where(dir, h), h.up, h.upat, u) else if pgsql_status(db) != "transaction" then pm_where(dir, h) + pm_ended() else pm_applyall(db, dir, t)
 fn pm_qfail(err) = {ok: 0, checked: 0, unchecked: Nil, problems: Nil, err: err}
 fn pm_queries(db: PgDb, dir: str, items, sources) = let e = pm_applyall(db, dir, items) in if e != "" then pm_qfail(e) else pm_srcs(db, sources, pm_qfail(""))
-fn pgschema_queries(db: PgDb, dir: str, sources) = pm_within(db, dir, fn(e) => pm_qfail(e), fn(d, items) => pm_queries(d, dir, items, sources))
+fn pgschema_queries(db: PgDb, dir: str, sources: [QuerySource]) -> QueriesChecked = pm_within(db, dir, fn(e) => pm_qfail(e), fn(d, items) => pm_queries(d, dir, items, sources))
 
 ## --- tests ------------------------------------------------------------------------------------------------------------------------
 ## (against real servers: pgschema_ok.src)
