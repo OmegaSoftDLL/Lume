@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026.52.9: `lume check` tells one mistake of types once. `lume fmt` reads a function whose parameters have a type declared elsewhere in the file (1146; not in an installed version). Windows: a drawing of std/uidraw nobody sees leaves no handle on a computer without a graphics processor (1145).
 - 2026.52.9: std/serial, std/xml, std/jwt, std/smtp, std/redis, std/nats, std/websocket, std/pty, std/confine, std/winsys, std/evloop, std/tls, std/oidc, std/oauth, std/amqp, std/mysql, std/kafka, std/jobs, std/grpc, std/config, std/vault, std/observe, std/deflate, std/saml, std/pgschema, std/tablenet and thirty more modules have the types of what a program gives them written (ledger 1018).
 - 2026.52.9: `lume build --target lumb` takes the whole language: a portable file that `lume run X.lumb` runs on every system on a machine written in Lume, with nothing installed (LumeForge 11, ledger 1046). `wasi_run_live` of std/wasmrun gives a program the streams of the process. `lume registry` finds the tools of an installation of Windows (1142); a library of Go is called on a stack of its own (1132); a T0604 is told at its operator.
 - 2026.52.9: `std/quantum`, qubits the compiler does not let a program copy or forget, with an exact machine of at most 20 qubits and OpenQASM 3.0; `@realtime(max_us = T, mhz = F)`, a budget of time by the cost model of `@bound` (LumeClaw P4.3, ledger 1006).
